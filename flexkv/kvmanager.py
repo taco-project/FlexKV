@@ -25,6 +25,7 @@ from flexkv import c_ext
 from flexkv.server.client import KVDPClient
 from flexkv.server.server import KVServer, DPClient
 from flexkv.kvtask import KVTaskEngine, KVResponse
+from flexkv.common.amdgpu_version import log_amdgpu_driver_version_once
 from flexkv.common.config import ModelConfig, CacheConfig, GLOBAL_CONFIG_FROM_ENV, MooncakeTransferEngineConfig
 from flexkv.integration.dynamo.collector import KVEventCollector
 from flexkv.common.debug import eviction_log_aggregator, flexkv_logger
@@ -39,6 +40,7 @@ class KVManager:
                  server_recv_port: str = "",
                  gpu_register_port: str = "",
                  event_collector: Optional[KVEventCollector] = None):
+        log_amdgpu_driver_version_once()
         # Use the curated ``__str__`` summaries. Dataclass repr includes
         # credential-bearing fields such as ``redis_password``.
         flexkv_logger.info(
