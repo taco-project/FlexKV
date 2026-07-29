@@ -83,7 +83,6 @@ def cudaHostRegister(tensor: torch.Tensor) -> None:
     """
     runtime_register = _runtime_symbol("cudaHostRegister", "hipHostRegister")
     runtime_unregister = _runtime_symbol("cudaHostUnregister", "hipHostUnregister")
-    cudart = _get_cudart()
     ptr_base = tensor.data_ptr()
     total_size = tensor.numel() * tensor.element_size()
     flags = CUDA_HOST_REGISTER_PORTABLE | CUDA_HOST_REGISTER_MAPPED
@@ -116,7 +115,6 @@ def cudaHostRegister(tensor: torch.Tensor) -> None:
 def cudaHostUnregister(tensor: torch.Tensor) -> None:
     """Unregister a CPU tensor from CUDA, matching the chunked register layout."""
     runtime_unregister = _runtime_symbol("cudaHostUnregister", "hipHostUnregister")
-    cudart = _get_cudart()
     ptr_base = tensor.data_ptr()
     total_size = tensor.numel() * tensor.element_size()
     chunk_size = _get_cudahost_chunk_bytes()
