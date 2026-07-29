@@ -55,6 +55,7 @@ If the `FLEXKV_CONFIG_PATH` environment variable is not set, configuration can b
 | `FLEXKV_SSD_CACHE_DIR` | str | "./flexkv_ssd" | Directory where SSD cache data is stored. If multiple SSDs are available, separate multiple mount paths with semicolons `;`. For example, `"/data0/flexkv_ssd/;/data1/flexkv_ssd/"` to improve bandwidth |
 | `FLEXKV_ENABLE_GDS` | bool | 0 | Whether to enable GPU Direct Storage (GDS). If hardware and drivers support it, enabling this can improve SSD to GPU data throughput. Disabled by default, set to 1 to enable |
 | `FLEXKV_SWA_MULTI_GROUP` | int | unset (normalizes to 2) | For DeepSeek-V4: `0` = no SWA / attention-state / indexer-state registration (unified_kv_triton or A/B), `1` = SWA KV only, `2` = SWA + attention-state + indexer-state (default). Legacy `true` / `false` values are rejected at startup |
+| `FLEXKV_CUDAHOST_CHUNK_SIZE_GB` | float | 0 | Chunk size in GB used when calling `cudaHostRegister` on a HugePage host buffer. Default `0` registers the whole buffer in a single call; a value greater than 0 registers (and correspondingly unregisters) the buffer in chunks of this size, which avoids one-shot registration failures on very large buffers. The chunk size is rounded down to a 4 KiB page boundary with a small alignment margin reserved |
 
 ---
 
