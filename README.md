@@ -78,6 +78,13 @@ Use a ROCm PyTorch environment with `hipcc` available, then build with:
 
 The ROCm target uses the CE host-staging transfer path only. It does not build the CUDA PTX kernel, GDS/cuFile, nvCOMP compression, or NVTX tracing; `FLEXKV_USE_CE_TRANSFER_H2D=1` and `FLEXKV_USE_CE_TRANSFER_D2H=1` are enabled automatically for ROCm PyTorch.
 
+At startup, FlexKV performs a best-effort check of the host AMDGPU kernel
+driver version. Versions at or below `6.14.14` emit an `ERROR` describing the
+observed long-pressure risk: Layerwise H2D/CE stalls, failed health checks, and
+watchdog-driven service exits. The message is diagnostic and does not abort
+startup. Upgrade the AMD driver/firmware stack above the threshold and complete
+long-pressure validation before production.
+
 ### Use FlexKV with vLLM
 
 See [docs/vllm_adapter/README_en.md](docs/vllm_adapter/README_en.md)

@@ -75,6 +75,12 @@ apt install libhiredis-dev
 
 ROCm 目标只启用 CE 主机暂存传输路径，不构建 CUDA PTX kernel、GDS/cuFile、nvCOMP 压缩或 NVTX tracing；在 ROCm PyTorch 下会自动启用 `FLEXKV_USE_CE_TRANSFER_H2D=1` 与 `FLEXKV_USE_CE_TRANSFER_D2H=1`。
 
+FlexKV 启动时会尽力检测宿主机的 AMDGPU 内核驱动版本。版本小于等于
+`6.14.14` 时会输出 `ERROR`，说明长压环境中已观察到的风险：Layerwise
+H2D/CE 传输长时间卡顿、健康检查失败及 watchdog 触发服务退出。该检查仅告警，
+不会阻止服务启动；生产使用前应将 AMD 驱动/固件栈升级至阈值以上，并完成长压
+回归。
+
 ### 在 vLLM 中使用 FlexKV
 
 见[docs/vllm_adapter/README_zh.md](docs/vllm_adapter/README_zh.md)
