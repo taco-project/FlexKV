@@ -933,6 +933,14 @@ class KVTaskEngine(KVTaskManager):
             callback=callbacks,
             op_callback_dict=op_callback_dict,
         )
+        # Drop child mappings before registering the batch. merge_to_batch_graph
+        # forces graph_id=batch_id; if a child's auto graph_id collides, popping
+        # after register would erase the batch entry and orphan completions.
+        for task_id in task_ids:
+            child_task = self.tasks[task_id]
+            if child_task.graph is not None:
+                self.graph_to_task.pop(child_task.graph.graph_id, None)
+            self.tasks.pop(task_id, None)
         self.graph_to_task[batch_task_graph.graph_id] = batch_id
         if flexkv_logger.is_enabled_for(logging.INFO):
             operation = self._operation_name(batch_task_type)
@@ -948,11 +956,6 @@ class KVTaskEngine(KVTaskManager):
                 "layerwise" if layerwise_transfer else "no-layerwise",
                 batch_task_graph.num_ops,
             )
-        for task_id in task_ids:
-            child_task = self.tasks[task_id]
-            if child_task.graph is not None:
-                self.graph_to_task.pop(child_task.graph.graph_id, None)
-            self.tasks.pop(task_id, None)
         return batch_task_graph
 
     def launch_tasks(self,
