@@ -27,15 +27,11 @@ struct CETransferConfig {
   bool is_blockfirst = false;
   // model uses MLA (kv_dim=1)
   bool is_mla = false;
-// Layerwise batch correlation ID. Incremented at each layerwise_transfer()
+  // Layerwise batch correlation ID. Incremented at each layerwise_transfer()
   // / layerwise_transfer_multi_group() call so all transfer_kv_blocks()
   // invocations within one logical batch share the same value. Standalone
   // transfer_kv_blocks() calls leave this at 0.
   int64_t batch_id = 0;
-  // Compute-kernel crossover threshold in bytes (BENCHMARK/DEBUG ONLY).
-  // When total transfer size >= this value, dispatch selects COMPUTE_KERNEL
-  // instead of SDMA. Default 0 = keep CE. See docs/hip_compute_kernel_perf.md.
-  int64_t kernel_threshold = 0;
   // parallel CPU gather/scatter threads; 0=disable
   int gather_threads = 4;
   // NT store (AVX-512/AVX2 streaming store) for scatter/gather
@@ -48,7 +44,6 @@ enum class CEPath : int {
   SEGMENT_SCATTER = 2,  // segmented source -> staging + CPU scatter
   GATHER_SCATTER = 3,   // GPU gather -> staging + CPU scatter
   GATHER_DIRECT = 4,    // GPU gather + D2D transform -> direct memcpy (BF, non-sharded only)
-  COMPUTE_KERNEL = 5,   // HIP compute copy kernel (small-transfer SDMA bypass)
 };
 
 // ---- Analysis structs ----
@@ -81,18 +76,6 @@ CEPath choose_path(const CEAnalysis &ce_analysis, const CETransferConfig &ce_con
 
 void *get_cached_host_buffer(size_t size);
 void *get_cached_device_buffer(size_t size, int slot = 0);
-
-// ---- COMPUTE_KERNEL: HIP compute copy kernel (small-transfer SDMA bypass) ----
-template <BackendType Type>
-void ce_compute_kernel_transfer(
-    int num_blocks, int start_layer_id, int num_layers, int kv_dim,
-    int64_t *gpu_block_ids, GTensorHandler gpu_tensor_handler,
-    int64_t gpu_startoff_inside_chunks_int64,
-    int64_t *cpu_block_ids, int64_t *cpu_ptr_int64,
-    int64_t cpu_kv_stride_int64, int64_t cpu_layer_stride_int64,
-    int64_t cpu_block_stride_int64,
-    int64_t cpu_startoff_inside_chunks_int64, int64_t chunk_size_in_bytes,
-    cudaStream_t stream, bool is_host_to_device);
 
 // ---- PER_BLOCK: one memcpy/block, slowest, always-correct ----
 template <BackendType Type>

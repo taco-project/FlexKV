@@ -64,8 +64,10 @@ class CETraceEntry:
     # CE analysis
     ce_analysis: Dict[str, Any]
     # strategy
-    ce_path: str
-    ce_path_id: int
+    use_ce_transfer: bool
+    transfer_mode: str
+    ce_path: Optional[str]
+    ce_path_id: Optional[int]
     # block IDs
     gpu_block_ids: List[int]
     cpu_block_ids: List[int]
@@ -95,6 +97,10 @@ class CETraceEntry:
         d = json.loads(line)
         strides = d["strides"]
         offsets = d["offsets"]
+        use_ce_transfer = d.get("use_ce_transfer", True)
+        transfer_mode = d.get("transfer_mode", "ce" if use_ce_transfer else "kernel")
+        ce_path = d.get("ce_path")
+        ce_path_id = d.get("ce_path_id")
         return cls(
             trace_id=d["trace_id"],
             ts_ns=d["ts_ns"],
@@ -117,8 +123,10 @@ class CETraceEntry:
             cpu_startoff=offsets["cpu_startoff"],
             ce_config=d["ce_config"],
             ce_analysis=d["ce_analysis"],
-            ce_path=d["ce_path"],
-            ce_path_id=d["ce_path_id"],
+            use_ce_transfer=use_ce_transfer,
+            transfer_mode=transfer_mode,
+            ce_path=ce_path,
+            ce_path_id=ce_path_id,
             gpu_block_ids=d["gpu_block_ids"],
             cpu_block_ids=d["cpu_block_ids"],
             block_ids_truncated=d.get("block_ids_truncated", False),
@@ -283,16 +291,18 @@ class CETraceReplayer:
         )
 
         # Determine the replayed path name
-        if not ce_path_opt:
+        if not entry.use_ce_transfer:
+            replayed_path = "kernel"
+        elif not ce_path_opt:
             replayed_path = "PER_BLOCK"
         elif ce_force_path >= 0:
             path_names = [
                 "CONTIG_DIRECT", "SEGMENT_DIRECT", "SEGMENT_SCATTER",
-                "GATHER_SCATTER", "GATHER_DIRECT", "COMPUTE_KERNEL",
+                "GATHER_SCATTER", "GATHER_DIRECT",
             ]
-            replayed_path = path_names[ce_force_path] if ce_force_path <= 5 else "UNKNOWN"
+            replayed_path = path_names[ce_force_path] if ce_force_path <= 4 else "UNKNOWN"
         else:
-            replayed_path = entry.ce_path
+            replayed_path = entry.ce_path or "UNKNOWN"
 
         # Warn about truncated traces
         if entry.block_ids_truncated:
@@ -337,7 +347,7 @@ class CETraceReplayer:
                 num_layers=entry.num_layers,
                 transfer_num_cta=4,
                 is_host_to_device=entry.is_h2d,
-                use_ce_transfer=True,
+                use_ce_transfer=entry.use_ce_transfer,
                 is_mla=entry.is_mla,
                 gpu_block_type=entry.backend_type_int,
                 sync=sync,
@@ -346,7 +356,6 @@ class CETraceReplayer:
                 ce_force_path=ce_force_path,
                 ce_enable_memcpy2d=entry.ce_config["enable_memcpy2d"],
                 is_blockfirst=entry.ce_config["is_blockfirst"],
-                ce_kernel_threshold=entry.ce_config.get("kernel_threshold", 0),
             )
             if torch.cuda.is_available():
                 torch.cuda.synchronize()
@@ -357,7 +366,7 @@ class CETraceReplayer:
             return ReplayResult(
                 trace_id=entry.trace_id,
                 direction=entry.direction,
-                original_path=entry.ce_path,
+                original_path=entry.ce_path or entry.transfer_mode,
                 replayed_path=replayed_path,
                 elapsed_us=elapsed_us,
                 bandwidth_gbs=bandwidth_gbs,
@@ -370,7 +379,7 @@ class CETraceReplayer:
             return ReplayResult(
                 trace_id=entry.trace_id,
                 direction=entry.direction,
-                original_path=entry.ce_path,
+                original_path=entry.ce_path or entry.transfer_mode,
                 replayed_path=replayed_path,
                 elapsed_us=(elapsed_ns / 1000.0),
                 bandwidth_gbs=0.0,
@@ -405,8 +414,8 @@ class CETraceReplayer:
         results = []
         # Original (auto-select)
         results.append(self.replay(entry_idx=entry_idx))
-        # Each forced path (0-5: CONTIG_DIRECT..COMPUTE_KERNEL)
-        for path_id in range(6):
+        # Each forced CE path (0-4: CONTIG_DIRECT..GATHER_DIRECT)
+        for path_id in range(5):
             r = self.replay(entry_idx=entry_idx, force_path=path_id)
             results.append(r)
         # PER_BLOCK baseline

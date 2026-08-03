@@ -1,12 +1,13 @@
 # HIP Compute Kernel 设计文档与性能分析
 
+> **Note (2026):** The in-tree `COMPUTE_KERNEL` path (`force_path=5`, `kernel_threshold`) was removed. Use `use_ce_transfer=false` to select the shared classic CTA kernel from `transfer_kernels.cuh` on both CUDA and ROCm. The analysis below is kept for historical context.
+
 ## 概述
 
 本方案实现了 HIP compute copy kernel，作为 SDMA (`hipMemcpyAsync`) 的替代路径，
 用于 layerwise 小数据 KV cache 传输。经过实测分析和推理场景建模，**结论是
 compute kernel 方案在实际推理部署中不应启用**，应保持 CE (SDMA) 作为默认传输
-路径。代码保留作为 benchmark/debug 对比用途（`force_path=5` 或
-`kernel_threshold` 仍可手动启用）。
+路径。
 
 ## 测试环境
 

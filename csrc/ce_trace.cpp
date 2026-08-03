@@ -181,7 +181,6 @@ const char *ce_path_name(CEPath path) {
     case CEPath::SEGMENT_SCATTER: return "SEGMENT_SCATTER";
     case CEPath::GATHER_SCATTER:  return "GATHER_SCATTER";
     case CEPath::GATHER_DIRECT:   return "GATHER_DIRECT";
-    case CEPath::COMPUTE_KERNEL:  return "COMPUTE_KERNEL";
     default:                      return "UNKNOWN";
   }
 }
@@ -212,6 +211,7 @@ void ce_trace_log(
     int64_t cpu_startoff_inside_chunks,
     const CETransferConfig &ce_config,
     const CEAnalysis &ce_analysis,
+    bool use_ce_transfer,
     CEPath ce_path,
     const int64_t *gpu_block_ids,
     const int64_t *cpu_block_ids) {
@@ -274,15 +274,14 @@ void ce_trace_log(
   snprintf(buf, sizeof(buf),
            ",\"ce_config\":{\"segment_threshold\":%d,\"path_opt_enabled\":%s,"
            "\"force_path\":%d,\"enable_memcpy2d\":%s,\"is_blockfirst\":%s,"
-           "\"is_mla\":%s,\"batch_id\":%lld,\"kernel_threshold\":%lld}",
+           "\"is_mla\":%s,\"batch_id\":%lld}",
            ce_config.segment_threshold,
            ce_config.path_opt_enabled ? "true" : "false",
            ce_config.force_path,
            ce_config.enable_memcpy2d ? "true" : "false",
            ce_config.is_blockfirst ? "true" : "false",
            ce_config.is_mla ? "true" : "false",
-           (long long)ce_config.batch_id,
-           (long long)ce_config.kernel_threshold);
+           (long long)ce_config.batch_id);
   json += buf;
 
   // CE analysis — booleans + segment count
@@ -308,11 +307,20 @@ void ce_trace_log(
   }
   json += "]}";
 
-  // CE path decision
+  // Transfer mode (CE vs classic CTA kernel)
+  const char *transfer_mode = use_ce_transfer ? "ce" : "kernel";
   snprintf(buf, sizeof(buf),
-           ",\"ce_path\":\"%s\",\"ce_path_id\":%d",
-           ce_path_name(ce_path), static_cast<int>(ce_path));
+           ",\"use_ce_transfer\":%s,\"transfer_mode\":\"%s\"",
+           use_ce_transfer ? "true" : "false", transfer_mode);
   json += buf;
+
+  // CE path decision (omitted for classic kernel transfers)
+  if (use_ce_transfer) {
+    snprintf(buf, sizeof(buf),
+             ",\"ce_path\":\"%s\",\"ce_path_id\":%d",
+             ce_path_name(ce_path), static_cast<int>(ce_path));
+    json += buf;
+  }
 
   // Block IDs (with truncation)
   int max_blocks = g_max_blocks;

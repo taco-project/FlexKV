@@ -121,6 +121,9 @@ using cudaStream_t = hipStream_t;
 #ifndef cudaStreamSynchronize
 #define cudaStreamSynchronize hipStreamSynchronize
 #endif
+#ifndef cudaHostGetDevicePointer
+#define cudaHostGetDevicePointer hipHostGetDevicePointer
+#endif
 
 #ifndef CUDART_CB
 #define CUDART_CB

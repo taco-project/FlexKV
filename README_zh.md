@@ -65,7 +65,7 @@ apt install libhiredis-dev
 # ./build.sh --release for cython package
 ```
 
-### ROCm CE-only 构建
+### ROCm 双路径构建
 
 请使用已安装 ROCm PyTorch 且 `hipcc` 在 `PATH` 中的环境，然后执行：
 
@@ -73,7 +73,7 @@ apt install libhiredis-dev
 ./build.sh --rocm
 ```
 
-ROCm 目标只启用 CE 主机暂存传输路径，不构建 CUDA PTX kernel、GDS/cuFile、nvCOMP 压缩或 NVTX tracing；在 ROCm PyTorch 下会自动启用 `FLEXKV_USE_CE_TRANSFER_H2D=1` 与 `FLEXKV_USE_CE_TRANSFER_D2H=1`。
+ROCm 目标默认使用 CE（SDMA）传输，也可通过 `use_ce_transfer=false` 选择经典 CTA kernel。不构建 GDS/cuFile、nvCOMP 压缩或 NVTX tracing。ROCm PyTorch 下默认 `FLEXKV_USE_CE_TRANSFER_H2D=1` 与 `FLEXKV_USE_CE_TRANSFER_D2H=1`；将对应环境变量设为 `0` 可切换为经典 kernel。
 
 FlexKV 启动时会尽力检测宿主机的 AMDGPU 内核驱动版本。版本小于等于
 `6.14.14` 时会输出 `ERROR`，说明长压环境中已观察到的风险：Layerwise

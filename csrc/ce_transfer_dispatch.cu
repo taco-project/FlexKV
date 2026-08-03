@@ -5,11 +5,13 @@
 #include "ce_trace.h"
 #include "ce_transfer.h"
 #include "rocm_utils.h"
+#include "transfer_kernels.cuh"
 
 namespace flexkv {
 
-// ROCm CE-only implementation. The CUDA PTX kernel in transfer.cu is excluded
-// from this target; all transfers are dispatched through CE memcpy/staging paths.
+// ROCm entry for transfer_kv_blocks. CE (SDMA) remains the default product path;
+// use_ce_transfer=false launches the classic CTA kernel shared with CUDA
+// (transfer_kernels.cuh).
 template <BackendType Type>
 void transfer_kv_blocks(
     int num_blocks, int start_layer_id, int num_layers, int64_t *gpu_block_ids,
@@ -20,10 +22,6 @@ void transfer_kv_blocks(
     cudaStream_t stream, int transfer_num_cta, bool is_host_to_device,
     bool use_ce_transfer, bool is_mla, int64_t gpu_block_stride_in_bytes,
     bool sync, const CETransferConfig &ce_config) {
-  (void)transfer_num_cta;
-  TORCH_CHECK(use_ce_transfer,
-              "ROCm builds support only the CE transfer path; enable "
-              "FLEXKV_USE_CE_TRANSFER_H2D and FLEXKV_USE_CE_TRANSFER_D2H");
   TORCH_CHECK(num_blocks >= 0 && num_layers >= 0,
               "num_blocks and num_layers must be non-negative");
   TORCH_CHECK(chunk_size_in_bytes > 0 &&
@@ -56,9 +54,73 @@ void transfer_kv_blocks(
   const int64_t gpu_startoff_inside_chunks_int64 =
       gpu_startoff_inside_chunks / static_cast<int64_t>(sizeof(int64_t));
 
+  if (!use_ce_transfer) {
+    CEAnalysis analysis = analyze_ce_transfer(
+        gpu_block_ids, cpu_block_ids, num_blocks, cpu_block_stride_in_bytes,
+        chunk_size_in_bytes, gpu_block_stride_in_bytes);
+    ce_trace_log(static_cast<int>(Type), is_host_to_device, num_blocks,
+                 start_layer_id, num_layers, is_mla, kv_dim,
+                 chunk_size_in_bytes,
+                 gpu_tensor_handler.gpu_kv_stride * (int64_t)sizeof(int64_t),
+                 gpu_block_stride_in_bytes,
+                 gpu_tensor_handler.gpu_layer_stride * (int64_t)sizeof(int64_t),
+                 cpu_kv_stride_in_bytes, cpu_layer_stride_in_bytes,
+                 cpu_block_stride_in_bytes, gpu_startoff_inside_chunks,
+                 cpu_startoff_inside_chunks, ce_config, analysis,
+                 false, CEPath::PER_BLOCK, gpu_block_ids, cpu_block_ids);
+#if defined(FLEXKV_USE_ROCM)
+    // Classic CTA kernels dereference host VAs from the CU. On MI3xx with
+    // XNACK off, hipHostRegister'd pageable buffers are only GPU-visible via
+    // the mapped device VA from hipHostGetDevicePointer (host VA != device VA).
+    // pin_memory / hipHostMallocMapped typically return the same pointer.
+    // CE/SDMA keeps using the original host pointers above.
+    auto map_host_for_classic = [](void *host_ptr, const char *name) -> void * {
+      TORCH_CHECK(host_ptr != nullptr, "classic kernel null ", name);
+      void *device_ptr = nullptr;
+      TORCH_CHECK(
+          cudaHostGetDevicePointer(&device_ptr, host_ptr, 0) == cudaSuccess &&
+              device_ptr != nullptr,
+          "cudaHostGetDevicePointer failed for ", name,
+          ": host memory must be pinned or registered with Mapped");
+      return device_ptr;
+    };
+    int64_t *classic_gpu_block_ids = reinterpret_cast<int64_t *>(
+        map_host_for_classic(gpu_block_ids, "gpu_block_ids"));
+    int64_t *classic_cpu_block_ids = reinterpret_cast<int64_t *>(
+        map_host_for_classic(cpu_block_ids, "cpu_block_ids"));
+    int64_t *classic_cpu_ptr = reinterpret_cast<int64_t *>(
+        map_host_for_classic(cpu_ptr_int64, "cpu_ptr"));
+    TORCH_CHECK(gpu_tensor_handler.gpu_tensor_ptrs != nullptr,
+                "classic kernel null gpu_tensor_ptrs");
+    int64_t **classic_gpu_tensor_ptrs = reinterpret_cast<int64_t **>(
+        map_host_for_classic(gpu_tensor_handler.gpu_tensor_ptrs,
+                             "gpu_tensor_ptrs"));
+    GTensorHandler classic_handler = gpu_tensor_handler;
+    classic_handler.gpu_tensor_ptrs = classic_gpu_tensor_ptrs;
+    launch_classic_transfer_kv_blocks<Type>(
+        num_blocks, start_layer_id, num_layers, classic_gpu_block_ids,
+        classic_handler, gpu_startoff_inside_chunks, classic_cpu_block_ids,
+        classic_cpu_ptr, cpu_kv_stride_int64, cpu_layer_stride_int64,
+        cpu_block_stride_int64, cpu_startoff_inside_chunks, chunk_size_in_bytes,
+        stream, transfer_num_cta, is_mla, is_host_to_device);
+#else
+    launch_classic_transfer_kv_blocks<Type>(
+        num_blocks, start_layer_id, num_layers, gpu_block_ids,
+        gpu_tensor_handler, gpu_startoff_inside_chunks, cpu_block_ids,
+        cpu_ptr_int64, cpu_kv_stride_int64, cpu_layer_stride_int64,
+        cpu_block_stride_int64, cpu_startoff_inside_chunks, chunk_size_in_bytes,
+        stream, transfer_num_cta, is_mla, is_host_to_device);
+#endif
+    if (sync) {
+      TORCH_CHECK(cudaStreamSynchronize(stream) == cudaSuccess,
+                  "ROCm classic-kernel stream synchronization failed");
+    }
+    return;
+  }
+
   CETransferConfig rocm_ce_config = ce_config;
-  // ROCm CE-only validation starts with the portable staging path. The CUDA
-  // memcpy2D fast path is intentionally disabled until independently tuned.
+  // The CUDA memcpy2D fast path is intentionally disabled on ROCm until
+  // independently tuned.
   rocm_ce_config.enable_memcpy2d = false;
 
   const CEAnalysis analysis = analyze_ce_transfer(
@@ -75,7 +137,7 @@ void transfer_kv_blocks(
                  cpu_kv_stride_in_bytes, cpu_layer_stride_in_bytes,
                  cpu_block_stride_in_bytes,
                  gpu_startoff_inside_chunks, cpu_startoff_inside_chunks,
-                 rocm_ce_config, analysis, CEPath::PER_BLOCK,
+                 rocm_ce_config, analysis, true, CEPath::PER_BLOCK,
                  gpu_block_ids, cpu_block_ids);
     ce_transfer_per_block<Type>(
         num_blocks, start_layer_id, num_layers, kv_dim, gpu_block_ids,
@@ -86,8 +148,8 @@ void transfer_kv_blocks(
   } else {
     CEPath path;
     if (rocm_ce_config.force_path >= 0) {
-      TORCH_CHECK(rocm_ce_config.force_path <= 5,
-                  "force_path out of range [0,5]: ",
+      TORCH_CHECK(rocm_ce_config.force_path <= 4,
+                  "force_path out of range [0,4]: ",
                   rocm_ce_config.force_path);
       path = static_cast<CEPath>(rocm_ce_config.force_path);
     } else {
@@ -96,22 +158,6 @@ void transfer_kv_blocks(
           cpu_block_stride_in_bytes;
       path = choose_path(analysis, rocm_ce_config, chunk_size_in_bytes,
                          is_host_to_device, is_full_block);
-      // Compute-kernel bypass (BENCHMARK/DEBUG ONLY — disabled by default):
-      // When total_bytes >= kernel_threshold, switch to a single HIP compute
-      // copy kernel. Pure-transfer benchmarks show 1.3x speedup at num_blocks
-      // >= 24, BUT in real inference this path competes with attention/MLP
-      // compute kernels for CUs, destroying the transfer/compute overlap that
-      // CE (SDMA, dedicated copy engine) provides for both D2H (async offload)
-      // and H2D (layerwise). Default kernel_threshold=0 keeps CE. See
-      // docs/hip_compute_kernel_perf.md for the full analysis.
-      if (rocm_ce_config.kernel_threshold > 0) {
-        const int64_t total_bytes =
-            static_cast<int64_t>(num_blocks) * num_layers * kv_dim *
-            chunk_size_in_bytes;
-        if (total_bytes >= rocm_ce_config.kernel_threshold) {
-          path = CEPath::COMPUTE_KERNEL;
-        }
-      }
     }
 
     ce_trace_log(static_cast<int>(Type), is_host_to_device,
@@ -123,7 +169,7 @@ void transfer_kv_blocks(
                  cpu_kv_stride_in_bytes, cpu_layer_stride_in_bytes,
                  cpu_block_stride_in_bytes,
                  gpu_startoff_inside_chunks, cpu_startoff_inside_chunks,
-                 rocm_ce_config, analysis, path,
+                 rocm_ce_config, analysis, true, path,
                  gpu_block_ids, cpu_block_ids);
 
     switch (path) {
@@ -171,13 +217,7 @@ void transfer_kv_blocks(
             chunk_size_in_bytes, stream, is_host_to_device, analysis,
             rocm_ce_config);
         break;
-      case CEPath::COMPUTE_KERNEL:
-        ce_compute_kernel_transfer<Type>(
-            num_blocks, start_layer_id, num_layers, kv_dim, gpu_block_ids,
-            gpu_tensor_handler, gpu_startoff_inside_chunks_int64, cpu_block_ids,
-            cpu_ptr_int64, cpu_kv_stride_int64, cpu_layer_stride_int64,
-            cpu_block_stride_int64, cpu_startoff_inside_chunks_int64,
-            chunk_size_in_bytes, stream, is_host_to_device);
+      default:
         break;
     }
   }

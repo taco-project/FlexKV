@@ -715,8 +715,8 @@ class TransferEngine:
         # and submitting completion onto the shared finished_ops_queue.
         # Uniform SWA uses the legacy single-group worker. DSv4 state sidecars
         # reuse this channel with heterogeneous multi-group worker arguments.
+        self._swa_worker_map: Dict[TransferType, Dict[WorkerKey, WorkerHandle]] = {}
         if self._has_swa:
-            self._swa_worker_map: Dict[TransferType, Dict[WorkerKey, WorkerHandle]] = {}
             # When layerwise is on, SWA H2D always runs inside LAYERWISE
             # (uniform via launch_swa_h2d_layer_, multi-group via
             # launch_swa_mg_h2d_layer_). Standalone SWA H2D workers are only
