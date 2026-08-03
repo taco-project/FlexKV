@@ -219,6 +219,21 @@ class KVTaskManager:
             return "put"
         return "prefetch"
 
+    def _register_graph_mapping(self, graph_id: int, task_id: int) -> None:
+        """Register a graph without silently stealing another task's completion."""
+        existing_task_id = self.graph_to_task.get(graph_id)
+        if existing_task_id is not None and existing_task_id != task_id:
+            raise RuntimeError(
+                f"graph_id {graph_id} already belongs to task "
+                f"{existing_task_id}; cannot register task {task_id}"
+            )
+        self.graph_to_task[graph_id] = task_id
+
+    def _remove_graph_mapping(self, graph_id: int, task_id: int) -> None:
+        """Remove a graph mapping only when it is still owned by this task."""
+        if self.graph_to_task.get(graph_id) == task_id:
+            self.graph_to_task.pop(graph_id, None)
+
     def _log_task_created(self, task: KVTask) -> None:
         if not flexkv_logger.is_enabled_for(logging.DEBUG):
             return
@@ -298,7 +313,7 @@ class KVTaskManager:
             callback=callback,
             op_callback_dict=op_callback_dict)
 
-        self.graph_to_task[graph.graph_id] = task_id
+        self._register_graph_mapping(graph.graph_id, task_id)
         self._log_task_created(self.tasks[task_id])
 
     def create_put_task(self,
@@ -332,7 +347,7 @@ class KVTaskManager:
             return_mask=return_mask,
             callback=callback,
             op_callback_dict=op_callback_dict)
-        self.graph_to_task[graph.graph_id] = task_id
+        self._register_graph_mapping(graph.graph_id, task_id)
         self._log_task_created(self.tasks[task_id])
 
     def create_prefetch_task(self,
@@ -372,7 +387,7 @@ class KVTaskManager:
 
         self.prefetch_tasks[self._gen_prefetch_key(token_ids, namespace)] = task_id
 
-        self.graph_to_task[graph.graph_id] = task_id
+        self._register_graph_mapping(graph.graph_id, task_id)
         self._log_task_created(self.tasks[task_id])
 
     def _launch_task(self, task_id: int) -> None:
@@ -518,7 +533,7 @@ class KVTaskManager:
             return
         task = self.tasks[task_id]
         if task.graph is not None:
-            self.graph_to_task.pop(task.graph.graph_id, None)
+            self._remove_graph_mapping(task.graph.graph_id, task_id)
         self.tasks.pop(task_id, None)
 
     def _mark_completed(self, task_id: int) -> None:
@@ -534,7 +549,7 @@ class KVTaskManager:
         task.status = TaskStatus.COMPLETED
         task.task_end_op_finished = True
         self._log_task_terminal(task, TaskStatus.COMPLETED)
-        self.graph_to_task.pop(task.graph.graph_id, None)
+        self._remove_graph_mapping(task.graph.graph_id, task_id)
         task.shed_heavy_resources()
 
     def _process_empty_graph(self, task_id: int) -> None:
@@ -933,15 +948,15 @@ class KVTaskEngine(KVTaskManager):
             callback=callbacks,
             op_callback_dict=op_callback_dict,
         )
-        # Drop child mappings before registering the batch. merge_to_batch_graph
-        # forces graph_id=batch_id; if a child's auto graph_id collides, popping
-        # after register would erase the batch entry and orphan completions.
+        # A batch graph has its own globally unique graph id. Register it before
+        # dropping the children so an unexpected collision fails without
+        # destroying any existing mappings.
+        self._register_graph_mapping(batch_task_graph.graph_id, batch_id)
         for task_id in task_ids:
             child_task = self.tasks[task_id]
             if child_task.graph is not None:
-                self.graph_to_task.pop(child_task.graph.graph_id, None)
+                self._remove_graph_mapping(child_task.graph.graph_id, task_id)
             self.tasks.pop(task_id, None)
-        self.graph_to_task[batch_task_graph.graph_id] = batch_id
         if flexkv_logger.is_enabled_for(logging.INFO):
             operation = self._operation_name(batch_task_type)
             flexkv_logger.info(
