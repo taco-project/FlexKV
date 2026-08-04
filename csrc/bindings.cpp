@@ -67,7 +67,6 @@ void transfer_kv_blocks_binding(
     bool ce_path_opt = false,
     int ce_segment_threshold = 8, int ce_force_path = -1,
     bool ce_enable_memcpy2d = false, bool is_blockfirst = false,
-    int64_t ce_kernel_threshold = 0,
     int ce_gather_threads = 4, bool ce_gather_nt = true) {
   TORCH_CHECK(gpu_block_id_tensor.device().is_cpu() &&
                   cpu_block_id_tensor.device().is_cpu() &&
@@ -93,7 +92,7 @@ void transfer_kv_blocks_binding(
                   cpu_block_stride_in_bytes > 0,
               "transfer strides, chunk size, and layer count must be positive");
   TORCH_CHECK(ce_segment_threshold > 0 && ce_force_path >= -1 &&
-                  ce_force_path <= 5,
+                  ce_force_path <= 4,
               "invalid CE path configuration");
   const int64_t kv_dim = is_mla ? 1 : 2;
   TORCH_CHECK(chunk_size_in_bytes <=
@@ -106,12 +105,6 @@ void transfer_kv_blocks_binding(
   TORCH_CHECK(gpu_block_id_tensor.numel() <=
                   std::numeric_limits<int>::max(),
               "number of transfer blocks exceeds the supported range");
-#ifdef FLEXKV_CE_ONLY
-  TORCH_CHECK(use_ce_transfer,
-              "ROCm builds support only CE transfers; enable the CE transfer "
-              "configuration for this operation");
-  ce_enable_memcpy2d = false;
-#endif
 
   int num_blocks = gpu_block_id_tensor.numel();
 
@@ -153,7 +146,6 @@ void transfer_kv_blocks_binding(
   ce_config.enable_memcpy2d = ce_enable_memcpy2d;
   ce_config.is_blockfirst = is_blockfirst;
   ce_config.is_mla = is_mla;
-  ce_config.kernel_threshold = ce_kernel_threshold;
   ce_config.gather_threads = ce_gather_threads;
   ce_config.gather_nt = ce_gather_nt;
 
@@ -525,7 +517,6 @@ PYBIND11_MODULE(c_ext, m) {
         py::arg("ce_segment_threshold") = 8, py::arg("ce_force_path") = -1,
         py::arg("ce_enable_memcpy2d") = false,
         py::arg("is_blockfirst") = false,
-        py::arg("ce_kernel_threshold") = 0,
         py::arg("ce_gather_threads") = 4,
         py::arg("ce_gather_nt") = true);
   m.def("transfer_kv_blocks_ssd", &transfer_kv_blocks_ssd_binding,
@@ -563,7 +554,6 @@ PYBIND11_MODULE(c_ext, m) {
                        bool ce_enable_memcpy2d,
                        bool is_blockfirst,
                        bool is_mla,
-                       int64_t ce_kernel_threshold,
                        int ce_gather_threads,
                        bool ce_gather_nt) {
             flexkv::CETransferConfig cfg;
@@ -573,7 +563,6 @@ PYBIND11_MODULE(c_ext, m) {
             cfg.enable_memcpy2d = ce_enable_memcpy2d;
             cfg.is_blockfirst = is_blockfirst;
             cfg.is_mla = is_mla;
-            cfg.kernel_threshold = ce_kernel_threshold;
             cfg.gather_threads = ce_gather_threads;
             cfg.gather_nt = ce_gather_nt;
              return new flexkv::LayerwiseTransferGroup(
@@ -610,7 +599,6 @@ PYBIND11_MODULE(c_ext, m) {
            py::arg("ce_enable_memcpy2d") = false,
            py::arg("is_blockfirst") = false,
            py::arg("is_mla") = false,
-           py::arg("ce_kernel_threshold") = 0,
            py::arg("ce_gather_threads") = 4,
            py::arg("ce_gather_nt") = true)
       .def(py::init([](
@@ -648,7 +636,6 @@ PYBIND11_MODULE(c_ext, m) {
           torch::Tensor swa_gpu_chunk_sizes_tensor,
           int64_t ce_segment_threshold, bool ce_path_opt, int ce_force_path,
           bool ce_enable_memcpy2d, bool is_blockfirst, bool is_mla,
-          int64_t ce_kernel_threshold,
           int ce_gather_threads, bool ce_gather_nt) {
             flexkv::CETransferConfig cfg;
             cfg.segment_threshold = ce_segment_threshold;
@@ -657,7 +644,6 @@ PYBIND11_MODULE(c_ext, m) {
             cfg.enable_memcpy2d = ce_enable_memcpy2d;
             cfg.is_blockfirst = is_blockfirst;
             cfg.is_mla = is_mla;
-            cfg.kernel_threshold = ce_kernel_threshold;
             cfg.gather_threads = ce_gather_threads;
             cfg.gather_nt = ce_gather_nt;
             return new flexkv::LayerwiseTransferGroup(
@@ -706,7 +692,6 @@ PYBIND11_MODULE(c_ext, m) {
           py::arg("ce_enable_memcpy2d") = false,
           py::arg("is_blockfirst") = false,
           py::arg("is_mla") = false,
-          py::arg("ce_kernel_threshold") = 0,
           py::arg("ce_gather_threads") = 4,
           py::arg("ce_gather_nt") = true)
       .def("init_swa_multi_group",
@@ -847,7 +832,6 @@ PYBIND11_MODULE(c_ext, m) {
                        bool ce_enable_memcpy2d,
                        bool is_blockfirst,
                        bool is_mla,
-                       int64_t ce_kernel_threshold,
                        int ce_gather_threads,
                        bool ce_gather_nt) {
             flexkv::CETransferConfig cfg;
@@ -857,7 +841,6 @@ PYBIND11_MODULE(c_ext, m) {
             cfg.enable_memcpy2d = ce_enable_memcpy2d;
             cfg.is_blockfirst = is_blockfirst;
             cfg.is_mla = is_mla;
-            cfg.kernel_threshold = ce_kernel_threshold;
             cfg.gather_threads = ce_gather_threads;
             cfg.gather_nt = ce_gather_nt;
              return new flexkv::TPTransferThreadGroup(
@@ -883,7 +866,6 @@ PYBIND11_MODULE(c_ext, m) {
            py::arg("ce_enable_memcpy2d") = false,
            py::arg("is_blockfirst") = false,
            py::arg("is_mla") = false,
-           py::arg("ce_kernel_threshold") = 0,
            py::arg("ce_gather_threads") = 4,
            py::arg("ce_gather_nt") = true)
       .def("tp_group_transfer",

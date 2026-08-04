@@ -48,6 +48,9 @@ const char *backend_type_name(int backend_type);
 ///
 /// When tracing is disabled, this function returns immediately after a single
 /// atomic<bool> load (< 1 ns).
+///
+/// \p use_ce_transfer selects CE vs classic CTA kernel. When false, \p ce_path
+/// is a placeholder (PER_BLOCK) and is omitted from JSON output.
 void ce_trace_log(
     int backend_type,               ///< 0=VLLM, 1=TRTLLM, 2=SGLANG
     bool is_host_to_device,         ///< true=H2D, false=D2H
@@ -67,6 +70,7 @@ void ce_trace_log(
     int64_t cpu_startoff_inside_chunks,
     const CETransferConfig &ce_config,
     const CEAnalysis &ce_analysis,
+    bool use_ce_transfer,
     CEPath ce_path,
     const int64_t *gpu_block_ids,
     const int64_t *cpu_block_ids);

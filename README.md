@@ -68,7 +68,7 @@ apt install libhiredis-dev
 # ./build.sh --release for cython package
 ```
 
-### ROCm CE-only build
+### ROCm dual-path build
 
 Use a ROCm PyTorch environment with `hipcc` available, then build with:
 
@@ -76,7 +76,7 @@ Use a ROCm PyTorch environment with `hipcc` available, then build with:
 ./build.sh --rocm
 ```
 
-The ROCm target uses the CE host-staging transfer path only. It does not build the CUDA PTX kernel, GDS/cuFile, nvCOMP compression, or NVTX tracing; `FLEXKV_USE_CE_TRANSFER_H2D=1` and `FLEXKV_USE_CE_TRANSFER_D2H=1` are enabled automatically for ROCm PyTorch.
+The ROCm target supports CE (SDMA) transfers by default and the classic CTA kernel via `use_ce_transfer=false`. It does not build GDS/cuFile, nvCOMP compression, or NVTX tracing. On ROCm PyTorch, `FLEXKV_USE_CE_TRANSFER_H2D=1` and `FLEXKV_USE_CE_TRANSFER_D2H=1` are the defaults; set either env var to `0` to opt into the classic kernel for that direction.
 
 At startup, FlexKV performs a best-effort check of the host AMDGPU kernel
 driver version. Versions at or below `6.14.14` emit an `ERROR` describing the

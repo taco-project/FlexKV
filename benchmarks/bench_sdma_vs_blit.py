@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
-"""Compare SDMA vs HIP compute kernel for small per-layer transfers.
+"""Compare SDMA vs classic CTA kernel for small per-layer transfers.
 
-Tests the hypothesis that a HIP compute copy kernel is faster than SDMA
-(hipMemcpyAsync) for layerwise per-layer transfers, where data sizes are
-small and SDMA launch overhead dominates.
+COMPUTE_KERNEL (force_path=5) was removed; use use_ce_transfer=false for classic.
 """
 import argparse
 import statistics
@@ -15,7 +13,7 @@ from flexkv import c_ext
 
 
 def bench_transfer(num_blocks, num_layers, iters, is_h2d, is_mla, chunk_size,
-                   mode, kernel_threshold):
+                   mode):
     """Benchmark a single transfer_kv_blocks call."""
     kv_dim = 1 if is_mla else 2
     block_stride = chunk_size
@@ -37,8 +35,8 @@ def bench_transfer(num_blocks, num_layers, iters, is_h2d, is_mla, chunk_size,
     total_cpu_elems = layer_stride * kv_dim * num_layers // 8
     cpu_tensor = torch.empty(total_cpu_elems, dtype=torch.int64, pin_memory=True)
 
-    force_path = 5 if mode == "compute_kernel" else -1
-    ce_kernel_threshold = kernel_threshold if mode == "auto" else 0
+    use_ce = mode != "classic_kernel"
+    ce_force_path = -1
 
     common_kwargs = dict(
         gpu_block_id_tensor=block_ids,
@@ -56,16 +54,15 @@ def bench_transfer(num_blocks, num_layers, iters, is_h2d, is_mla, chunk_size,
         num_layers=num_layers,
         transfer_num_cta=4,
         is_host_to_device=is_h2d,
-        use_ce_transfer=True,
+        use_ce_transfer=use_ce,
         is_mla=is_mla,
         gpu_block_type=0,
         sync=True,
         ce_path_opt=True,
         ce_segment_threshold=8,
-        ce_force_path=force_path,
+        ce_force_path=ce_force_path,
         ce_enable_memcpy2d=False,
         is_blockfirst=False,
-        ce_kernel_threshold=ce_kernel_threshold,
     )
 
     # Warmup
@@ -89,13 +86,11 @@ def main():
     parser = argparse.ArgumentParser(
         description="SDMA vs HIP compute kernel benchmark")
     parser.add_argument("--iters", type=int, default=100)
-    parser.add_argument("--mode", choices=["sdma", "compute_kernel", "auto"],
+    parser.add_argument("--mode", choices=["sdma", "classic_kernel"],
                         default="sdma")
-    parser.add_argument("--kernel-threshold", type=int, default=32768)
     args = parser.parse_args()
 
-    mode_name = {"sdma": "SDMA", "compute_kernel": "COMPUTE_KERNEL",
-                 "auto": f"AUTO(thr={args.kernel_threshold})"}[args.mode]
+    mode_name = {"sdma": "SDMA (CE)", "classic_kernel": "CLASSIC_CTA"}[args.mode]
     print(f"\n{'='*70}")
     print(f"  Transfer Mode: {mode_name}")
     print(f"  Iterations: {args.iters}")
@@ -118,10 +113,10 @@ def main():
     for num_blocks, num_layers, is_mla, chunk_size, label in test_cases:
         h2d_med, h2d_min, h2d_max = bench_transfer(
             num_blocks, num_layers, args.iters, True, is_mla, chunk_size,
-            args.mode, args.kernel_threshold)
+            args.mode)
         d2h_med, d2h_min, d2h_max = bench_transfer(
             num_blocks, num_layers, args.iters, False, is_mla, chunk_size,
-            args.mode, args.kernel_threshold)
+            args.mode)
         print(f"{label:<30} {h2d_med:>10.1f} {h2d_min:>10.1f} {d2h_med:>10.1f} {d2h_min:>10.1f}")
 
     print(f"\n{'='*70}\n")

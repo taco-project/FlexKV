@@ -34,8 +34,7 @@ def bench_layerwise(num_blocks, num_layers, iters, is_h2d, chunk_size, mode):
     total_cpu_elems = layer_stride * kv_dim * num_layers // 8
     cpu_tensor = torch.empty(total_cpu_elems, dtype=torch.int64, pin_memory=True)
 
-    force_path = 5 if mode == "compute_kernel" else -1
-    ce_kt = 32768 if mode == "auto" else 0
+    use_ce = mode != "classic_kernel"
 
     # Create cuda events for per-layer timing
     start_event = torch.cuda.Event(enable_timing=True)
@@ -55,15 +54,14 @@ def bench_layerwise(num_blocks, num_layers, iters, is_h2d, chunk_size, mode):
         chunk_size_in_bytes=chunk_size,
         transfer_num_cta=4,
         is_host_to_device=is_h2d,
-        use_ce_transfer=True,
+        use_ce_transfer=use_ce,
         is_mla=True,
         gpu_block_type=0,
         ce_path_opt=True,
         ce_segment_threshold=8,
-        ce_force_path=force_path,
+        ce_force_path=-1,
         ce_enable_memcpy2d=False,
         is_blockfirst=False,
-        ce_kernel_threshold=ce_kt,
     )
 
     # Warmup
@@ -111,9 +109,8 @@ def main():
     ]
 
     results = {}
-    for mode in ["sdma", "compute_kernel", "auto"]:
-        name = {"sdma": "SDMA", "compute_kernel": "COMPUTE_KERNEL",
-                "auto": "AUTO(thr=32768)"}[mode]
+    for mode in ["sdma", "classic_kernel"]:
+        name = {"sdma": "SDMA (CE)", "classic_kernel": "CLASSIC_CTA"}[mode]
         print(f"\n{'='*80}")
         print(f"  Mode: {name}  (layer_granularity=1, sync=false, async)")
         print(f"{'='*80}")
@@ -137,15 +134,13 @@ def main():
     print(f"\n{'='*80}")
     print(f"  Comparison (layer_granularity=1, async, pinned metadata)")
     print(f"{'='*80}")
-    print(f"{'Config':<45} {'SDMA H2D':>10} {'CK H2D':>10} {'speedup':>8} {'Auto H2D':>10} {'Auto/SDMA':>10}")
-    print("-" * 100)
+    print(f"{'Config':<45} {'SDMA H2D':>10} {'Classic H2D':>12} {'speedup':>8}")
+    print("-" * 80)
     for _, _, label in cases:
-        sdma_h2d = results["sdma"].get(label, (0,0))[0]
-        ck_h2d = results["compute_kernel"].get(label,(0,0))[0]
-        auto_h2d = results["auto"].get(label, (0,0))[0]
-        h2d_sp = sdma_h2d / ck_h2d if ck_h2d > 0 else 0
-        auto_sp = sdma_h2d / auto_h2d if auto_h2d > 0 else 0
-        print(f"{label:<45} {sdma_h2d:>10.1f} {ck_h2d:>10.1f} {h2d_sp:>7.2f}x {auto_h2d:>10.1f} {auto_sp:>9.2f}x")
+        sdma_h2d = results["sdma"].get(label, (0, 0))[0]
+        classic_h2d = results["classic_kernel"].get(label, (0, 0))[0]
+        h2d_sp = sdma_h2d / classic_h2d if classic_h2d > 0 else 0
+        print(f"{label:<45} {sdma_h2d:>10.1f} {classic_h2d:>12.1f} {h2d_sp:>7.2f}x")
     print()
 
 
