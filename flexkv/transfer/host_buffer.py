@@ -124,9 +124,9 @@ def cudaHostUnregister(tensor: torch.Tensor) -> None:
         return
 
     for offset in range(0, total_size, chunk_size):
-        runtime_unregister(ctypes.c_void_p(ptr_base + offset))
+        ret = runtime_unregister(ctypes.c_void_p(ptr_base + offset))
         if ret != 0:
-            api = "hipHostUnregister" if _is_rocm() else "cudaHostUnregister"            
+            api = "hipHostUnregister" if _is_rocm() else "cudaHostUnregister"
             flexkv_logger.warning(
                 f"{api} failed at offset={offset} bytes, "
                 f"error code {ret} (ignored)"
