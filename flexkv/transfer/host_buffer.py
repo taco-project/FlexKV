@@ -1,4 +1,5 @@
 import ctypes
+import math
 import os
 import time
 import weakref
@@ -64,22 +65,115 @@ CUDA_HOST_ALLOC_MAPPED = 0x02
 _FLEXKV_CUDAHOST_REGISTER_PORTABLE = 1  # cudaHostRegisterPortable
 _FLEXKV_CUDAHOST_CHUNK_SAFETY_MARGIN_BYTES = 4 * 1024  # 4 KiB cushion for CUDA internal alignment
 
+# ptr -> effective register chunk bytes used at cudaHostRegister time (0 = whole buffer).
+# Unregister must reuse the same geometry after align_bytes rounding.
+_registered_chunk_bytes: dict[int, int] = {}
 
-def _get_cudahost_chunk_bytes() -> int:
+
+def host_register_align_bytes(cpu_kv_layout, dtype: torch.dtype) -> int:
+    """Return the byte quantum that keeps each CPU block inside one register chunk.
+
+    Classic CTA addressing assumes a transfer never crosses a hipHostRegister
+    boundary. Aligning register chunks to the CPU block stride guarantees that:
+    every block occupies ``[i * stride, (i + 1) * stride)`` from the buffer base,
+    so a stride-aligned chunk size cannot split a block.
+
+    Multi-group BLOCKFIRST layouts already expose ``get_block_stride()`` in bytes;
+    single-group layouts return an element count and need ``dtype.itemsize``.
+    """
+    stride = int(cpu_kv_layout.get_block_stride())
+    if getattr(cpu_kv_layout, "layer_groups", None) is not None:
+        return stride
+    return stride * dtype.itemsize
+
+
+def _align_cudahost_chunk_bytes(chunk_bytes: int, align_bytes: int) -> int:
+    """Round ``chunk_bytes`` down to a multiple of ``lcm(align_bytes, page)``.
+
+    ``align_bytes`` is the CPU block stride (may not be page-aligned, e.g. DSV4).
+    Register chunk offsets/sizes must still be page-aligned for hipHostRegister, so
+    the effective quantum is the LCM of the block stride and 4 KiB.
+    """
+    if chunk_bytes <= 0 or align_bytes <= 0:
+        return chunk_bytes
+    page = 4096
+    quantum = align_bytes // math.gcd(align_bytes, page) * page
+    aligned = (chunk_bytes // quantum) * quantum
+    if aligned <= 0:
+        raise ValueError(
+            f"FLEXKV_CUDAHOST_CHUNK_SIZE_GB yields chunk_bytes={chunk_bytes} which is "
+            f"smaller than register align quantum={quantum} "
+            f"(align_bytes={align_bytes}); increase the chunk size or disable "
+            f"chunking (FLEXKV_CUDAHOST_CHUNK_SIZE_GB=0)"
+        )
+    return aligned
+
+
+def _get_cudahost_chunk_bytes(align_bytes: int = 0) -> int:
     chunk_gb = float(os.getenv("FLEXKV_CUDAHOST_CHUNK_SIZE_GB", "0"))
     if chunk_gb <= 0:
         return 0  # no chunking
     chunk = int(chunk_gb * (1024 ** 3)) - _FLEXKV_CUDAHOST_CHUNK_SAFETY_MARGIN_BYTES
     # Round down to 4 KiB page boundary
-    return chunk & ~0xFFF
+    chunk = chunk & ~0xFFF
+    return _align_cudahost_chunk_bytes(chunk, align_bytes)
 
 
-def cudaHostRegister(tensor: torch.Tensor) -> None:
+def _publish_host_buffer_chunks(
+    ptr_base: int,
+    total_size: int,
+    chunk_size: int,
+) -> None:
+    """Publish per-chunk device VAs for classic CTA kernels.
+
+    Only chunked registrations need this, and failures must propagate so the
+    caller can roll back: a silent fallback would leave ROCm classic CTA on
+    unsafe single-base linear addressing across chunks.
+    """
+    from flexkv import c_ext
+
+    publish = getattr(c_ext, "register_host_buffer_chunks", None)
+    if publish is None:
+        raise RuntimeError(
+            "chunked host registration needs c_ext.register_host_buffer_chunks; "
+            "rebuild the extension or set FLEXKV_CUDAHOST_CHUNK_SIZE_GB=0"
+        )
+    publish(ptr_base, total_size, chunk_size)
+
+
+def _unpublish_host_buffer_chunks(ptr_base: int) -> None:
+    try:
+        from flexkv import c_ext
+    except Exception:
+        return
+    unpublish = getattr(c_ext, "unregister_host_buffer_chunks", None)
+    if unpublish is None:
+        return
+    try:
+        unpublish(ptr_base)
+    except Exception as exc:
+        flexkv_logger.warning(
+            f"[host_buffer] unregister_host_buffer_chunks failed ({exc})"
+        )
+
+
+def cudaHostRegister(tensor: torch.Tensor, align_bytes: int = 0) -> None:
     """Register a CPU tensor with CUDA, optionally in chunks of FLEXKV_CUDAHOST_CHUNK_SIZE_GB.
 
     Chunked registration keeps each cudaHostRegister call under the configured size,
     which avoids failures on very large buffers. When the chunk size is 0 (default)
     the whole tensor is registered in a single call.
+
+    ``align_bytes`` (typically the CPU block stride; see ``host_register_align_bytes``)
+    rounds the register chunk size down so each logical CPU block lies entirely in
+    one register chunk. Classic CTA kernels rely on that invariant to translate a
+    single device base per transfer without mid-copy segment splits. It only
+    constrains registrations that actually get chunked.
+
+    On ROCm, classic CTA kernels need a per-chunk device-VA table because chunked
+    ``hipHostRegister`` mappings are not linearly contiguous in device address
+    space. Successful chunked registration publishes that table via
+    ``c_ext.register_host_buffer_chunks``.
     """
     runtime_register = _runtime_symbol("cudaHostRegister", "hipHostRegister")
     runtime_unregister = _runtime_symbol("cudaHostUnregister", "hipHostUnregister")
@@ -95,7 +189,19 @@ def cudaHostRegister(tensor: torch.Tensor) -> None:
         if ret != 0:
             api = "hipHostRegister" if _is_rocm() else "cudaHostRegister"
             raise RuntimeError(f"{api} failed with error code {ret}")
+        _registered_chunk_bytes[ptr_base] = 0
+        # One mapping, so the classic path remaps the buffer base once and needs
+        # no table. Drop any left by an earlier chunked registration of this base.
+        _unpublish_host_buffer_chunks(ptr_base)
         return
+
+    aligned_chunk_size = _align_cudahost_chunk_bytes(chunk_size, align_bytes)
+    if aligned_chunk_size < chunk_size:
+        flexkv_logger.info(
+            f"[host_buffer] align register chunk {chunk_size} -> "
+            f"{aligned_chunk_size} bytes (align_bytes={align_bytes})"
+        )
+    chunk_size = aligned_chunk_size
 
     for offset in range(0, total_size, chunk_size):
         size = min(chunk_size, total_size - offset)
@@ -110,6 +216,15 @@ def cudaHostRegister(tensor: torch.Tensor) -> None:
             raise RuntimeError(
                 f"{api} failed at offset={offset} bytes with error code {ret}"
             )
+    try:
+        # Multi-chunk ROCm mappings are non-linear; classic CTA requires the
+        # published per-chunk device-VA table.
+        _publish_host_buffer_chunks(ptr_base, total_size, chunk_size)
+    except Exception:
+        for done in range(0, total_size, chunk_size):
+            runtime_unregister(ctypes.c_void_p(ptr_base + done))
+        raise
+    _registered_chunk_bytes[ptr_base] = chunk_size
 
 
 def cudaHostUnregister(tensor: torch.Tensor) -> None:
@@ -117,7 +232,11 @@ def cudaHostUnregister(tensor: torch.Tensor) -> None:
     runtime_unregister = _runtime_symbol("cudaHostUnregister", "hipHostUnregister")
     ptr_base = tensor.data_ptr()
     total_size = tensor.numel() * tensor.element_size()
-    chunk_size = _get_cudahost_chunk_bytes()
+    chunk_size = _registered_chunk_bytes.pop(ptr_base, None)
+    if chunk_size is None:
+        # Legacy / best-effort path when register did not record geometry.
+        chunk_size = _get_cudahost_chunk_bytes()
+    _unpublish_host_buffer_chunks(ptr_base)
 
     if chunk_size == 0 or total_size <= chunk_size:
         runtime_unregister(ctypes.c_void_p(ptr_base))

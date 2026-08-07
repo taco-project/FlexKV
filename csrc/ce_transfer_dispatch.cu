@@ -4,6 +4,7 @@
 
 #include "ce_trace.h"
 #include "ce_transfer.h"
+#include "host_chunk_map.h"
 #include "rocm_utils.h"
 #include "transfer_kernels.cuh"
 
@@ -74,6 +75,11 @@ void transfer_kv_blocks(
     // the mapped device VA from hipHostGetDevicePointer (host VA != device VA).
     // pin_memory / hipHostMallocMapped typically return the same pointer.
     // CE/SDMA keeps using the original host pointers above.
+    //
+    // Chunked hipHostRegister makes each chunk's device VA independent (not
+    // one linear mapping). When a chunk map is published for this CPU buffer,
+    // pass the per-chunk device bases into the kernel; otherwise remap the
+    // buffer base once and use linear addressing.
     auto map_host_for_classic = [](void *host_ptr, const char *name) -> void * {
       TORCH_CHECK(host_ptr != nullptr, "classic kernel null ", name);
       void *device_ptr = nullptr;
@@ -88,8 +94,6 @@ void transfer_kv_blocks(
         map_host_for_classic(gpu_block_ids, "gpu_block_ids"));
     int64_t *classic_cpu_block_ids = reinterpret_cast<int64_t *>(
         map_host_for_classic(cpu_block_ids, "cpu_block_ids"));
-    int64_t *classic_cpu_ptr = reinterpret_cast<int64_t *>(
-        map_host_for_classic(cpu_ptr_int64, "cpu_ptr"));
     TORCH_CHECK(gpu_tensor_handler.gpu_tensor_ptrs != nullptr,
                 "classic kernel null gpu_tensor_ptrs");
     int64_t **classic_gpu_tensor_ptrs = reinterpret_cast<int64_t **>(
@@ -97,12 +101,79 @@ void transfer_kv_blocks(
                              "gpu_tensor_ptrs"));
     GTensorHandler classic_handler = gpu_tensor_handler;
     classic_handler.gpu_tensor_ptrs = classic_gpu_tensor_ptrs;
+
+    int64_t *classic_cpu_ptr = nullptr;
+    char *const *cpu_device_chunk_bases = nullptr;
+    int64_t cpu_reg_chunk_bytes = 0;
+    int64_t cpu_host_view_byte_offset = 0;
+    // Lookup is TLS-cached; device tables stay alive until unregister, which
+    // device-synchronizes before freeing (no per-launch host-func keep-alive).
+    const HostBufferChunkMap chunk_map =
+        lookup_host_buffer_chunk_map(cpu_ptr_int64);
+    if (chunk_map.host_base != nullptr && chunk_map.num_chunks > 1 &&
+        chunk_map.device_chunk_bases != nullptr) {
+      // Chunked mapping: kernel translates absolute host offsets via the table.
+      // cpu_ptr is unused for CPU addressing in this mode (pass nullptr).
+      // align_bytes=block_stride at register time makes each block (and thus each
+      // transfer) fit in one register chunk, so the kernel needs no segment split.
+      TORCH_CHECK(
+          cpu_block_stride_in_bytes > 0 &&
+              chunk_map.chunk_bytes % cpu_block_stride_in_bytes == 0,
+          "chunked host-register size (", chunk_map.chunk_bytes,
+          ") must be a multiple of cpu_block_stride (",
+          cpu_block_stride_in_bytes,
+          "); pass align_bytes=block_stride to cudaHostRegister");
+      cpu_device_chunk_bases = chunk_map.device_chunk_bases;
+      cpu_reg_chunk_bytes = chunk_map.chunk_bytes;
+      cpu_host_view_byte_offset =
+          reinterpret_cast<const char *>(cpu_ptr_int64) - chunk_map.host_base;
+      TORCH_CHECK(cpu_host_view_byte_offset >= 0 &&
+                      cpu_host_view_byte_offset < chunk_map.total_bytes,
+                  "cpu_ptr is outside registered host buffer chunk map");
+
+      // The kernel resolves one device base per transfer, so [start, start+copy)
+      // must not cross a register-chunk boundary. chunk_bytes is a multiple of
+      // the block stride, so it suffices that every (layer, kv) offset the
+      // kernel can form stays inside a single block-stride window. Reducing the
+      // layer/kv strides modulo the block stride covers both supported CPU
+      // layouts: BLOCKFIRST keeps them inside a block, LAYERFIRST makes them
+      // exact multiples of it.
+      const int64_t block_span = cpu_block_stride_in_bytes;
+      const int64_t max_layer_id =
+          static_cast<int64_t>(start_layer_id) + num_layers - 1;
+      const int64_t window_high =
+          (cpu_host_view_byte_offset + cpu_startoff_inside_chunks) % block_span +
+          max_layer_id * (cpu_layer_stride_in_bytes % block_span) +
+          static_cast<int64_t>(kv_dim - 1) *
+              (cpu_kv_stride_in_bytes % block_span) +
+          chunk_size_in_bytes;
+      TORCH_CHECK(
+          window_high <= block_span,
+          "classic transfer over a chunked host register would cross a register "
+          "boundary: reaches byte ", window_high, " of a ", block_span,
+          "-byte block window (cpu_layer_stride=", cpu_layer_stride_in_bytes,
+          ", cpu_kv_stride=", cpu_kv_stride_in_bytes,
+          ", start_layer_id=", start_layer_id, ", num_layers=", num_layers,
+          ", kv_dim=", kv_dim, ", cpu_startoff=", cpu_startoff_inside_chunks,
+          ", view_offset=", cpu_host_view_byte_offset,
+          ", copy=", chunk_size_in_bytes, ")");
+    } else {
+      classic_cpu_ptr = reinterpret_cast<int64_t *>(
+          map_host_for_classic(cpu_ptr_int64, "cpu_ptr"));
+    }
     launch_classic_transfer_kv_blocks<Type>(
         num_blocks, start_layer_id, num_layers, classic_gpu_block_ids,
         classic_handler, gpu_startoff_inside_chunks, classic_cpu_block_ids,
         classic_cpu_ptr, cpu_kv_stride_int64, cpu_layer_stride_int64,
         cpu_block_stride_int64, cpu_startoff_inside_chunks, chunk_size_in_bytes,
-        stream, transfer_num_cta, is_mla, is_host_to_device);
+        stream, transfer_num_cta, is_mla, is_host_to_device,
+        cpu_device_chunk_bases, cpu_reg_chunk_bytes,
+        cpu_host_view_byte_offset);
+    if (sync) {
+      TORCH_CHECK(cudaStreamSynchronize(stream) == cudaSuccess,
+                  "ROCm classic-kernel stream synchronization failed");
+    }
+    return;
 #else
     launch_classic_transfer_kv_blocks<Type>(
         num_blocks, start_layer_id, num_layers, gpu_block_ids,
@@ -110,12 +181,12 @@ void transfer_kv_blocks(
         cpu_ptr_int64, cpu_kv_stride_int64, cpu_layer_stride_int64,
         cpu_block_stride_int64, cpu_startoff_inside_chunks, chunk_size_in_bytes,
         stream, transfer_num_cta, is_mla, is_host_to_device);
-#endif
     if (sync) {
       TORCH_CHECK(cudaStreamSynchronize(stream) == cudaSuccess,
                   "ROCm classic-kernel stream synchronization failed");
     }
     return;
+#endif
   }
 
   CETransferConfig rocm_ce_config = ce_config;

@@ -58,7 +58,7 @@ swa_multi_group: 0
 | `FLEXKV_USE_HUGEPAGE_TMP_BUFFER` | bool | 0 | 是否为 `enable_p2p_ssd` 场景下的 tmp CPU staging buffer 启用 HugePage。默认关闭，开启请设为 1 |
 | `FLEXKV_HUGEPAGE_SIZE_BYTES` | int | 2097152 | HugePage 大小，默认 2 MiB。如果宿主机准备的是 1 GiB HugePage，可设为 `1073741824` |
 | `FLEXKV_SWA_MULTI_GROUP` | int | 未设置（归一化为 2） | DeepSeek-V4 下：`0` = 不注册 SWA / attention-state / indexer-state（unified_kv_triton 或 A/B 场景），`1` = 只注册 SWA KV，`2` = 三组全注册（默认）。旧的 `true` / `false` 值会在启动时被拒绝 |
-| `FLEXKV_CUDAHOST_CHUNK_SIZE_GB` | float | 0 | HugePage host buffer 执行 `cudaHostRegister` 时的分段大小，单位为 GB。默认 `0` 表示整块一次性注册；设为大于 0 时按该大小分段注册（并对应分段反注册），可避免超大 buffer 一次注册失败。分段大小会自动向下对齐到 4 KiB 页边界，并预留少量对齐余量 |
+| `FLEXKV_CUDAHOST_CHUNK_SIZE_GB` | float | 0 | HugePage host buffer 执行 `cudaHostRegister` 时的分段大小，单位为 GB。默认 `0` 表示整块一次性注册；设为大于 0 时按该大小分段注册（并对应分段反注册），可避免超大 buffer 一次注册失败。分段大小会先向下对齐到 4 KiB 页边界（预留少量对齐余量），再向下对齐到 CPU block stride 的整数倍——kernel 传输路径要求单次传输不跨越 register 分段边界。因此该值存在下限 `lcm(block_stride, 4 KiB)`，例如 DSV4 的 block stride 为 2283008 B 时下限约 17.4 MiB（0.017 GB）；低于下限会在启动时报错，提示调大该值或设为 `0` |
 
 ---
 

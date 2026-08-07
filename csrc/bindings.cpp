@@ -19,6 +19,7 @@
 
 #include "cache_utils.h"
 #include "ce_trace.h"
+#include "host_chunk_map.h"
 #ifdef FLEXKV_ENABLE_GDS
 #include "gds/gds_manager.h"
 #include "gds/tp_gds_transfer_thread_group.h"
@@ -501,6 +502,22 @@ PYBIND11_MODULE(c_ext, m) {
       []() { return flexkv::ce_trace_max_blocks(); },
       "Get the max block IDs logged per trace entry (0 = no limit)");
 
+  m.def(
+      "register_host_buffer_chunks",
+      [](int64_t host_ptr, int64_t total_bytes, int64_t chunk_bytes) {
+        flexkv::register_host_buffer_chunks(
+            reinterpret_cast<void *>(host_ptr), total_bytes, chunk_bytes);
+      },
+      "Publish per-chunk device VAs for a hipHostRegister'd / cudaHostRegister'd "
+      "CPU buffer so classic CTA kernels can address across chunk boundaries",
+      py::arg("host_ptr"), py::arg("total_bytes"), py::arg("chunk_bytes"));
+  m.def(
+      "unregister_host_buffer_chunks",
+      [](int64_t host_ptr) {
+        flexkv::unregister_host_buffer_chunks(reinterpret_cast<void *>(host_ptr));
+      },
+      "Drop the published host-buffer chunk map for a CPU buffer",
+      py::arg("host_ptr"));
   m.def("transfer_kv_blocks", &transfer_kv_blocks_binding,
         "Transfer multi-layer KV-cache between CPU and GPU",
         py::arg("gpu_block_id_tensor"), py::arg("gpu_tensor_ptrs_tensor"),

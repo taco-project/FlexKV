@@ -291,6 +291,7 @@ cpp_sources = [
     "csrc/ce_transfer_dispatch.cu" if IS_ROCM_BUILD else "csrc/transfer.cu",
     "csrc/ce_transfer.cu",
     "csrc/hash.cpp",
+    "csrc/host_chunk_map.cpp",
     "csrc/tp_transfer_thread_group.cpp",
     "csrc/transfer_ssd.cpp",
     "csrc/radix_tree.cpp",
@@ -309,6 +310,7 @@ hpp_sources = [
     "csrc/layerwise.h",
     "csrc/ce_transfer.h",
     "csrc/ce_trace.h",
+    "csrc/host_chunk_map.h",
     "csrc/rocm_utils.h",
     "csrc/transfer_kernels.cuh",
     "csrc/monitoring/metrics_manager.h",  # Monitoring support

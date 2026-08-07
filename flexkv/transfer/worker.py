@@ -42,6 +42,7 @@ from flexkv.storage.allocator import HugePageTensorHandle, materialize_worker_te
 from flexkv.transfer.host_buffer import (
     allocate_host_buffer,
     cudaHostRegister,
+    host_register_align_bytes,
 )
 
 
@@ -132,7 +133,16 @@ class TransferWorkerBase(ABC):
         or every worker creates a default CUDA context on GPU0.
         """
         if not self._op_buffer_pinned:
-            cudaHostRegister(self.op_buffer_tensor)
+            # Block-id arguments are views into one row of this buffer, and the
+            # classic path maps each view at its own address, which only resolves
+            # inside a single register chunk. Align chunks to the row pitch so a
+            # row can never straddle a boundary.
+            row_bytes = (
+                self.op_buffer_tensor.stride(0) * self.op_buffer_tensor.element_size()
+                if self.op_buffer_tensor.dim() >= 2
+                else 0
+            )
+            cudaHostRegister(self.op_buffer_tensor, align_bytes=row_bytes)
             self._op_buffer_pinned = True
 
     @classmethod
@@ -471,7 +481,10 @@ class GPUCPUTransferWorker(TransferWorkerBase):  # this worker only supports non
         # Register CPU tensors with CUDA
         cpu_blocks = materialize_worker_tensor(cpu_blocks)
         flexkv_logger.info(f"Pinning CPU Memory: {cpu_blocks.numel() * cpu_blocks.element_size() / (1024 ** 3):.2f} GB")
-        cudaHostRegister(cpu_blocks)
+        cudaHostRegister(
+            cpu_blocks,
+            align_bytes=host_register_align_bytes(cpu_kv_layout, dtype),
+        )
         self.gpu_blocks = import_tensor_handles(gpu_blocks)
         # Get pointers first
         self.gpu_blocks_ptrs = self._get_layer_ptrs(self.gpu_blocks)
@@ -829,7 +842,10 @@ class tpGPUCPUTransferWorker(TransferWorkerBase):
         self.cpu_tensor = cpu_blocks
 
         flexkv_logger.info(f"Pinning CPU Memory: {cpu_blocks.numel() * cpu_blocks.element_size() / (1024 ** 3):.2f} GB")
-        cudaHostRegister(cpu_blocks)
+        cudaHostRegister(
+            cpu_blocks,
+            align_bytes=host_register_align_bytes(cpu_kv_layout, dtype),
+        )
 
         self.num_layers = gpu_kv_layouts[0].num_layer
 
@@ -2344,7 +2360,10 @@ class NixlTransferWorker(TransferWorkerBase):
                 f"NixlTransferWorker ({be}): pinning CPU pool "
                 f"{cpu_blocks.numel() * cpu_blocks.element_size() / (1024 ** 3):.2f} GiB"
             )
-            cudaHostRegister(cpu_blocks)  # type: ignore[arg-type]
+            cudaHostRegister(
+                cpu_blocks,  # type: ignore[arg-type]
+                align_bytes=host_register_align_bytes(cpu_kv_layout, dtype),
+            )
             if cpu_kv_layout.type != ssd_kv_layout.type:
                 raise ValueError(
                     "CPU and SSD KV layout types must match for NIXL FILE transfer"
@@ -3475,7 +3494,10 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
         self.pool_kind = pool_kind
 
         cpu_blocks = materialize_worker_tensor(cpu_blocks)
-        cudaHostRegister(cpu_blocks)
+        cudaHostRegister(
+            cpu_blocks,
+            align_bytes=host_register_align_bytes(cpu_kv_layout, dtype),
+        )
         self.cpu_layer_ptrs = self._get_layer_ptrs(cpu_blocks)
         self.num_layers: int = cpu_kv_layout.num_layer
         self.num_cpu_blocks: int = cpu_kv_layout.num_block

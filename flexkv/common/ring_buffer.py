@@ -11,9 +11,17 @@ from flexkv.common.hash_utils import hash_array, hash_array_with_prefix
 
 
 class SharedOpPool:
+    # Slots are handed to transfer kernels as row views, and a chunked
+    # cudaHostRegister can only map a view that lies inside one register chunk.
+    # Keeping the row byte pitch page-aligned makes the register align quantum
+    # equal to the pitch instead of lcm(pitch, page), which is up to 512x larger
+    # and would force an impractically large FLEXKV_CUDAHOST_CHUNK_SIZE_GB.
+    _BLOCKS_PER_PAGE = 4096 // np.dtype(np.int64).itemsize
+
     def __init__(self, max_op_num: int, max_block_num: int, dtype = np.int64):
         self.max_op_num = max_op_num
-        self.max_block_num = max_block_num
+        # Round the row up to a page; costs at most 4 KiB per slot.
+        self.max_block_num = -(-max_block_num // self._BLOCKS_PER_PAGE) * self._BLOCKS_PER_PAGE
         self.dtype = dtype
         # create the buffer tensor
         self.buffer_o = torch.empty((self.max_op_num, self.max_block_num), dtype = torch.int64)
