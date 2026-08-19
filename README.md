@@ -8,6 +8,8 @@ FlexKV is released under the **Apache-2.0 License**. See the [LICENSE](LICENSE) 
 
 ## Updates
 
+- **Aug 19, 2026**: Synced the current SGLang connector from public FlexKV `main`, including DeepSeek V4 PR #31781 compatibility and rank-symmetric store ownership. See [flexkv/integration/sglang/README.md](flexkv/integration/sglang/README.md).
+
 - **Jun 8, 2026**: Integrate nvcomp into FlexKV.
 
 - **Mar 17, 2026**: 🎉 FlexKV has been officially merged into [vLLM](https://github.com/vllm-project/vllm) mainline ([PR #34328](https://github.com/vllm-project/vllm/pull/34328))! Starting from **vLLM v0.17.2**, `FlexKVConnectorV1` is built in — no patch required. See [docs/vllm_adapter/README_en.md](docs/vllm_adapter/README_en.md) for updated usage.
@@ -92,6 +94,10 @@ See [docs/vllm_adapter/README_en.md](docs/vllm_adapter/README_en.md)
 ### Use FlexKV with TensorRT-LLM
 
 See [docs/trtllm_adaption/README_en.md](docs/trtllm_adaption/README_en.md)
+
+### Use FlexKV with SGLang
+
+See [flexkv/integration/sglang/README.md](flexkv/integration/sglang/README.md)
 
 ### FlexKV Integration with Dynamo
 

@@ -527,15 +527,11 @@ class RankInfo:
     def effective_tp_rank(self) -> int:
         """Effective tp-rank in the *data-plane* segmentation space.
 
-        For MLA models, every CP rank holds the same KV pages (the MLA latent
-        is not split along the sequence axis from a KV perspective), so
-        ``cp_rank`` must NOT participate in slice indexing — otherwise a CP rank
-        would write to a non-existent CPU slice and corrupt block accounting.
-        For non-MLA models, CP shards along the sequence dimension and each
-        ``(cp_rank, tp_rank)`` pair owns a unique slice.
+        Each ``(cp_rank, tp_rank)`` pair owns a unique slice in the combined
+        CP×TP segmentation space. Physical layout sharing is represented by
+        ``layout_is_mla`` / ``share_kv_across_cp`` instead of changing process
+        identity here.
         """
-        if self.model_config.use_mla:
-            return self.tp_rank
         return self.cp_rank * max(1, self.model_config.tp_size) + self.tp_rank
 
     @property
@@ -792,6 +788,8 @@ GLOBAL_CONFIG_FROM_ENV: Namespace = Namespace(
     gds_layout_type=KVCacheLayoutType(os.getenv('FLEXKV_GDS_LAYOUT', 'BLOCKFIRST').upper()),
 
     enable_layerwise_transfer=bool(int(os.getenv('FLEXKV_ENABLE_LAYERWISE_TRANSFER', 0))),
+
+    enable_collective_sync=bool(int(os.getenv('FLEXKV_ENABLE_COLLECTIVE_SYNC', 1))),
 
     # ROCm default: CE on for both directions; classic CTA is opt-in via env=0.
     use_ce_transfer_h2d=bool(int(os.getenv('FLEXKV_USE_CE_TRANSFER_H2D',

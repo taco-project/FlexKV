@@ -8,6 +8,8 @@ FlexKV 采用 **Apache-2.0 开源协议**，详细信息请参见 [LICENSE](LICE
 
 ## Updates
 
+- **2026 年 8 月 19 日**：同步 public FlexKV `main` 的当前 SGLang connector，包含 DeepSeek V4 PR #31781 兼容和各 rank 对称的 store 所有权协议。详见 [flexkv/integration/sglang/README_zh.md](flexkv/integration/sglang/README_zh.md)。
+
 - **2026 年 3 月 17 日**：🎉 FlexKV 正式合并进入 [vLLM](https://github.com/vllm-project/vllm) 官方主干（[PR #34328](https://github.com/vllm-project/vllm/pull/34328)）！从 **vLLM v0.17.2** 起，`FlexKVConnectorV1` 已内置，**无需再手动打 patch**。详见 [docs/vllm_adapter/README_zh.md](docs/vllm_adapter/README_zh.md)。
 
 - **2026 年 3 月 3 日**：🎉 FlexKV 正式合并进入 [NVIDIA Dynamo](https://github.com/ai-dynamo/dynamo)（[PR #5858](https://github.com/ai-dynamo/dynamo/pull/5858)）！FlexKV 成为 Dynamo 原生支持的 KV Cache Offloading 方案，实现 KV 感知路由与多级缓存卸载联合部署。详见 [docs/dynamo_integration/README_zh.md](docs/dynamo_integration/README_zh.md)。
@@ -88,6 +90,10 @@ H2D/CE 传输长时间卡顿、健康检查失败及 watchdog 触发服务退出
 ### 在 TensorRT-LLM 中使用 Flexkv
 
 见[docs/trtllm_adaption/README_zh.md](docs/trtllm_adaption/README_zh.md)
+
+### 在 SGLang 中使用 FlexKV
+
+见 [flexkv/integration/sglang/README_zh.md](flexkv/integration/sglang/README_zh.md)
 
 ### FlexKV和Dynamo框架的集成
 

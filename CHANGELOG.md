@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Sync the current public-main SGLang connector and DeepSeek V4 PR #31781 integration boundary into FlexKV-internal.
+- Add logical scatter channels and focused distributed protocol tests for SGLang store start, completion, and reset.
+
+### Fixed
+- Keep CP×TP process identity distinct for MLA-compatible layouts instead of collapsing CP ranks.
+- Return the same active store task ID on every participating rank so source KV slots remain locked until D2H completion.
+
 ## [1.2.0] - 2025-11-25
 ### Feature
 Universal:
@@ -75,4 +83,3 @@ Targeting TensorRT-LLM:
 ### Init
 - init version
 - add license
-
