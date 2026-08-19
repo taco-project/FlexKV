@@ -25,8 +25,9 @@ struct CETransferConfig {
   bool enable_memcpy2d = false;
   // CPU layout: BLOCKFIRST vs LAYERFIRST
   bool is_blockfirst = false;
-  // model uses MLA (kv_dim=1)
-  bool is_mla = false;
+  // num_kv_heads == 1 means rank-shared KV (no TP head split), independent
+  // of kv_dim. Packed MHA/DSv4 can use kv_dim=1 with num_kv_heads>1.
+  int num_kv_heads = 1;
   // Layerwise batch correlation ID. Incremented at each layerwise_transfer()
   // / layerwise_transfer_multi_group() call so all transfer_kv_blocks()
   // invocations within one logical batch share the same value. Standalone

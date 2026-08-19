@@ -317,8 +317,6 @@ void LayerwiseTransferGroup::init_swa_sidecar_(
   }
 }
 
-
-
 namespace {
 
 void fill_group_params_from_arrays(
@@ -504,8 +502,6 @@ int LayerwiseTransferGroup::swa_slots_for_orig_(int orig_layer,
   return 1;
 }
 
-
-
 // ---- per-GPU SWA launch fragments (Phase 1) ----
 // Single-GPU slice of launch_swa_h2d_layer_ for the pinned worker task.
 // No cudaSetDevice: the caller (worker) is already bound to GPU ``d``.
@@ -529,7 +525,7 @@ void LayerwiseTransferGroup::launch_swa_h2d_for_gpu_(
         swa_h2d_cpu_kv_stride_in_bytes, swa_h2d_cpu_layer_stride_in_bytes,
         swa_cpu_block_stride_in_bytes, /*cpu_startoff=*/0, swa_chunk_size,
         streams_[d], transfer_cta_num, true, use_ce_transfer,
-        /*is_mla=*/true, swa_gpu_block_strides_in_bytes_[d],
+        /*kv_dim=*/1, swa_gpu_block_strides_in_bytes_[d],
         /*sync=*/false, ce_config_);
     break;
   case BackendType::TRTLLM:
@@ -540,7 +536,7 @@ void LayerwiseTransferGroup::launch_swa_h2d_for_gpu_(
         swa_h2d_cpu_kv_stride_in_bytes, swa_h2d_cpu_layer_stride_in_bytes,
         swa_cpu_block_stride_in_bytes, /*cpu_startoff=*/0, swa_chunk_size,
         streams_[d], transfer_cta_num, true, use_ce_transfer,
-        /*is_mla=*/true, swa_gpu_block_strides_in_bytes_[d],
+        /*kv_dim=*/1, swa_gpu_block_strides_in_bytes_[d],
         /*sync=*/false, ce_config_);
     break;
   case BackendType::SGLANG:
@@ -551,7 +547,7 @@ void LayerwiseTransferGroup::launch_swa_h2d_for_gpu_(
         swa_h2d_cpu_kv_stride_in_bytes, swa_h2d_cpu_layer_stride_in_bytes,
         swa_cpu_block_stride_in_bytes, /*cpu_startoff=*/0, swa_chunk_size,
         streams_[d], transfer_cta_num, true, use_ce_transfer,
-        /*is_mla=*/true, swa_gpu_block_strides_in_bytes_[d],
+        /*kv_dim=*/1, swa_gpu_block_strides_in_bytes_[d],
         /*sync=*/false, ce_config_);
     break;
   }
@@ -562,18 +558,19 @@ void LayerwiseTransferGroup::launch_swa_h2d_for_gpu_(
 void LayerwiseTransferGroup::launch_swa_mg_h2d_for_gpu_(
     int d, int orig_layer, int num_blocks, int64_t *swa_gpu_block_ids,
     int64_t *swa_cpu_block_ids, int transfer_cta_num, bool use_ce_transfer,
-    bool is_mla, const std::string &mla_d2h_mode) {
+    int kv_dim, int num_kv_heads,
+    const std::string &kv_shared_across_ranks_mode) {
   if (!has_swa_multi_group_) {
     return;
   }
   const auto &members = swa_layer_members_[orig_layer];
-  std::string mode = mla_d2h_mode;
+  std::string mode = kv_shared_across_ranks_mode;
   for (const auto &member : members) {
     int gi = member.first;
     int local_id = member.second;
     const GroupParams &gp = swa_groups_[gi];
     int64_t cpu_startoff_inside_chunks = d * gp.cpu_tp_stride;
-    if (is_mla) {
+    if (num_kv_heads == 1) {
       cpu_startoff_inside_chunks =
           mode == "all_write" ? d * num_blocks * gp.cpu_block_stride : 0;
     }
@@ -590,7 +587,7 @@ void LayerwiseTransferGroup::launch_swa_mg_h2d_for_gpu_(
           swa_cpu_block_ids, cpu_ptr_for_group, gp.h2d_cpu_kv_stride,
           gp.h2d_cpu_layer_stride, gp.cpu_block_stride,
           cpu_startoff_inside_chunks, chunk_size, streams_[d],
-          transfer_cta_num, true, use_ce_transfer, is_mla,
+          transfer_cta_num, true, use_ce_transfer, kv_dim,
           gp.gpu_block_strides[d], /*sync=*/false, ce_config_);
       break;
     case BackendType::TRTLLM:
@@ -600,7 +597,7 @@ void LayerwiseTransferGroup::launch_swa_mg_h2d_for_gpu_(
           swa_cpu_block_ids, cpu_ptr_for_group, gp.h2d_cpu_kv_stride,
           gp.h2d_cpu_layer_stride, gp.cpu_block_stride,
           cpu_startoff_inside_chunks, chunk_size, streams_[d],
-          transfer_cta_num, true, use_ce_transfer, is_mla,
+          transfer_cta_num, true, use_ce_transfer, kv_dim,
           gp.gpu_block_strides[d], /*sync=*/false, ce_config_);
       break;
     case BackendType::SGLANG:
@@ -610,7 +607,7 @@ void LayerwiseTransferGroup::launch_swa_mg_h2d_for_gpu_(
           swa_cpu_block_ids, cpu_ptr_for_group, gp.h2d_cpu_kv_stride,
           gp.h2d_cpu_layer_stride, gp.cpu_block_stride,
           cpu_startoff_inside_chunks, chunk_size, streams_[d],
-          transfer_cta_num, true, use_ce_transfer, is_mla,
+          transfer_cta_num, true, use_ce_transfer, kv_dim,
           gp.gpu_block_strides[d], /*sync=*/false, ce_config_);
       break;
     }
@@ -634,8 +631,8 @@ LayerwiseTransferGroup::LayerwiseTransferGroup(
     torch::Tensor swa_gpu_block_strides_tensor,
     torch::Tensor swa_gpu_layer_strides_tensor,
     torch::Tensor swa_gpu_chunk_sizes_tensor,
-    CETransferConfig ce_config)
-    : ce_config_(ce_config) {
+    bool ssd_io_opt, CETransferConfig ce_config)
+    : ce_config_(ce_config), ssd_io_opt_(ssd_io_opt) {
 
   num_gpus_ = num_gpus;
   num_layers_ = num_layers;
@@ -793,8 +790,8 @@ LayerwiseTransferGroup::LayerwiseTransferGroup(
     torch::Tensor swa_gpu_block_strides_tensor,
     torch::Tensor swa_gpu_layer_strides_tensor,
     torch::Tensor swa_gpu_chunk_sizes_tensor,
-    CETransferConfig ce_config)
-    : ce_config_(ce_config) {
+    bool ssd_io_opt, CETransferConfig ce_config)
+    : ce_config_(ce_config), ssd_io_opt_(ssd_io_opt) {
 
   num_gpus_ = num_gpus;
   num_layers_ = num_original_layers;
@@ -1078,7 +1075,8 @@ void LayerwiseTransferGroup::layerwise_transfer(
     const int64_t h2d_cpu_layer_stride_in_bytes,
     const int64_t cpu_tp_stride_in_bytes, const int transfer_cta_num,
     const bool use_ce_transfer, const int num_layers,
-    const int layer_granularity, const bool is_mla, const int counter_id,
+    const int layer_granularity, const int kv_dim,
+    const int num_kv_heads, const int counter_id,
     const torch::Tensor &swa_h2d_src, const torch::Tensor &swa_h2d_dst,
     const torch::Tensor &swa_disk2h_src, const torch::Tensor &swa_disk2h_dst,
     const int64_t swa_cpu_kv_stride_in_bytes,
@@ -1090,8 +1088,8 @@ void LayerwiseTransferGroup::layerwise_transfer(
     const int64_t swa_cpu_tp_stride_in_bytes,
     const int64_t swa_ssd_layer_stride_in_bytes,
     const int64_t swa_ssd_kv_stride_in_bytes,
-    const int swa_num_blocks_per_file, const std::string &mla_d2h_mode,
-    const std::string &notify_mode) {
+    const int swa_num_blocks_per_file, const std::string &kv_shared_across_ranks_mode,
+    const std::string &notify_mode, const bool enable_trace) {
 
   if (has_multi_group_) {
     throw std::runtime_error(
@@ -1188,11 +1186,11 @@ void LayerwiseTransferGroup::layerwise_transfer(
   for (int b = 0; b < num_batches; ++b) {
     int sl = b * layer_granularity;
     int ltb = std::min(layer_granularity, num_layers - sl);
-    // Calculate data size for this batch: chunk_size * 2 (K+V) * layers *
-    // num_blocks
+    // Calculate data size for this batch across all physical KV regions.
     int64_t bytes_this_batch = 0;
     for (int g = 0; g < num_gpus_; ++g) {
-      bytes_this_batch += gpu_chunk_sizes_in_bytes_[g] * 2 * ltb * num_blocks;
+      bytes_this_batch +=
+          gpu_chunk_sizes_in_bytes_[g] * kv_dim * ltb * num_blocks;
     }
     char name[256];
     snprintf(name, sizeof(name), "CPU->GPU Layer[%d,%d) %.2fMB", sl, sl + ltb,
@@ -1212,8 +1210,8 @@ void LayerwiseTransferGroup::layerwise_transfer(
   // at wrong CPU positions for TP > 1.
   if (enable_ssd_ && ssd_block_ids.numel() > 0) {
     int num_ssd_blocks = ssd_block_ids.numel();
-    int64_t ssd_bytes =
-        cpu_chunk_size_in_bytes * 2 * num_layers * num_ssd_blocks;
+    int64_t ssd_bytes = cpu_chunk_size_in_bytes * kv_dim * num_layers *
+                        num_ssd_blocks;
     double ssd_mb = ssd_bytes / (1024.0 * 1024.0);
     char ssd_range_name[128];
     snprintf(ssd_range_name, sizeof(ssd_range_name),
@@ -1229,7 +1227,8 @@ void LayerwiseTransferGroup::layerwise_transfer(
         ssd_kv_stride_in_bytes, cpu_chunk_size_in_bytes,
         cpu_block_stride_in_bytes,
         true, // is_read: SSD -> CPU
-        num_blocks_per_file, round_robin, num_threads_per_device, is_mla);
+        num_blocks_per_file, round_robin, num_threads_per_device,
+        kv_dim, /*ssd_io_opt=*/ssd_io_opt_);
 
     nvtxRangePop();
   }
@@ -1257,20 +1256,20 @@ void LayerwiseTransferGroup::layerwise_transfer(
         swa_cpu_block_stride_in_bytes,
         true, // is_read: SSD -> CPU
         swa_num_blocks_per_file, round_robin, num_threads_per_device,
-        /*is_mla=*/true);
+        /*kv_dim=*/1, /*ssd_io_opt=*/ssd_io_opt_);
   }
 
-  // Validate mla_d2h_mode (#192) once before the per-batch loop. The mode only
-  // controls where on CPU each rank reads its MLA KV from; the default
-  // "sharded" matches the legacy is_mla behaviour (cpu_startoff = 0).
-  std::string mla_mode = mla_d2h_mode;
-  if (is_mla && mla_mode != "sharded" && mla_mode != "all_write" &&
-      mla_mode != "rank0_only") {
+  // Validate kv_shared_across_ranks_mode (#192) once before the per-batch loop.
+  // The mode only controls where on CPU each rank reads its shared KV from;
+  // the default "sharded" matches the legacy behaviour (cpu_startoff = 0).
+  std::string mode = kv_shared_across_ranks_mode;
+  if (num_kv_heads == 1 && mode != "sharded" && mode != "all_write" &&
+      mode != "rank0_only") {
     FLEXKV_LOG_WARNING(
         "operation=layerwise_config act=fallback status=degraded "
-        "field=mla_d2h_mode value=\"%s\" fallback=sharded",
-        mla_mode.c_str());
-    mla_mode = "sharded";
+        "field=kv_shared_across_ranks_mode value=\"%s\" fallback=sharded",
+        mode.c_str());
+    mode = "sharded";
   }
 
   int batch_idx = 0;
@@ -1282,6 +1281,9 @@ void LayerwiseTransferGroup::layerwise_transfer(
     if (log_timing) {
       batch_layers_count[batch_idx] = layers_this_batch;
     }
+    // Step 1: CPU -> GPU transfer
+    // NVTX range for this batch was already started (by main thread for first
+    // batch, or by previous batch's callback for subsequent batches)
 
     // Step 1: CPU -> GPU transfer — dispatch per-GPU work to the pinned
     // worker pool. Each worker is already bound to its GPU, so the hot path
@@ -1297,12 +1299,13 @@ void LayerwiseTransferGroup::layerwise_transfer(
             int64_t gpu_startoff_inside_chunks = 0;
             int64_t chunk_size = gpu_chunk_sizes_in_bytes_[i];
 
-            // Handle MLA D2H mode for H2D transfer (#192, inlined logic).
-            if (is_mla) {
-              if (mla_mode == "sharded") {
+            // Apply shared-KV mode for H2D while preserving the per-GPU
+            // pinned worker dispatch used by the ROCm/internal path.
+            if (num_kv_heads == 1) {
+              if (mode == "sharded") {
                 cpu_startoff_inside_chunks = 0;
                 gpu_startoff_inside_chunks = 0;
-              } else if (mla_mode == "all_write") {
+              } else if (mode == "all_write") {
                 // Each rank's complete KV occupies num_blocks blocks on CPU.
                 // Use cpu_block_stride (not gpu_chunk_size) because
                 // BLOCKFIRST's block_stride includes all layers+kv_dims, while
@@ -1310,7 +1313,7 @@ void LayerwiseTransferGroup::layerwise_transfer(
                 cpu_startoff_inside_chunks =
                     i * num_blocks * cpu_block_stride_in_bytes;
                 gpu_startoff_inside_chunks = 0;
-              } else if (mla_mode == "rank0_only") {
+              } else if (mode == "rank0_only") {
                 cpu_startoff_inside_chunks = 0;
                 gpu_startoff_inside_chunks = 0;
               }
@@ -1325,7 +1328,7 @@ void LayerwiseTransferGroup::layerwise_transfer(
                   h2d_cpu_layer_stride_in_bytes, cpu_block_stride_in_bytes,
                   cpu_startoff_inside_chunks, chunk_size, streams_[i],
                   transfer_cta_num, /*is_host_to_device=*/true, use_ce_transfer,
-                  is_mla, gpu_block_strides_in_bytes_[i], /*sync=*/false,
+                  kv_dim, gpu_block_strides_in_bytes_[i], /*sync=*/false,
                   ce_config_);
               break;
             case BackendType::TRTLLM:
@@ -1336,7 +1339,7 @@ void LayerwiseTransferGroup::layerwise_transfer(
                   h2d_cpu_layer_stride_in_bytes, cpu_block_stride_in_bytes,
                   cpu_startoff_inside_chunks, chunk_size, streams_[i],
                   transfer_cta_num, /*is_host_to_device=*/true, use_ce_transfer,
-                  is_mla, gpu_block_strides_in_bytes_[i], /*sync=*/false,
+                  kv_dim, gpu_block_strides_in_bytes_[i], /*sync=*/false,
                   ce_config_);
               break;
             case BackendType::SGLANG:
@@ -1347,7 +1350,7 @@ void LayerwiseTransferGroup::layerwise_transfer(
                   h2d_cpu_layer_stride_in_bytes, cpu_block_stride_in_bytes,
                   cpu_startoff_inside_chunks, chunk_size, streams_[i],
                   transfer_cta_num, /*is_host_to_device=*/true, use_ce_transfer,
-                  is_mla, gpu_block_strides_in_bytes_[i], /*sync=*/false,
+                  kv_dim, gpu_block_strides_in_bytes_[i], /*sync=*/false,
                   ce_config_);
               break;
             }
@@ -1396,7 +1399,6 @@ void LayerwiseTransferGroup::layerwise_transfer(
       cudaEventRecord(timing_events[batch_idx + 1], streams_[0]);
     }
 
-
     if (notify_mode_ == NotifyMode::HOSTFUNC) {
       // NVTX: current range ends in callback, next range starts in callback.
       // cudaLaunchHostFunc is stream-based (no cudaSetDevice); enqueuing it
@@ -1433,6 +1435,29 @@ void LayerwiseTransferGroup::layerwise_transfer(
     }
   }
 
+  if (enable_trace && log_timing) {
+    cudaSetDevice(gpu_device_ids_[0]);
+    for (int i = 0; i < num_batches; ++i) {
+      // event-level sync
+      cudaEventSynchronize(timing_events[i + 1]);
+      float sync_ms = 0.0f;
+      cudaEventElapsedTime(&sync_ms, timing_events[i], timing_events[i + 1]);
+      int layers_this_batch = batch_layers_count[i];
+      int64_t h2d_bytes = 0;
+      for (int g = 0; g < num_gpus_; ++g) {
+        h2d_bytes += gpu_chunk_sizes_in_bytes_[g] * kv_dim *
+                     layers_this_batch * num_blocks;
+      }
+      double data_mb = h2d_bytes / (1024.0 * 1024.0);
+      double bw_mbs = (sync_ms > 0.0f) ? data_mb / (sync_ms / 1000.0) : 0.0;
+      int sl = i * layer_granularity;
+      FLEXKV_LOG_INFO(
+          "[XFER] type=layerwise_h2d layer_range=[%d,%d) blocks=%d "
+          "data=%.2fMB sync_ms=%.3f bw=%.0fMB/s",
+          sl, sl + layers_this_batch, num_blocks, data_mb, sync_ms, bw_mbs);
+    }
+  }
+
   if (log_timing) {
     float total_time_ms = 0.0f;
     int64_t total_bytes = 0;
@@ -1441,7 +1466,7 @@ void LayerwiseTransferGroup::layerwise_transfer(
       cudaEventElapsedTime(&elapsed_ms, timing_events[i],
                            timing_events[i + 1]);
       for (int g = 0; g < num_gpus_; ++g) {
-        total_bytes += gpu_chunk_sizes_in_bytes_[g] * 2 *
+        total_bytes += gpu_chunk_sizes_in_bytes_[g] * kv_dim *
                        batch_layers_count[i] * num_blocks;
       }
       total_time_ms += elapsed_ms;
@@ -1469,7 +1494,8 @@ void LayerwiseTransferGroup::layerwise_transfer_multi_group(
     const int num_blocks_per_file, const int round_robin,
     const int num_threads_per_device, const torch::Tensor &gpu_block_id_tensor,
     const torch::Tensor &cpu_block_id_tensor, const int transfer_cta_num,
-    const bool use_ce_transfer, const bool is_mla, const int counter_id,
+    const bool use_ce_transfer, const int kv_dim,
+    const int num_kv_heads, const int counter_id,
     const torch::Tensor &swa_h2d_src, const torch::Tensor &swa_h2d_dst,
     const torch::Tensor &swa_disk2h_src, const torch::Tensor &swa_disk2h_dst,
     const int64_t swa_cpu_kv_stride_in_bytes,
@@ -1481,8 +1507,8 @@ void LayerwiseTransferGroup::layerwise_transfer_multi_group(
     const int64_t swa_cpu_tp_stride_in_bytes,
     const int64_t swa_ssd_layer_stride_in_bytes,
     const int64_t swa_ssd_kv_stride_in_bytes,
-    const int swa_num_blocks_per_file, const std::string &mla_d2h_mode,
-    const std::string &notify_mode) {
+    const int swa_num_blocks_per_file, const std::string &kv_shared_across_ranks_mode,
+    const std::string &notify_mode, const bool enable_trace) {
   (void)swa_cpu_tp_stride_in_bytes;
 
   if (!has_multi_group_) {
@@ -1505,12 +1531,12 @@ void LayerwiseTransferGroup::layerwise_transfer_multi_group(
   int64_t *cpu_block_ids =
       static_cast<int64_t *>(cpu_block_id_tensor.data_ptr());
 
-  std::string mode = mla_d2h_mode;
-  if (is_mla && mode != "sharded" && mode != "all_write" &&
+  std::string mode = kv_shared_across_ranks_mode;
+  if (num_kv_heads == 1 && mode != "sharded" && mode != "all_write" &&
       mode != "rank0_only") {
     FLEXKV_LOG_WARNING(
         "operation=layerwise_config act=fallback status=degraded "
-        "field=mla_d2h_mode value=\"%s\" fallback=sharded",
+        "field=kv_shared_across_ranks_mode value=\"%s\" fallback=sharded",
         mode.c_str());
     mode = "sharded";
   }
@@ -1547,7 +1573,8 @@ void LayerwiseTransferGroup::layerwise_transfer_multi_group(
         /*chunk_size_in_bytes=*/block_stride,
         /*block_stride_in_bytes=*/block_stride,
         /*is_read=*/true, num_blocks_per_file, round_robin,
-        num_threads_per_device, /*is_mla=*/true);
+        num_threads_per_device, kv_dim,
+        /*ssd_io_opt=*/ssd_io_opt_);
     nvtxRangePop();
   }
 
@@ -1570,7 +1597,8 @@ void LayerwiseTransferGroup::layerwise_transfer_multi_group(
           /*chunk_size_in_bytes=*/swa_block_stride,
           /*block_stride_in_bytes=*/swa_block_stride,
           /*is_read=*/true, swa_num_blocks_per_file, round_robin,
-          num_threads_per_device, /*is_mla=*/true);
+          num_threads_per_device, /*kv_dim=*/1,
+          /*ssd_io_opt=*/ssd_io_opt_);
     } else {
       torch::Tensor swa_all_layer_ids = torch::arange(
           0, num_original_layers_,
@@ -1582,7 +1610,8 @@ void LayerwiseTransferGroup::layerwise_transfer_multi_group(
           swa_cpu_kv_stride_in_bytes, swa_ssd_layer_stride_in_bytes,
           swa_ssd_kv_stride_in_bytes, swa_cpu_chunk_size_in_bytes,
           swa_cpu_block_stride_in_bytes, true, swa_num_blocks_per_file,
-          round_robin, num_threads_per_device, /*is_mla=*/true);
+          round_robin, num_threads_per_device,
+          /*kv_dim=*/1, /*ssd_io_opt=*/ssd_io_opt_);
     }
   }
 
@@ -1669,6 +1698,27 @@ void LayerwiseTransferGroup::layerwise_transfer_multi_group(
     h2d_range_ids[first] = nvtxRangeStartA(h2d_range_names[first].c_str());
   }
 
+  const bool mg_trace = enable_trace &&
+                        notify_mode_ != NotifyMode::POLLING &&
+                        logging::IsEnabled(logging::Level::Debug) &&
+                        !work_origs.empty();
+  std::vector<std::vector<cudaEvent_t>> trace_begin_events(
+      mg_trace ? work_origs.size() : 0,
+      std::vector<cudaEvent_t>(mg_trace ? num_gpus_ : 0));
+  std::vector<std::vector<cudaEvent_t>> trace_end_events(
+      mg_trace ? work_origs.size() : 0,
+      std::vector<cudaEvent_t>(mg_trace ? num_gpus_ : 0));
+  std::vector<int64_t> data_bytes_per_orig(work_origs.size(), 0);
+  if (mg_trace) {
+    for (size_t ai = 0; ai < work_origs.size(); ++ai) {
+      for (int d = 0; d < num_gpus_; ++d) {
+        cudaSetDevice(gpu_device_ids_[d]);
+        cudaEventCreate(&trace_begin_events[ai][d]);
+        cudaEventCreate(&trace_end_events[ai][d]);
+      }
+    }
+  }
+
   for (size_t ai = 0; ai < work_origs.size(); ++ai) {
     int orig = work_origs[ai];
     const auto &members = layer_members_[orig];
@@ -1685,12 +1735,15 @@ void LayerwiseTransferGroup::layerwise_transfer_multi_group(
       try {
         auto future = enqueue_for_gpu(d, [&, d]() {
           try {
+            if (mg_trace) {
+              cudaEventRecord(trace_begin_events[ai][d], streams_[d]);
+            }
             for (const auto &member : members) {
               int gi = member.first;
               int local_id = member.second;
               const GroupParams &gp = groups_[gi];
               int64_t cpu_startoff_inside_chunks = d * gp.cpu_tp_stride;
-              if (is_mla) {
+              if (num_kv_heads == 1) {
                 cpu_startoff_inside_chunks =
                     mode == "all_write" ? d * num_blocks * gp.cpu_block_stride
                                         : 0;
@@ -1708,7 +1761,7 @@ void LayerwiseTransferGroup::layerwise_transfer_multi_group(
                     cpu_block_ids, cpu_ptr_for_group, gp.h2d_cpu_kv_stride,
                     gp.h2d_cpu_layer_stride, gp.cpu_block_stride,
                     cpu_startoff_inside_chunks, chunk_size, streams_[d],
-                    transfer_cta_num, true, use_ce_transfer, is_mla,
+                    transfer_cta_num, true, use_ce_transfer, kv_dim,
                     gp.gpu_block_strides[d], /*sync=*/false, ce_config_);
                 break;
               case BackendType::TRTLLM:
@@ -1718,7 +1771,7 @@ void LayerwiseTransferGroup::layerwise_transfer_multi_group(
                     cpu_block_ids, cpu_ptr_for_group, gp.h2d_cpu_kv_stride,
                     gp.h2d_cpu_layer_stride, gp.cpu_block_stride,
                     cpu_startoff_inside_chunks, chunk_size, streams_[d],
-                    transfer_cta_num, true, use_ce_transfer, is_mla,
+                    transfer_cta_num, true, use_ce_transfer, kv_dim,
                     gp.gpu_block_strides[d], /*sync=*/false, ce_config_);
                 break;
               case BackendType::SGLANG:
@@ -1728,7 +1781,7 @@ void LayerwiseTransferGroup::layerwise_transfer_multi_group(
                     cpu_block_ids, cpu_ptr_for_group, gp.h2d_cpu_kv_stride,
                     gp.h2d_cpu_layer_stride, gp.cpu_block_stride,
                     cpu_startoff_inside_chunks, chunk_size, streams_[d],
-                    transfer_cta_num, true, use_ce_transfer, is_mla,
+                    transfer_cta_num, true, use_ce_transfer, kv_dim,
                     gp.gpu_block_strides[d], /*sync=*/false, ce_config_);
                 break;
               }
@@ -1739,7 +1792,8 @@ void LayerwiseTransferGroup::layerwise_transfer_multi_group(
                 launch_swa_mg_h2d_for_gpu_(d, orig, swa_num_blocks,
                                            swa_gpu_block_ids, swa_cpu_block_ids,
                                            transfer_cta_num, use_ce_transfer,
-                                           /*is_mla=*/true, mode);
+                                           /*kv_dim=*/1,
+                                           /*num_kv_heads=*/1, mode);
               } else {
                 launch_swa_h2d_for_gpu_(d, orig, 1, swa_num_blocks,
                                         swa_gpu_block_ids, swa_cpu_block_ids,
@@ -1750,6 +1804,9 @@ void LayerwiseTransferGroup::layerwise_transfer_multi_group(
               }
             }
 
+            if (mg_trace) {
+              cudaEventRecord(trace_end_events[ai][d], streams_[d]);
+            }
             if (notify_mode_ == NotifyMode::POLLING) {
               cudaEventRecord(poll_batches_[ai].per_gpu_events[d], streams_[d]);
             }
@@ -1771,6 +1828,16 @@ void LayerwiseTransferGroup::layerwise_transfer_multi_group(
       } catch (...) {
         append_gpu_error(gpu_errors, d, "enqueue failed: unknown exception");
       }
+    }
+    if (mg_trace) {
+      int64_t per_orig_bytes = 0;
+      for (const auto &member : members) {
+        const GroupParams &gp = groups_[member.first];
+        for (int d = 0; d < num_gpus_; ++d) {
+          per_orig_bytes += gp.gpu_chunk_sizes[d] * kv_dim * num_blocks;
+        }
+      }
+      data_bytes_per_orig[ai] = per_orig_bytes;
     }
     drain_gpu_futures(futures, gpu_errors);
     throw_if_gpu_errors("layerwise_transfer_multi_group submit",
@@ -1808,6 +1875,39 @@ void LayerwiseTransferGroup::layerwise_transfer_multi_group(
         throw std::runtime_error(
             "layerwise_transfer_multi_group failed on GPU " +
             std::to_string(d) + ": " + cudaGetErrorString(err));
+      }
+    }
+    if (mg_trace) {
+      for (size_t ai = 0; ai < work_origs.size(); ++ai) {
+        int orig = work_origs[ai];
+        float max_ms = 0.0f;
+        for (int d = 0; d < num_gpus_; ++d) {
+          cudaEventSynchronize(trace_end_events[ai][d]);
+          float ms = 0.0f;
+          cudaEventElapsedTime(&ms, trace_begin_events[ai][d],
+                               trace_end_events[ai][d]);
+          if (ms > max_ms) {
+            max_ms = ms;
+          }
+        }
+        double data_mb = data_bytes_per_orig[ai] / (1024.0 * 1024.0);
+        double bw_mbs = (max_ms > 0.0f) ? data_mb / (max_ms / 1000.0) : 0.0;
+        FLEXKV_LOG_INFO(
+            "[XFER] type=layerwise_mg_h2d orig=%d members=%zu gpus=%d "
+            "sync_ms=%.3f data=%.2fMB bw=%.0fMB/s",
+            orig, layer_members_[orig].size(), num_gpus_, max_ms, data_mb,
+            bw_mbs);
+      }
+    }
+  }
+
+  // destroy trace timing events
+  if (mg_trace) {
+    for (size_t ai = 0; ai < work_origs.size(); ++ai) {
+      for (int d = 0; d < num_gpus_; ++d) {
+        cudaSetDevice(gpu_device_ids_[d]);
+        cudaEventDestroy(trace_begin_events[ai][d]);
+        cudaEventDestroy(trace_end_events[ai][d]);
       }
     }
   }

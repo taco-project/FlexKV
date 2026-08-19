@@ -76,7 +76,8 @@ c_ext.transfer_kv_blocks(
     transfer_num_cta=4,
     is_host_to_device=True,
     use_ce_transfer=True,
-    is_mla=False,
+    kv_dim=2,
+    num_kv_heads=2,
     gpu_block_type=0,  # VLLM
     sync=True,
     ce_path_opt=True,
@@ -118,7 +119,8 @@ c_ext.transfer_kv_blocks(
     transfer_num_cta=4,
     is_host_to_device=True,
     use_ce_transfer=True,
-    is_mla=False,
+    kv_dim=2,
+    num_kv_heads=2,
     gpu_block_type=0,
     sync=True,
     ce_path_opt=True,
@@ -162,7 +164,7 @@ print(f"\n[step4] All {len(entries)} entries parsed successfully.")
 # Verify key fields exist
 required_fields = [
     "trace_id", "ts_ns", "tid", "direction", "backend", "num_blocks",
-    "start_layer_id", "num_layers", "is_mla", "kv_dim", "chunk_size_in_bytes",
+    "start_layer_id", "num_layers", "kv_dim", "chunk_size_in_bytes",
     "strides", "offsets", "ce_config", "ce_analysis", "ce_path", "ce_path_id",
     "gpu_block_ids", "cpu_block_ids", "block_ids_truncated",
 ]
@@ -171,6 +173,7 @@ for i, entry in enumerate(entries):
         assert field in entry, f"Entry {i} missing field: {field}"
     # Verify ce_config has batch_id
     assert "batch_id" in entry["ce_config"], f"Entry {i} missing ce_config.batch_id"
+    assert "num_kv_heads" in entry["ce_config"], f"Entry {i} missing ce_config.num_kv_heads"
     # Verify strides sub-fields
     for s in ["gpu_kv_stride", "gpu_block_stride", "gpu_layer_stride",
               "cpu_kv_stride", "cpu_layer_stride", "cpu_block_stride"]:

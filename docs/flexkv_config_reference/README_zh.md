@@ -83,6 +83,7 @@ swa_multi_group: 0
 | 环境变量 | 类型 | 默认值 | 说明 |
 |--------|------|--------|------|
 | `FLEXKV_SERVER_CLIENT_MODE` | bool | 0 | `server_client_mode`: 是否强制启用服务器-客户端模式 |
+| `FLEXKV_SERVER_LAUNCH_MODE` | str | "embedded" | 共享 Server 的所有权：`embedded` 由 client 0 启动；`external` 下所有实例仅作为 client |
 | `FLEXKV_SERVER_RECV_PORT` | str | "ipc:///tmp/flexkv_server" | `server_recv_port`: 服务器接收端口配置，多实例模式下不同实例应当使用相同的端口 |
 | `FLEXKV_INSTANCE_NUM` | int | 1 | 推理引擎实例的数量 |
 | `FLEXKV_INSTANCE_ID` | int | 0 | 推理引擎实例ID |
@@ -135,7 +136,7 @@ swa_multi_group: 0
 | `FLEXKV_MAX_FILE_SIZE_GB` | float | -1 | 单个 SSD 文件的最大大小，-1表示不限 |
 | `FLEXKV_IOURING_ENTRIES` | int | 512 | io_uring 队列深度，推荐设为 `512` 以提升并发 IO 性能 |
 | `FLEXKV_IOURING_FLAGS` | int | 0 | io_uring 标志位，默认为 0|
-
+| `FLEXKV_SSD_IO_OPT` | bool | 1 | SSD↔CPU 传输的 I/O 优化总开关（默认开启）。开启后系统会自动把多次零散的小 I/O 合并成更少的大 I/O，减少系统调用开销、提升传输效率；设为 `0` 则退回最基础的一对一传输（功能正确但更慢） |
 
 
 ---

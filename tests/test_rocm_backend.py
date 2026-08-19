@@ -98,7 +98,8 @@ def test_rocm_classic_kernel_path_accepted():
         transfer_num_cta=1,
         is_host_to_device=True,
         use_ce_transfer=False,
-        is_mla=False,
+        kv_dim=2,
+        num_kv_heads=2,
         gpu_block_type=0,
         sync=True,
     )
@@ -172,7 +173,8 @@ def test_rocm_classic_kernel_hip_host_register(is_h2d):
             transfer_num_cta=1,
             is_host_to_device=is_h2d,
             use_ce_transfer=False,
-            is_mla=False,
+            kv_dim=2,
+            num_kv_heads=2,
             gpu_block_type=0,
             sync=True,
         )
@@ -294,7 +296,8 @@ def test_rocm_classic_kernel_chunked_host_register(is_h2d, monkeypatch):
             transfer_num_cta=1,
             is_host_to_device=is_h2d,
             use_ce_transfer=False,
-            is_mla=False,
+            kv_dim=2,
+            num_kv_heads=2,
             gpu_block_type=0,
             sync=True,
         )
@@ -404,7 +407,8 @@ def test_chunked_classic_rejects_boundary_crossing_geometry(monkeypatch):
                 transfer_num_cta=1,
                 is_host_to_device=True,
                 use_ce_transfer=False,
-                is_mla=False,
+                kv_dim=2,
+                num_kv_heads=2,
                 gpu_block_type=0,
                 sync=True,
             )
