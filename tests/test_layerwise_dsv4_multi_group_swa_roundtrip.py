@@ -310,8 +310,8 @@ def _d2h_main_group(
         4,
         False,  # D2H
         True,
-        gpu_layout.kv_dim,
-        0,
+        kv_dim=gpu_layout.kv_dim,
+        num_kv_heads=g.num_kv_heads,
     )
 
 
@@ -342,8 +342,8 @@ def _d2h_swa(
         4,
         False,
         True,
-        swa_layout.kv_dim,
-        0,
+        kv_dim=swa_layout.kv_dim,
+        num_kv_heads=swa_layout.num_kv_heads,
     )
 
 

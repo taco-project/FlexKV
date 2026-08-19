@@ -913,6 +913,7 @@ class GPUCPUTransferWorker(TransferWorkerBase):  # this worker only supports non
                 'cpu_offset_bytes': cpu_offset_bytes,
                 'num_layers': g.num_layers,
                 'kv_dim': gpu_layout.kv_dim,
+                'num_kv_heads': g.num_kv_heads,
             })
 
             # Advance CPU byte offset for next group.
@@ -1019,8 +1020,8 @@ class GPUCPUTransferWorker(TransferWorkerBase):  # this worker only supports non
                     transfer_num_cta,
                     transfer_type == TransferType.H2D,
                     use_ce_transfer,
-                    self.kv_dim,
-                    self.num_kv_heads,
+                    gp['kv_dim'],
+                    gp['num_kv_heads'],
                     self.gpu_block_type_,
                     True,  # sync
                     self.ce_path_opt,
@@ -1082,7 +1083,12 @@ class GPUCPUTransferWorker(TransferWorkerBase):  # this worker only supports non
                     end_time = time.time()
                     transfer_size = 0
                     for gp in self.group_transfer_params:
-                        transfer_size += gp['chunk_size'] * gp['num_layers'] * transfer_op.valid_block_num * self.kv_dim
+                        transfer_size += (
+                            gp['chunk_size']
+                            * gp['num_layers']
+                            * transfer_op.valid_block_num
+                            * gp['kv_dim']
+                        )
                     self._log_transfer_performance(
                         transfer_op,
                         transfer_size,
