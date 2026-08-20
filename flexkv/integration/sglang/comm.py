@@ -339,30 +339,18 @@ class FlexKVComm:
             f"expected={expected_type.__name__} got={type(data).__name__}"
         )
 
-    def scatter_pp(
-        self,
-        data: Any,
-        *,
-        channel: FlexKVScatterChannel,
-        blocking: bool = False,
-    ) -> Any:
-        """PP-only fan-out across stage leaders on a logical channel."""
-        channel = self._normalize_scatter_channel(channel)
+    def scatter_pp(self, data: Any) -> Any:
+        """PP-only fan-out across PP stages (only stage leaders participate)."""
         if not self._pp_group_global_ranks:
-            self._validate_scatter_payload(data, channel, source="local")
             return data
         is_leader = self._pp_group_global_ranks[0] == self.world_rank
-        if is_leader:
-            self._validate_scatter_payload(data, channel, source="local")
-        data = self._scatter_group(
+        return self._scatter_group(
             data,
             self._pp_group_global_ranks,
             is_leader,
-            self._scatter_tag(self._TAG_SCATTER, channel),
-            blocking=blocking,
+            self._TAG_SCATTER,
+            blocking=False,
         )
-        self._validate_scatter_payload(data, channel, source="received")
-        return data
 
     def all_reduce_min(self, value: int) -> int:
         """Hierarchical all_reduce(MIN) across TP, CP, PP.

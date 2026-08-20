@@ -4,7 +4,7 @@ from unittest.mock import MagicMock
 import numpy as np
 import torch
 
-from flexkv.integration.sglang.comm import FlexKVComm, FlexKVScatterChannel
+from flexkv.integration.sglang.comm import FlexKVScatterChannel
 from flexkv.integration.sglang.connector import FlexKVConnector
 
 
@@ -163,17 +163,3 @@ def test_store_reset_waits_for_leader_drain_on_follower():
         "blocking": True,
     }
     assert connector._inflight_stores == {}
-
-
-def test_pp_scatter_uses_distinct_logical_channel_tags():
-    comm = FlexKVComm.__new__(FlexKVComm)
-    comm.world_rank = 0
-    comm._pp_group_global_ranks = [0, 1]
-    comm._scatter_group = MagicMock(side_effect=lambda data, *_args, **_kwargs: data)
-
-    comm.scatter_pp({}, channel=FlexKVScatterChannel.STORE_START)
-    start_tag = comm._scatter_group.call_args.args[3]
-    comm.scatter_pp([], channel=FlexKVScatterChannel.STORE_COMPLETION)
-    completion_tag = comm._scatter_group.call_args.args[3]
-
-    assert start_tag != completion_tag
