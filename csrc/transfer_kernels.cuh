@@ -110,7 +110,7 @@ __device__ __forceinline__ int64_t *classic_cpu_ptr_at(
   }
 }
 
-// 8-byte (int64) copy path for MLA-sharded D2H where per-TP shard offsets are
+// 8-byte (int64) copy path for rank-shared D2H where per-TP shard offsets are
 // 8-aligned but not 16-aligned (e.g. DSv4 bytes_per_page_padded=37440, TP=8).
 template <BackendType Type, bool kChunked>
 __global__ void transfer_kv_blocks_kernel_8b(
@@ -118,10 +118,9 @@ __global__ void transfer_kv_blocks_kernel_8b(
     GTensorHandler gpu_handler, int64_t gpu_startoff_inside_chunks,
     int64_t *cpu_block_ids, int64_t *cpu_ptr, int64_t cpu_kv_stride,
     int64_t cpu_layer_stride, int64_t cpu_block_stride,
-    int64_t cpu_startoff_inside_chunks, int64_t copy_size, bool is_mla,
+    int64_t cpu_startoff_inside_chunks, int64_t copy_size, int kv_dim,
     bool is_host_to_device, char *const *cpu_device_chunk_bases,
     int64_t cpu_reg_chunk_bytes, int64_t cpu_host_view_byte_offset) {
-  int kv_dim = is_mla ? 1 : 2;
   int num_chunks = num_layers * kv_dim * num_blocks;
 
   int warp_id = threadIdx.x / 32;
@@ -166,12 +165,11 @@ __global__ void transfer_kv_blocks_kernel(
     GTensorHandler gpu_handler, int64_t gpu_startoff_inside_chunks,
     int64_t *cpu_block_ids, int64_t *cpu_ptr, int64_t cpu_kv_stride,
     int64_t cpu_layer_stride, int64_t cpu_block_stride,
-    int64_t cpu_startoff_inside_chunks, int64_t copy_size, bool is_mla,
+    int64_t cpu_startoff_inside_chunks, int64_t copy_size, int kv_dim,
     bool is_host_to_device, char *const *cpu_device_chunk_bases,
     int64_t cpu_reg_chunk_bytes, int64_t cpu_host_view_byte_offset) {
-  int kv_dim = is_mla ? 1 : 2;
   // Fold kv_dim into an inner loop so each warp iteration processes all KV
-  // slots of one (layer, block). For non-MLA this halves the outer iteration
+  // slots of one (layer, block). For kv_dim=2 this halves the outer iteration
   // count, amortizing setup cost over 2x the useful work per warp step.
   int num_chunks = num_layers * num_blocks;
   int64_t copy_size_in_float4 = copy_size * sizeof(int64_t) / sizeof(float4);
@@ -233,7 +231,7 @@ inline void launch_classic_transfer_kv_blocks_impl(
     int64_t cpu_kv_stride_int64, int64_t cpu_layer_stride_int64,
     int64_t cpu_block_stride_int64, int64_t cpu_startoff_inside_chunks,
     int64_t chunk_size_in_bytes, cudaStream_t stream, int transfer_num_cta,
-    bool is_mla, bool is_host_to_device, char *const *cpu_device_chunk_bases,
+    int kv_dim, bool is_host_to_device, char *const *cpu_device_chunk_bases,
     int64_t cpu_reg_chunk_bytes, int64_t cpu_host_view_byte_offset) {
   const int block_size = 1024;
   const int block_count = transfer_num_cta;
@@ -248,7 +246,7 @@ inline void launch_classic_transfer_kv_blocks_impl(
   dim3 gridDim(block_count);
 
   // Choose the float4 (16B) vs int64 (8B) copy path based on alignment; the
-  // 8b path handles MLA-sharded D2H where per-TP shard offsets are 8-aligned
+  // 8b path handles rank-shared D2H where per-TP shard offsets are 8-aligned
   // but not 16-aligned (e.g. DSv4).
   const bool float4_path = use_float4_kernel_path(
       chunk_size_in_bytes, gpu_startoff_inside_chunks,
@@ -261,7 +259,7 @@ inline void launch_classic_transfer_kv_blocks_impl(
             gpu_tensor_handler, gpu_startoff_inside_chunks_int64, cpu_block_ids,
             cpu_ptr_int64, cpu_kv_stride_int64, cpu_layer_stride_int64,
             cpu_block_stride_int64, cpu_startoff_inside_chunks_int64,
-            chunk_size_in_int64, is_mla, is_host_to_device,
+            chunk_size_in_int64, kv_dim, is_host_to_device,
             cpu_device_chunk_bases, cpu_reg_chunk_bytes,
             cpu_host_view_byte_offset);
   } else {
@@ -271,7 +269,7 @@ inline void launch_classic_transfer_kv_blocks_impl(
             gpu_tensor_handler, gpu_startoff_inside_chunks_int64, cpu_block_ids,
             cpu_ptr_int64, cpu_kv_stride_int64, cpu_layer_stride_int64,
             cpu_block_stride_int64, cpu_startoff_inside_chunks_int64,
-            chunk_size_in_int64, is_mla, is_host_to_device,
+            chunk_size_in_int64, kv_dim, is_host_to_device,
             cpu_device_chunk_bases, cpu_reg_chunk_bytes,
             cpu_host_view_byte_offset);
   }
@@ -285,7 +283,7 @@ inline void launch_classic_transfer_kv_blocks(
     int64_t cpu_kv_stride_int64, int64_t cpu_layer_stride_int64,
     int64_t cpu_block_stride_int64, int64_t cpu_startoff_inside_chunks,
     int64_t chunk_size_in_bytes, cudaStream_t stream, int transfer_num_cta,
-    bool is_mla, bool is_host_to_device,
+    int kv_dim, bool is_host_to_device,
     char *const *cpu_device_chunk_bases = nullptr,
     int64_t cpu_reg_chunk_bytes = 0,
     int64_t cpu_host_view_byte_offset = 0) {
@@ -295,7 +293,7 @@ inline void launch_classic_transfer_kv_blocks(
         gpu_tensor_handler, gpu_startoff_inside_chunks, cpu_block_ids,
         cpu_ptr_int64, cpu_kv_stride_int64, cpu_layer_stride_int64,
         cpu_block_stride_int64, cpu_startoff_inside_chunks, chunk_size_in_bytes,
-        stream, transfer_num_cta, is_mla, is_host_to_device,
+        stream, transfer_num_cta, kv_dim, is_host_to_device,
         cpu_device_chunk_bases, cpu_reg_chunk_bytes, cpu_host_view_byte_offset);
   } else {
     launch_classic_transfer_kv_blocks_impl<Type, /*kChunked=*/false>(
@@ -303,7 +301,7 @@ inline void launch_classic_transfer_kv_blocks(
         gpu_tensor_handler, gpu_startoff_inside_chunks, cpu_block_ids,
         cpu_ptr_int64, cpu_kv_stride_int64, cpu_layer_stride_int64,
         cpu_block_stride_int64, cpu_startoff_inside_chunks, chunk_size_in_bytes,
-        stream, transfer_num_cta, is_mla, is_host_to_device,
+        stream, transfer_num_cta, kv_dim, is_host_to_device,
         /*cpu_device_chunk_bases=*/nullptr, /*cpu_reg_chunk_bytes=*/0,
         /*cpu_host_view_byte_offset=*/0);
   }

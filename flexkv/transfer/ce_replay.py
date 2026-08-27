@@ -46,8 +46,8 @@ class CETraceEntry:
     num_blocks: int
     start_layer_id: int
     num_layers: int
-    is_mla: bool
     kv_dim: int
+    num_kv_heads: int
     chunk_size_in_bytes: int
     # strides (all in bytes)
     gpu_kv_stride: int
@@ -110,8 +110,13 @@ class CETraceEntry:
             num_blocks=d["num_blocks"],
             start_layer_id=d["start_layer_id"],
             num_layers=d["num_layers"],
-            is_mla=d["is_mla"],
             kv_dim=d["kv_dim"],
+            num_kv_heads=int(
+                d["ce_config"].get(
+                    "num_kv_heads",
+                    1 if d.get("is_mla", False) else 2,
+                )
+            ),
             chunk_size_in_bytes=d["chunk_size_in_bytes"],
             gpu_kv_stride=strides["gpu_kv_stride"],
             gpu_block_stride=strides["gpu_block_stride"],
@@ -348,7 +353,8 @@ class CETraceReplayer:
                 transfer_num_cta=4,
                 is_host_to_device=entry.is_h2d,
                 use_ce_transfer=entry.use_ce_transfer,
-                is_mla=entry.is_mla,
+                kv_dim=entry.kv_dim,
+                num_kv_heads=entry.num_kv_heads,
                 gpu_block_type=entry.backend_type_int,
                 sync=sync,
                 ce_path_opt=ce_path_opt,

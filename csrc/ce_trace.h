@@ -57,7 +57,6 @@ void ce_trace_log(
     int num_blocks,
     int start_layer_id,
     int num_layers,
-    bool is_mla,
     int kv_dim,
     int64_t chunk_size_in_bytes,
     int64_t gpu_kv_stride_in_bytes,

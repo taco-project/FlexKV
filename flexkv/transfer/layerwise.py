@@ -23,7 +23,6 @@ from flexkv.transfer.worker_op import WorkerLayerwiseTransferOp
 from flexkv.transfer.host_buffer import host_register_align_bytes
 from flexkv.transfer.worker import (
     TransferWorkerBase,
-    cudaHostRegister,
     ensure_cuda_device,
     import_tensor_handles,
 )
@@ -126,8 +125,8 @@ class LayerwiseTransferWorker(TransferWorkerBase):
             imported_gpu_blocks.append(import_tensor_handles(handles_in_one_gpu))
         self.gpu_blocks = imported_gpu_blocks
         self.dtype = dtype # note this should be quantized data type (uint8 in multi-group)
-        self.is_mla = gpu_kv_layouts[0].is_mla
-        self.kv_dim = 1 if self.is_mla else 2
+        self.kv_dim = gpu_kv_layouts[0].kv_dim
+        self.num_kv_heads = gpu_kv_layouts[0].num_kv_heads
 
         self.num_gpus = len(self.gpu_blocks)
         self.tp_group_size = tp_group_size
@@ -181,8 +180,9 @@ class LayerwiseTransferWorker(TransferWorkerBase):
         # initialize CPU storage
         flexkv_logger.info(f"[LayerwiseWorker] Pinning CPU Memory: "
                            f"{cpu_blocks.numel() * cpu_blocks.element_size() / (1024 ** 3):.2f} GB")
-        cudaHostRegister(
+        self._register_host_tensor(
             cpu_blocks,
+            "layerwise_cpu_kv_pool",
             align_bytes=host_register_align_bytes(cpu_kv_layout, dtype),
         )
         flexkv_logger.debug("[LayerwiseWorker] CPU memory pinned successfully")
@@ -213,8 +213,9 @@ class LayerwiseTransferWorker(TransferWorkerBase):
             swa_cpu_blocks = materialize_worker_tensor(swa_cpu_blocks)
             swa_align_dtype = swa_dtype if swa_dtype is not None else dtype
             assert swa_cpu_kv_layout is not None
-            cudaHostRegister(
+            self._register_host_tensor(
                 swa_cpu_blocks,
+                "layerwise_swa_cpu_pool",
                 align_bytes=host_register_align_bytes(
                     swa_cpu_kv_layout, swa_align_dtype
                 ),
@@ -239,8 +240,9 @@ class LayerwiseTransferWorker(TransferWorkerBase):
             swa_cpu_blocks = materialize_worker_tensor(swa_cpu_blocks)
             self.swa_dtype = swa_dtype if swa_dtype is not None else self.dtype
             assert swa_cpu_kv_layout is not None
-            cudaHostRegister(
+            self._register_host_tensor(
                 swa_cpu_blocks,
+                "layerwise_swa_cpu_pool",
                 align_bytes=host_register_align_bytes(
                     swa_cpu_kv_layout, self.swa_dtype
                 ),
@@ -270,7 +272,7 @@ class LayerwiseTransferWorker(TransferWorkerBase):
         self.use_ce_transfer_d2h = use_ce_transfer_d2h
         self.h2d_cta_num = h2d_cta_num
         self.d2h_cta_num = d2h_cta_num
-        self.mla_d2h_mode = GLOBAL_CONFIG_FROM_ENV.mla_d2h_mode
+        self.kv_shared_across_ranks_mode = GLOBAL_CONFIG_FROM_ENV.kv_shared_across_ranks_mode
         self.layerwise_notify_mode = GLOBAL_CONFIG_FROM_ENV.layerwise_notify_mode
 
         # initialize SSD storage (file count etc. — strides handled per-group below)
@@ -306,6 +308,8 @@ class LayerwiseTransferWorker(TransferWorkerBase):
                 layer_eventfds_tensor=layer_eventfds_tensor,
                 tp_group_size=tp_group_size,
             )
+
+        self._bytes_per_block = getattr(self, "cpu_chunk_size_in_bytes", 0) * self.num_layers * self.kv_dim
 
         if self.has_swa_multi_group:
             self._bind_swa_multi_group(tp_group_size)
@@ -635,7 +639,7 @@ class LayerwiseTransferWorker(TransferWorkerBase):
         self.cpu_kv_stride_in_bytes = cpu_kv_layout.get_kv_stride() * self.dtype.itemsize
         self.cpu_layer_stride_in_bytes = cpu_kv_layout.get_layer_stride() * self.dtype.itemsize
         # TP-divided CPU strides (for CPU->GPU, each rank reads its own portion)
-        if cpu_kv_layout.type == KVCacheLayoutType.BLOCKFIRST and not self.is_mla:
+        if cpu_kv_layout.type == KVCacheLayoutType.BLOCKFIRST and self.num_kv_heads > 1:
             cpu_kv_layout_tp = cpu_kv_layout.div_head(self.tp_group_size)
         else:
             cpu_kv_layout_tp = cpu_kv_layout
@@ -668,13 +672,14 @@ class LayerwiseTransferWorker(TransferWorkerBase):
             GLOBAL_CONFIG_FROM_ENV.iouring_entries,
             GLOBAL_CONFIG_FROM_ENV.iouring_flags,
             layer_eventfds_tensor, tp_group_size,
-            ce_segment_threshold=GLOBAL_CONFIG_FROM_ENV.ce_segment_threshold,
-            ce_path_opt=GLOBAL_CONFIG_FROM_ENV.ce_path_opt,
-            ce_enable_memcpy2d=GLOBAL_CONFIG_FROM_ENV.enable_ce_memcpy2d,
-            is_blockfirst=(cpu_kv_layout.type == KVCacheLayoutType.BLOCKFIRST),
-            is_mla=self.is_mla,
+            GLOBAL_CONFIG_FROM_ENV.ce_segment_threshold,
+            GLOBAL_CONFIG_FROM_ENV.ce_path_opt,
+            GLOBAL_CONFIG_FROM_ENV.enable_ce_memcpy2d,
+            (cpu_kv_layout.type == KVCacheLayoutType.BLOCKFIRST),
+            self.num_kv_heads,
             ce_gather_threads=GLOBAL_CONFIG_FROM_ENV.ce_gather_threads,
             ce_gather_nt=GLOBAL_CONFIG_FROM_ENV.ce_gather_nt,
+            ssd_io_opt=GLOBAL_CONFIG_FROM_ENV.ssd_io_opt,
             **self._swa_init_kwargs(),
         )
 
@@ -761,9 +766,10 @@ class LayerwiseTransferWorker(TransferWorkerBase):
             ce_path_opt=GLOBAL_CONFIG_FROM_ENV.ce_path_opt,
             ce_enable_memcpy2d=GLOBAL_CONFIG_FROM_ENV.enable_ce_memcpy2d,
             is_blockfirst=(cpu_kv_layout.type == KVCacheLayoutType.BLOCKFIRST),
-            is_mla=self.is_mla,
+            num_kv_heads=self.num_kv_heads,
             ce_gather_threads=GLOBAL_CONFIG_FROM_ENV.ce_gather_threads,
             ce_gather_nt=GLOBAL_CONFIG_FROM_ENV.ce_gather_nt,
+            ssd_io_opt=GLOBAL_CONFIG_FROM_ENV.ssd_io_opt,
             **self._swa_init_kwargs(),
         )
 
@@ -974,10 +980,12 @@ class LayerwiseTransferWorker(TransferWorkerBase):
                 cpu_block_id_tensor=src_block_ids_h2d,
                 transfer_cta_num=self.h2d_cta_num,
                 use_ce_transfer=self.use_ce_transfer_h2d,
-                is_mla=self.is_mla,
+                kv_dim=self.kv_dim,
+                num_kv_heads=self.num_kv_heads,
+                kv_shared_across_ranks_mode=self.kv_shared_across_ranks_mode,
                 counter_id=counter_id,
-                mla_d2h_mode=self.mla_d2h_mode,
                 notify_mode=self.layerwise_notify_mode,
+                enable_trace=GLOBAL_CONFIG_FROM_ENV.enable_transfer_trace,
                 **swa_kwargs,
             )
             return
@@ -1003,10 +1011,12 @@ class LayerwiseTransferWorker(TransferWorkerBase):
             self.use_ce_transfer_h2d,
             self.num_layers,
             1,  # layer_granularity: LAYERWISE protocol fires one eventfd per layer
-            self.is_mla,
+            self.kv_dim,
+            self.num_kv_heads,
             counter_id,
-            mla_d2h_mode=self.mla_d2h_mode,
+            kv_shared_across_ranks_mode=self.kv_shared_across_ranks_mode,
             notify_mode=self.layerwise_notify_mode,
+            enable_trace=GLOBAL_CONFIG_FROM_ENV.enable_transfer_trace,
             **swa_kwargs,
         )
 
@@ -1056,7 +1066,7 @@ class LayerwiseTransferWorker(TransferWorkerBase):
             transfer_size = self.group_cpu_block_stride * num_h2d_blocks
         else:
             transfer_size = self.cpu_chunk_size_in_bytes * self.num_layers * num_h2d_blocks * self.kv_dim
-            if self.is_mla:
+            if self.num_kv_heads == 1:
                 transfer_size *= self.tp_group_size
 
         self._log_transfer_performance(

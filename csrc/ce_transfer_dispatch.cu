@@ -21,8 +21,8 @@ void transfer_kv_blocks(
     int64_t cpu_layer_stride_in_bytes, int64_t cpu_block_stride_in_bytes,
     int64_t cpu_startoff_inside_chunks, int64_t chunk_size_in_bytes,
     cudaStream_t stream, int transfer_num_cta, bool is_host_to_device,
-    bool use_ce_transfer, bool is_mla, int64_t gpu_block_stride_in_bytes,
-    bool sync, const CETransferConfig &ce_config) {
+    bool use_ce_transfer, int kv_dim, int64_t gpu_block_stride_in_bytes,
+    bool sync, const CETransferConfig &ce_config, bool enable_trace) {
   TORCH_CHECK(num_blocks >= 0 && num_layers >= 0,
               "num_blocks and num_layers must be non-negative");
   TORCH_CHECK(chunk_size_in_bytes > 0 &&
@@ -41,8 +41,9 @@ void transfer_kv_blocks(
   }
   TORCH_CHECK(gpu_block_ids != nullptr && cpu_block_ids != nullptr && cpu_ptr != nullptr,
               "transfer buffers must not be null");
+  TORCH_CHECK(kv_dim == 1 || kv_dim == 2,
+              "kv_dim must be 1 (packed K/V) or 2 (separate K/V)");
 
-  const int kv_dim = is_mla ? 1 : 2;
   int64_t *cpu_ptr_int64 = reinterpret_cast<int64_t *>(cpu_ptr);
   const int64_t cpu_kv_stride_int64 =
       cpu_kv_stride_in_bytes / static_cast<int64_t>(sizeof(int64_t));
@@ -60,7 +61,7 @@ void transfer_kv_blocks(
         gpu_block_ids, cpu_block_ids, num_blocks, cpu_block_stride_in_bytes,
         chunk_size_in_bytes, gpu_block_stride_in_bytes);
     ce_trace_log(static_cast<int>(Type), is_host_to_device, num_blocks,
-                 start_layer_id, num_layers, is_mla, kv_dim,
+                 start_layer_id, num_layers, kv_dim,
                  chunk_size_in_bytes,
                  gpu_tensor_handler.gpu_kv_stride * (int64_t)sizeof(int64_t),
                  gpu_block_stride_in_bytes,
@@ -166,7 +167,7 @@ void transfer_kv_blocks(
         classic_handler, gpu_startoff_inside_chunks, classic_cpu_block_ids,
         classic_cpu_ptr, cpu_kv_stride_int64, cpu_layer_stride_int64,
         cpu_block_stride_int64, cpu_startoff_inside_chunks, chunk_size_in_bytes,
-        stream, transfer_num_cta, is_mla, is_host_to_device,
+        stream, transfer_num_cta, kv_dim, is_host_to_device,
         cpu_device_chunk_bases, cpu_reg_chunk_bytes,
         cpu_host_view_byte_offset);
     if (sync) {
@@ -180,7 +181,7 @@ void transfer_kv_blocks(
         gpu_tensor_handler, gpu_startoff_inside_chunks, cpu_block_ids,
         cpu_ptr_int64, cpu_kv_stride_int64, cpu_layer_stride_int64,
         cpu_block_stride_int64, cpu_startoff_inside_chunks, chunk_size_in_bytes,
-        stream, transfer_num_cta, is_mla, is_host_to_device);
+        stream, transfer_num_cta, kv_dim, is_host_to_device);
     if (sync) {
       TORCH_CHECK(cudaStreamSynchronize(stream) == cudaSuccess,
                   "ROCm classic-kernel stream synchronization failed");
@@ -200,7 +201,7 @@ void transfer_kv_blocks(
 
   if (!rocm_ce_config.path_opt_enabled) {
     ce_trace_log(static_cast<int>(Type), is_host_to_device,
-                 num_blocks, start_layer_id, num_layers, is_mla, kv_dim,
+                 num_blocks, start_layer_id, num_layers, kv_dim,
                  chunk_size_in_bytes,
                  gpu_tensor_handler.gpu_kv_stride * (int64_t)sizeof(int64_t),
                  gpu_block_stride_in_bytes,
@@ -232,7 +233,7 @@ void transfer_kv_blocks(
     }
 
     ce_trace_log(static_cast<int>(Type), is_host_to_device,
-                 num_blocks, start_layer_id, num_layers, is_mla, kv_dim,
+                 num_blocks, start_layer_id, num_layers, kv_dim,
                  chunk_size_in_bytes,
                  gpu_tensor_handler.gpu_kv_stride * (int64_t)sizeof(int64_t),
                  gpu_block_stride_in_bytes,
@@ -297,19 +298,20 @@ void transfer_kv_blocks(
     TORCH_CHECK(cudaStreamSynchronize(stream) == cudaSuccess,
                 "ROCm CE stream synchronization failed");
   }
+  (void)enable_trace;
 }
 
 template void transfer_kv_blocks<BackendType::VLLM>(
     int, int, int, int64_t *, GTensorHandler, int64_t, int64_t *, void *,
     int64_t, int64_t, int64_t, int64_t, int64_t, cudaStream_t, int, bool, bool,
-    bool, int64_t, bool, const CETransferConfig &);
+    int, int64_t, bool, const CETransferConfig &, bool);
 template void transfer_kv_blocks<BackendType::TRTLLM>(
     int, int, int, int64_t *, GTensorHandler, int64_t, int64_t *, void *,
     int64_t, int64_t, int64_t, int64_t, int64_t, cudaStream_t, int, bool, bool,
-    bool, int64_t, bool, const CETransferConfig &);
+    int, int64_t, bool, const CETransferConfig &, bool);
 template void transfer_kv_blocks<BackendType::SGLANG>(
     int, int, int, int64_t *, GTensorHandler, int64_t, int64_t *, void *,
     int64_t, int64_t, int64_t, int64_t, int64_t, cudaStream_t, int, bool, bool,
-    bool, int64_t, bool, const CETransferConfig &);
+    int, int64_t, bool, const CETransferConfig &, bool);
 
 } // namespace flexkv

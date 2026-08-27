@@ -113,17 +113,7 @@ class ModelConfig:
     num_layers: int = 1
     num_kv_heads: int = 1
     head_size: int = 1
-    # Attention-arch flag (DeepSeek MLA vs MHA). Used for head-parameter
-    # derivation and as the default for layout/share axes below.
-    use_mla: bool = False
-    # Physical KV layout: True => kv_dim=1 (one packed stream per slot).
-    # None inherits ``use_mla`` (see ``is_layout_mla``).
-    layout_is_mla: Optional[bool] = None
-    # Whether CP ranks share the same *logical KV content* (classic MLA).
-    # Does NOT change process identity: ``effective_tp_rank`` always includes
-    # ``cp_rank``. Used for copy/capacity semantics (e.g. MLA D2H all_write).
-    # None inherits ``use_mla``. DSv4: False + ``layout_is_mla=True``.
-    share_kv_across_cp: Optional[bool] = None
+    kv_dim: int = 2
     dtype: torch.dtype = torch.bfloat16
 
     # ------------------------------------------------------------------
@@ -370,36 +360,12 @@ class ModelConfig:
         """Per-node counterpart of :pyattr:`effective_tp_size`."""
         return self.tp_size_per_node * self.cp_size_per_node
 
-    def is_layout_mla(self) -> bool:
-        """Physical layout uses a single packed KV stream (``kv_dim=1``).
-
-        Falls back to ``use_mla`` when ``layout_is_mla`` is unset.
-        """
-        return self.use_mla if self.layout_is_mla is None else bool(self.layout_is_mla)
-
-    def is_kv_shared_across_cp(self) -> bool:
-        """Whether CP ranks share the same logical KV content.
-
-        Falls back to ``use_mla`` when ``share_kv_across_cp`` is unset.
-        Does not affect ``effective_tp_rank`` identity (approach 1).
-        """
-        return (
-            self.use_mla
-            if self.share_kv_across_cp is None
-            else bool(self.share_kv_across_cp)
-        )
-
     @property
     def num_kv_heads_per_node(self) -> int:
         """Number of KV heads visible to a single node."""
-        if self.use_mla:
+        if self.num_kv_heads == 1:
             return self.num_kv_heads
         return self.num_kv_heads * self.tp_size_per_node // max(1, self.tp_size)
-
-    @property
-    def kv_dim(self) -> int:
-        """KV dimension from physical layout: 1 packed stream, else K/V=2."""
-        return 1 if self.is_layout_mla() else 2
 
     @property
     def bytes_per_token_per_layer(self) -> int:
@@ -439,9 +405,7 @@ class ModelConfig:
         )
         return (
             f"ModelConfig(num_layers={self.num_layers}, num_kv_heads={self.num_kv_heads}"
-            f", head_size={self.head_size}, use_mla={self.use_mla}"
-            f", layout_is_mla={self.is_layout_mla()}"
-            f", share_kv_across_cp={self.is_kv_shared_across_cp()}"
+            f", head_size={self.head_size}, kv_dim={self.kv_dim}"
             f", dtype={self.dtype}"
             f", tp_size={self.tp_size}, pp_size={self.pp_size}, dp_size={self.dp_size}"
             f", cp_size={self.cp_size}"
@@ -528,11 +492,17 @@ class RankInfo:
         """Effective tp-rank in the *data-plane* segmentation space.
 
         Each ``(cp_rank, tp_rank)`` pair owns a unique slice in the combined
-        CP×TP segmentation space. Physical layout sharing is represented by
-        ``layout_is_mla`` / ``share_kv_across_cp`` instead of changing process
-        identity here.
+        CP×TP segmentation space.
         """
         return self.cp_rank * max(1, self.model_config.tp_size) + self.tp_rank
+
+    @property
+    def intra_client_id(self) -> int:
+        """Unique data-plane worker ID within one DP client."""
+        return (
+            self.pp_rank * self.model_config.effective_tp_size
+            + self.effective_tp_rank
+        )
 
     @property
     def pp_size_per_node(self) -> int:
@@ -779,6 +749,7 @@ GLOBAL_CONFIG_FROM_ENV: Namespace = Namespace(
 
     # Server-client mode configuration
     server_client_mode=bool(int(os.getenv('FLEXKV_SERVER_CLIENT_MODE', 0))),
+    server_launch_mode=os.getenv('FLEXKV_SERVER_LAUNCH_MODE', 'embedded').lower(),
     server_recv_port=os.getenv('FLEXKV_SERVER_RECV_PORT', 'ipc:///tmp/flexkv_server'),
 
     index_accel=bool(int(os.getenv('FLEXKV_INDEX_ACCEL', 1))),
@@ -803,10 +774,10 @@ GLOBAL_CONFIG_FROM_ENV: Namespace = Namespace(
     ce_segment_threshold=int(os.getenv('FLEXKV_CE_SEGMENT_THRESHOLD', 8)),
     transfer_path_opt=bool(int(os.getenv('FLEXKV_TRANSFER_PATH_OPT', 1))),
     ce_path_opt=bool(int(os.getenv('FLEXKV_CE_PATH_OPT', 1))),
+    ssd_io_opt=bool(int(os.getenv('FLEXKV_SSD_IO_OPT', 1))),
+
     enable_ce_memcpy2d=(bool(int(os.getenv('FLEXKV_ENABLE_CE_MEMCPY2D', 1)))
                         and not _is_rocm_runtime()),
-
-    # parallel CPU gather/scatter threads; 0=disable
     ce_gather_threads=int(os.getenv('FLEXKV_CE_GATHER_THREADS', 4)),
     # NT store (AVX-512/AVX2 streaming store) for scatter/gather
     ce_gather_nt=bool(int(os.getenv('FLEXKV_CE_GATHER_NT', 1))),
@@ -838,6 +809,7 @@ GLOBAL_CONFIG_FROM_ENV: Namespace = Namespace(
     ce_trace_enable=bool(int(os.getenv('FLEXKV_CE_TRACE', 0))),
     ce_trace_file=os.getenv('FLEXKV_CE_TRACE_FILE', './flexkv_ce_trace.jsonl'),
     ce_trace_max_blocks=int(os.getenv('FLEXKV_CE_TRACE_MAX_BLOCKS', 256)),
+    enable_transfer_trace=bool(int(os.getenv('FLEXKV_TRANSFER_TRACE', 0))),
 
     lt_pool_initial_capacity=int(os.getenv('FLEXKV_LT_POOL_INITIAL_CAPACITY', 10000000)),
     refresh_batch_size=int(os.getenv('FLEXKV_REFRESH_BATCH_SIZE', 256)),
@@ -846,12 +818,27 @@ GLOBAL_CONFIG_FROM_ENV: Namespace = Namespace(
     lease_ttl_ms=int(os.getenv('FLEXKV_LEASE_TTL_MS', 30000)),
     safety_ttl_ms=int(os.getenv('FLEXKV_SAFETY_TTL_MS', 100)),
     renew_lease_ms=int(os.getenv('FLEXKV_RENEW_LEASE_MS', 4000)),
+    reset_barrier_timeout_ms=int(os.getenv('FLEXKV_RESET_BARRIER_TIMEOUT_MS', 60000)),
+    reset_barrier_poll_ms=int(os.getenv('FLEXKV_RESET_BARRIER_POLL_MS', 50)),
 
     nvcomp_batch_size=int(os.getenv('FLEXKV_NVCOMP_BATCH_SIZE', '0')),  # 0 = auto
 
-    mla_d2h_mode=os.getenv('FLEXKV_MLA_D2H_MODE', 'sharded'),
+    kv_shared_across_ranks_mode=os.getenv('FLEXKV_KV_SHARED_ACROSS_RANKS_MODE', 'sharded'),
 
     layerwise_notify_mode=os.getenv('FLEXKV_LAYERWISE_NOTIFY_MODE', 'hostfunc'),
+
+    # Graceful shutdown timeout hierarchy (each layer waits for the next inner
+    # layer plus a small buffer to avoid mid-unpin SIGKILL):
+    #   sglang tokenizer wait   (SGLANG_SCHEDULER_SHUTDOWN_WAIT_S)  = 1200s
+    #     > TM parent-side wait (FLEXKV_TRANSFER_MANAGER_SHUTDOWN_TIMEOUT_S) = 900s
+    #       > per-worker wait   (FLEXKV_WORKER_SHUTDOWN_TIMEOUT_S)  = 600s
+    # If you tune one, keep the ordering: worker < TM < scheduler-wait.
+    worker_shutdown_timeout_s=float(os.getenv('FLEXKV_WORKER_SHUTDOWN_TIMEOUT_S', 600)),
+    # Parent wait for TransferManager subprocess after sending shutdown command.
+    # Must cover parallel worker unregister + a buffer over per-worker timeout.
+    transfer_manager_shutdown_timeout_s=float(
+        os.getenv('FLEXKV_TRANSFER_MANAGER_SHUTDOWN_TIMEOUT_S', 900)
+    ),
 )
 
 @dataclass
@@ -1068,8 +1055,8 @@ def recompute_cache_block_counts(
     block_size_in_bytes = block_size_in_bytes_for_cache(
         model_config, cache_config)
     capacity_divisor = 1
-    if (model_config.is_kv_shared_across_cp()
-            and GLOBAL_CONFIG_FROM_ENV.mla_d2h_mode == "all_write"):
+    if (model_config.num_kv_heads == 1
+            and GLOBAL_CONFIG_FROM_ENV.kv_shared_across_ranks_mode == "all_write"):
         capacity_divisor = max(
             1, model_config.effective_tp_size_per_node)
 
@@ -1131,14 +1118,14 @@ def update_default_config_from_user_config(rank_info: RankInfo,
     # This mirrors the C++ offset logic in tp_transfer_thread_group.cpp where
     # GPU i writes to cpu_startoff = i * chunk_size, requiring N slots per logical block.
     model_config = rank_info.model_config
-    mla_d2h_mode = GLOBAL_CONFIG_FROM_ENV.mla_d2h_mode
+    kv_shared_across_ranks_mode = GLOBAL_CONFIG_FROM_ENV.kv_shared_across_ranks_mode
     capacity_divisor = 1
-    if model_config.is_kv_shared_across_cp() and mla_d2h_mode == "all_write":
+    if model_config.num_kv_heads == 1 and kv_shared_across_ranks_mode == "all_write":
         num_gpus_per_node = model_config.effective_tp_size_per_node
         if num_gpus_per_node > 1:
             capacity_divisor = num_gpus_per_node
             flexkv_logger.info(
-                f"[config] MLA all_write mode: logical cpu/ssd capacity "
+                f"[config] KV shared across ranks all_write mode: logical cpu/ssd capacity "
                 f"÷{num_gpus_per_node} (each block occupies {num_gpus_per_node}× "
                 f"physical space, total memory budget unchanged)"
             )
@@ -1306,6 +1293,7 @@ def update_default_config_from_user_config(rank_info: RankInfo,
             else:
                 raise ValueError(f"Unknown config name: {global_attr_name} in config file, "
                                  f"available config names: {global_config_attrs}")
+
 
 @dataclass
 class MooncakeTransferEngineConfig:
