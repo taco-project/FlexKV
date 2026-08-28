@@ -1,9 +1,17 @@
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Tuple
 
 import numpy as np
 
 from flexkv.common.transfer import TransferOp, TransferType, LayerwiseTransferOp
+
+
+@dataclass(frozen=True)
+class WorkerTransferResult:
+    """Worker-to-scheduler completion with optional per-block outcomes."""
+
+    transfer_op_id: int
+    block_results: Optional[Tuple[bool, ...]] = None
 
 
 @dataclass
@@ -19,6 +27,7 @@ class WorkerTransferOp:
     src_block_node_ids: Optional[np.ndarray]
     mooncake_store_block_hashes: Optional[np.ndarray] = None
     mooncake_store_swa_block_hashes: Optional[list] = None
+    prof_submitted_ns: int = 0
 
     def __init__(self, transfer_op: TransferOp):
         self.transfer_op_id = transfer_op.op_id
@@ -61,6 +70,7 @@ class WorkerLayerwiseTransferOp:
     swa_src_block_ids_disk2h: np.ndarray
     swa_dst_block_ids_disk2h: np.ndarray
     counter_id: int  # Counter set index for triple buffering eventfd notification
+    prof_submitted_ns: int = 0
 
     def __init__(self, transfer_op: LayerwiseTransferOp):
         self.transfer_op_id = transfer_op.op_id

@@ -3,6 +3,7 @@ import logging
 import math
 import os
 import copy
+import signal
 
 import torch.multiprocessing as mp
 import threading
@@ -32,7 +33,7 @@ except ImportError:
     TPGDSTransferThreadGroup = None
 
 from flexkv.common.debug import flexkv_logger
-from flexkv.common.memory_handle import TensorSharedHandle
+from flexkv.common.memory_handle import TensorSharedHandle, release_vmm_tensor
 from flexkv.common.storage import KVCacheLayout, KVCacheLayoutType
 from flexkv.common.transfer import TransferOp, TransferType, PartitionBlockType
 from flexkv.common.transfer import get_nvtx_range_color, LayerwiseTransferOp
@@ -44,6 +45,7 @@ from flexkv.transfer.host_buffer import (
     allocate_host_buffer,
     cudaHostRegister,
     host_register_align_bytes,
+    safe_cuda_host_unregister,
 )
 
 
@@ -226,10 +228,17 @@ from flexkv.transfer.compression.common.strategy import (
     CompressionStrategy,
     NullCompressionStrategy,
 )
-from flexkv.transfer.worker_op import WorkerTransferOp, WorkerLayerwiseTransferOp
+from flexkv.transfer.worker_op import (
+    WorkerLayerwiseTransferOp,
+    WorkerTransferOp,
+    WorkerTransferResult,
+)
+from flexkv.transfer import trace
+trace.configure(GLOBAL_CONFIG_FROM_ENV.enable_transfer_trace)
 
 from flexkv.mooncakeEngineWrapper import MoonCakeTransferEngineWrapper
 from flexkv.external.mooncake_store_keys import PoolKind, build_key
+from flexkv.external.mooncake_fault_inject import inject_mooncake_fault, is_mooncake_fault_inject_enabled
 from flexkv.transfer.zmqHelper import NotifyMsg, NotifyStatus, SSDZMQServer, SSDZMQClient
 from flexkv.cache.redis_meta import RedisMeta
 from flexkv.transfer.utils import (
@@ -259,9 +268,19 @@ except ImportError:
     transfer_kv_blocks_remote = None
     shared_transfer_kv_blocks_remote_read = None
 
+
 class TransferWorkerBase(ABC):
     _worker_id_counter = 0
     _worker_id_lock = threading.Lock()
+
+    def __new__(cls, *args: Any, **kwargs: Any):
+        # Allocate first so ``_worker_process`` can always hold a reference and
+        # call shutdown() even when ``__init__`` fails mid-way after some pins.
+        obj = super().__new__(cls)
+        obj._host_registered = []
+        obj._shutdown_done = False
+        obj._op_buffer_pinned = False
+        return obj
 
     def __init__(self,
                  worker_id: int,
@@ -270,10 +289,28 @@ class TransferWorkerBase(ABC):
                  op_buffer_tensor: torch.Tensor):
         self.worker_id = worker_id
         self.transfer_conn = transfer_conn  # receive end of pipe
-        self.finished_ops_queue: MPQueue[int] = finished_ops_queue
+        self.finished_ops_queue: MPQueue = finished_ops_queue
 
         self.op_buffer_tensor = op_buffer_tensor
         self._op_buffer_pinned = False
+        # (tensor, label) pairs registered via _register_host_tensor / _pin_op_buffer.
+        self._host_registered: List[Tuple[torch.Tensor, str]] = []
+        self._shutdown_done = False
+
+    def _register_host_tensor(
+        self,
+        tensor: torch.Tensor,
+        label: str = "",
+        align_bytes: int = 0,
+    ) -> None:
+        """cudaHostRegister and track for paired unregister in shutdown()."""
+        size_gb = tensor.numel() * tensor.element_size() / (1024 ** 3)
+        flexkv_logger.info(
+            f"[worker {self.worker_id}] cudaHostRegister {label or 'host'}: "
+            f"ptr=0x{tensor.data_ptr():x} size={size_gb:.3f} GiB"
+        )
+        cudaHostRegister(tensor, align_bytes=align_bytes)
+        self._host_registered.append((tensor, label or "host"))
 
     def _pin_op_buffer(self) -> None:
         """Pin the shared op buffer after the worker has bound its CUDA device.
@@ -291,8 +328,83 @@ class TransferWorkerBase(ABC):
                 if self.op_buffer_tensor.dim() >= 2
                 else 0
             )
-            cudaHostRegister(self.op_buffer_tensor, align_bytes=row_bytes)
+            self._register_host_tensor(
+                self.op_buffer_tensor,
+                "op_buffer",
+                align_bytes=row_bytes,
+            )
             self._op_buffer_pinned = True
+
+    def shutdown(self) -> None:
+        """Unregister all host tensors pinned by this worker. Idempotent.
+
+        Safe to call after a partially-failed ``__init__`` (only unregisters
+        whatever was tracked in ``_host_registered``).
+        """
+        if getattr(self, "_shutdown_done", False):
+            return
+        self._shutdown_done = True
+        registered = getattr(self, "_host_registered", None) or []
+        worker_id = getattr(self, "worker_id", "-1")
+        msg = (
+            f"[worker {worker_id}] shutdown: unregistering "
+            f"{len(registered)} host region(s)"
+        )
+        flexkv_logger.info(msg)
+        # Drain in-flight CUDA work before unpinning host memory that
+        # DMA / kernels may still be touching.
+        #
+        # torch.cuda.synchronize() releases the GIL and blocks in the driver;
+        # if the GPU is wedged (hung kernel, TDR, faulty NVLink) it can hang
+        # forever. We run it in a daemon thread with a bounded join so a
+        # wedged GPU cannot prevent cudaHostUnregister from firing — the
+        # kernel behind the DMA is already dead, so proceeding with unpin
+        # is the correct action; the sentinel thread dies with the process.
+        self._drain_cuda_bounded(worker_id, timeout_s=30.0)
+        # Unregister in reverse order of registration.
+        while registered:
+            tensor, label = registered.pop()
+            safe_cuda_host_unregister(tensor, label=f"worker={worker_id} {label}")
+        self._op_buffer_pinned = False
+        self._host_registered = registered
+
+    @staticmethod
+    def _drain_cuda_bounded(worker_id: Any, timeout_s: float) -> None:
+        """Best-effort torch.cuda.synchronize() with a wall-clock cap.
+
+        Returns whether the sync actually completed. Failure / timeout is
+        logged but not raised — unpin must proceed either way.
+        """
+        if not (torch.cuda.is_available() and torch.cuda.is_initialized()):
+            return
+        done = threading.Event()
+        err: List[BaseException] = []
+
+        def _run() -> None:
+            try:
+                torch.cuda.synchronize()
+            except BaseException as e:  # noqa: BLE001
+                err.append(e)
+            finally:
+                done.set()
+
+        t = threading.Thread(
+            target=_run,
+            name=f"flexkv-worker-{worker_id}-cuda-drain",
+            daemon=True,
+        )
+        t.start()
+        if not done.wait(timeout=timeout_s):
+            flexkv_logger.warning(
+                f"[worker {worker_id}] cuda synchronize did not finish in "
+                f"{timeout_s:.0f}s (GPU likely wedged); proceeding with unpin"
+            )
+            return
+        if err:
+            flexkv_logger.warning(
+                f"[worker {worker_id}] cuda synchronize before unpin failed: "
+                f"{err[0]!r}"
+            )
 
     @classmethod
     def _get_worker_id(cls) -> int:
@@ -319,7 +431,7 @@ class TransferWorkerBase(ABC):
         tensor: torch.Tensor,
         tokens_per_block: int,
         dtype_size: int,
-        is_mla: bool,
+        kv_dim: int,
     ) -> tuple:
         """Compute (kv_stride, block_stride, layer_stride) in bytes from a GPU
         KV cache tensor's actual memory layout.
@@ -330,7 +442,7 @@ class TransferWorkerBase(ABC):
 
         Returns (gpu_kv_stride_bytes, gpu_block_stride_bytes, gpu_layer_stride_bytes).
         """
-        if is_mla or tensor.ndim != 5:
+        if kv_dim == 1 or tensor.ndim != 5:
             return None  # caller should fall back to layout-based strides
 
         # Last 2 dims are always (num_kv_heads, head_size).
@@ -387,10 +499,55 @@ class TransferWorkerBase(ABC):
     def _worker_process(cls, worker_id: int, transfer_conn: Connection, finished_ops_queue: MPQueue,
                         op_buffer_tensor: torch.Tensor, ready_event: Any, *args: Any, **kwargs: Any) -> None:
         # Note: MPI initialization prevention is handled by create_safe_process
-        # Environment variables are set before this function is called
-        worker = cls(worker_id, transfer_conn, finished_ops_queue, op_buffer_tensor, *args, **kwargs)
-        ready_event.set()
-        worker.run()
+        # Environment variables are set before this function is called.
+        #
+        # Use ``__new__`` + ``__init__`` (not ``cls(...)``) so we keep a live
+        # reference if ``__init__`` raises after partial cudaHostRegister; the
+        # ``finally`` block can still unpin. ``run()`` only exits the loop —
+        # this finally owns shutdown().
+        worker: Optional["TransferWorkerBase"] = None
+
+        def _on_sigterm(signum: int, frame: Any) -> None:
+            # Raise SystemExit so the ``finally`` below still runs shutdown().
+            flexkv_logger.warning(
+                f"[worker {worker_id}] received signal {signum}; exiting for graceful cleanup"
+            )
+            raise SystemExit(0)
+
+        try:
+            # Ignore Ctrl+C (SIGINT): the foreground process group receives it
+            # together with sglang/tee. Workers must only unpin when the parent
+            # sends a shutdown sentinel / SIGTERM, otherwise they race and get
+            # SIGKILL mid-unregister, leaking pinned CPU buffers.
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            signal.signal(signal.SIGTERM, _on_sigterm)
+        except Exception as e:
+            flexkv_logger.warning(
+                f"[worker {worker_id}] failed to install shutdown signal handlers: {e}"
+            )
+
+
+        try:
+            worker = cls.__new__(cls)
+            worker.__init__(
+                worker_id, transfer_conn, finished_ops_queue, op_buffer_tensor, *args, **kwargs
+            )
+            ready_event.set()
+            worker.run()
+        except Exception as e:
+            # Init / run failure: log then re-raise so process exitcode != 0.
+            # SIGTERM → SystemExit is BaseException and bypasses this handler,
+            # still hitting ``finally`` for unpin.
+            flexkv_logger.error(
+                f"[worker {worker_id}] exited with error during init/run: {e}"
+            )
+            raise
+        finally:
+            if worker is not None:
+                try:
+                    worker.shutdown()
+                except Exception as e:
+                    flexkv_logger.error(f"[worker {worker_id}] final shutdown error: {e}")
 
     @abstractmethod
     def _transfer_impl(
@@ -491,84 +648,162 @@ class TransferWorkerBase(ABC):
             )
 
     @abstractmethod
-    def launch_transfer(self, transfer_op: WorkerTransferOp) -> bool:
+    def launch_transfer(
+        self, transfer_op: WorkerTransferOp
+    ) -> Union[bool, WorkerTransferResult]:
         pass
 
+    def _handle_control(self, command: str, payload: Any) -> Any:
+        handler = getattr(self, f"_control_{command}", None)
+        if handler is None:
+            raise NotImplementedError(
+                f"{type(self).__name__} does not support control {command}"
+            )
+        return handler(payload)
+
+    def _reply_control(self, op: Dict[str, Any]) -> None:
+        request_id = op["request_id"]
+        try:
+            reply = {
+                "type": "control_ack",
+                "request_id": request_id,
+                "result": self._handle_control(
+                    op["command"], op.get("payload")
+                ),
+            }
+        except Exception as exc:
+            flexkv_logger.exception(
+                f"Worker control {op.get('command')} failed"
+            )
+            reply = {
+                "type": "control_ack",
+                "request_id": request_id,
+                "error": str(exc),
+            }
+        self.transfer_conn.send(reply)
+
     def run(self) -> None:
-        """main loop for worker process"""
-        should_shutdown = False
+        """Main loop for the worker process.
+
+        Exit paths (``None`` sentinel, pipe EOF, or return) do not unregister
+        themselves — ``_worker_process`` owns a single ``shutdown()`` in its
+        ``finally`` block so cleanup is not duplicated.
+        """
         while True:
             try:
-                if self.transfer_conn.poll(timeout=0.0001):  # check if data available
-                    op = self.transfer_conn.recv()
-                    if op is None:
-                        # shut down zmq listening server of peer2cpuTransferWorker
-                        if hasattr(self, "shutdown") and callable(self.shutdown):
-                            try:
-                                self.shutdown()
-                            except Exception as e:
-                                flexkv_logger.error(f"Error when shut down worker: {e}")
-                        break
-                    batch_ops = [op]
-                    while self.transfer_conn.poll(timeout=0):
-                        op = self.transfer_conn.recv()
-                        if op is None:
-                            should_shutdown = True
-                            break
-                        batch_ops.append(op)
-                    for op in batch_ops:
-                        transfer_status = False
-                        transfer_start_ns = time.perf_counter_ns()
-                        nvtx_pushed = False
-                        try:
-                            nvtx.push_range(f"launch {op.transfer_type.name} op_id: {op.transfer_op_id}, "
-                                                f"graph_id: {op.transfer_graph_id}",
-                                                color=get_nvtx_range_color(op.transfer_graph_id))
-                            nvtx_pushed = True
-                            transfer_status = self.launch_transfer(op)
-                        except Exception as e:
-                            is_layerwise = op.transfer_type == TransferType.LAYERWISE
-                            direction = "H2D" if is_layerwise else op.transfer_type.value
-                            blocks = (
-                                len(op.src_block_ids_h2d)
-                                if is_layerwise
-                                else op.valid_block_num
-                            )
-                            flexkv_logger.error(
-                                "[FlexKV-IO] operation=transfer act=complete "
-                                "status=failed direction=%s blocks=%d op_id=%d "
-                                "graph_id=%d mode=%s transfer_time=%.4fs "
-                                "error=%r",
-                                direction,
-                                blocks,
-                                op.transfer_op_id,
-                                op.transfer_graph_id,
-                                "layerwise" if is_layerwise else "no-layerwise",
-                                (time.perf_counter_ns() - transfer_start_ns) / 1e9,
-                                str(e),
-                                exc_info=True,
-                            )
-                        finally:
-                            if nvtx_pushed:
-                                nvtx.pop_range()
-                        if transfer_status:
-                            ## only put the op when transfer success
-                            self.finished_ops_queue.put(op.transfer_op_id)
-                    if should_shutdown:
-                        if hasattr(self, "shutdown") and callable(self.shutdown):
-                            try:
-                                self.shutdown()
-                            except Exception as e:
-                                flexkv_logger.error(f"Error when shut down worker: {e}")
-                        break
-                else:
+                if not self.transfer_conn.poll(timeout=0.0001):
                     continue
+
+                op = self.transfer_conn.recv()
+                if op is None:
+                    return
+                if not isinstance(op, dict):
+                    op._received_ns = time.perf_counter_ns()
+
+                # Drain any already-queued ops into one batch, then process.
+                # The for-loop MUST sit outside the drain while: a single-op
+                # submit leaves poll() False immediately, and a while-else
+                # continue would otherwise drop the first op forever (which
+                # stalls D2H → H2REMOTE and leaves mooncake PutStart=0).
+                batch_ops = [op]
+                stop_after_batch = False
+                while self.transfer_conn.poll(timeout=0):
+                    try:
+                        op = self.transfer_conn.recv()
+                    except EOFError:
+                        # A closed pipe is readable. Preserve the batch already
+                        # received, then exit after reporting its completions.
+                        stop_after_batch = True
+                        break
+                    if op is None:
+                        stop_after_batch = True
+                        break
+                    if not isinstance(op, dict):
+                        op._received_ns = time.perf_counter_ns()
+                    batch_ops.append(op)
+                for op in batch_ops:
+                    if isinstance(op, dict) and op.get("type") == "control":
+                        self._reply_control(op)
+                        continue
+                    transfer_status = False
+                    transfer_start_ns = time.perf_counter_ns()
+                    nvtx_pushed = False
+                    try:
+                        nvtx.push_range(f"launch {op.transfer_type.name} op_id: {op.transfer_op_id}, "
+                                            f"graph_id: {op.transfer_graph_id}",
+                                            color=get_nvtx_range_color(op.transfer_graph_id))
+                        nvtx_pushed = True
+                        transfer_status = self.launch_transfer(op)
+                    except Exception as e:
+                        is_layerwise = op.transfer_type == TransferType.LAYERWISE
+                        direction = "H2D" if is_layerwise else op.transfer_type.value
+                        blocks = (
+                            len(op.src_block_ids_h2d)
+                            if is_layerwise
+                            else op.valid_block_num
+                        )
+                        flexkv_logger.error(
+                            "[FlexKV-IO] operation=transfer act=complete "
+                            "status=failed direction=%s blocks=%d op_id=%d "
+                            "graph_id=%d mode=%s transfer_time=%.4fs "
+                            "error=%r",
+                            direction,
+                            blocks,
+                            op.transfer_op_id,
+                            op.transfer_graph_id,
+                            "layerwise" if is_layerwise else "no-layerwise",
+                            (time.perf_counter_ns() - transfer_start_ns) / 1e9,
+                            str(e),
+                            exc_info=True,
+                        )
+                    finally:
+                        if nvtx_pushed:
+                            nvtx.pop_range()
+                    launched_ns = time.perf_counter_ns()
+                    is_h2d = (op.transfer_type == TransferType.H2D
+                              or op.transfer_type == TransferType.LAYERWISE)
+                    metrics = trace.build_worker_metrics(
+                        op,
+                        getattr(op, "prof_submitted_ns", 0),
+                        getattr(op, "_received_ns", launched_ns),
+                        transfer_start_ns,
+                        launched_ns,
+                        self.worker_id,
+                        getattr(self, "_bytes_per_block", 0),
+                        getattr(self, "kv_dim", 2),
+                        is_h2d,
+                    )
+                    if isinstance(transfer_status, WorkerTransferResult):
+                        # Partial-capable backends report completion even when
+                        # zero blocks succeeded, so the graph can clean up and
+                        # the caller can fall back instead of hanging forever.
+                        # Carry metrics so FLEXKV_TRANSFER_TRACE still works.
+                        self.finished_ops_queue.put(
+                            (transfer_status, True, metrics))
+                    elif transfer_status:
+                        self.finished_ops_queue.put(
+                            (op.transfer_op_id, True, metrics))
+                    else:
+                        # Report the failure instead of dropping it: a
+                        # dropped op leaves its graph incomplete forever
+                        # and leaks every resource its plan holds. A bare
+                        # int still means success, so the queue format
+                        # stays compatible.
+                        self.finished_ops_queue.put(
+                            (op.transfer_op_id, False, None))
+                if stop_after_batch:
+                    # _worker_process owns the single shutdown() call in its
+                    # finally block. Calling subclass shutdown here can repeat
+                    # external unregister work before super()'s idempotence
+                    # guard is reached.
+                    return
             except EOFError:
-                # Connection closed
-                break
+                flexkv_logger.warning(
+                    f"[worker {self.worker_id}] transfer pipe EOF; exiting run loop"
+                )
+                return
             except Exception as e:
                 flexkv_logger.error(f"Error in worker run loop: {e}")
-                continue
 
 class WorkerHandle:
     """handle for worker process"""
@@ -583,24 +818,66 @@ class WorkerHandle:
             worker_op = WorkerLayerwiseTransferOp(op)
         else:
             worker_op = WorkerTransferOp(op)
+        if trace._TRACE_ON:
+            submitted_ns = time.perf_counter_ns()
+            worker_op.prof_submitted_ns = submitted_ns
+            trace.set_submit_ns(op.op_id, submitted_ns)
+            trace.inc_inflight()
         self.transfer_conn.send(worker_op)
+
+    def control(
+        self, command: str, payload: Any = None, timeout: float = 120.0
+    ) -> Any:
+        request_id = f"{self.worker_id}:{time.monotonic_ns()}"
+        self.transfer_conn.send({
+            "type": "control",
+            "command": command,
+            "payload": payload,
+            "request_id": request_id,
+        })
+        if not self.transfer_conn.poll(timeout):
+            raise TimeoutError(
+                f"Worker {self.worker_id} timed out handling {command}"
+            )
+        reply = self.transfer_conn.recv()
+        if reply.get("request_id") != request_id:
+            raise RuntimeError(f"Unexpected worker control reply: {reply}")
+        if "error" in reply:
+            raise RuntimeError(
+                f"Worker {self.worker_id} {command} failed: {reply['error']}"
+            )
+        return reply.get("result")
 
     def shutdown(self) -> None:
         try:
             self.transfer_conn.send(None)
-            self.transfer_conn.close()
-        except (BrokenPipeError, OSError):
-            pass  # Pipe already closed
-        # set timeout to 5 seconds
-        self.process.join(timeout=5)
+        except (BrokenPipeError, OSError, EOFError):
+            pass  # Pipe already closed / peer gone
+
+        timeout = float(GLOBAL_CONFIG_FROM_ENV.worker_shutdown_timeout_s)
+        self.process.join(timeout=timeout)
         if self.process.is_alive():
-            print("force terminate the worker process")
+            flexkv_logger.warning(
+                f"[WorkerHandle] worker {self.worker_id} still alive after "
+                f"{timeout:.0f}s graceful shutdown; force terminate"
+            )
             self.process.terminate()
-            self.process.join()
+            self.process.join(timeout=30)
+            if self.process.is_alive():
+                self.process.kill()
+                self.process.join()
+
+        try:
+            self.transfer_conn.close()
+        except Exception:
+            pass
 
     def __del__(self) -> None:
-        if self.process.is_alive():
-            self.shutdown()
+        try:
+            if getattr(self, "process", None) is not None and self.process.is_alive():
+                self.shutdown()
+        except Exception:
+            pass
 
 class GPUCPUTransferWorker(TransferWorkerBase):  # this worker only supports non-tp and non-dp case
     def __init__(self,
@@ -624,16 +901,22 @@ class GPUCPUTransferWorker(TransferWorkerBase):  # this worker only supports non
                  gpu_layouts_per_group: Optional[List[KVCacheLayout]] = None) -> None:
         # initialize worker in a new process
         super().__init__(worker_id, transfer_conn, finished_ops_queue, op_buffer_tensor)
+
         # Bind CUDA device BEFORE host-register / IPC import / Stream creation.
         ensure_cuda_device(gpu_device_id)
+
         self._pin_op_buffer()
         # Register CPU tensors with CUDA
         cpu_blocks = materialize_worker_tensor(cpu_blocks)
         flexkv_logger.info(f"Pinning CPU Memory: {cpu_blocks.numel() * cpu_blocks.element_size() / (1024 ** 3):.2f} GB")
-        cudaHostRegister(
+        self._register_host_tensor(
             cpu_blocks,
+            "cpu_kv_pool",
             align_bytes=host_register_align_bytes(cpu_kv_layout, dtype),
         )
+
+        self.gpu_device_id = gpu_device_id
+        self._gpu_block_count = len(gpu_blocks)
         self.gpu_blocks = import_tensor_handles(gpu_blocks)
         # Get pointers first
         self.gpu_blocks_ptrs = self._get_layer_ptrs(self.gpu_blocks)
@@ -642,8 +925,8 @@ class GPUCPUTransferWorker(TransferWorkerBase):  # this worker only supports non
         self.cpu_tensor = cpu_blocks
 
         self.dtype = dtype
-        self.is_mla = gpu_kv_layout.is_mla
         self.kv_dim = gpu_kv_layout.kv_dim
+        self.num_kv_heads = gpu_kv_layout.num_kv_heads
         self.cpu_is_blockfirst = (
             cpu_kv_layout.type == KVCacheLayoutType.BLOCKFIRST
         )
@@ -663,12 +946,14 @@ class GPUCPUTransferWorker(TransferWorkerBase):  # this worker only supports non
 
             # a chunk can be located by layer_id * layer_stride + kv_id * kv_stride + block_id * block_stride
             self.chunk_size_in_bytes = gpu_kv_layout.get_chunk_size() * self.dtype.itemsize
+            # Bytes per KV block (all layers); used by transfer tracing for bw.
+            self._bytes_per_block = self.chunk_size_in_bytes * self.num_layers * self.kv_dim
 
             # Compute GPU strides from actual tensor to handle different attention
             # backend layouts (flash_attn: [2,N,B,H,D], triton: [N,2,B,H,D]).
             gpu_strides = self._get_gpu_strides_from_tensor(
                 self.gpu_blocks[0], gpu_kv_layout.tokens_per_block,
-                self.dtype.itemsize, self.is_mla,
+                self.dtype.itemsize, self.kv_dim,
             ) if len(self.gpu_blocks) > 1 else None
             if gpu_strides is not None:
                 self.gpu_kv_stride_in_bytes = gpu_strides[0]
@@ -726,7 +1011,7 @@ class GPUCPUTransferWorker(TransferWorkerBase):  # this worker only supports non
         layer_groups: List[LayerGroupSpec],
     ) -> None:
         """Initialize per-group transfer parameters for models with mixed KV shapes."""
-        kv_dim = 1 if self.is_mla else 2
+        kv_dim = self.kv_dim
         tpb = cpu_kv_layout.tokens_per_block
         cpu_layout_type = cpu_kv_layout.type
         num_cpu_blocks = cpu_kv_layout.num_block
@@ -781,7 +1066,7 @@ class GPUCPUTransferWorker(TransferWorkerBase):  # this worker only supports non
                 g.compress_ratio,
             )
             t0 = group_gpu_blocks[0]
-            gpu_strides = self._get_gpu_strides_from_tensor(t0, tpb_g, dtype_size_g, self.is_mla)
+            gpu_strides = self._get_gpu_strides_from_tensor(t0, tpb_g, dtype_size_g, self.kv_dim)
             if gpu_strides is not None:
                 gpu_kv_stride, gpu_block_stride, gpu_layer_stride = gpu_strides
             else:
@@ -815,6 +1100,8 @@ class GPUCPUTransferWorker(TransferWorkerBase):  # this worker only supports non
                 'cpu_kv_stride': cpu_kv_stride,
                 'cpu_offset_bytes': cpu_offset_bytes,
                 'num_layers': g.num_layers,
+                'kv_dim': gpu_layout.kv_dim,
+                'num_kv_heads': g.num_kv_heads,
             })
 
             # Advance CPU byte offset for next group.
@@ -829,6 +1116,41 @@ class GPUCPUTransferWorker(TransferWorkerBase):  # this worker only supports non
             f"Multi-group transfer initialized: {len(layer_groups)} groups, "
             f"total_block_bytes={total_block_bytes}"
         )
+
+    def _control_suspend_gpu(self, payload: Any) -> int:
+        if self.group_transfer_params is not None:
+            raise NotImplementedError(
+                "GPU hot remap does not support multi-group KV layouts"
+            )
+        if not self.gpu_blocks:
+            return 0
+        with torch.cuda.device(self.gpu_device_id):
+            torch.cuda.synchronize()
+        old_blocks = self.gpu_blocks
+        self.gpu_blocks = []
+        self.gpu_blocks_ptrs.zero_()
+        self.gpu_tensor_ptrs = self.gpu_blocks_ptrs
+        released = sum(release_vmm_tensor(tensor) for tensor in old_blocks)
+        if released != len(old_blocks):
+            raise RuntimeError(
+                f"Expected {len(old_blocks)} VMM mappings, released {released}"
+            )
+        return released
+
+    def _control_resume_gpu(
+        self, gpu_blocks: List[TensorSharedHandle]
+    ) -> int:
+        if self.gpu_blocks:
+            raise RuntimeError("GPU blocks are already registered")
+        if len(gpu_blocks) != self._gpu_block_count:
+            raise ValueError(
+                f"Expected {self._gpu_block_count} GPU blocks, "
+                f"got {len(gpu_blocks)}"
+            )
+        self.gpu_blocks = import_tensor_handles(gpu_blocks)
+        self.gpu_blocks_ptrs = self._get_layer_ptrs(self.gpu_blocks)
+        self.gpu_tensor_ptrs = self.gpu_blocks_ptrs
+        return len(self.gpu_blocks)
 
     def _transfer_impl(
         self,
@@ -886,7 +1208,8 @@ class GPUCPUTransferWorker(TransferWorkerBase):  # this worker only supports non
                     transfer_num_cta,
                     transfer_type == TransferType.H2D,
                     use_ce_transfer,
-                    self.is_mla,
+                    gp['kv_dim'],
+                    gp['num_kv_heads'],
                     self.gpu_block_type_,
                     True,  # sync
                     self.ce_path_opt,
@@ -894,6 +1217,7 @@ class GPUCPUTransferWorker(TransferWorkerBase):  # this worker only supports non
                     -1,  # ce_force_path
                     self.ce_enable_memcpy2d,
                     self.cpu_is_blockfirst,
+                    enable_transfer_trace=GLOBAL_CONFIG_FROM_ENV.enable_transfer_trace,
                 )
         else:
             # Uniform transfer: single call (whole-model)
@@ -914,7 +1238,8 @@ class GPUCPUTransferWorker(TransferWorkerBase):  # this worker only supports non
                 transfer_num_cta,
                 transfer_type == TransferType.H2D,
                 use_ce_transfer,
-                self.is_mla,
+                self.kv_dim,
+                self.num_kv_heads,
                 self.gpu_block_type_,
                 True,  # sync
                 self.ce_path_opt,
@@ -922,6 +1247,7 @@ class GPUCPUTransferWorker(TransferWorkerBase):  # this worker only supports non
                 -1,  # ce_force_path
                 self.ce_enable_memcpy2d,
                 self.cpu_is_blockfirst,
+                enable_transfer_trace=GLOBAL_CONFIG_FROM_ENV.enable_transfer_trace,
             )
 
     def launch_transfer(self, transfer_op: WorkerTransferOp) -> bool:
@@ -945,7 +1271,12 @@ class GPUCPUTransferWorker(TransferWorkerBase):  # this worker only supports non
                     end_time = time.time()
                     transfer_size = 0
                     for gp in self.group_transfer_params:
-                        transfer_size += gp['chunk_size'] * gp['num_layers'] * transfer_op.valid_block_num * self.kv_dim
+                        transfer_size += (
+                            gp['chunk_size']
+                            * gp['num_layers']
+                            * transfer_op.valid_block_num
+                            * gp['kv_dim']
+                        )
                     self._log_transfer_performance(
                         transfer_op,
                         transfer_size,
@@ -994,10 +1325,11 @@ class tpGPUCPUTransferWorker(TransferWorkerBase):
         imported_gpu_blocks = []
         for handles_in_one_gpu in gpu_blocks:
             imported_gpu_blocks.append(import_tensor_handles(handles_in_one_gpu))
+        self._gpu_block_counts = [len(handles) for handles in gpu_blocks]
         self.gpu_blocks = imported_gpu_blocks
         self.dtype = dtype # note this should be quantized data type
-        self.is_mla = gpu_kv_layouts[0].is_mla
         self.kv_dim = gpu_kv_layouts[0].kv_dim
+        self.num_kv_heads = gpu_kv_layouts[0].num_kv_heads
 
         self.num_gpus = len(self.gpu_blocks)
         self.tp_group_size = tp_group_size
@@ -1005,8 +1337,9 @@ class tpGPUCPUTransferWorker(TransferWorkerBase):
         self.cpu_tensor = cpu_blocks
 
         flexkv_logger.info(f"Pinning CPU Memory: {cpu_blocks.numel() * cpu_blocks.element_size() / (1024 ** 3):.2f} GB")
-        cudaHostRegister(
+        self._register_host_tensor(
             cpu_blocks,
+            "tp_cpu_kv_pool",
             align_bytes=host_register_align_bytes(cpu_kv_layout, dtype),
         )
 
@@ -1017,9 +1350,9 @@ class tpGPUCPUTransferWorker(TransferWorkerBase):
         self.use_ce_transfer_h2d = use_ce_transfer_h2d
         self.use_ce_transfer_d2h = use_ce_transfer_d2h
 
-        # Read MLA D2H mode from global config
-        self.mla_d2h_mode = GLOBAL_CONFIG_FROM_ENV.mla_d2h_mode
-        flexkv_logger.debug(f"[tpGPUCPUTransferWorker] mla_d2h_mode={self.mla_d2h_mode}")
+        # Read KV shared across ranks D2H mode from global config
+        self.kv_shared_across_ranks_mode = GLOBAL_CONFIG_FROM_ENV.kv_shared_across_ranks_mode
+        flexkv_logger.debug(f"[tpGPUCPUTransferWorker] kv_shared_across_ranks_mode={self.kv_shared_across_ranks_mode}")
 
         if layer_groups is not None and gpu_blocks_per_group is not None and gpu_layouts_per_group is not None:
             self._init_tp_multi_group(
@@ -1040,7 +1373,7 @@ class tpGPUCPUTransferWorker(TransferWorkerBase):
             self.gpu_layer_strides_in_bytes = []
             for i, gpu_kv_layout in enumerate(gpu_kv_layouts):
                 gpu_strides = self._get_gpu_strides_from_tensor(
-                    self.gpu_blocks[i][0], tpb, dtype_sz, self.is_mla,
+                    self.gpu_blocks[i][0], tpb, dtype_sz, self.kv_dim,
                 ) if len(self.gpu_blocks[i]) > 1 else None
                 if gpu_strides is not None:
                     kv_s, blk_s, layer_s = gpu_strides
@@ -1059,10 +1392,12 @@ class tpGPUCPUTransferWorker(TransferWorkerBase):
             self.cpu_block_stride_in_bytes = cpu_kv_layout.get_block_stride() * self.dtype.itemsize
             self.cpu_chunk_size_in_bytes = cpu_kv_layout.get_chunk_size() * self.dtype.itemsize
             self.chunk_size_in_bytes = self.cpu_chunk_size_in_bytes
+            # Bytes per KV block (all layers); used by transfer tracing for bw.
+            self._bytes_per_block = self.chunk_size_in_bytes * self.num_layers * self.kv_dim
             # tp has effect on the layout of the cpu tensor
             # the tp dim should always be right after the block dim
             # on both blockfirst layout and layerfirst layout
-            if cpu_kv_layout.type == KVCacheLayoutType.BLOCKFIRST and not self.is_mla:
+            if cpu_kv_layout.type == KVCacheLayoutType.BLOCKFIRST and self.num_kv_heads > 1:
                 cpu_kv_layout = cpu_kv_layout.div_head(self.tp_group_size)
 
             self.cpu_layer_stride_in_bytes = cpu_kv_layout.get_layer_stride() * self.dtype.itemsize
@@ -1096,7 +1431,7 @@ class tpGPUCPUTransferWorker(TransferWorkerBase):
                 ce_path_opt=GLOBAL_CONFIG_FROM_ENV.ce_path_opt,
                 ce_enable_memcpy2d=GLOBAL_CONFIG_FROM_ENV.enable_ce_memcpy2d,
                 is_blockfirst=self.cpu_is_blockfirst,
-                is_mla=self.is_mla,
+                num_kv_heads=self.num_kv_heads,
                 ce_gather_threads=GLOBAL_CONFIG_FROM_ENV.ce_gather_threads,
                 ce_gather_nt=GLOBAL_CONFIG_FROM_ENV.ce_gather_nt,
             )
@@ -1119,7 +1454,7 @@ class tpGPUCPUTransferWorker(TransferWorkerBase):
         sizes (e.g. bf16 main + uint8 indexer) interleave correctly within a
         block.
         """
-        kv_dim = 1 if self.is_mla else 2
+        kv_dim = self.kv_dim
         tpb = cpu_kv_layout.tokens_per_block
         cpu_layout_type = cpu_kv_layout.type
         num_cpu_blocks = cpu_kv_layout.num_block
@@ -1175,7 +1510,7 @@ class tpGPUCPUTransferWorker(TransferWorkerBase):
             gpu_chunk_sizes = []
             for i, layout in enumerate(group_gpu_layouts):
                 gpu_strides = self._get_gpu_strides_from_tensor(
-                    imported_group_blocks[i][0], tpb_g, dtype_size_g, self.is_mla,
+                    imported_group_blocks[i][0], tpb_g, dtype_size_g, self.kv_dim,
                 ) if len(imported_group_blocks[i]) > 1 else None
                 if gpu_strides is not None:
                     kv_s, blk_s, layer_s = gpu_strides
@@ -1220,7 +1555,7 @@ class tpGPUCPUTransferWorker(TransferWorkerBase):
                 ce_path_opt=GLOBAL_CONFIG_FROM_ENV.ce_path_opt,
                 ce_enable_memcpy2d=GLOBAL_CONFIG_FROM_ENV.enable_ce_memcpy2d,
                 is_blockfirst=(cpu_layout_type == KVCacheLayoutType.BLOCKFIRST),
-                is_mla=self.is_mla,
+                num_kv_heads=g.num_kv_heads,
                 ce_gather_threads=GLOBAL_CONFIG_FROM_ENV.ce_gather_threads,
                 ce_gather_nt=GLOBAL_CONFIG_FROM_ENV.ce_gather_nt,
             )
@@ -1234,6 +1569,8 @@ class tpGPUCPUTransferWorker(TransferWorkerBase):
                 'cpu_offset_bytes': cpu_offset_bytes,
                 'num_layers': g.num_layers,
                 'chunk_size': chunk_elements * dtype_size_g,
+                'kv_dim': kv_dim,
+                'num_kv_heads': g.num_kv_heads,
             })
 
             # Advance CPU byte offset for next group
@@ -1249,6 +1586,53 @@ class tpGPUCPUTransferWorker(TransferWorkerBase):
             f"total_block_bytes={total_block_bytes}"
         )
 
+
+    def _control_suspend_gpu(self, payload: Any) -> int:
+        if self.tp_group_transfer_groups is not None:
+            raise NotImplementedError(
+                "GPU hot remap does not support multi-group KV layouts"
+            )
+        if not self.gpu_blocks:
+            return 0
+        zero_ptrs = [0] * sum(self._gpu_block_counts)
+        self.tp_transfer_thread_group.update_gpu_block_ptrs(zero_ptrs)
+        old_blocks = self.gpu_blocks
+        self.gpu_blocks = []
+        released = sum(
+            release_vmm_tensor(tensor)
+            for blocks_in_one_gpu in old_blocks
+            for tensor in blocks_in_one_gpu
+        )
+        expected = sum(self._gpu_block_counts)
+        if released != expected:
+            raise RuntimeError(
+                f"Expected {expected} VMM mappings, released {released}"
+            )
+        return released
+
+    def _control_resume_gpu(
+        self, gpu_blocks: List[List[TensorSharedHandle]]
+    ) -> int:
+        if self.gpu_blocks:
+            raise RuntimeError("GPU blocks are already registered")
+        counts = [len(handles) for handles in gpu_blocks]
+        if counts != self._gpu_block_counts:
+            raise ValueError(
+                f"Expected GPU block counts {self._gpu_block_counts}, got {counts}"
+            )
+        imported_gpu_blocks = [
+            import_tensor_handles(handles) for handles in gpu_blocks
+        ]
+        gpu_block_ptrs_flat = [
+            tensor.data_ptr()
+            for blocks_in_one_gpu in imported_gpu_blocks
+            for tensor in blocks_in_one_gpu
+        ]
+        self.tp_transfer_thread_group.update_gpu_block_ptrs(
+            gpu_block_ptrs_flat
+        )
+        self.gpu_blocks = imported_gpu_blocks
+        return len(gpu_block_ptrs_flat)
 
     def _transfer_impl(self,
                        src_block_ids: torch.Tensor,
@@ -1297,8 +1681,9 @@ class tpGPUCPUTransferWorker(TransferWorkerBase):
                     use_ce_transfer,
                     0,                 # start_layer_id (always 0 within group)
                     gp['num_layers'],  # all layers in this group
-                    self.is_mla,
-                    mla_d2h_mode=self.mla_d2h_mode,
+                    gp['kv_dim'],
+                    gp['num_kv_heads'],
+                    self.kv_shared_across_ranks_mode,
                 )
         else:
             self.tp_transfer_thread_group.tp_group_transfer(
@@ -1313,8 +1698,9 @@ class tpGPUCPUTransferWorker(TransferWorkerBase):
                 use_ce_transfer,
                 0,                  # start_layer_id (whole-model)
                 self.num_layers,    # layer_granularity = all layers
-                self.is_mla,
-                self.mla_d2h_mode,  # Pass MLA D2H mode to C++ (#192)
+                self.kv_dim,
+                self.num_kv_heads,
+                self.kv_shared_across_ranks_mode,
             )
 
 
@@ -1378,8 +1764,8 @@ class CPUSSDDiskTransferWorker(TransferWorkerBase):
         self.cpu_blocks = cpu_blocks
         self.cpu_layer_ptrs = self._get_layer_ptrs(cpu_blocks)
 
-        self.is_mla = cpu_kv_layout.is_mla
         self.kv_dim = cpu_kv_layout.kv_dim
+        self.num_kv_heads = cpu_kv_layout.num_kv_heads
         self.cpu_layout_type = cpu_kv_layout.type
         self.has_multi_group = layer_groups is not None
 
@@ -1397,6 +1783,8 @@ class CPUSSDDiskTransferWorker(TransferWorkerBase):
             self.cpu_layer_stride_in_bytes = cpu_kv_layout.get_layer_stride() * self.dtype.itemsize
             self.ssd_kv_stride_in_bytes = ssd_kv_layout_per_file.get_kv_stride() * self.dtype.itemsize
             self.ssd_layer_stride_in_bytes = ssd_kv_layout_per_file.get_layer_stride() * self.dtype.itemsize
+            # Bytes per KV block (all layers); used by transfer tracing for bw.
+            self._bytes_per_block = self.chunk_size_in_bytes * self.num_layers * self.kv_dim
 
         try:
             self.ioctx = c_ext.SSDIOCTX(ssd_files, len(ssd_files), GLOBAL_CONFIG_FROM_ENV.iouring_entries,
@@ -1456,49 +1844,51 @@ class CPUSSDDiskTransferWorker(TransferWorkerBase):
             # CPU and SSD share an identical per-block byte layout in multi-group
             # mode, so each block can be transferred as one opaque blob — no
             # per-group / per-tp_rank loop needed. num_layers=1,
-            # layer_stride=chunk_size=block_stride, is_mla=True (skip V) make
+            # layer_stride=chunk_size=block_stride, one KV region makes
             # the kernel issue exactly one pread/pwrite of block_stride bytes
             # per block, sidestepping the sub-4KiB chunk hazard for highly
             # compressed groups (e.g. DSv4 indexer at compress_ratio=128).
             one_layer_id = torch.tensor([0], dtype=torch.int32)
             transfer_kv_blocks_ssd(
-                ioctx=self.ioctx,
-                cpu_layer_id_list=one_layer_id,
-                cpu_tensor_ptr=cpu_base_ptr,
-                ssd_block_ids=ssd_block_id_list,
-                cpu_block_ids=cpu_block_id_list,
-                cpu_layer_stride_in_bytes=self.block_stride_in_bytes,
-                cpu_kv_stride_in_bytes=0,
-                ssd_layer_stride_in_bytes=self.block_stride_in_bytes,
-                ssd_kv_stride_in_bytes=0,
-                chunk_size_in_bytes=self.block_stride_in_bytes,
-                block_stride_in_bytes=self.block_stride_in_bytes,
-                is_read=is_read,
-                num_blocks_per_file=self.num_blocks_per_file,
-                round_robin=self.round_robin,
-                num_threads_per_device=32,
-                is_mla=True,
+                self.ioctx,
+                one_layer_id,
+                cpu_base_ptr,
+                ssd_block_id_list,
+                cpu_block_id_list,
+                self.block_stride_in_bytes,
+                0,
+                self.block_stride_in_bytes,
+                0,
+                self.block_stride_in_bytes,
+                self.block_stride_in_bytes,
+                is_read,
+                self.num_blocks_per_file,
+                self.round_robin,
+                32,
+                True,
+                ssd_io_opt=GLOBAL_CONFIG_FROM_ENV.ssd_io_opt,
             )
         else:
             layer_id_list = torch.arange(0, self.num_layers, dtype=torch.int32)
 
             transfer_kv_blocks_ssd(
-                ioctx=self.ioctx,
-                cpu_layer_id_list=layer_id_list,
-                cpu_tensor_ptr=cpu_base_ptr,
-                ssd_block_ids=ssd_block_id_list,
-                cpu_block_ids=cpu_block_id_list,
-                cpu_layer_stride_in_bytes=self.cpu_layer_stride_in_bytes,
-                cpu_kv_stride_in_bytes=self.cpu_kv_stride_in_bytes,
-                ssd_layer_stride_in_bytes=self.ssd_layer_stride_in_bytes,
-                ssd_kv_stride_in_bytes=self.ssd_kv_stride_in_bytes,
-                chunk_size_in_bytes=self.chunk_size_in_bytes,
-                block_stride_in_bytes=self.block_stride_in_bytes,
-                is_read=is_read,
-                num_blocks_per_file=self.num_blocks_per_file,
-                round_robin=self.round_robin,
-                num_threads_per_device=32,
-                is_mla=self.is_mla,
+                self.ioctx,
+                layer_id_list,
+                cpu_base_ptr,
+                ssd_block_id_list,
+                cpu_block_id_list,
+                self.cpu_layer_stride_in_bytes,
+                self.cpu_kv_stride_in_bytes,
+                self.ssd_layer_stride_in_bytes,
+                self.ssd_kv_stride_in_bytes,
+                self.chunk_size_in_bytes,
+                self.block_stride_in_bytes,
+                is_read,
+                self.num_blocks_per_file,
+                self.round_robin,
+                32,
+                self.kv_dim,
+                ssd_io_opt=GLOBAL_CONFIG_FROM_ENV.ssd_io_opt,
             )
 
     def launch_transfer(self, transfer_op: WorkerTransferOp) -> bool:
@@ -1565,7 +1955,9 @@ class CPURemoteTransferWorker(TransferWorkerBase):
             raise ValueError(f"num_remote_blocks_per_file {self.num_remote_blocks_per_file} "
                              f"is not divisible by round_robin {self.round_robin}")
 
-        self.has_multi_group = cpu_kv_layout.layer_groups is not None
+        self.has_multi_group = (
+            getattr(cpu_kv_layout, "layer_groups", None) is not None
+        )
         if self.has_multi_group:
             if (
                 cpu_kv_layout.type != KVCacheLayoutType.BLOCKFIRST
@@ -1582,8 +1974,8 @@ class CPURemoteTransferWorker(TransferWorkerBase):
             self.block_size = cpu_kv_layout.get_chunk_size()
         self.dtype = dtype
 
-        self.is_mla = True if self.has_multi_group else cpu_kv_layout.is_mla
         self.kv_dim = 1 if self.has_multi_group else cpu_kv_layout.kv_dim
+        self.num_kv_heads = cpu_kv_layout.num_kv_heads
 
         self.cpu_blocks = cpu_blocks
 
@@ -1607,6 +1999,8 @@ class CPURemoteTransferWorker(TransferWorkerBase):
         self.cpu_block_stride_in_bytes = self.block_size * self.dtype.itemsize
 
         self.chunk_size_in_bytes = self.block_size * self.dtype.itemsize
+        # Bytes per KV block (all layers); used by transfer tracing for bw.
+        self._bytes_per_block = self.chunk_size_in_bytes * self.num_layers * self.kv_dim
         # 144115188075855883 only use int not c_types.u_int64
         if not remote_config_custom:
             raise RuntimeError("remote_config_custom is not provided")
@@ -1698,42 +2092,42 @@ class CPURemoteTransferWorker(TransferWorkerBase):
 
             # Use the new shared transfer function
             shared_transfer_kv_blocks_remote_read(
-                file_nodeid_list=file_nodeids_list,
-                cfs_blocks_partition_list=cfs_blocks_partition,
-                cpu_blocks_partition_list=cpu_blocks_partition,
-                cpu_layer_id_list=layer_id_list,
-                cpu_tensor_ptr=self.cpu_layer_ptrs[0].item(),
-                cpu_layer_stride_in_bytes=self.cpu_layer_stride_in_bytes,
-                cpu_kv_stride_in_bytes=self.cpu_kv_stride_in_bytes,
-                cfs_layer_stride_in_bytes=self.remote_layer_stride_in_bytes_per_file,
-                cfs_block_stride_in_bytes=self.remote_block_stride_in_bytes,
-                cfs_kv_stride_in_bytes=self.remote_kv_stride_in_bytes_per_file,
-                block_size_in_bytes=self.chunk_size_in_bytes,
-                total_layers=self.num_layers,
-                is_mla=self.is_mla,
+                file_nodeids_list,
+                cfs_blocks_partition,
+                cpu_blocks_partition,
+                layer_id_list,
+                self.cpu_layer_ptrs[0].item(),
+                self.cpu_layer_stride_in_bytes,
+                self.cpu_kv_stride_in_bytes,
+                self.remote_layer_stride_in_bytes_per_file,
+                self.remote_block_stride_in_bytes,
+                self.remote_kv_stride_in_bytes_per_file,
+                self.chunk_size_in_bytes,
+                self.num_layers,
+                self.kv_dim,
                 num_threads_per_file=32,
             )
         else:
             transfer_kv_blocks_remote(
-                file_nodeid_list=self.file_nodeid_list,
-                cpu_layer_id_list=layer_id_list,
-                cpu_tensor_ptr=self.cpu_layer_ptrs[0].item(),
-                remote_block_ids=remote_block_id_list,
-                cpu_block_ids=cpu_block_id_list,
-                cpu_layer_stride_in_bytes=self.cpu_layer_stride_in_bytes,
-                cpu_kv_stride_in_bytes=self.cpu_kv_stride_in_bytes,
-                remote_layer_stride_in_bytes=self.remote_layer_stride_in_bytes_per_file,
-                remote_block_stride_in_bytes=self.remote_block_stride_in_bytes,
-                remote_kv_stride_in_bytes=self.remote_kv_stride_in_bytes_per_file,
-                block_size_in_bytes=self.chunk_size_in_bytes,
-                total_layers=self.num_layers,
-                is_read=(transfer_type == TransferType.REMOTE2H),
-                partition_block_type=PartitionBlockType.SEQUENTIAL.value, # use sequential
-                round_robin=self.round_robin,
-                num_remote_blocks_per_file=self.num_remote_blocks_per_file,
-                use_mmap=False,  # TODO: fix bug when use mmap
-                num_threads_per_file=32,
-                is_mla=self.is_mla,
+                self.file_nodeid_list,
+                layer_id_list,
+                self.cpu_layer_ptrs[0].item(),
+                remote_block_id_list,
+                cpu_block_id_list,
+                self.cpu_layer_stride_in_bytes,
+                self.cpu_kv_stride_in_bytes,
+                self.remote_layer_stride_in_bytes_per_file,
+                self.remote_block_stride_in_bytes,
+                self.remote_kv_stride_in_bytes_per_file,
+                self.chunk_size_in_bytes,
+                self.num_layers,
+                (transfer_type == TransferType.REMOTE2H),
+                PartitionBlockType.SEQUENTIAL.value,
+                self.round_robin,
+                self.num_remote_blocks_per_file,
+                False,
+                32,
+                self.kv_dim,
             )
 
     def launch_transfer(self, transfer_op: WorkerTransferOp) -> bool:
@@ -1802,8 +2196,8 @@ class GDSTransferWorker(TransferWorkerBase):
                                f"{self.gds_manager.get_last_error()}")
 
         self.dtype = dtype
-        self.is_mla = gpu_kv_layout.is_mla
         self.kv_dim = gpu_kv_layout.kv_dim
+        self.num_kv_heads = gpu_kv_layout.num_kv_heads
         self.has_multi_group = layer_groups is not None
 
         # Layout information
@@ -1820,9 +2214,11 @@ class GDSTransferWorker(TransferWorkerBase):
             # GPU layout calculations — compute strides from actual tensor to handle
             # different attention backend layouts (flash_attn vs triton/flashinfer).
             self.chunk_size_in_bytes = gpu_kv_layout_per_layer.get_chunk_size() * self.dtype.itemsize
+            # Bytes per KV block (all layers); used by transfer tracing for bw.
+            self._bytes_per_block = self.chunk_size_in_bytes * self.num_layers * self.kv_dim
             gpu_strides = self._get_gpu_strides_from_tensor(
                 self.gpu_blocks[0], gpu_kv_layout.tokens_per_block,
-                self.dtype.itemsize, self.is_mla,
+                self.dtype.itemsize, self.kv_dim,
             ) if len(self.gpu_blocks) > 1 else None
             if gpu_strides is not None:
                 self.gpu_kv_stride_in_bytes = gpu_strides[0]
@@ -1865,7 +2261,7 @@ class GDSTransferWorker(TransferWorkerBase):
         use g.dtype.itemsize so groups with different element sizes (e.g.
         bf16 main + uint8 indexer) interleave correctly within a block.
         """
-        kv_dim = 1 if self.is_mla else 2
+        kv_dim = self.kv_dim
         tpb = ssd_kv_layout.tokens_per_block
 
         # Multi-group BLOCKFIRST: get_block_stride() returns bytes_per_block
@@ -1894,7 +2290,7 @@ class GDSTransferWorker(TransferWorkerBase):
                 gpu_layout = gpu_layouts_per_group[gi]
                 group_gpu_blocks = import_tensor_handles(gpu_blocks_per_group[gi])
                 gpu_strides = self._get_gpu_strides_from_tensor(
-                    group_gpu_blocks[0], tpb_g, dtype_size_g, self.is_mla,
+                    group_gpu_blocks[0], tpb_g, dtype_size_g, self.kv_dim,
                 ) if len(group_gpu_blocks) > 1 else None
                 if gpu_strides is not None:
                     gpu_kv_stride, gpu_block_stride, gpu_layer_stride = gpu_strides
@@ -1989,7 +2385,7 @@ class GDSTransferWorker(TransferWorkerBase):
                         gp['num_layers'],
                         is_read,
                         False,
-                        self.is_mla,
+                        self.kv_dim,
                         self.gpu_block_type_,
                         self.gpu_device_id,
                     )
@@ -2014,7 +2410,7 @@ class GDSTransferWorker(TransferWorkerBase):
                     self.num_layers,
                     is_read,
                     False,
-                    self.is_mla,
+                    self.kv_dim,
                     self.gpu_block_type_,
                     self.gpu_device_id,
                 )
@@ -2105,8 +2501,8 @@ class tpGDSTransferWorker(TransferWorkerBase):
         self.num_files = sum(len(file_list) for file_list in ssd_files.values())
 
         self.dtype = dtype
-        self.is_mla = gpu_kv_layouts[0].is_mla
         self.kv_dim = gpu_kv_layouts[0].kv_dim
+        self.num_kv_heads = gpu_kv_layouts[0].num_kv_heads
         self.num_gpus = len(self.gpu_blocks)
         self.tp_group_size = tp_group_size
         self.has_multi_group = layer_groups is not None
@@ -2122,8 +2518,11 @@ class tpGDSTransferWorker(TransferWorkerBase):
         else:
             ssd_kv_layout_per_file = ssd_kv_layout.div_block(self.num_files, padding=True)
             self.ssd_chunk_size_in_bytes = ssd_kv_layout_per_file.get_chunk_size() * self.dtype.itemsize
+            self.chunk_size_in_bytes = self.ssd_chunk_size_in_bytes
             self.ssd_block_stride_in_bytes = ssd_kv_layout_per_file.get_block_stride() * self.dtype.itemsize
-            if not self.is_mla:
+            # Bytes per KV block (all layers); used by transfer tracing for bw.
+            self._bytes_per_block = self.chunk_size_in_bytes * self.num_layers * self.kv_dim
+            if self.num_kv_heads > 1:
                 ssd_kv_layout_per_file = ssd_kv_layout_per_file.div_head(self.tp_group_size)
 
             # GPU layout calculations — compute strides from actual tensor to handle
@@ -2136,7 +2535,7 @@ class tpGDSTransferWorker(TransferWorkerBase):
             self.gpu_layer_strides_in_bytes = []
             for i, gpu_kv_layout in enumerate(gpu_kv_layouts):
                 gpu_strides = self._get_gpu_strides_from_tensor(
-                    self.gpu_blocks[i][0], tpb, dtype_sz, self.is_mla,
+                    self.gpu_blocks[i][0], tpb, dtype_sz, self.kv_dim,
                 ) if len(self.gpu_blocks[i]) > 1 else None
                 if gpu_strides is not None:
                     kv_s, blk_s, layer_s = gpu_strides
@@ -2152,7 +2551,8 @@ class tpGDSTransferWorker(TransferWorkerBase):
             # SSD layout calculations
             self.ssd_layer_stride_in_bytes = ssd_kv_layout_per_file.get_layer_stride() * self.dtype.itemsize
             self.ssd_kv_stride_in_bytes = ssd_kv_layout_per_file.get_kv_stride() * self.dtype.itemsize
-            self.ssd_tp_stride_in_bytes = self.ssd_block_stride_in_bytes // self.tp_group_size if not self.is_mla else self.ssd_block_stride_in_bytes
+            self.ssd_tp_stride_in_bytes = (self.ssd_block_stride_in_bytes // self.tp_group_size
+                                           if self.num_kv_heads > 1 else self.ssd_block_stride_in_bytes)
 
             # Resolve pointers in Python
             gpu_block_ptrs_flat = [
@@ -2192,7 +2592,7 @@ class tpGDSTransferWorker(TransferWorkerBase):
         use g.dtype.itemsize so groups with different element sizes (e.g.
         bf16 main + uint8 indexer) interleave correctly within a block.
         """
-        kv_dim = 1 if self.is_mla else 2
+        kv_dim = self.kv_dim
         tpb = ssd_kv_layout.tokens_per_block
 
         # Multi-group BLOCKFIRST: get_block_stride() returns bytes_per_block
@@ -2217,7 +2617,7 @@ class tpGDSTransferWorker(TransferWorkerBase):
             ssd_layer_stride = kv_dim * chunk_elements * dtype_size_g
             ssd_kv_stride = chunk_elements * dtype_size_g
             # TP stride for SSD: partition the block across TP ranks
-            ssd_tp_stride = self.ssd_block_stride_in_bytes // self.tp_group_size if not self.is_mla \
+            ssd_tp_stride = self.ssd_block_stride_in_bytes // self.tp_group_size if self.num_kv_heads > 1 \
                 else self.ssd_block_stride_in_bytes
 
             # Per-group GPU strides and pointers
@@ -2236,7 +2636,7 @@ class tpGDSTransferWorker(TransferWorkerBase):
                     self._multi_group_gpu_blocks_keepalive.append(grp_tensors)
 
                     gpu_strides = self._get_gpu_strides_from_tensor(
-                        grp_tensors[0], tpb_g, dtype_size_g, self.is_mla,
+                        grp_tensors[0], tpb_g, dtype_size_g, self.kv_dim,
                     ) if len(grp_tensors) > 1 else None
                     if gpu_strides is not None:
                         kv_s, blk_s, layer_s = gpu_strides
@@ -2257,16 +2657,16 @@ class tpGDSTransferWorker(TransferWorkerBase):
                 gpu_kv_strides = []
                 gpu_block_strides = []
                 gpu_layer_strides = []
-                for i, l in enumerate(gpu_kv_layouts):
+                for i, layout in enumerate(gpu_kv_layouts):
                     gpu_strides = self._get_gpu_strides_from_tensor(
-                        self.gpu_blocks[i][0], tpb_g, dtype_size_g, self.is_mla,
+                        self.gpu_blocks[i][0], tpb_g, dtype_size_g, self.kv_dim,
                     ) if len(self.gpu_blocks[i]) > 1 else None
                     if gpu_strides is not None:
                         kv_s, blk_s, layer_s = gpu_strides
                     else:
-                        kv_s = l.get_kv_stride() * dtype_size_g
-                        blk_s = l.get_block_stride() * dtype_size_g
-                        layer_s = l.get_layer_stride() * dtype_size_g
+                        kv_s = layout.get_kv_stride() * dtype_size_g
+                        blk_s = layout.get_block_stride() * dtype_size_g
+                        layer_s = layout.get_layer_stride() * dtype_size_g
                     gpu_kv_strides.append(kv_s)
                     gpu_block_strides.append(blk_s)
                     gpu_layer_strides.append(layer_s)
@@ -2351,7 +2751,8 @@ class tpGDSTransferWorker(TransferWorkerBase):
                     is_read,
                     0,  # layer_id always 0 for per-group
                     gp['num_layers'],
-                    self.is_mla,
+                    self.kv_dim,
+                    self.num_kv_heads,
                 )
         else:
             self.tp_gds_transfer_thread_group.tp_group_transfer(
@@ -2365,7 +2766,8 @@ class tpGDSTransferWorker(TransferWorkerBase):
                 is_read,
                 0,
                 self.num_layers,
-                self.is_mla,
+                self.kv_dim,
+                self.num_kv_heads,
             )
 
     def launch_transfer(self, transfer_op: WorkerTransferOp) -> bool:
@@ -2428,7 +2830,8 @@ class NixlTransferWorker(TransferWorkerBase):
         be = normalize_nixl_file_plugin_name(str(nixl_backend).upper())
         if be not in NIXL_GPU_FILE_BACKENDS and be not in NIXL_CPU_FILE_BACKENDS:
             raise ValueError(
-                f"nixl_backend must be one of {sorted(NIXL_GPU_FILE_BACKENDS | NIXL_CPU_FILE_BACKENDS)}, got {nixl_backend}"
+                f"nixl_backend must be one of "
+                f"{sorted(NIXL_GPU_FILE_BACKENDS | NIXL_CPU_FILE_BACKENDS)}, got {nixl_backend}"
             )
         if be in NIXL_GPU_FILE_BACKENDS and gpu_blocks is None:
             raise ValueError("GDS_MT requires gpu_blocks")
@@ -2441,10 +2844,12 @@ class NixlTransferWorker(TransferWorkerBase):
         self._pin_op_buffer()
         if (
             gpu_kv_layout.num_layer != cpu_kv_layout.num_layer
-            or gpu_kv_layout.is_mla != cpu_kv_layout.is_mla
+            or gpu_kv_layout.kv_dim != cpu_kv_layout.kv_dim
+            or gpu_kv_layout.num_kv_heads != cpu_kv_layout.num_kv_heads
         ):
             raise ValueError(
-                "gpu_kv_layout and cpu_kv_layout must match on num_layer and is_mla"
+                "gpu_kv_layout and cpu_kv_layout must match on num_layer, "
+                "kv_dim and num_kv_heads"
             )
 
         self.nixl_backend = be
@@ -2457,7 +2862,8 @@ class NixlTransferWorker(TransferWorkerBase):
         self.dtype = dtype
 
         self.num_layers = gpu_kv_layout.num_layer
-        self.is_mla = gpu_kv_layout.is_mla
+        self.kv_dim = gpu_kv_layout.kv_dim
+        self.num_kv_heads = gpu_kv_layout.num_kv_heads
 
         # SSD / file-side layout (same for every NIXL FILE backend).
         ssd_pf = ssd_kv_layout.div_block(self.num_files, padding=True)
@@ -2523,8 +2929,9 @@ class NixlTransferWorker(TransferWorkerBase):
                 f"NixlTransferWorker ({be}): pinning CPU pool "
                 f"{cpu_blocks.numel() * cpu_blocks.element_size() / (1024 ** 3):.2f} GiB"
             )
-            cudaHostRegister(
+            self._register_host_tensor(
                 cpu_blocks,  # type: ignore[arg-type]
+                "nixl_cpu_pool",
                 align_bytes=host_register_align_bytes(cpu_kv_layout, dtype),
             )
             if cpu_kv_layout.type != ssd_kv_layout.type:
@@ -2536,6 +2943,9 @@ class NixlTransferWorker(TransferWorkerBase):
                 raise RuntimeError("NIXL: prepare_all_ssd_files failed")
             if not self._session.prepare_dram_cpu(self.cpu_blocks):
                 raise RuntimeError("NIXL: prepare_dram_cpu failed")
+
+        # Bytes per KV block (all layers); used by transfer tracing for bw.
+        self._bytes_per_block = self.chunk_size_in_bytes * self.num_layers * self.kv_dim
 
     def _transfer_impl(
         self,
@@ -2582,7 +2992,7 @@ class NixlTransferWorker(TransferWorkerBase):
         if n == 0:
             return
 
-        kv_dim = 1 if self.is_mla else 2
+        kv_dim = self.kv_dim
         layer_end = layer_id + layer_granularity
 
         file_paths: List[str] = []
@@ -2610,7 +3020,7 @@ class NixlTransferWorker(TransferWorkerBase):
                             self.ssd_layer_stride_in_bytes,
                             self.ssd_kv_stride_in_bytes,
                             self.ssd_block_stride_in_bytes,
-                            self.is_mla,
+                            self.kv_dim,
                         )
                         gview = gpu_chunk_u8_view(
                             self.gpu_blocks,
@@ -2623,7 +3033,7 @@ class NixlTransferWorker(TransferWorkerBase):
                             self.gpu_block_stride_in_bytes,
                             self.gpu_layer_stride_in_bytes,
                             self.chunk_size_in_bytes,
-                            self.is_mla,
+                            self.kv_dim,
                         )
                         gpu_tensors.append(gview)
                         file_paths.append(path)
@@ -2658,7 +3068,7 @@ class NixlTransferWorker(TransferWorkerBase):
                             self.mem_layer_stride_in_bytes,
                             self.mem_kv_stride_in_bytes,
                             self.mem_block_stride_in_bytes,
-                            self.is_mla,
+                            self.kv_dim,
                         )
                         sob = ssd_chunk_byte_offset_in_file(
                             lid,
@@ -2667,7 +3077,7 @@ class NixlTransferWorker(TransferWorkerBase):
                             self.ssd_layer_stride_in_bytes,
                             self.ssd_kv_stride_in_bytes,
                             self.ssd_block_stride_in_bytes,
-                            self.is_mla,
+                            self.kv_dim,
                         )
                         dram_ptr_len.append((base + cob, self.chunk_size_in_bytes))
                         file_paths.append(path)
@@ -2706,7 +3116,7 @@ class NixlTransferWorker(TransferWorkerBase):
                 lg,
             )
             end_time = time.time()
-            kv_dim = 2 if not self.is_mla else 1
+            kv_dim = self.kv_dim
             transfer_size = (
                 self.chunk_size_in_bytes * lg * transfer_op.valid_block_num * kv_dim
             )
@@ -2740,7 +3150,7 @@ class PEER2CPUTransferWorker(TransferWorkerBase):
         self.num_cpu_blocks = cpu_kv_layout.num_block
         # For multi-group layouts, get_chunk_size() is invalid;
         # use get_block_stride() which works for both single and multi-group BLOCKFIRST.
-        if cpu_kv_layout.layer_groups is not None:
+        if getattr(cpu_kv_layout, "layer_groups", None) is not None:
             self.block_size = cpu_kv_layout.get_block_stride()
         else:
             self.block_size = cpu_kv_layout.get_chunk_size()
@@ -2748,8 +3158,10 @@ class PEER2CPUTransferWorker(TransferWorkerBase):
         self.cpu_kv_layout = cpu_kv_layout
         self.remote_kv_layout = remote_kv_layout
 
-        self.is_mla = cpu_kv_layout.is_mla
         self.kv_dim = cpu_kv_layout.kv_dim
+        self.num_kv_heads = cpu_kv_layout.num_kv_heads
+        # Bytes per KV block (all layers); used by transfer tracing for bw.
+        self._bytes_per_block = self.block_size * self.dtype.itemsize * self.num_layers * self.kv_dim
 
         self.cpu_blocks = cpu_blocks  ## shared memory
         self.cache_config = cache_config
@@ -2832,14 +3244,15 @@ class PEER2CPUTransferWorker(TransferWorkerBase):
             ## init the cpu buffer for ssd to cpu copy
             # NOTE: now we allocate 500 blocks for test
             self.tmp_cpu_buffer_layout = KVCacheLayout(
-                self.cpu_kv_layout.type,
-                self.cpu_kv_layout.num_layer,
-                self.cache_config.num_tmp_cpu_blocks,
-                self.cpu_kv_layout.tokens_per_block,
-                self.cpu_kv_layout.num_head,
-                self.cpu_kv_layout.head_size,
-                self.cpu_kv_layout.is_mla,
-                self.cpu_kv_layout.kv_shape,
+                type=self.cpu_kv_layout.type,
+                num_layer=self.cpu_kv_layout.num_layer,
+                num_block=self.cache_config.num_tmp_cpu_blocks,
+                tokens_per_block=self.cpu_kv_layout.tokens_per_block,
+                num_head=self.cpu_kv_layout.num_head,
+                head_size=self.cpu_kv_layout.head_size,
+                kv_dim=self.cpu_kv_layout.kv_dim,
+                num_kv_heads=self.cpu_kv_layout.num_kv_heads,
+                _kv_shape=self.cpu_kv_layout.kv_shape,
             )
             # Allocate the temporary SSD->CPU staging buffer.
             #
@@ -2939,17 +3352,52 @@ class PEER2CPUTransferWorker(TransferWorkerBase):
             return old_value
 
     def shutdown(self):
-        self.zmq_server.shutdown()
-        self.zmq_client.shutdown()
-        # unregist buffer in mooncake engine
-        self.mooncake_transfer_engine.unregist_buffer(self.cpu_blocks.data_ptr())
-        if self.cache_config.enable_p2p_ssd:
-            self.mooncake_transfer_engine.unregist_buffer(self.tmp_cpu_buffer.data_ptr())
-            # Release CUDA pinning & HugePage mapping, if any.
-            if hasattr(self, "_tmp_cpu_buffer_handle"):
-                self._tmp_cpu_buffer_handle.release()
-        # unregist node info from redis server
-        self.unregist_node_meta()
+        """Best-effort cleanup; tolerant of partially-failed ``__init__``."""
+        try:
+            zmq_server = getattr(self, "zmq_server", None)
+            if zmq_server is not None:
+                zmq_server.shutdown()
+            zmq_client = getattr(self, "zmq_client", None)
+            if zmq_client is not None:
+                zmq_client.shutdown()
+            engine = getattr(self, "mooncake_transfer_engine", None)
+            cpu_blocks = getattr(self, "cpu_blocks", None)
+            if engine is not None and cpu_blocks is not None:
+                try:
+                    engine.unregist_buffer(cpu_blocks.data_ptr())
+                except Exception as e:
+                    flexkv_logger.warning(
+                        f"PEER2CPUTransferWorker unregist cpu buffer failed: {e}"
+                    )
+                cache_config = getattr(self, "cache_config", None)
+                if cache_config is not None and getattr(cache_config, "enable_p2p_ssd", False):
+                    tmp_buf = getattr(self, "tmp_cpu_buffer", None)
+                    if tmp_buf is not None:
+                        try:
+                            engine.unregist_buffer(tmp_buf.data_ptr())
+                        except Exception as e:
+                            flexkv_logger.warning(
+                                f"PEER2CPUTransferWorker unregist tmp buffer failed: {e}"
+                            )
+                    tmp_handle = getattr(self, "_tmp_cpu_buffer_handle", None)
+                    if tmp_handle is not None:
+                        try:
+                            tmp_handle.release()
+                        except Exception as e:
+                            flexkv_logger.warning(
+                                f"PEER2CPUTransferWorker release tmp handle failed: {e}"
+                            )
+            if getattr(self, "redis_meta_client", None) is not None:
+                try:
+                    self.unregist_node_meta()
+                except Exception as e:
+                    flexkv_logger.warning(
+                        f"PEER2CPUTransferWorker unregist_node_meta failed: {e}"
+                    )
+        except Exception as e:
+            flexkv_logger.error(f"PEER2CPUTransferWorker shutdown error: {e}")
+        finally:
+            super().shutdown()
 
     def launch_transfer(self, transfer_op: WorkerTransferOp) -> bool:
         task_info_list = self.op_parser(transfer_op)
@@ -3377,22 +3825,23 @@ class PEER2CPUTransferWorker(TransferWorkerBase):
         flexkv_logger.info(f"copy ssd blocks:{ssd_block_id_list} to cpu blocks: {cpu_block_id_list}" )
         try:
             transfer_kv_blocks_ssd(
-                ioctx=self.ioctx,
-                cpu_layer_id_list=layer_id_list,
-                cpu_tensor_ptr=self.tmp_cpu_buffer.data_ptr(),  ## copy ssd data to tmp cpu buffer
-                ssd_block_ids=ssd_block_id_list,
-                cpu_block_ids=cpu_block_id_list,
-                cpu_layer_stride_in_bytes=self.cpu_layer_stride_in_bytes,
-                cpu_kv_stride_in_bytes=self.cpu_kv_stride_in_bytes,
-                ssd_layer_stride_in_bytes=self.ssd_layer_stride_in_bytes,
-                ssd_kv_stride_in_bytes=self.ssd_kv_stride_in_bytes,
-                chunk_size_in_bytes=self.chunk_size_in_bytes,
-                block_stride_in_bytes=self.block_stride_in_bytes,
-                is_read=True,
-                num_blocks_per_file=self.num_blocks_per_file,
-                round_robin=self.round_robin,
-                num_threads_per_device=32,
-                is_mla=self.is_mla,
+                self.ioctx,
+                layer_id_list,
+                self.tmp_cpu_buffer.data_ptr(),  ## copy ssd data to tmp cpu buffer
+                ssd_block_id_list,
+                cpu_block_id_list,
+                self.cpu_layer_stride_in_bytes,
+                self.cpu_kv_stride_in_bytes,
+                self.ssd_layer_stride_in_bytes,
+                self.ssd_kv_stride_in_bytes,
+                self.chunk_size_in_bytes,
+                self.block_stride_in_bytes,
+                True,
+                self.num_blocks_per_file,
+                self.round_robin,
+                32,
+                self.kv_dim,
+                ssd_io_opt=GLOBAL_CONFIG_FROM_ENV.ssd_io_opt,
             )
         except Exception as e:
             flexkv_logger.error(f"Copy data from ssd to cpu failed: {e}")
@@ -3675,14 +4124,16 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
         self.dtype = dtype
         self.cpu_kv_layout = cpu_kv_layout
         assert self.cpu_kv_layout.type == KVCacheLayoutType.BLOCKFIRST
-        self.is_mla: bool = cpu_kv_layout.is_mla
-        self.kv_dim = 2 if not self.is_mla else 1
+        self.kv_dim = cpu_kv_layout.kv_dim
+        self.num_kv_heads = cpu_kv_layout.num_kv_heads
         self.cpu_blocks = cpu_blocks
         self.cache_config = cache_config
         self._cpu_buffer = cpu_blocks[0] if isinstance(cpu_blocks, (list, tuple)) else cpu_blocks
         # Opaque whole-block I/O: multi-group CPU layout is byte-flat
         # ([num_block, bytes_per_block]); get_chunk_size() is invalid there.
         self.block_size_bytes = self._block_size_bytes(cpu_kv_layout, dtype)
+        # Bytes per KV block (all layers); used by transfer tracing for bw.
+        self._bytes_per_block = self.block_size_bytes
 
         from flexkv.external.mooncake_store_utils import MooncakeStoreClient, MooncakeStoreConfig
         store_config = MooncakeStoreConfig.from_file(
@@ -3734,6 +4185,21 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
             _unregister_mooncake_regions(client, regions)
         self._mooncake_registered_regions = []
 
+    def shutdown(self) -> None:
+        """Best-effort cleanup; tolerant of partially-failed ``__init__``."""
+        try:
+            client = getattr(self, "mooncake_client", None)
+            buf = getattr(self, "_cpu_buffer", None)
+            if client is not None and buf is not None:
+                try:
+                    client.unregister_buffer(buf)
+                except Exception as e:
+                    flexkv_logger.error(
+                        f"[MooncakeStoreTransferWorker] unregister_buffer failed: {e}"
+                    )
+        finally:
+            super().shutdown()
+
     @staticmethod
     def _block_size_bytes(cpu_kv_layout: "KVCacheLayout", dtype: torch.dtype) -> int:
         """Bytes per CPU block for mooncake put/get addressing.
@@ -3747,30 +4213,78 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
             return int(cpu_kv_layout.get_block_stride())
         return int(cpu_kv_layout.get_elements_per_block() * dtype.itemsize)
 
-    def _transfer_impl(self, cpu_ptrs, block_sizes, keys, transfer_type: TransferType) -> None:
+    def _transfer_impl(self, cpu_ptrs, block_sizes, keys,
+                       transfer_type: TransferType) -> List[bool]:
         if transfer_type == TransferType.H2REMOTE:
             put_results = self.mooncake_client.batch_put(keys, cpu_ptrs, block_sizes)
             if not all(put_results):
-                flexkv_logger.error(f"Mooncake-store batch put partially failed: {put_results}")
+                flexkv_logger.warning(f"Mooncake-store batch put partially failed: {put_results}")
+            return put_results
         elif transfer_type == TransferType.REMOTE2H:
             get_results = self.mooncake_client.batch_get(keys, cpu_ptrs, block_sizes)
+
+            if is_mooncake_fault_inject_enabled():
+                get_results = inject_mooncake_fault(get_results, transfer_type)
+                flexkv_logger.info(f"Mooncake-store batch get results after fault injection: {get_results}")
+
             if not all(get_results):
-                flexkv_logger.error(f"Mooncake-store batch get partially failed: {get_results}")
+                flexkv_logger.warning(
+                    f"Mooncake-store batch get partially failed: {get_results}")
+            return get_results
         else:
             raise ValueError(
                 f"MooncakeStoreTransferWorker only supports H2REMOTE/REMOTE2H, got {transfer_type}")
 
-    def launch_transfer(self, transfer_op: WorkerTransferOp) -> bool:
-        if self.pool_kind == PoolKind.SWA:
-            cpu_ptrs, block_sizes, keys = self._preprocess_swa(transfer_op)
-        else:
-            cpu_ptrs, block_sizes, keys = self._preprocess_kv(transfer_op)
+    def launch_transfer(self, transfer_op: WorkerTransferOp) -> WorkerTransferResult:
+        expected_blocks = len(transfer_op.src_block_ids)
+        block_sizes: List[int] = []
         start_time = time.time()
-        self._transfer_impl(cpu_ptrs, block_sizes, keys, transfer_op.transfer_type)
+        try:
+            if self.pool_kind == PoolKind.SWA:
+                cpu_ptrs, block_sizes, keys = self._preprocess_swa(transfer_op)
+            else:
+                cpu_ptrs, block_sizes, keys = self._preprocess_kv(transfer_op)
+            if len(keys) != expected_blocks:
+                raise ValueError(
+                    "Mooncake key count does not match transfer block count: "
+                    f"keys={len(keys)}, blocks={expected_blocks}")
+            block_results = self._transfer_impl(
+                cpu_ptrs, block_sizes, keys, transfer_op.transfer_type)
+            if len(block_results) != expected_blocks:
+                raise ValueError(
+                    "Mooncake result count does not match transfer block count: "
+                    f"results={len(block_results)}, blocks={expected_blocks}")
+            normalized_results = tuple(bool(result) for result in block_results)
+        except Exception:
+            # A completed failure must still reach the scheduler. Otherwise the
+            # graph never completes and its reserved cache blocks remain leaked.
+            flexkv_logger.error(
+                "Mooncake transfer failed; reporting all blocks unsuccessful "
+                f"for op_id={transfer_op.transfer_op_id}",
+                exc_info=True,
+            )
+            normalized_results = (False,) * expected_blocks
         end_time = time.time()
-        transfer_size = sum(block_sizes)
-        self._log_transfer_performance(transfer_op, transfer_size, start_time, end_time)
-        return True
+        try:
+            transfer_size = sum(block_sizes)
+            self._log_transfer_performance(
+                transfer_op, transfer_size, start_time, end_time)
+        except Exception:
+            flexkv_logger.error(
+                "Mooncake transfer performance logging failed; reporting the "
+                f"operation unsuccessful for op_id={transfer_op.transfer_op_id}",
+                exc_info=True,
+            )
+            normalized_results = (False,) * expected_blocks
+        if not all(normalized_results):
+            flexkv_logger.warning(
+                "Mooncake transfer partially failed: "
+                f"op_id={transfer_op.transfer_op_id}, "
+                f"successful={sum(normalized_results)}/{len(normalized_results)}")
+        return WorkerTransferResult(
+            transfer_op_id=transfer_op.transfer_op_id,
+            block_results=normalized_results,
+        )
 
     def _preprocess_kv(self, transfer_op: WorkerTransferOp):
         cpu_block_ids = (

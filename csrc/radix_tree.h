@@ -340,6 +340,15 @@ protected:
                                               std::vector<int64_t> &out_blocks,
                                               std::vector<int64_t> *out_hashes);
 
+  // Validate a caller-supplied match anchor before any split, allocation, or
+  // child-map mutation. A conflict raises std::runtime_error; ownership of the
+  // supplied physical blocks remains with the caller so it can rematch/retry or
+  // recycle them. LocalRadixTree reuses the same guard in its insert override.
+  void validate_insert_target(CRadixNode *last_node,
+                              torch::Tensor &block_hashes, int num_blocks,
+                              int num_matched_blocks,
+                              int last_node_matched_length);
+
 public:
   CRadixTreeIndex(int tokens_per_block, int max_num_blocks = 1000000,
                   int hit_reward_seconds = 0,
@@ -636,6 +645,15 @@ public:
   virtual int evict(torch::Tensor &evicted_blocks, int num_evicted);
   virtual int evict(torch::Tensor &evicted_blocks,
                     torch::Tensor &evicted_block_hashes, int num_evicted);
+  // Roll back a not-yet-ready inserted leaf whose completion callback will
+  // never run (planned transfer aborted before launch). Removes the node only
+  // when unambiguously safe (still an unready, unlocked, SWA-unlocked leaf)
+  // and publishes its physical blocks into freed_blocks (resized; possibly
+  // plus a tombstone-leaf cascade, mirroring evict()). Returns the number of
+  // freed blocks; 0 when the node was left in place. Mirrors
+  // flexkv/cache/radixtree.py::remove_unready_leaf (the executable spec).
+  virtual int remove_unready_leaf(CRadixNode *node,
+                                  torch::Tensor &freed_blocks);
   virtual std::shared_ptr<CMatchResult>
   match_prefix(torch::Tensor &block_hashes, int num_blocks,
                bool update_cache_info = true);

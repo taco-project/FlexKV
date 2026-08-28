@@ -23,17 +23,21 @@ def _attribute_path(node: ast.AST) -> str:
     return ".".join(reversed(parts))
 
 
-def _method_node(name: str) -> ast.FunctionDef:
+def _class_method_node(class_name: str, name: str) -> ast.FunctionDef:
     tree = ast.parse(WORKER_SOURCE.read_text(encoding="utf-8"))
     worker_class = next(
         node
         for node in tree.body
-        if isinstance(node, ast.ClassDef) and node.name == "tpGPUCPUTransferWorker"
+        if isinstance(node, ast.ClassDef) and node.name == class_name
     )
     for node in worker_class.body:
         if isinstance(node, ast.FunctionDef) and node.name == name:
             return node
     raise AssertionError(f"method {name!r} not found")
+
+
+def _method_node(name: str) -> ast.FunctionDef:
+    return _class_method_node("tpGPUCPUTransferWorker", name)
 
 
 def test_multi_group_constructor_forwards_copy_pool_tuning():
@@ -52,9 +56,10 @@ def test_multi_group_constructor_forwards_copy_pool_tuning():
         "GLOBAL_CONFIG_FROM_ENV.ce_gather_threads"
     )
     assert keywords["ce_gather_nt"] == "GLOBAL_CONFIG_FROM_ENV.ce_gather_nt"
+    assert keywords["num_kv_heads"] == "g.num_kv_heads"
 
 
-def test_multi_group_transfer_forwards_mla_d2h_mode():
+def _multi_group_transfer_call() -> ast.Call:
     method = _method_node("_transfer_impl")
     calls = [
         node
@@ -62,27 +67,25 @@ def test_multi_group_transfer_forwards_mla_d2h_mode():
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
         and node.func.attr == "tp_group_transfer"
-        and any(kw.arg == "mla_d2h_mode" for kw in node.keywords)
+        and len(node.args) > 13
+        and isinstance(node.args[4], ast.Subscript)
     ]
     assert len(calls) == 1
+    return calls[0]
 
-    keyword = next(
-        kw for kw in calls[0].keywords if kw.arg == "mla_d2h_mode"
-    )
-    assert _attribute_path(keyword.value) == "self.mla_d2h_mode"
+
+def test_multi_group_transfer_forwards_canonical_layout_axes():
+    call = _multi_group_transfer_call()
+    assert isinstance(call.args[11], ast.Subscript)
+    assert call.args[11].slice.value == "kv_dim"
+    assert isinstance(call.args[12], ast.Subscript)
+    assert call.args[12].slice.value == "num_kv_heads"
+    assert _attribute_path(call.args[13]) == "self.kv_shared_across_ranks_mode"
 
 
 def test_multi_group_transfer_preserves_shared_rank_slice_stride():
     """CE tuning must not replace the per-rank CPU offset/stride argument."""
-    method = _method_node("_transfer_impl")
-    call = next(
-        node
-        for node in ast.walk(method)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "tp_group_transfer"
-        and any(kw.arg == "mla_d2h_mode" for kw in node.keywords)
-    )
+    call = _multi_group_transfer_call()
 
     cpu_tp_stride = call.args[5]
     assert isinstance(cpu_tp_stride, ast.Subscript)
@@ -91,6 +94,25 @@ def test_multi_group_transfer_preserves_shared_rank_slice_stride():
     assert isinstance(cpu_tp_stride.slice, ast.Constant)
     assert cpu_tp_stride.slice.value == "cpu_tp_stride"
 
-    # The native path uses this flag to select non-MLA shared rank slices:
-    # cpu_startoff_inside_chunks = rank * cpu_tp_stride_in_bytes.
-    assert _attribute_path(call.args[11]) == "self.is_mla"
+    # kv_dim controls physical packing, while num_kv_heads controls whether
+    # rank-shared placement modes are active.
+
+
+def test_non_tp_multi_group_transfer_forwards_group_layout_axes():
+    """Heterogeneous groups must not inherit the first group's head count."""
+    method = _class_method_node("GPUCPUTransferWorker", "_transfer_impl")
+    calls = [
+        node
+        for node in ast.walk(method)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "transfer_kv_blocks"
+        and len(node.args) > 17
+        and isinstance(node.args[2], ast.Subscript)
+        and node.args[2].slice.value == "gpu_kv_stride"
+    ]
+    assert len(calls) == 1
+
+    call = calls[0]
+    assert call.args[16].slice.value == "kv_dim"
+    assert call.args[17].slice.value == "num_kv_heads"

@@ -10,10 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Sync the current public-main SGLang connector and DeepSeek V4 PR #31781 integration boundary into FlexKV-internal.
 - Add logical scatter channels and focused distributed protocol tests for SGLang store start, completion, and reset.
+- Merge the public FlexKV `main` runtime features, including adaptive transfer scheduling, graceful shutdown, transfer tracing, VMM registration, SSD I/O improvements, and Mooncake Store KV/SWA support.
+- Add DeepSeek-V4 support for heterogeneous C4/C128/indexer KV groups, FullKV + SWA dual caches, attention/indexer compress-state sidecars, and layerwise restore ([#225](https://github.com/taco-project/FlexKV/pull/225)).
 
 ### Fixed
 - Keep CP×TP process identity distinct for MLA-compatible layouts instead of collapsing CP ranks.
 - Return the same active store task ID on every participating rank so source KV slots remain locked until D2H completion.
+- Document native SGLang `v0.5.16+` support and the temporary DeepSeek-V4 SGLang PR #31781 integration boundary.
 
 ## [1.2.0] - 2025-11-25
 ### Feature

@@ -210,7 +210,9 @@ class RadixNode:
         # freed_swa_slots + the SWA-LRU (this node has no back-ref to the tree).
 
 class RadixTreeIndex:
-    def __init__(self, tokens_per_block: int, max_num_blocks: int = 1000000, hit_reward_seconds: int = 0, eviction_policy: str = "lru", protected_threshold: int = 2):
+    def __init__(self, tokens_per_block: int, max_num_blocks: int = 1000000,
+                 hit_reward_seconds: int = 0, eviction_policy: str = "lru",
+                 protected_threshold: int = 2):
         self.root_node: RadixNode = RadixNode(block_hashes=np.array([], dtype=np.int64),
                                               physical_blocks=np.array([], dtype=np.int64),
                                               is_ready=True,
@@ -378,6 +380,12 @@ class RadixTreeIndex:
         last_ready_node = self.root_node
         prefix_blocks_num = 0
         ready_prefix_blocks_num = 0
+        # ``num_ready_matched_blocks`` is a prefix length, not a count of ready
+        # blocks anywhere on the matched path.  A later child may become ready
+        # before an in-flight parent (for example after a concurrent branch
+        # split); once that happens, no descendant can extend the readable
+        # prefix until the parent is ready too.
+        ready_prefix_open = True
         last_node_matched_length = 0
         physical_blocks = np.array([], dtype=np.int64)
         # SWA: deepest fully-matched ready node carrying a live SWA slot.
@@ -397,7 +405,7 @@ class RadixTreeIndex:
                 current_node.hit_count += 1
             child_hash = sequence.get_hash(prefix_blocks_num + current_node.size())
             if child_hash in current_node.children:
-                if current_node.is_ready:
+                if ready_prefix_open and current_node.is_ready:
                     last_ready_node = current_node
                     ready_prefix_blocks_num += current_node.size()
                     # current_node is FULLY matched (whole size consumed): if it
@@ -406,6 +414,8 @@ class RadixTreeIndex:
                     if current_node.has_swa():
                         last_swa_node = current_node
                         swa_hit_blocks = ready_prefix_blocks_num
+                elif current_node.size() > 0:
+                    ready_prefix_open = False
                 prefix_blocks_num += current_node.size()
                 physical_blocks = np.concatenate([physical_blocks, current_node.physical_blocks])
                 current_node = current_node.children[child_hash]
@@ -424,7 +434,7 @@ class RadixTreeIndex:
                     physical_blocks = np.concatenate([physical_blocks, current_node.physical_blocks[:matched_length]])
                 else:
                     matched_length = 0
-                if current_node.is_ready:
+                if ready_prefix_open and current_node.is_ready:
                     last_ready_node = current_node
                     ready_prefix_blocks_num += matched_length
                     # Only a FULL node match (matched_length == size) exposes the
@@ -432,6 +442,8 @@ class RadixTreeIndex:
                     if matched_length == current_node.size() and current_node.has_swa():
                         last_swa_node = current_node
                         swa_hit_blocks = ready_prefix_blocks_num
+                elif matched_length > 0:
+                    ready_prefix_open = False
                 last_node_matched_length = matched_length
                 prefix_blocks_num += matched_length
                 break
@@ -477,7 +489,6 @@ class RadixTreeIndex:
         last_node = match_result.last_node
         assert last_node is not None
         last_node_matched_length = match_result.last_node_matched_length
-        assert last_node_matched_length != 0 or last_node.is_root()
 
         assert len(physical_block_ids) == num_insert_blocks - num_matched_blocks, \
             f"num_insert_blocks = {num_insert_blocks}, " \
@@ -487,6 +498,13 @@ class RadixTreeIndex:
         if num_matched_blocks >= num_insert_blocks:
             # not insert any new blocks
             return None
+
+        self._validate_insert_target(
+            sequence_meta,
+            last_node,
+            num_matched_blocks,
+            last_node_matched_length,
+        )
 
         now = time.time()
         new_node = RadixNode(
@@ -515,6 +533,60 @@ class RadixTreeIndex:
         self.leaf_nodes[new_node.head_hash()] = new_node
 
         return new_node
+
+    def _validate_insert_target(
+        self,
+        sequence_meta: SequenceMeta,
+        last_node: RadixNode,
+        num_matched_blocks: int,
+        last_node_matched_length: int,
+    ) -> None:
+        """Reject a stale insertion anchor before mutating the tree.
+
+        ``match_prefix`` results may outlive another insertion when this low-level
+        API is used directly.  In that case assigning ``children[head_hash]``
+        would silently orphan the existing subtree and its physical blocks.
+        Raising leaves both the radix tree and ``physical_block_ids`` untouched;
+        the caller still owns those blocks and may recycle them or rematch/retry.
+        """
+        conflict = "radix insert conflict: stale match result; rematch before retrying"
+        node_size = last_node.size()
+        anchor_root = last_node
+        while anchor_root.parent is not None:
+            anchor_root = anchor_root.parent
+        if anchor_root is not self.root_node:
+            raise RuntimeError(conflict)
+
+        if last_node.is_root():
+            if last_node_matched_length != 0 or num_matched_blocks != 0:
+                raise RuntimeError(conflict)
+        else:
+            parent = last_node.parent
+            if (parent is None
+                    or parent.children.get(last_node.head_hash()) is not last_node
+                    or last_node_matched_length <= 0
+                    or last_node_matched_length > node_size):
+                raise RuntimeError(conflict)
+
+            matched_start = num_matched_blocks - last_node_matched_length
+            if (matched_start < 0
+                    or not np.array_equal(
+                        last_node.block_hashes[:last_node_matched_length],
+                        sequence_meta.block_hashes[
+                            matched_start:num_matched_blocks])):
+                raise RuntimeError(conflict)
+
+        target_hash = sequence_meta.get_hash(num_matched_blocks)
+        assert target_hash is not None
+        if last_node_matched_length < node_size:
+            # A valid partial match diverges at the split point.  Equality means
+            # that the supplied match result no longer describes this node.
+            if last_node.block_hashes[last_node_matched_length] == target_hash:
+                raise RuntimeError(conflict)
+        elif target_hash in last_node.children:
+            raise RuntimeError(
+                "radix insert conflict: target child already exists; "
+                "rematch before retrying")
 
     def evict(self, num_evicted: int) -> Tuple[np.ndarray, np.ndarray]:
         candidates = []
@@ -616,6 +688,42 @@ class RadixTreeIndex:
                     evicted_full_blocks = np.concatenate([evicted_full_blocks, freed_full])
         return evicted_full_blocks, num_swa_freed
 
+    def remove_unready_leaf(self, node: Optional[RadixNode]) -> np.ndarray:
+        """Roll back a not-yet-ready inserted leaf, returning its blocks.
+
+        Used when a planned transfer is aborted before launch: the node was
+        inserted with ``is_ready=False`` and its completion callback (which
+        would have marked it ready) will never run. Left alone it can never be
+        evicted (``in_use`` is true for unready nodes) and it shadows future
+        puts of the same prefix, so the blocks and the prefix are both lost.
+
+        Only removes the node when doing so is unambiguously safe: it must
+        still be an unready, unlocked, SWA-unlocked leaf. If another request
+        split it or inserted below it in the create-to-cancel window, the node
+        is left in place (pre-existing behavior) rather than risk detaching
+        blocks another plan references. Returns the physical blocks to recycle
+        (empty when nothing was removed).
+        """
+        if (node is None or node.is_root() or node.is_ready
+                or node.lock_cnt > 0 or node.swa_lock_ref > 0
+                or not node.is_leaf()):
+            return np.array([], dtype=np.int64)
+        parent = node.parent
+        assert parent is not None
+        parent.children.pop(node.head_hash(), None)
+        self.leaf_nodes.pop(node.head_hash(), None)
+        self.record_freed_swa_slot(node)
+        freed = node.physical_blocks
+        node.parent = None
+        if parent.is_leaf() and not parent.is_root():
+            self.leaf_nodes[parent.head_hash()] = parent
+        if self._swa_enabled:
+            cascade_blocks, _hashes, _survivor = \
+                self._iteratively_delete_tombstone_leaf(parent)
+            if cascade_blocks.size:
+                freed = np.concatenate([freed, cascade_blocks])
+        return freed
+
     def _iteratively_delete_tombstone_leaf(
             self, node: RadixNode) -> Tuple[np.ndarray, np.ndarray, Optional[RadixNode]]:
         """Delete ``node`` and its ancestors while they are tombstone leaves with
@@ -698,11 +806,10 @@ class RadixTreeIndex:
         cur = swa_boundary
         assert cur.swa_lock_ref > 0, "dec_swa_lock_only on an unlocked SWA node"
         cur.swa_lock_ref -= 1
-        if cur.swa_lock_ref == 0 and cur.has_swa():
-            if cur.is_leaf():
-                # Leaf: free SWA now (Full stays until the full lock drops).
-                self.record_freed_swa_slot(cur)
-            # internal: keep SWA, stays evictable on the SWA-LRU
+        if cur.swa_lock_ref == 0 and cur.has_swa() and cur.is_leaf():
+            # Leaf: free SWA now (Full stays until the full lock drops).
+            # An internal node keeps its SWA, staying evictable on the SWA-LRU.
+            self.record_freed_swa_slot(cur)
 
 
     def _get_eviction_priority(self, node: RadixNode):

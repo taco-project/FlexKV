@@ -87,6 +87,7 @@ Some configurations can only be set through environment variables.
 | Environment Variable | Type | Default | Description |
 |---------------------|------|---------|-------------|
 | `FLEXKV_SERVER_CLIENT_MODE` | bool | 0 | `server_client_mode`: Whether to force enable server-client mode |
+| `FLEXKV_SERVER_LAUNCH_MODE` | str | "embedded" | Shared-server ownership: `embedded` lets client 0 launch it; `external` makes every instance client-only |
 | `FLEXKV_SERVER_RECV_PORT` | str | "ipc:///tmp/flexkv_server" | `server_recv_port`: Server receive port configuration. Different instances in multi-instance mode should use the same port |
 | `FLEXKV_INSTANCE_NUM` | int | 1 | Number of inference engine instances |
 | `FLEXKV_INSTANCE_ID` | int | 0 | Inference engine instance ID |
@@ -139,7 +140,7 @@ Some configurations can only be set through environment variables.
 | `FLEXKV_MAX_FILE_SIZE_GB` | float | -1 | Maximum size of a single SSD file, -1 means unlimited |
 | `FLEXKV_IOURING_ENTRIES` | int | 512 | io_uring queue depth. Recommended to set to `512` to improve concurrent I/O performance |
 | `FLEXKV_IOURING_FLAGS` | int | 0 | io_uring flags, default is 0 |
-
+| `FLEXKV_SSD_IO_OPT` | bool | 1 | Master switch for SSD↔CPU transfer I/O optimization (on by default). When enabled, the system automatically coalesces many small scattered I/Os into fewer large ones, cutting syscall overhead and improving transfer efficiency; set to `0` to fall back to the most basic one-I/O-per-chunk transfers (correct but slower) |
 
 
 ---

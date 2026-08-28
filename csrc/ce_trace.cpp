@@ -198,7 +198,6 @@ void ce_trace_log(
     int num_blocks,
     int start_layer_id,
     int num_layers,
-    bool is_mla,
     int kv_dim,
     int64_t chunk_size_in_bytes,
     int64_t gpu_kv_stride_in_bytes,
@@ -242,11 +241,11 @@ void ce_trace_log(
   snprintf(buf, sizeof(buf),
            "{\"trace_id\":%llu,\"ts_ns\":%lld,\"tid\":%lu,\"direction\":\"%s\","
            "\"backend\":\"%s\",\"num_blocks\":%d,\"start_layer_id\":%d,"
-           "\"num_layers\":%d,\"is_mla\":%s,\"kv_dim\":%d,"
+           "\"num_layers\":%d,\"kv_dim\":%d,"
            "\"chunk_size_in_bytes\":%lld",
            (unsigned long long)trace_id, (long long)ns, (unsigned long)tid,
            direction, backend_str, num_blocks, start_layer_id, num_layers,
-           is_mla ? "true" : "false", kv_dim,
+           kv_dim,
            (long long)chunk_size_in_bytes);
   json += buf;
 
@@ -274,13 +273,13 @@ void ce_trace_log(
   snprintf(buf, sizeof(buf),
            ",\"ce_config\":{\"segment_threshold\":%d,\"path_opt_enabled\":%s,"
            "\"force_path\":%d,\"enable_memcpy2d\":%s,\"is_blockfirst\":%s,"
-           "\"is_mla\":%s,\"batch_id\":%lld}",
+           "\"num_kv_heads\":%d,\"batch_id\":%lld}",
            ce_config.segment_threshold,
            ce_config.path_opt_enabled ? "true" : "false",
            ce_config.force_path,
            ce_config.enable_memcpy2d ? "true" : "false",
            ce_config.is_blockfirst ? "true" : "false",
-           ce_config.is_mla ? "true" : "false",
+           ce_config.num_kv_heads,
            (long long)ce_config.batch_id);
   json += buf;
 

@@ -71,17 +71,29 @@ class KVManager:
         self.server_client_mode = (model_config.dp_size > 1 or
                                    model_config.instance_num > 1 or
                                    GLOBAL_CONFIG_FROM_ENV.server_client_mode)
+        self.server_launch_mode = GLOBAL_CONFIG_FROM_ENV.server_launch_mode
+        if self.server_launch_mode not in ("embedded", "external"):
+            raise ValueError(
+                "FLEXKV_SERVER_LAUNCH_MODE must be embedded or external, "
+                f"got {self.server_launch_mode!r}"
+            )
+        if self.server_launch_mode == "external" and not self.server_client_mode:
+            raise ValueError(
+                "FLEXKV_SERVER_LAUNCH_MODE=external requires server-client mode"
+            )
 
         flexkv_logger.info(
             f"[KVManager] instance_num={model_config.instance_num}, dp_size={model_config.dp_size}, "
-            f"server_client_mode={self.server_client_mode}"
+            f"server_client_mode={self.server_client_mode}, "
+            f"server_launch_mode={self.server_launch_mode}"
         )
 
         self.redis_meta_client = None
         self.enable_mps = GLOBAL_CONFIG_FROM_ENV.enable_mps
+        self.owns_mps = self.enable_mps and self.server_launch_mode != "external"
 
         if self.server_client_mode:
-            if dp_client_id == 0:
+            if self.server_launch_mode == "embedded" and dp_client_id == 0:
                 self.server_handle = KVServer.create_server(model_config=model_config,
                                                             cache_config=cache_config,
                                                             gpu_register_port=self.gpu_register_port,
@@ -121,9 +133,7 @@ class KVManager:
             )
 
     def start(self) -> None:
-        if self.enable_mps:
-            # CUDA MPS is NVIDIA-only; skip silently on ROCm even if the flag
-            # was accidentally left on.
+        if self.owns_mps:
             if getattr(torch.version, "hip", None):
                 flexkv_logger.debug("MPS skipped: ROCm does not support CUDA MPS")
             else:
@@ -143,21 +153,26 @@ class KVManager:
             return self.kv_task_engine.is_ready()
 
     def shutdown(self) -> None:
+        flexkv_logger.info("[FLEXKV] KVManager.shutdown begin.")
         eviction_log_aggregator.flush()
         if self.server_client_mode:
-            self.dp_client.shutdown()
-            # Wait for the server process to exit after sending shutdown request
-            if self.server_handle is not None:
-                self.server_handle.shutdown()
-                self.server_handle = None
+            if self.server_launch_mode == "external":
+                self.dp_client.unregister()
+            else:
+                self.dp_client.shutdown()
+                # Wait for the server process to exit after sending shutdown request
+                if self.server_handle is not None:
+                    self.server_handle.shutdown()
+                    self.server_handle = None
         else:
             self.kv_task_engine.shutdown()
 
-        if self.enable_mps and not getattr(torch.version, "hip", None):
+        if self.owns_mps and not getattr(torch.version, "hip", None):
             flexkv_logger.info(
                 "MPS is enabled. To stop MPS daemon manually, run: "
                 "'echo quit | nvidia-cuda-mps-control'"
             )
+        flexkv_logger.info("[FLEXKV] KVManager.shutdown done.")
 
     def get_async(self,
                   token_ids: Union[torch.Tensor, np.ndarray],
@@ -265,19 +280,33 @@ class KVManager:
 
     def prefetch_async(self,
                        token_ids: np.ndarray,
-                       namespace: Optional[List[str]] = None) -> int:
+                       namespace: Optional[List[str]] = None,
+                       swa_aware: bool = False) -> int:
+        """Launch prefetch; return the task_id.
+
+        The prefetch is fire-and-forget at launch time. Callers poll progress
+        via ``try_wait``/``wait`` — the returned ``KVResponse.return_mask`` is
+        rewritten to the CPU-tree state at graph completion (post-commit), so
+        ``sum(return_mask)`` is the authoritative usable-token count.
+
+        ``swa_aware=True`` plans a joint Full+SWA REMOTE2H so the SWA snapshot
+        lands on the local CPU SWA pool alongside the Full-KV prefix. The tree
+        keeps the invariant "SWA present ⇒ Full ready up to this node" —
+        partial Full or SWA failure frees the SWA slot; only the Full prefix
+        (if any) stays on the tree.
+        """
         if isinstance(token_ids, torch.Tensor):
             token_ids = token_ids.numpy()
         if self.server_client_mode:
-            task_id = self.dp_client.prefetch_async(token_ids, namespace=namespace)
-            return task_id, 0
+            task_id = self.dp_client.prefetch_async(
+                token_ids, namespace=namespace, swa_aware=swa_aware)
         else:
-            task_id, actual_prefetch_tokens = self.kv_task_engine.prefetch_async(
+            task_id = self.kv_task_engine.prefetch_async(
                 token_ids,
                 namespace=namespace,
+                swa_aware=swa_aware,
             )
-            flexkv_logger.info(f"[FlexKV] prefetch: task_id={task_id}, actual_prefetch_tokens={actual_prefetch_tokens}")
-        return task_id, actual_prefetch_tokens
+        return task_id
 
     def launch(self,
                task_ids: Union[int, List[int]],
@@ -354,3 +383,16 @@ class KVManager:
             return
         else:
             self.kv_task_engine._clear_cpu_cache()
+
+    def reset(self) -> None:
+        """Invalidate the cache across all tiers (CPU + SSD + remote): drop the
+        radix tree and free the mempool.
+
+        Call after a weight update so KV computed against stale weights is not
+        reused. Works in both in-process and server-client mode. Cheap and
+        idempotent (resetting an already-empty tree/mempool is a no-op).
+        """
+        if self.server_client_mode:
+            self.dp_client.reset()
+        else:
+            self.kv_task_engine.reset_cache()
