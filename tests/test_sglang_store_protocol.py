@@ -7,6 +7,7 @@ import torch
 
 from flexkv.integration.sglang.comm import FlexKVScatterChannel
 from flexkv.integration.sglang.connector import FlexKVConnector
+from flexkv.common.request import KVResponseStatus
 
 
 def _follower_connector(payload):
@@ -33,7 +34,9 @@ def test_store_start_tracks_task_on_nonleader_rank():
         "rid": "request",
         "task_id": 17,
         "active": True,
-        "unmatched_mask": [True, False, True, False],
+        "slot_count": 4,
+        "unmatched_count": 2,
+        "unmatched_mask": [],
         "error": "",
     }
     connector = _follower_connector(payload)
@@ -49,11 +52,43 @@ def test_store_start_tracks_task_on_nonleader_rank():
             "rid": "request",
             "task_id": -1,
             "active": False,
+            "slot_count": 4,
+            "unmatched_count": 0,
             "unmatched_mask": [],
             "error": "",
         },
         channel=FlexKVScatterChannel.STORE_START,
     )
+
+
+def test_store_leader_accepts_pinned_sideband_cpu_mapping():
+    connector = FlexKVConnector.__new__(FlexKVConnector)
+    connector.page_size = 1
+    connector._swa_kv_pool = None
+    connector._profile_store_stages = False
+    connector.kv_manager = MagicMock()
+    connector.kv_manager.put_match.return_value = (
+        17,
+        np.asarray([True, False, True, False], dtype=np.bool_),
+    )
+    connector._sync_ctx = SimpleNamespace(
+        is_sync_leader=True,
+        needs_sync=False,
+        should_send_slot_mapping_to_remote=False,
+        is_cross_node_pp=False,
+    )
+    connector._inflight_stores = {}
+    connector._inflight_store_contexts = {}
+    connector._new_op_context = MagicMock(
+        return_value=SimpleNamespace(task_id=-1)
+    )
+    connector._log_cache_op = MagicMock()
+    cpu_mapping = torch.tensor([4, 5, 8, 9], dtype=torch.int64)
+
+    assert connector.store_kv("request", [1, 2, 3, 4], cpu_mapping) == 17
+    launch = connector.kv_manager.launch.call_args.kwargs
+    assert launch["slot_mappings"][0].tolist() == [4, 8]
+    assert launch["swa_slot_mappings"] == [None]
 
 
 def test_lookup_accepts_sglang_array_token_ids():
@@ -70,7 +105,7 @@ def test_lookup_accepts_sglang_array_token_ids():
     connector._log_cache_op.assert_called_once()
 
 
-def test_prefetch_start_extracts_task_id_from_current_manager_result():
+def test_prefetch_start_accepts_legacy_manager_result_with_planned_tokens():
     connector = FlexKVConnector.__new__(FlexKVConnector)
     connector._prefetch_enabled = True
     connector.kv_manager = MagicMock()
@@ -81,6 +116,8 @@ def test_prefetch_start_extracts_task_id_from_current_manager_result():
     )
     connector._ongoing_prefetches = {}
     connector._prefetch_contexts = {}
+    connector._prefetch_planned_tokens = {}
+    connector._prefetch_loaded_tokens = {}
     context = SimpleNamespace(task_id=-1)
     connector._new_op_context = MagicMock(return_value=context)
     connector._log_cache_op = MagicMock()
@@ -91,6 +128,68 @@ def test_prefetch_start_extracts_task_id_from_current_manager_result():
     assert context.task_id == 23
     assert connector._ongoing_prefetches == {"request": 23}
     assert connector._prefetch_contexts == {"request": context}
+    assert connector._prefetch_planned_tokens == {"request": 256}
+
+
+def test_prefetch_completion_reports_loaded_tokens_once():
+    connector = FlexKVConnector.__new__(FlexKVConnector)
+    connector._prefetch_enabled = True
+    connector.kv_manager = MagicMock()
+    connector.kv_manager.try_wait.return_value = {
+        23: SimpleNamespace(
+            status=KVResponseStatus.SUCCESS,
+            return_mask=np.ones(256, dtype=np.bool_),
+        )
+    }
+    connector._sync_ctx = SimpleNamespace(
+        is_sync_leader=True,
+        needs_sync=False,
+    )
+    connector._ongoing_prefetches = {"request": 23}
+    connector._prefetch_contexts = {
+        "request": SimpleNamespace(task_id=23)
+    }
+    connector._prefetch_planned_tokens = {"request": 0}
+    connector._prefetch_loaded_tokens = {}
+    connector._new_op_context = MagicMock()
+    connector._pop_context = MagicMock(
+        return_value=SimpleNamespace(task_id=23)
+    )
+    connector._log_cache_op = MagicMock()
+
+    assert connector.check_prefetch_progress("request") is True
+    assert connector.pop_prefetch_loaded_tokens("request") == 256
+    assert connector.pop_prefetch_loaded_tokens("request") == 0
+
+
+def test_prefetch_completion_reports_partial_remote_prefix():
+    connector = FlexKVConnector.__new__(FlexKVConnector)
+    connector._prefetch_enabled = True
+    connector.kv_manager = MagicMock()
+    connector.kv_manager.try_wait.return_value = {
+        23: SimpleNamespace(
+            status=KVResponseStatus.SUCCESS,
+            return_mask=np.asarray([True] * 192 + [False] * 64),
+        )
+    }
+    connector._sync_ctx = SimpleNamespace(
+        is_sync_leader=True,
+        needs_sync=False,
+    )
+    connector._ongoing_prefetches = {"request": 23}
+    connector._prefetch_contexts = {
+        "request": SimpleNamespace(task_id=23)
+    }
+    connector._prefetch_planned_tokens = {"request": 0}
+    connector._prefetch_loaded_tokens = {}
+    connector._new_op_context = MagicMock()
+    connector._pop_context = MagicMock(
+        return_value=SimpleNamespace(task_id=23)
+    )
+    connector._log_cache_op = MagicMock()
+
+    assert connector.check_prefetch_progress("request") is True
+    assert connector.pop_prefetch_loaded_tokens("request") == 192
 
 
 def test_duplicate_lookup_cancels_replaced_held_task():
@@ -150,6 +249,15 @@ def test_store_completion_clears_nonleader_tracking():
     assert connector._inflight_store_contexts == {}
     connector._sync_ctx.scatter.assert_called_once_with(
         [], channel=FlexKVScatterChannel.STORE_COMPLETION
+    )
+
+
+def test_store_ready_uses_leader_payload_and_dedicated_channel():
+    connector = _follower_connector(["request"])
+
+    assert connector.sync_ready_store_rids(["ignored-on-follower"]) == ["request"]
+    connector._sync_ctx.scatter.assert_called_once_with(
+        [], channel=FlexKVScatterChannel.STORE_READY
     )
 
 
