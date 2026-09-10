@@ -4294,8 +4294,17 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
         end_time = time.time()
         try:
             transfer_size = sum(block_sizes)
-            self._log_transfer_performance(
-                transfer_op, transfer_size, start_time, end_time)
+            if all(normalized_results):
+                self._log_transfer_performance(
+                    transfer_op, transfer_size, start_time, end_time)
+            else:
+                flexkv_logger.warning(
+                    "[FlexKV-IO] operation=transfer act=complete status=failed "
+                    "direction=%s op_id=%d graph_id=%d successful_blocks=%d "
+                    "requested_blocks=%d attempted_bytes=%d transfer_time=%.4fs",
+                    transfer_op.transfer_type.value, transfer_op.transfer_op_id,
+                    transfer_op.transfer_graph_id, sum(normalized_results),
+                    expected_blocks, transfer_size, end_time - start_time)
         except Exception:
             flexkv_logger.error(
                 "Mooncake transfer performance logging failed; reporting the "

@@ -74,6 +74,14 @@ class MooncakeStoreConfig:
     ssd_offload_path: Optional[str] = None  # SSD offload path.
     
     master_metrics_port: int = 9003  # Master metrics port.
+    # Per-SDK Get call budget, including each object's O_DIRECT allocation
+    # padding. Zero preserves unbounded batching for existing deployments.
+    # Budget aggregate concurrent clients separately in the provider pool.
+    max_get_batch_bytes: int = 0
+
+    def __post_init__(self) -> None:
+        if self.max_get_batch_bytes < 0:
+            raise ValueError("max_get_batch_bytes must be nonnegative")
 
     @classmethod
     def from_file(
@@ -126,6 +134,7 @@ class MooncakeStoreConfig:
             enable_ssd_offload=config["enable_ssd_offload"],
             ssd_offload_path=config["ssd_offload_path"],
             master_metrics_port=config["master_metrics_port"],
+            max_get_batch_bytes=int(config.get("max_get_batch_bytes", 0)),
         )
 
 
@@ -389,8 +398,7 @@ class MooncakeStoreClient:
         """Read a KV block from the store."""
         self._ensure_setup()
         assert buffer_ptr is not None and buffer_size is not None
-        ret_code = self._store.batch_get_into([key], [buffer_ptr], [buffer_size])
-        return ret_code[0] >= 0
+        return self.batch_get([key], [buffer_ptr], [buffer_size])[0]
 
     def batch_get(
         self,
@@ -398,10 +406,36 @@ class MooncakeStoreClient:
         buffer_ptrs: list[int],
         buffer_sizes: list[int],
     ) -> List[bool]:
-        """Read multiple KV blocks from the store in one call."""
+        """Read blocks in bounded SDK batches, requiring every reported byte.
+
+        Calls are sequential and never retried here. The SDK releases each
+        offload read buffer after RDMA completion; provider GC is fallback.
+        """
         self._ensure_setup()
-        get_results = self.zero_copy_get_impl(key_strs, buffer_ptrs, buffer_sizes)
-        return self._check_success(get_results, is_set_operate=False)
+        if not (len(key_strs) == len(buffer_ptrs) == len(buffer_sizes)):
+            raise ValueError("Mooncake Get vector lengths differ")
+        limit = self._config.max_get_batch_bytes
+        # The fixed offload provider rounds to 4 KiB and reserves two extra
+        # 4 KiB pages per object for pointer/read-tail alignment.
+        costs = [((int(size) + 4095) // 4096) * 4096 + 8192 for size in buffer_sizes]
+        if any(size <= 0 for size in buffer_sizes):
+            raise ValueError("Mooncake Get sizes must be positive")
+        if limit and any(cost > limit for cost in costs):
+            raise ValueError("A Mooncake Get object exceeds max_get_batch_bytes")
+        results = []
+        start = 0
+        while start < len(key_strs):
+            end = start
+            cost = 0
+            while end < len(key_strs) and (not limit or cost + costs[end] <= limit):
+                cost += costs[end]
+                end += 1
+            raw = self.zero_copy_get_impl(key_strs[start:end], buffer_ptrs[start:end], buffer_sizes[start:end])
+            if len(raw) != end - start:
+                raise RuntimeError("Mooncake Get result count does not match request")
+            results.extend(actual == expected for actual, expected in zip(raw, buffer_sizes[start:end]))
+            start = end
+        return results
 
     def batch_exists(self, keys_strs: list[str]) -> int:
         """
