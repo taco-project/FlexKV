@@ -481,6 +481,7 @@ class FlexKVConnector:
         token_mask: torch.Tensor,
         rid: Optional[str] = None,
         sglang_req_id: Any = _SGLANG_REQ_ID_UNSET,
+        namespace: Optional[List[str]] = None,
     ) -> Tuple[int, int]:
         """Page-aligned prefix lookup against FlexKV.
 
@@ -515,6 +516,7 @@ class FlexKVConnector:
                     token_ids=tids_np,
                     token_mask=mask_np,
                     swa_aware=self._swa_kv_pool is not None,
+                    namespace=namespace,
                 )
             except Exception as exc:  # noqa: BLE001
                 lookup_error = exc
@@ -1061,6 +1063,7 @@ class FlexKVConnector:
         token_ids: List[int],
         kv_indices: torch.Tensor,
         sglang_req_id: Any = _SGLANG_REQ_ID_UNSET,
+        namespace: Optional[List[str]] = None,
     ) -> int:
         """Schedule a write back from GPU into FlexKV.
 
@@ -1115,7 +1118,7 @@ class FlexKVConnector:
             try:
                 with self._store_profile_scope("flexkv.connector.store.put_match"):
                     res = self.kv_manager.put_match(
-                        token_ids=token_ids_np, token_mask=None
+                        token_ids=token_ids_np, token_mask=None, namespace=namespace
                     )
             except Exception as exc:  # noqa: BLE001
                 match_error = exc
@@ -1366,6 +1369,7 @@ class FlexKVConnector:
         rid: str,
         token_ids: List[int],
         sglang_req_id: Any = _SGLANG_REQ_ID_UNSET,
+        namespace: Optional[List[str]] = None,
     ) -> int:
         if not self._prefetch_enabled or not rid:
             return -1
@@ -1376,7 +1380,8 @@ class FlexKVConnector:
         if self._sync_ctx.is_sync_leader and self.kv_manager is not None:
             try:
                 prefetch_result = self.kv_manager.prefetch_async(
-                    token_ids=np.asarray(token_ids, dtype=np.int64)
+                    token_ids=np.asarray(token_ids, dtype=np.int64),
+                    namespace=namespace,
                 )
                 # KVManager currently returns
                 # ``(task_id, actual_prefetch_tokens)`` even though older
