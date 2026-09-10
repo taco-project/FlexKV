@@ -422,7 +422,7 @@ class TransferEngine:
         _enable_layerwise = GLOBAL_CONFIG_FROM_ENV.enable_layerwise_transfer
         # Use num_gpu_groups to support multi-instance mode
         # Use gpu_device_id from StorageHandle for correct CUDA device selection
-        
+
         # H2D worker
         if not _enable_layerwise:
             if self.model_config.effective_tp_size_per_node == 1:
@@ -1027,7 +1027,14 @@ class TransferEngine:
                 handles.extend(worker.values())
             else:
                 handles.append(worker)
-        return handles
+        # Read/write directions can share the same Mooncake or GDS worker.
+        # Each process/pipe has one shutdown owner; concurrent joins on the
+        # same Process can race to consume its exit status.
+        unique = {}
+        for handle in handles:
+            identity = id(getattr(handle, "process", handle))
+            unique.setdefault(identity, handle)
+        return list(unique.values())
 
     def _shutdown_worker_handles(self, handles: List[WorkerHandle]) -> None:
         """Stop worker processes in parallel (send sentinel + join/unregister)."""

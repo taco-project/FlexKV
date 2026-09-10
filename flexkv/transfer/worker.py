@@ -534,7 +534,7 @@ class TransferWorkerBase(ABC):
         # reference if ``__init__`` raises after partial cudaHostRegister; the
         # ``finally`` block can still unpin. ``run()`` only exits the loop —
         # this finally owns shutdown().
-        worker: Optional["TransferWorkerBase"] = None
+        worker: Optional[TransferWorkerBase] = None
 
         def _on_sigterm(signum: int, frame: Any) -> None:
             # Raise SystemExit so the ``finally`` below still runs shutdown().
@@ -4205,25 +4205,13 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
         )
 
     def shutdown(self) -> None:
-        """Best-effort cleanup; tolerant of partially-failed initialization."""
-        client = getattr(self, "mooncake_client", None)
-        regions = getattr(self, "_mooncake_registered_regions", [])
-        if client is not None:
-            _unregister_mooncake_regions(client, regions)
-        self._mooncake_registered_regions = []
-
-    def shutdown(self) -> None:
-        """Best-effort cleanup; tolerant of partially-failed ``__init__``."""
+        """Release every split MR; also tolerate incomplete initialization."""
         try:
             client = getattr(self, "mooncake_client", None)
-            buf = getattr(self, "_cpu_buffer", None)
-            if client is not None and buf is not None:
-                try:
-                    client.unregister_buffer(buf)
-                except Exception as e:
-                    flexkv_logger.error(
-                        f"[MooncakeStoreTransferWorker] unregister_buffer failed: {e}"
-                    )
+            regions = getattr(self, "_mooncake_registered_regions", [])
+            if client is not None:
+                _unregister_mooncake_regions(client, regions)
+            self._mooncake_registered_regions = []
         finally:
             super().shutdown()
 
