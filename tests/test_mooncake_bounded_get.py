@@ -55,3 +55,25 @@ def test_default_unbounded_and_empty_inputs():
     assert MooncakeStoreConfig().max_get_batch_bytes == 0
     with pytest.raises(ValueError):
         MooncakeStoreConfig(max_get_batch_bytes=-1)
+
+
+def test_put_batches_preserve_partial_failures_without_retry(monkeypatch):
+    monkeypatch.setenv('FLEXKV_MOONCAKE_PUT_BATCH_BYTES', '10')
+    calls = []
+
+    def put(keys, ptrs, sizes):
+        calls.append((list(keys), list(sizes)))
+        return [-200 if key == 'b' else 0 for key in keys]
+
+    c = MooncakeStoreClient.__new__(MooncakeStoreClient)
+    c._store = SimpleNamespace(batch_put_from=put)
+    assert c.zero_copy_put_impl(list('abcd'), [1, 2, 3, 4], [6, 4, 11, 2]) == [0, -200, 0, 0]
+    assert calls == [(['a', 'b'], [6, 4]), (['c'], [11]), (['d'], [2])]
+
+
+def test_put_rejects_mismatched_sdk_results(monkeypatch):
+    monkeypatch.setenv('FLEXKV_MOONCAKE_PUT_BATCH_BYTES', '0')
+    c = MooncakeStoreClient.__new__(MooncakeStoreClient)
+    c._store = SimpleNamespace(batch_put_from=lambda *args: [0])
+    with pytest.raises(RuntimeError, match='mismatched result count'):
+        c.zero_copy_put_impl(['a', 'b'], [1, 2], [1, 1])
