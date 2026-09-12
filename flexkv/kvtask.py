@@ -591,9 +591,14 @@ class KVTaskManager:
         if not getattr(self, "max_inflight_prefetches", 0):
             return
         while self._prefetch_queue:
-            active = sum(t.task_type == TaskType.PREFETCH
-                         and not t.is_completed() and not t.prefetch_queued
-                         for t in list(self.tasks.values()))
+            # Cython 3.0.12 can emit a raw C bool as a PyObject pointer for
+            # sum(a and not b and not c for ...). Count explicitly so the
+            # compiled path remains safe when another prefetch is in flight.
+            active = 0
+            for task in list(self.tasks.values()):
+                if (task.task_type == TaskType.PREFETCH
+                        and not task.is_completed() and not task.prefetch_queued):
+                    active += 1
             if active >= self.max_inflight_prefetches:
                 return
             task_id = self._prefetch_queue.popleft()
