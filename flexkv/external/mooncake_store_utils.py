@@ -72,13 +72,21 @@ class MooncakeStoreConfig:
     enable_ssd_offload: bool = False  # Enable SSD offload.
 
     ssd_offload_path: Optional[str] = None  # SSD offload path.
-    
+
     master_metrics_port: int = 9003  # Master metrics port.
+    # Per-SDK Get call budget, including each object's O_DIRECT allocation
+    # padding. Zero preserves unbounded batching for existing deployments.
+    # Budget aggregate concurrent clients separately in the provider pool.
+    max_get_batch_bytes: int = 0
+
+    def __post_init__(self) -> None:
+        if self.max_get_batch_bytes < 0:
+            raise ValueError("max_get_batch_bytes must be nonnegative")
 
     @classmethod
     def from_file(
         cls, cache_config, override_global_segment_size: Optional[int] = None
-    ) -> "MooncakeStoreConfig":
+    ) -> MooncakeStoreConfig:
         """Load MooncakeStoreConfig from JSON file.
 
         Parameters
@@ -97,15 +105,16 @@ class MooncakeStoreConfig:
             file_path = os.getenv("FLEXKV_MOONCAKE_STORE_CONFIG_PATH", None)
             if file_path is None:
                 raise ValueError(
-                    f"Mooncake store config file path not found in cache config or environment variable MOONCAKE_STORE_CONFIG_PATH"
+                    "Mooncake store config file path not found in cache config or "
+                    "environment variable MOONCAKE_STORE_CONFIG_PATH"
                 )
         if not os.path.exists(file_path):
             raise FileNotFoundError(
                 f"Mooncake store config file not found: {file_path}"
             )
-        with open(file_path, "r") as f:
+        with open(file_path) as f:
             config = json.load(f)
-            
+
         global_segment_size = (
             override_global_segment_size
             if override_global_segment_size is not None
@@ -126,6 +135,7 @@ class MooncakeStoreConfig:
             enable_ssd_offload=config["enable_ssd_offload"],
             ssd_offload_path=config["ssd_offload_path"],
             master_metrics_port=config["master_metrics_port"],
+            max_get_batch_bytes=int(config.get("max_get_batch_bytes", 0)),
         )
 
 
@@ -276,7 +286,7 @@ class MooncakeStoreClient:
 
     def register_buffer(
         self,
-        tensor_or_ptr: "Union[torch.Tensor, int]",  # ensure the params type
+        tensor_or_ptr: Union[torch.Tensor, int],  # ensure the params type
         size: int = 0,
     ) -> None:
         """Register a pinned CPU tensor (or raw ptr + size) with the store for zero-copy RDMA.
@@ -389,8 +399,7 @@ class MooncakeStoreClient:
         """Read a KV block from the store."""
         self._ensure_setup()
         assert buffer_ptr is not None and buffer_size is not None
-        ret_code = self._store.batch_get_into([key], [buffer_ptr], [buffer_size])
-        return ret_code[0] >= 0
+        return self.batch_get([key], [buffer_ptr], [buffer_size])[0]
 
     def batch_get(
         self,
@@ -398,10 +407,37 @@ class MooncakeStoreClient:
         buffer_ptrs: list[int],
         buffer_sizes: list[int],
     ) -> List[bool]:
-        """Read multiple KV blocks from the store in one call."""
+        """Read blocks in bounded SDK batches, requiring every reported byte.
+
+        Calls are sequential and never retried here. The SDK releases each
+        offload read buffer after RDMA completion; provider GC is fallback.
+        """
         self._ensure_setup()
-        get_results = self.zero_copy_get_impl(key_strs, buffer_ptrs, buffer_sizes)
-        return self._check_success(get_results, is_set_operate=False)
+        if not (len(key_strs) == len(buffer_ptrs) == len(buffer_sizes)):
+            raise ValueError("Mooncake Get vector lengths differ")
+        limit = self._config.max_get_batch_bytes
+        # The fixed offload provider rounds to 4 KiB and reserves two extra
+        # 4 KiB pages per object for pointer/read-tail alignment.
+        costs = [((int(size) + 4095) // 4096) * 4096 + 8192 for size in buffer_sizes]
+        if any(size <= 0 for size in buffer_sizes):
+            raise ValueError("Mooncake Get sizes must be positive")
+        if limit and any(cost > limit for cost in costs):
+            raise ValueError("A Mooncake Get object exceeds max_get_batch_bytes")
+        results = []
+        start = 0
+        while start < len(key_strs):
+            end = start
+            cost = 0
+            while end < len(key_strs) and (not limit or cost + costs[end] <= limit):
+                cost += costs[end]
+                end += 1
+            raw = self.zero_copy_get_impl(key_strs[start:end], buffer_ptrs[start:end], buffer_sizes[start:end])
+            if len(raw) != end - start:
+                raise RuntimeError("Mooncake Get result count does not match request")
+            results.extend(actual == expected for actual, expected in
+                           zip(raw, buffer_sizes[start:end], strict=True))
+            start = end
+        return results
 
     def batch_exists(self, keys_strs: list[str]) -> int:
         """
@@ -427,8 +463,34 @@ class MooncakeStoreClient:
     def zero_copy_put_impl(
         self, keys_strs: list[str], buffer_ptrs: list[int], buffer_sizes: list[int]
     ) -> List[int]:
-        """Write multiple KV blocks to the store in one call."""
-        return self._store.batch_put_from(keys_strs, buffer_ptrs, buffer_sizes)
+        """Write sequential byte-bounded batches, preserving per-key results.
+
+        A single object larger than the configured budget is sent alone.
+        This limits each SDK call; it does not retry failed writes.
+        """
+        if not (len(keys_strs) == len(buffer_ptrs) == len(buffer_sizes)):
+            raise ValueError("Mooncake Put vector lengths differ")
+        cap = int(os.environ.get("FLEXKV_MOONCAKE_PUT_BATCH_BYTES", "0"))
+        if cap < 0:
+            raise ValueError("FLEXKV_MOONCAKE_PUT_BATCH_BYTES must be nonnegative")
+        results = []
+        start = 0
+        while start < len(keys_strs):
+            end = start
+            size = 0
+            while end < len(keys_strs) and (
+                end == start or cap == 0 or size + buffer_sizes[end] <= cap
+            ):
+                size += buffer_sizes[end]
+                end += 1
+            batch_results = self._store.batch_put_from(
+                keys_strs[start:end], buffer_ptrs[start:end], buffer_sizes[start:end]
+            )
+            if len(batch_results) != end - start:
+                raise RuntimeError("Mooncake Put returned a mismatched result count")
+            results.extend(batch_results)
+            start = end
+        return results
 
     def zero_copy_get_impl(
         self, keys_strs: list[str], buffer_ptrs: list[int], buffer_sizes: list[int]
@@ -511,7 +573,7 @@ class MooncakeStoreCacheEngine:
         mooncake_store_config = MooncakeStoreConfig.from_file(cache_config)
         if mooncake_store_config is None:
             raise ValueError(
-                f"[MooncakeStoreCacheEngine] MooncakeStoreConfig is not found in cache config"
+                "[MooncakeStoreCacheEngine] MooncakeStoreConfig is not found in cache config"
             )
         self.mooncake_store_client = MooncakeStoreClient(
             mooncake_store_config, query_only=True

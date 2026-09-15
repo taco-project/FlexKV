@@ -276,6 +276,7 @@ class TestLayerwiseWorkerDispatch(unittest.TestCase):
         engine._worker_map = {}
         engine._child_id_to_child = {}
         engine._child_to_parent_op_id = {}
+        engine._next_replica_op_id = -2
         engine.op_id_to_op = {}
         engine.op_id_to_nvtx_range = {}
         engine.completed_queue = MagicMock()
@@ -384,6 +385,7 @@ class TestWorkerKeyRouting(unittest.TestCase):
         engine.rank_info = RankInfo(model_config=engine.model_config)
         engine._child_id_to_child = {}
         engine._child_to_parent_op_id = {}
+        engine._next_replica_op_id = -2
 
         # Single-PP-stage layout: each dp_client_id lifts to exactly
         # one WorkerKey at pp_rank=0, so the symmetric fan-out
@@ -448,9 +450,9 @@ class TestWorkerKeyRouting(unittest.TestCase):
         engine.op_id_to_op[op.op_id] = op
 
         with patch('flexkv.transfer.transfer_engine.register_op_to_buffer'), \
-             patch('flexkv.common.tracing.nvtx.start_range', return_value=MagicMock()):
-            with self.assertRaises(ValueError):
-                engine._assign_op_to_worker(op)
+             patch('flexkv.common.tracing.nvtx.start_range', return_value=MagicMock()), \
+             self.assertRaises(ValueError):
+            engine._assign_op_to_worker(op)
 
 
 class TestWorkerKeyInvariants(unittest.TestCase):
@@ -561,6 +563,7 @@ class TestPendingCountBookkeepingMatrix(unittest.TestCase):
         engine.rank_info = RankInfo(model_config=engine.model_config)
         engine._child_id_to_child = {}
         engine._child_to_parent_op_id = {}
+        engine._next_replica_op_id = -2
 
         if main_dict:
             engine._worker_map[TransferType.D2H] = {

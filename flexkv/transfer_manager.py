@@ -1,4 +1,5 @@
 import os
+from contextlib import suppress
 import multiprocessing as mp
 import signal
 import time
@@ -997,6 +998,8 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
         self.process: Optional[Process] = None
         self.start_event = self.mp_ctx.Event()
         self.ready_event = self.mp_ctx.Event()
+        self.error_parent_conn, self.error_child_conn = self.mp_ctx.Pipe(duplex=False)
+        self._worker_error = None
 
         self._completed_results: List[CompletedOp] = []
 
@@ -1016,7 +1019,8 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
                   self.result_child_conn,
                   self.gpu_register_port,
                   self.ready_event,
-                  self.start_event),
+                  self.start_event,
+                  self.error_child_conn),
             daemon=False
         )
         self.process.start()
@@ -1029,20 +1033,12 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
                         result_conn,
                         gpu_register_port: str,
                         ready_event,
-                        start_event) -> None:
-        # Automatically reap child processes (daemon transfer workers) to
-        # prevent zombie accumulation.  Use a handler that calls waitpid()
-        # with WNOHANG so that multiprocessing.Process.join() still works
-        # correctly (SIG_IGN would cause join() to raise ChildProcessError).
-        def _reap_children(signum, frame):
-            while True:
-                try:
-                    pid, _ = os.waitpid(-1, os.WNOHANG)
-                    if pid == 0:
-                        break
-                except ChildProcessError:
-                    break
-        signal.signal(signal.SIGCHLD, _reap_children)
+                        start_event,
+                        error_conn) -> None:
+        # multiprocessing.Process owns the worker exit status. A generic
+        # waitpid(-1) SIGCHLD handler steals it: join() then sees ECHILD and
+        # is_alive() can incorrectly remain true even after the worker exits.
+        signal.signal(signal.SIGCHLD, signal.SIG_DFL)
 
         # Ignore Ctrl+C (SIGINT): process-group SIGINT would race with parent
         # kill_process_tree(SIGKILL). Only SIGTERM / {'type':'shutdown'} should
@@ -1168,7 +1164,12 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
                     flexkv_logger.error(f"Error in transfer manager process: {e}")
 
         except Exception as e:
-            flexkv_logger.error(f"Failed to initialize transfer manager process: {e}")
+            import traceback
+            detail = traceback.format_exc()[-8192:]
+            with suppress(OSError, EOFError):
+                error_conn.send(detail)
+            flexkv_logger.error(f"Transfer manager process failed: {e}")
+            raise
         finally:
             # Cleanup selector (only if it was created)
             if 'sel' in locals():
@@ -1198,10 +1199,26 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
     def start(self) -> None:
         os.environ['MPI4PY_RC_INITIALIZE'] = 'false'
         self._start_process()
-        self.start_event.wait()
-        os.environ['MPI4PY_RC_INITIALIZE'] = 'true'
+        deadline = time.monotonic() + float(os.environ.get("FLEXKV_WORKER_SPAWN_TIMEOUT_S", "60"))
+        try:
+            while not self.start_event.wait(0.1):
+                self._check_worker_health()
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("TransferManager subprocess did not start within timeout")
+            self._check_worker_health()
+        finally:
+            os.environ['MPI4PY_RC_INITIALIZE'] = 'true'
+
+    def _check_worker_health(self) -> None:
+        if self.error_parent_conn.poll():
+            self._worker_error = self.error_parent_conn.recv()
+        if self._worker_error:
+            raise RuntimeError("TransferManager subprocess failed:\n" + self._worker_error)
+        if self.process is not None and self.process.exitcode is not None:
+            raise RuntimeError(f"TransferManager subprocess exited (code={self.process.exitcode})")
 
     def is_ready(self) -> bool:
+        self._check_worker_health()
         return self.ready_event.is_set()
 
     def submit(self, transfer_graph: TransferOpGraph, task_end_op_id: int = -1) -> None:
@@ -1225,6 +1242,7 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
         nvtx.end_range(nvtx_range)
 
     def wait(self, timeout: Optional[float] = None) -> List[CompletedOp]:
+        self._check_worker_health()
         finished_ops: List[CompletedOp] = []
         try:
             if self.result_parent_conn.poll(timeout=timeout):

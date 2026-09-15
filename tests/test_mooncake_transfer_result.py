@@ -39,6 +39,7 @@ def _worker(block_results=None, error=None):
 def _remote2h_op(op_id=17):
     return SimpleNamespace(
         transfer_op_id=op_id,
+        transfer_graph_id=11,
         transfer_type=TransferType.REMOTE2H,
         src_block_ids=[0, 1, 2],
     )
@@ -46,6 +47,7 @@ def _remote2h_op(op_id=17):
 
 def test_mooncake_preserves_non_contiguous_block_results():
     worker = _worker([True, False, True])
+    worker._log_transfer_performance = Mock()
 
     result = worker.launch_transfer(_remote2h_op())
 
@@ -53,6 +55,7 @@ def test_mooncake_preserves_non_contiguous_block_results():
         transfer_op_id=17,
         block_results=(True, False, True),
     )
+    worker._log_transfer_performance.assert_not_called()
 
 
 def test_mooncake_exception_still_returns_completed_failure():

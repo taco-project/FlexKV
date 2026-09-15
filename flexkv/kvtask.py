@@ -1,4 +1,6 @@
 import logging
+import os
+from collections import deque
 import time
 from typing import Dict, Optional, List, Union, Tuple
 import threading
@@ -7,7 +9,6 @@ from dataclasses import dataclass, field, replace
 from typing import Callable
 import multiprocessing as mp
 import copy
-from expiring_dict import ExpiringDict
 from flexkv.common.tracing import nvtx
 import numpy as np
 
@@ -98,6 +99,10 @@ class KVTask:
     prefetch_has_swa_remote: bool = False
     prefetch_namespace: Optional[List[str]] = None
     prefetch_swa_aware: bool = False
+    cancel_requested: bool = False
+    prefetch_queued: bool = False
+    prefetch_dp_client_id: int = 0
+    prefetch_key: Optional[int] = None
 
     def is_completed(self) -> bool:
         return self.status in [TaskStatus.COMPLETED, TaskStatus.CANCELLED, TaskStatus.FAILED]
@@ -208,12 +213,22 @@ class KVTaskManager:
             ))
             self.transfer_handles[-1]._handle.send_config_to_remotes()
 
-        self.tasks: ExpiringDict[int, KVTask] = ExpiringDict(max_age_seconds=1800, max_len=100000) # 30 minutes
+        # Task ownership must end through completion/drain, never TTL eviction.
+        # expiring-dict 1.1.2 also treats those former constructor keywords as
+        # dictionary entries, contaminating task iteration with integers.
+        self.tasks: Dict[int, KVTask] = {}
 
         # hash(token_ids) -> task_id
-        self.prefetch_tasks: ExpiringDict[int, int] = ExpiringDict(max_age_seconds=1800, max_len=100000) # 30 minutes
+        self.prefetch_tasks: Dict[int, int] = {}  # removed with the owning task
         self._gen_prefetch_key = lambda token_ids, namespace: hash_token(token_ids, namespace)
 
+        # Opt-in conservative admission: queued requests do not reserve CPU
+        # blocks. Re-plan after prior pulls publish, so shared prefixes are
+        # matched in CPU instead of allocating duplicate detached staging.
+        self.max_inflight_prefetches = int(os.environ.get("FLEXKV_MAX_INFLIGHT_PREFETCHES", "0"))
+        if self.max_inflight_prefetches < 0:
+            raise ValueError("FLEXKV_MAX_INFLIGHT_PREFETCHES must be nonnegative")
+        self._prefetch_queue = deque()
         self.graph_to_task: Dict[int, int] = {}
 
         # (graph_id, op_id) -> completed_count; graph-keyed so a failed
@@ -433,7 +448,9 @@ class KVTaskManager:
             prefetch_namespace=namespace,
             prefetch_swa_aware=swa_aware)
 
-        self.prefetch_tasks[self._gen_prefetch_key(token_ids, namespace)] = task_id
+        key = self._gen_prefetch_key(token_ids, namespace)
+        self.tasks[task_id].prefetch_key = key
+        self.prefetch_tasks[key] = task_id
 
         self._register_graph_mapping(graph.graph_id, task_id)
         self._log_task_created(self.tasks[task_id])
@@ -567,6 +584,35 @@ class KVTaskManager:
                 self._mark_completed(task_id)
             elif completed_op.op_id == task.task_end_op_id:
                 self.tasks[task_id].task_end_op_finished = True
+
+        self._pump_prefetch_queue()
+
+    def _pump_prefetch_queue(self) -> None:
+        if not getattr(self, "max_inflight_prefetches", 0):
+            return
+        while self._prefetch_queue:
+            # Cython 3.0.12 can emit a raw C bool as a PyObject pointer for
+            # sum(a and not b and not c for ...). Count explicitly so the
+            # compiled path remains safe when another prefetch is in flight.
+            active = 0
+            for task in list(self.tasks.values()):
+                if (task.task_type == TaskType.PREFETCH
+                        and not task.is_completed() and not task.prefetch_queued):
+                    active += 1
+            if active >= self.max_inflight_prefetches:
+                return
+            task_id = self._prefetch_queue.popleft()
+            pending = self.tasks.get(task_id)
+            if pending is None or pending.is_completed():
+                continue
+            self.tasks.pop(task_id)
+            self.create_prefetch_task(task_id, pending.token_ids,
+                dp_client_id=pending.prefetch_dp_client_id,
+                namespace=pending.prefetch_namespace,
+                swa_aware=pending.prefetch_swa_aware)
+            self.tasks[task_id].created_ns = pending.created_ns
+            self._process_empty_graph(task_id)
+            self._launch_task(task_id)
 
     def _narrow_return_mask_to_prefix_blocks(
             self, task: "KVTask", num_success_blocks: int) -> None:
@@ -739,7 +785,7 @@ class KVTaskManager:
         flexkv_logger.error(f"[KVTaskEngine] task {task_id} FAILED: a transfer "
                             f"op of graph {task.graph.graph_id} failed")
         self._abort_task_plans(task)
-        task.status = TaskStatus.FAILED
+        task.status = TaskStatus.CANCELLED if task.cancel_requested else TaskStatus.FAILED
         task.task_end_op_finished = True
         self.graph_to_task.pop(task.graph.graph_id, None)
         task.shed_heavy_resources()
@@ -747,21 +793,17 @@ class KVTaskManager:
             self._release_task(task_id)
 
     def _cancel_task(self, task_id: int) -> None:
-        if task_id not in self.tasks:
+        task = self.tasks.get(task_id)
+        if task is None:
             return
-        task = self.tasks[task_id]
+        task.request_returned = True
+        if task.status == TaskStatus.RUNNING:
+            # Submitted DMA cannot be cancelled by deleting bookkeeping.
+            # Keep graph ownership and allocations until all handles drain.
+            task.cancel_requested = True
+            return
         if not task.is_completed():
-            # A task whose graph never launched still holds everything its
-            # plan acquired at create time: locked radix nodes, CPU staging
-            # blocks, and is_ready=False index nodes that only a completion
-            # callback could publish. Dropping the task without aborting leaks
-            # all of it -- the staging blocks become unreachable (mempool
-            # exhaustion) and the unready nodes are permanently unevictable
-            # holes that also shadow future puts of the same prefix. Abort
-            # rolls those back; RUNNING tasks keep the old behavior (their
-            # graph is in flight and completion callbacks will still fire).
-            if task.status in (TaskStatus.UNREADY, TaskStatus.READY):
-                self._abort_task_plans(task)
+            self._abort_task_plans(task)
             task.status = TaskStatus.CANCELLED
             self._log_task_terminal(task, TaskStatus.CANCELLED)
         self._release_task(task_id)
@@ -780,7 +822,7 @@ class KVTaskManager:
         # A partial-capable backend may finish the data-path sink after already
         # reporting failed blocks. Wait for graph completion so cleanup runs and
         # the caller observes FAILED instead of an early RUNNING-as-success result.
-        if task.transfer_failed:
+        if task.transfer_failed or task.cancel_requested:
             return task.is_completed()
         # For tasks with callback (e.g., PUT tasks that need to call insert_and_publish),
         # we must wait until _mark_completed is called (i.e., is_completed() returns True)
@@ -855,13 +897,17 @@ class KVTaskManager:
         task = self.tasks[task_id]
         if task.graph is not None:
             self._remove_graph_mapping(task.graph.graph_id, task_id)
+        if task.prefetch_key is not None and self.prefetch_tasks.get(task.prefetch_key) == task_id:
+            self.prefetch_tasks.pop(task.prefetch_key, None)
         self.tasks.pop(task_id, None)
 
     def _mark_completed(self, task_id: int) -> None:
         task = self.tasks[task_id]
         if task.is_completed():
             return
-        if task.callback:
+        if task.cancel_requested:
+            self._abort_task_plans(task)
+        elif task.callback:
             callbacks = (
                 task.callback if isinstance(task.callback, list)
                 else [task.callback]
@@ -880,10 +926,10 @@ class KVTaskManager:
         # On fail we still finalize so outcome metrics (e.g. all_failed) land.
         if task.task_type == TaskType.PREFETCH:
             self._finalize_prefetch_return_mask(task)
-        task.status = (
+        task.status = (TaskStatus.CANCELLED if task.cancel_requested else
             TaskStatus.FAILED if task.transfer_failed else TaskStatus.COMPLETED)
         task.task_end_op_finished = True
-        self._log_task_terminal(task, TaskStatus.COMPLETED)
+        self._log_task_terminal(task, task.status)
         self._remove_graph_mapping(task.graph.graph_id, task_id)
         task.shed_heavy_resources()
         if task.request_returned:
@@ -1319,6 +1365,22 @@ class KVTaskEngine(KVTaskManager):
         """
         if task_id == -1:
             task_id = self._gen_task_id()
+        if getattr(self, "max_inflight_prefetches", 0):
+            if task_id in self.tasks:
+                raise ValueError(f"Task ID {task_id} already exists")
+            self.tasks[task_id] = KVTask(
+                task_id=task_id, task_type=TaskType.PREFETCH,
+                task_end_op_id=-1, task_end_op_finished=False,
+                status=TaskStatus.READY, token_ids=token_ids.copy(),
+                slot_mapping=None, token_mask=None, graph=None,
+                return_mask=np.zeros_like(token_ids, dtype=np.bool_),
+                callback=None, op_callback_dict={}, prefetch_queued=True,
+                prefetch_namespace=copy.deepcopy(namespace),
+                prefetch_swa_aware=swa_aware,
+                prefetch_dp_client_id=dp_client_id)
+            self._prefetch_queue.append(task_id)
+            self._pump_prefetch_queue()
+            return task_id
         nvtx.push_range(f"prefetch match: task_id={task_id}", color=get_nvtx_default_color())
         self.create_prefetch_task(task_id, token_ids, dp_client_id=dp_client_id, namespace=namespace, swa_aware=swa_aware)
         self._process_empty_graph(task_id)
@@ -1473,21 +1535,15 @@ class KVTaskEngine(KVTaskManager):
         Used after a weight update (e.g. verl RL rollout) so that KV computed
         against stale weights is never reused.
 
-        We do NOT drain or cancel in-flight transfers here. verl issues the
-        reset at a rollout/weight-update boundary where no new generation
-        requests are being served, so in practice no task is ongoing. If any
-        task IS still in flight we only warn: resetting the radix tree +
-        mempool is cheap and the stale-weight invalidation must not be blocked
-        on transfer completion. This mirrors vLLM's own reset_encoder_cache /
-        reset_mm_cache, which likewise only warn on has_unfinished_requests().
+        The caller must drain transfers first. Reject a busy reset because
+        DMA may still target the old blocks; clearing callbacks cannot make
+        recycling those destinations safe.
         """
         ongoing = sum(1 for t in list(self.tasks.values()) if not t.is_completed())
         if ongoing:
-            flexkv_logger.warning(
-                f"reset_cache called while {ongoing} task(s) are still in flight; "
-                f"resetting anyway. In-flight transfers may target blocks that are "
-                f"being freed — ensure reset is issued at a quiesced boundary."
-            )
+            raise RuntimeError(f"reset_cache requires drained transfers; {ongoing} task(s) active")
+        if hasattr(self, "_prefetch_queue"):
+            self._prefetch_queue.clear()
 
         # Invalidate in-flight tasks' callbacks BEFORE dropping the cache. The
         # callback / op_callback_dict partials close over the exact radix nodes

@@ -534,7 +534,7 @@ class TransferWorkerBase(ABC):
         # reference if ``__init__`` raises after partial cudaHostRegister; the
         # ``finally`` block can still unpin. ``run()`` only exits the loop —
         # this finally owns shutdown().
-        worker: Optional["TransferWorkerBase"] = None
+        worker: Optional[TransferWorkerBase] = None
 
         def _on_sigterm(signum: int, frame: Any) -> None:
             # Raise SystemExit so the ``finally`` below still runs shutdown().
@@ -4205,25 +4205,13 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
         )
 
     def shutdown(self) -> None:
-        """Best-effort cleanup; tolerant of partially-failed initialization."""
-        client = getattr(self, "mooncake_client", None)
-        regions = getattr(self, "_mooncake_registered_regions", [])
-        if client is not None:
-            _unregister_mooncake_regions(client, regions)
-        self._mooncake_registered_regions = []
-
-    def shutdown(self) -> None:
-        """Best-effort cleanup; tolerant of partially-failed ``__init__``."""
+        """Release every split MR; also tolerate incomplete initialization."""
         try:
             client = getattr(self, "mooncake_client", None)
-            buf = getattr(self, "_cpu_buffer", None)
-            if client is not None and buf is not None:
-                try:
-                    client.unregister_buffer(buf)
-                except Exception as e:
-                    flexkv_logger.error(
-                        f"[MooncakeStoreTransferWorker] unregister_buffer failed: {e}"
-                    )
+            regions = getattr(self, "_mooncake_registered_regions", [])
+            if client is not None:
+                _unregister_mooncake_regions(client, regions)
+            self._mooncake_registered_regions = []
         finally:
             super().shutdown()
 
@@ -4294,8 +4282,17 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
         end_time = time.time()
         try:
             transfer_size = sum(block_sizes)
-            self._log_transfer_performance(
-                transfer_op, transfer_size, start_time, end_time)
+            if all(normalized_results):
+                self._log_transfer_performance(
+                    transfer_op, transfer_size, start_time, end_time)
+            else:
+                flexkv_logger.warning(
+                    "[FlexKV-IO] operation=transfer act=complete status=failed "
+                    "direction=%s op_id=%d graph_id=%d successful_blocks=%d "
+                    "requested_blocks=%d attempted_bytes=%d transfer_time=%.4fs",
+                    transfer_op.transfer_type.value, transfer_op.transfer_op_id,
+                    transfer_op.transfer_graph_id, sum(normalized_results),
+                    expected_blocks, transfer_size, end_time - start_time)
         except Exception:
             flexkv_logger.error(
                 "Mooncake transfer performance logging failed; reporting the "

@@ -108,7 +108,7 @@ class FlexKVHostReleaseShim:
     ``FlexKVConnector.shutdown()`` so unpin stays on that same path.
     """
 
-    def __init__(self, connector: "FlexKVConnector") -> None:
+    def __init__(self, connector: FlexKVConnector) -> None:
         self._connector = connector
 
     def destroy(self) -> None:
@@ -481,6 +481,7 @@ class FlexKVConnector:
         token_mask: torch.Tensor,
         rid: Optional[str] = None,
         sglang_req_id: Any = _SGLANG_REQ_ID_UNSET,
+        namespace: Optional[List[str]] = None,
     ) -> Tuple[int, int]:
         """Page-aligned prefix lookup against FlexKV.
 
@@ -515,6 +516,7 @@ class FlexKVConnector:
                     token_ids=tids_np,
                     token_mask=mask_np,
                     swa_aware=self._swa_kv_pool is not None,
+                    namespace=namespace,
                 )
             except Exception as exc:  # noqa: BLE001
                 lookup_error = exc
@@ -971,10 +973,16 @@ class FlexKVConnector:
 
         return n, producer_id
 
-    def drain_launched_loads(self, threshold: int = 100) -> None:
+    def drain_launched_loads(self, threshold: int = 1) -> None:
         """Periodic non-blocking sweep on long-lived launched tasks so the
         FlexKV pipe doesn't accumulate. No-op on non-leader ranks."""
         if not self._sync_ctx.is_sync_leader or self.kv_manager is None:
+            return
+        # Drive detached/cancelled prefetch completion even when no requests
+        # or stores remain. Otherwise the final graph can keep CPU blocks pinned
+        # until the next request happens to poll the engine.
+        if not self._launched_load_tids:
+            self.kv_manager.try_wait(task_ids=[])
             return
         if len(self._launched_load_tids) < threshold:
             return
@@ -1061,6 +1069,7 @@ class FlexKVConnector:
         token_ids: List[int],
         kv_indices: torch.Tensor,
         sglang_req_id: Any = _SGLANG_REQ_ID_UNSET,
+        namespace: Optional[List[str]] = None,
     ) -> int:
         """Schedule a write back from GPU into FlexKV.
 
@@ -1115,7 +1124,7 @@ class FlexKVConnector:
             try:
                 with self._store_profile_scope("flexkv.connector.store.put_match"):
                     res = self.kv_manager.put_match(
-                        token_ids=token_ids_np, token_mask=None
+                        token_ids=token_ids_np, token_mask=None, namespace=namespace
                     )
             except Exception as exc:  # noqa: BLE001
                 match_error = exc
@@ -1366,6 +1375,7 @@ class FlexKVConnector:
         rid: str,
         token_ids: List[int],
         sglang_req_id: Any = _SGLANG_REQ_ID_UNSET,
+        namespace: Optional[List[str]] = None,
     ) -> int:
         if not self._prefetch_enabled or not rid:
             return -1
@@ -1376,7 +1386,8 @@ class FlexKVConnector:
         if self._sync_ctx.is_sync_leader and self.kv_manager is not None:
             try:
                 prefetch_result = self.kv_manager.prefetch_async(
-                    token_ids=np.asarray(token_ids, dtype=np.int64)
+                    token_ids=np.asarray(token_ids, dtype=np.int64),
+                    namespace=namespace,
                 )
                 # KVManager currently returns
                 # ``(task_id, actual_prefetch_tokens)`` even though older
@@ -1496,7 +1507,9 @@ class FlexKVConnector:
         return int(self._prefetch_loaded_tokens.pop(rid, 0))
 
     def cancel_prefetch(self, rid: str) -> None:
-        self._pending_lookups.pop(rid, None)
+        lookup_task = self._pending_lookups.pop(rid, None)
+        if lookup_task is not None and self._sync_ctx.is_sync_leader and self.kv_manager is not None:
+            self.kv_manager.cancel([lookup_task])
         lookup_context = getattr(self, "_pending_lookup_contexts", {}).pop(rid, None)
         if lookup_context is not None:
             lookup_context.operation = "load"
@@ -1506,9 +1519,9 @@ class FlexKVConnector:
                 "cancelled",
                 reason="caller_cancelled",
             )
-        # FlexKV doesn't currently support prefetch cancellation, but
-        # we still drop our tracking entry.
         task_id = self._ongoing_prefetches.pop(rid, -1)
+        if task_id >= 0 and self._sync_ctx.is_sync_leader and self.kv_manager is not None:
+            self.kv_manager.cancel([task_id])
         self._prefetch_planned_tokens.pop(rid, None)
         self._prefetch_loaded_tokens.pop(rid, None)
         context = getattr(self, "_prefetch_contexts", {}).pop(rid, None)
@@ -1518,7 +1531,7 @@ class FlexKVConnector:
                 "complete",
                 "cancelled",
                 task_id=task_id,
-                reason="caller_cancelled_tracking",
+                reason="caller_cancelled",
             )
 
     # ------------------------------------------------------------------
@@ -2205,13 +2218,17 @@ class FlexKVConnector:
     def _wait_kv_manager_ready(self, poll_interval: float = 10.0) -> None:
         assert self.kv_manager is not None
         wait_count = 0
+        started_waiting = time.monotonic()
+        deadline = started_waiting + float(os.environ.get("FLEXKV_READY_TIMEOUT_S", "360"))
         while not self.kv_manager.is_ready():
-            time.sleep(poll_interval)
+            if time.monotonic() >= deadline:
+                raise TimeoutError("FlexKV initialization exceeded FLEXKV_READY_TIMEOUT_S")
+            time.sleep(min(poll_interval, 1.0))
             wait_count += 1
             logger.info(
                 "[FlexKV] Waiting for FlexKV ready %s (waited %.0fs)",
                 self._label,
-                wait_count * poll_interval,
+                time.monotonic() - started_waiting,
             )
         logger.info("[FlexKV] FlexKV is ready %s", self._label)
 
@@ -2225,6 +2242,8 @@ class FlexKVConnector:
         TransferManagerOnRemote may not be ready immediately; retry up
         to ~6 minutes."""
         for attempt in range(max_retries):
+            if self._sync_ctx.is_sync_leader and self.kv_manager is not None:
+                self.kv_manager.is_ready()  # propagates subprocess death
             try:
                 self._register_to_server(kv_caches, indexer_group)
                 return
@@ -2514,6 +2533,8 @@ class FlexKVConnector:
             try:
                 # Phase 1: connect (worker may not yet be up).
                 for attempt in range(max_retries):
+                    if self._sync_ctx.is_sync_leader and self.kv_manager is not None:
+                        self.kv_manager.is_ready()  # fail early if initialization died
                     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                     try:
                         sock.connect(self._layerwise_socket)

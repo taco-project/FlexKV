@@ -100,7 +100,8 @@ def test_store_leader_accepts_pinned_sideband_cpu_mapping():
     connector._log_cache_op = MagicMock()
     cpu_mapping = torch.tensor([4, 5, 8, 9], dtype=torch.int64)
 
-    assert connector.store_kv("request", [1, 2, 3, 4], cpu_mapping) == 17
+    assert connector.store_kv("request", [1, 2, 3, 4], cpu_mapping, namespace=["tenant"]) == 17
+    assert connector.kv_manager.put_match.call_args.kwargs["namespace"] == ["tenant"]
     launch = connector.kv_manager.launch.call_args.kwargs
     assert launch["slot_mappings"][0].tolist() == [4, 8]
     assert launch["swa_slot_mappings"] == [None]
@@ -137,8 +138,9 @@ def test_prefetch_start_accepts_legacy_manager_result_with_planned_tokens():
     connector._new_op_context = MagicMock(return_value=context)
     connector._log_cache_op = MagicMock()
 
-    task_id = connector.prefetch_async("request", [1, 2, 3])
+    task_id = connector.prefetch_async("request", [1, 2, 3], namespace=["tenant"])
 
+    assert connector.kv_manager.prefetch_async.call_args.kwargs["namespace"] == ["tenant"]
     assert task_id == 23
     assert context.task_id == 23
     assert connector._ongoing_prefetches == {"request": 23}
@@ -231,9 +233,10 @@ def test_duplicate_lookup_cancels_replaced_held_task():
     connector._log_cache_op = MagicMock()
 
     mask = torch.ones(4, dtype=torch.bool)
-    assert connector.lookup_kv([1, 2, 3, 4], mask, rid="same") == (41, 4)
-    assert connector.lookup_kv([1, 2, 3, 4], mask, rid="same") == (42, 4)
+    assert connector.lookup_kv([1, 2, 3, 4], mask, rid="same", namespace=["tenant"]) == (41, 4)
+    assert connector.lookup_kv([1, 2, 3, 4], mask, rid="same", namespace=["tenant"]) == (42, 4)
 
+    assert connector.kv_manager.get_match.call_args.kwargs["namespace"] == ["tenant"]
     connector.kv_manager.cancel.assert_called_once_with([41])
     assert connector._pending_lookups == {"same": 42}
     assert connector._pending_lookup_contexts == {"same": contexts[1]}

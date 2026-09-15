@@ -1,4 +1,5 @@
 import ctypes
+from contextlib import suppress
 import mmap
 import os
 import weakref
@@ -495,16 +496,21 @@ def alloc_hugepage_tensor(num_elements: int,
                 f"mapping_alignment={mapping_alignment}"
             )
         path, fd = _create_hugetlbfs_file(aligned)
+        mm = None
         try:
-            mm = mmap.mmap(
-                fd,
-                aligned,
-                flags=mmap.MAP_SHARED,
-                prot=mmap.PROT_READ | mmap.PROT_WRITE,
-            )
+            mm = mmap.mmap(fd, aligned, flags=mmap.MAP_SHARED,
+                           prot=mmap.PROT_READ | mmap.PROT_WRITE)
+            return _wrap_mmap_tensor(mm, aligned, num_elements, dtype, cleanup_path=path)
+        except BaseException:
+            try:
+                if mm is not None:
+                    mm.close()
+            finally:
+                with suppress(FileNotFoundError):
+                    os.unlink(path)
+            raise
         finally:
             os.close(fd)
-        return _wrap_mmap_tensor(mm, aligned, num_elements, dtype, cleanup_path=path)
 
     addr, aligned, fd = _mmap_huge(num_bytes, page_size_bytes)
 

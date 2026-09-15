@@ -196,6 +196,12 @@ class TransferEngine:
 
         self._child_id_to_child: Dict[int, TransferOp] = {}
         self._child_to_parent_op_id: Dict[int, int] = {}
+        # Graph ops retain the caller's non-negative IDs across spawn. Worker
+        # replicas must not use this process's independent TransferOp counter:
+        # their completions share a queue with directly submitted graph ops.
+        # Reserve -1 for graph completion and never reuse replica IDs during
+        # this engine's lifetime. Only the scheduler thread allocates them.
+        self._next_replica_op_id = -2
 
         self._compressors = build_compressors(
             cpu_handle=self._cpu_handle,
@@ -422,7 +428,7 @@ class TransferEngine:
         _enable_layerwise = GLOBAL_CONFIG_FROM_ENV.enable_layerwise_transfer
         # Use num_gpu_groups to support multi-instance mode
         # Use gpu_device_id from StorageHandle for correct CUDA device selection
-        
+
         # H2D worker
         if not _enable_layerwise:
             if self.model_config.effective_tp_size_per_node == 1:
@@ -1027,7 +1033,14 @@ class TransferEngine:
                 handles.extend(worker.values())
             else:
                 handles.append(worker)
-        return handles
+        # Read/write directions can share the same Mooncake or GDS worker.
+        # Each process/pipe has one shutdown owner; concurrent joins on the
+        # same Process can race to consume its exit status.
+        unique = {}
+        for handle in handles:
+            identity = id(getattr(handle, "process", handle))
+            unique.setdefault(identity, handle)
+        return list(unique.values())
 
     def _shutdown_worker_handles(self, handles: List[WorkerHandle]) -> None:
         """Stop worker processes in parallel (send sentinel + join/unregister)."""
@@ -1448,9 +1461,7 @@ class TransferEngine:
                 dp_client_id=op.dp_client_id,
                 counter_id=op.counter_id,
             )
-            register_op_to_buffer(replica, self.pin_buffer)
-            self._child_id_to_child[replica.op_id] = replica
-            self._child_to_parent_op_id[replica.op_id] = op.op_id
+            self._register_replica_op(replica, op)
             self.op_id_to_nvtx_range[replica.op_id] = nvtx.start_range(
                 f"schedule {replica.transfer_type.name}_REPLICA op_id: {replica.op_id}, "
                 f"graph_id: {replica.graph_id}, worker_key={wk}",
@@ -1501,9 +1512,7 @@ class TransferEngine:
                         list(op.mooncake_store_swa_block_hashes)
                         if op.mooncake_store_swa_block_hashes is not None else None),
                 )
-                register_op_to_buffer(replica, self.pin_buffer)
-                self._child_id_to_child[replica.op_id] = replica
-                self._child_to_parent_op_id[replica.op_id] = op.op_id
+                self._register_replica_op(replica, op)
                 self.op_id_to_nvtx_range[replica.op_id] = nvtx.start_range(
                     f"schedule SWA_{op.transfer_type.name}_REPLICA op_id: {replica.op_id}, "
                     f"graph_id: {replica.graph_id}, worker_key={wk}",
@@ -1529,6 +1538,20 @@ class TransferEngine:
                 f"type={op.transfer_type.name}, single-worker, "
                 f"blocks={op.src_block_ids.size}, pending_count={op.pending_count}"
             )
+
+    def _register_replica_op(self, replica: TransferOp, parent: TransferOp) -> None:
+        """Give every fan-out replica an ID disjoint from all graph op IDs.
+
+        Raising the local TransferOp counter to the largest received parent ID
+        would still collide with future graph ops created by the caller. The
+        negative namespace also keeps main-KV, SWA and LAYERWISE replicas
+        distinct without changing worker completion payloads or graph IDs.
+        """
+        replica.op_id = self._next_replica_op_id
+        self._next_replica_op_id -= 1
+        register_op_to_buffer(replica, self.pin_buffer)
+        self._child_id_to_child[replica.op_id] = replica
+        self._child_to_parent_op_id[replica.op_id] = parent.op_id
 
     def _assign_op_to_worker(self, op: TransferOp) -> None:
         """Assign operation to appropriate worker."""
@@ -1569,9 +1592,7 @@ class TransferEngine:
                         op.mooncake_store_block_hashes.copy()
                         if op.mooncake_store_block_hashes is not None else None),
                 )
-                register_op_to_buffer(replica, self.pin_buffer)
-                self._child_id_to_child[replica.op_id] = replica
-                self._child_to_parent_op_id[replica.op_id] = op.op_id
+                self._register_replica_op(replica, op)
                 self.op_id_to_nvtx_range[replica.op_id] = nvtx.start_range(
                     f"schedule {replica.transfer_type.name}_REPLICA op_id: {replica.op_id}, "
                     f"graph_id: {replica.graph_id}, worker_key={wk}",
