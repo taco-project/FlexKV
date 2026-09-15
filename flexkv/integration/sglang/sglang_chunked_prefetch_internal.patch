@@ -1,0 +1,502 @@
+diff --git a/python/sglang/srt/managers/schedule_batch.py b/python/sglang/srt/managers/schedule_batch.py
+index 3ff2a29f3f..e43307a77e 100755
+--- a/python/sglang/srt/managers/schedule_batch.py
++++ b/python/sglang/srt/managers/schedule_batch.py
+@@ -201,7 +201,10 @@ def sanity_check_mm_pad_shift_value(vocab_size: int) -> None:
+
+
+ def split_cached_prefix_by_tier(
+-    prefix_len: int, host_hit_len: int, storage_hit_len: int
++    prefix_len: int,
++    host_hit_len: int,
++    storage_hit_len: int,
++    storage_hit_start: Optional[int] = None,
+ ) -> tuple[int, int, int]:
+     """Split a request's cached prefix into (device, host, storage) tokens.
+
+@@ -209,9 +212,18 @@ def split_cached_prefix_by_tier(
+     host-loaded portion; host_hit_len in turn contains the storage-prefetched
+     portion (storage is clamped to it to handle edge cases).
+     """
+-    storage = min(host_hit_len, storage_hit_len)
+-    host = host_hit_len - storage
+     device = max(0, prefix_len - host_hit_len)
++    if storage_hit_start is None:
++        storage = min(host_hit_len, storage_hit_len)
++    else:
++        # Count only the published L3 span actually restored from Host. GPU
++        # reuse and a truncated restore must not turn resident L2 into L3 hits.
++        storage = max(
++            0,
++            min(prefix_len, storage_hit_start + storage_hit_len)
++            - max(device, storage_hit_start),
++        )
++    host = host_hit_len - storage
+     return device, host, storage
+
+
+@@ -1005,6 +1017,7 @@ class Req(ReqDllmMixin):
+         self.num_matched_prefix_tokens = 0
+         # Tokens loaded from storage backend (L3) during prefetch for this request
+         self.storage_hit_length = 0
++        self.storage_hit_start = None
+         # The node to lock until for swa radix tree lock ref
+         self.swa_uuid_for_lock: Optional[int] = None
+         # Whether the prefill-time SWA tree lock has been released early
+@@ -2319,9 +2332,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+         else:
+             self.encoder_out_cache_loc = torch.cat(encoder_out_cache_loc)
+
+-        assert (
+-            len(self.out_cache_loc) == self.extend_num_tokens
+-        ), f"Expected {len(self.out_cache_loc)}, got {self.extend_num_tokens}"
++        assert len(self.out_cache_loc) == self.extend_num_tokens, (
++            f"Expected {len(self.out_cache_loc)}, got {self.extend_num_tokens}"
++        )
+
+         if self.extend_input_logprob_token_ids is not None:
+             new_token_ids_parts = []
+@@ -2490,6 +2503,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+                         prefix_len=len(req.prefix_indices),
+                         host_hit_len=req.host_hit_length,
+                         storage_hit_len=req.storage_hit_length,
++                        storage_hit_start=req.storage_hit_start,
+                     )
+                     req._cache_breakdown_computed = True
+
+diff --git a/python/sglang/srt/managers/schedule_policy.py b/python/sglang/srt/managers/schedule_policy.py
+index cfff193225..7755f87273 100644
+--- a/python/sglang/srt/managers/schedule_policy.py
++++ b/python/sglang/srt/managers/schedule_policy.py
+@@ -602,9 +602,7 @@ class PrefillAdder:
+         # fail-loud `RuntimeError`. `None` outside the unified Mamba pool.
+         self.rem_mamba_slots = None
+         if self._mamba_slot_cost:
+-            self.rem_mamba_slots = (
+-                self.token_to_kv_pool_allocator.mamba_allocator.schedulable_available_size()
+-            )
++            self.rem_mamba_slots = self.token_to_kv_pool_allocator.mamba_allocator.schedulable_available_size()
+             if self.is_hybrid_ssm_cache:
+                 self.rem_mamba_slots += self.tree_cache.mamba_evictable_size()
+
+@@ -1334,9 +1332,9 @@ class PrefillAdder:
+                 if self.rem_dllm_tokens <= 0:
+                     return AddReqResult.OTHER
+
+-                assert (
+-                    truncation_align_size is None
+-                ), "truncation_align_size is not supported for dllm prefill"
++                assert truncation_align_size is None, (
++                    "truncation_align_size is not supported for dllm prefill"
++                )
+
+                 if (
+                     tile_stop := self._check_prefill_tile_budget(input_tokens)
+@@ -1397,9 +1395,10 @@ class PrefillAdder:
+                 actual_host_hit = len(new_indices)
+                 if actual_host_hit < expected_host_hit:
+                     req.host_hit_length = actual_host_hit
+-                    req.storage_hit_length = min(
+-                        req.storage_hit_length, actual_host_hit
+-                    )
++                    if getattr(req, "storage_hit_start", None) is None:
++                        req.storage_hit_length = min(
++                            req.storage_hit_length, actual_host_hit
++                        )
+                     # A failed/partial restore turns cached tokens into compute.
+                     # Stay within the compute work already admitted before GPU
+                     # allocation, and recompute chunking from the actual prefix.
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+index 3977697972..51d3de6599 100644
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -2131,13 +2131,23 @@ class Scheduler(
+             get_waiting_queue=lambda: self.waiting_queue,
+             get_stats=lambda: self.metrics_reporter.stats,
+             get_chunked_req=lambda: self.chunked_req,
+-            get_disagg_prefill_bootstrap_queue=lambda: self.disagg_prefill_bootstrap_queue,
+-            get_disagg_prefill_inflight_queue=lambda: self.disagg_prefill_inflight_queue,
++            get_disagg_prefill_bootstrap_queue=lambda: (
++                self.disagg_prefill_bootstrap_queue
++            ),
++            get_disagg_prefill_inflight_queue=lambda: (
++                self.disagg_prefill_inflight_queue
++            ),
+             get_disagg_decode_prealloc_queue=lambda: self.disagg_decode_prealloc_queue,
+             get_disagg_decode_transfer_queue=lambda: self.disagg_decode_transfer_queue,
+-            get_spec_total_num_accept_tokens=lambda: self.metrics_reporter.spec_total_num_accept_tokens,
+-            get_spec_total_num_forward_ct=lambda: self.metrics_reporter.spec_total_num_forward_ct,
+-            get_total_prefill_uncached_tokens=lambda: self.total_prefill_uncached_tokens,
++            get_spec_total_num_accept_tokens=lambda: (
++                self.metrics_reporter.spec_total_num_accept_tokens
++            ),
++            get_spec_total_num_forward_ct=lambda: (
++                self.metrics_reporter.spec_total_num_forward_ct
++            ),
++            get_total_prefill_uncached_tokens=lambda: (
++                self.total_prefill_uncached_tokens
++            ),
+             get_total_prefill_busy_us=lambda: self.total_prefill_busy_us,
+             get_decode_moment_totals=lambda: self.decode_moment_totals,
+         )
+@@ -2697,6 +2707,11 @@ class Scheduler(
+             self.handle_generate_request(tokenized_req)
+
+     def _prefetch_kvcache(self, req: Req):
++        if get_memory().enable_flexkv:
++            # A foreground remote lookup would finish the whole transfer before
++            # timeout/best-effort can stop it. Defer lookup until admission.
++            self.tree_cache.prefetch_request(req)
++            return
+         if self.enable_hicache_storage:
+             req.init_next_round_input(self.tree_cache, cow_mamba=False)
+             tree_cache = self.tree_cache
+@@ -3290,9 +3305,8 @@ class Scheduler(
+             prefill_tile_block_m=prefill_tile_block_m,
+         )
+
+-        if (
+-            self.chunked_req is not None
+-            and not self.tree_cache.has_uncommitted_restore(self.chunked_req)
++        if self.chunked_req is not None and not self.tree_cache.has_uncommitted_restore(
++            self.chunked_req
+         ):
+             self.chunked_req.init_next_round_input()
+             self.chunked_req = adder.add_chunked_req(self.chunked_req)
+@@ -3333,9 +3347,8 @@ class Scheduler(
+                     running_batch.batch_is_full = True
+
+             if running_batch.batch_is_full:
+-                if (
+-                    not self.enable_priority_preemption
+-                    or not adder.preempt_to_schedule(req, self.server_args)
++                if not self.enable_priority_preemption or not adder.preempt_to_schedule(
++                    req, self.server_args
+                 ):
+                     break
+
+@@ -3344,10 +3357,16 @@ class Scheduler(
+                 if not prefetch_done:
+                     # skip staging requests that are ongoing prefetch
+                     continue
+-                # Pop the number of tokens loaded from storage (L3 hits)
+-                loaded_tokens = self.tree_cache.pop_prefetch_loaded_tokens(req.rid)
++                if get_memory().enable_flexkv:
++                    loaded_tokens, loaded_start = (
++                        self.tree_cache.pop_prefetch_loaded_span(req.rid)
++                    )
++                else:
++                    loaded_tokens = self.tree_cache.pop_prefetch_loaded_tokens(req.rid)
++                    loaded_start = None
+                 if loaded_tokens > 0:
+                     req.storage_hit_length = loaded_tokens
++                    req.storage_hit_start = loaded_start
+
+             req.init_next_round_input(self.tree_cache)
+             defer_restore = getattr(
+diff --git a/python/sglang/srt/mem_cache/storage/flexkv/README.md b/python/sglang/srt/mem_cache/storage/flexkv/README.md
+index c6ad79605b..f510c0ed49 100644
+--- a/python/sglang/srt/mem_cache/storage/flexkv/README.md
++++ b/python/sglang/srt/mem_cache/storage/flexkv/README.md
+@@ -10,6 +10,30 @@ Remote offload). Same integration pattern as
+
+ ---
+
++## Optional chunked prefetch
++
++Pair this integration with the FlexKV-internal port of
++[FlexKV #291](https://github.com/taco-project/FlexKV/pull/291)
++to configure `wait_complete`, `timeout`, or `best_effort` in FlexKV's
++`prefetch_options`. The new mode is disabled by default; use
++`enable_chunked_prefetch=true` in the existing FlexKV JSON configuration.
++`chunk_max_blocks` is the single chunk-size control. Configuration, interfaces,
++resource limits, sequence diagrams and monitoring boundaries are described in
++FlexKV's `docs/design/chunked_prefetch_reference.md`.
++
++Queue entry passes the complete token hash chain without a foreground remote
++lookup or GPU allocation. Scheduler candidacy signals demand through
++`check_prefetch_progress`; the connector stops new chunks according to the
++policy, drains already claimed work, and hands the protected CPU prefix to the
++existing restore path. This does not require a HiCache storage backend. Timeout
++limits further submissions, so the final response also includes drain time.
++The internal adapter preserves `extra_key` / `cache_salt` in both prefetch and
++foreground lookup. L3 accounting intersects the published span with the prefix
++actually restored, including partial restore and GPU reuse. `wait_complete`
++retains whole-task prefetch without chunk control threads. Chunked prefetch
++currently supports node-local Mooncake + CPU; SSD/P2P and multi-node modes are
++outside its scope. Legacy prefetch remains available with the feature disabled.
++
+ ## Quick start (single H20, single GPU, Qwen3-8B)
+
+ This walks through everything the verification on H20-GPU-11 actually
+diff --git a/python/sglang/srt/mem_cache/storage/flexkv/flexkv_radix_cache.py b/python/sglang/srt/mem_cache/storage/flexkv/flexkv_radix_cache.py
+index 7e78c31b45..411c207dfb 100644
+--- a/python/sglang/srt/mem_cache/storage/flexkv/flexkv_radix_cache.py
++++ b/python/sglang/srt/mem_cache/storage/flexkv/flexkv_radix_cache.py
+@@ -1016,6 +1016,22 @@ class FlexKVRadixCache(RadixCache):
+         self.flexkv_connector.release_pending(rid)
+         self.flexkv_connector.cancel_prefetch(rid)
+
++    def prefetch_request(self, req: Req) -> None:
++        """Start queued prefetch with the full key, before lookup or GPU allocation."""
++        req.init_next_round_input(tree_cache=None, cow_mamba=False)
++        fill_ids = req.full_untruncated_fill_ids
++        if not fill_ids:
++            return
++        end = req._compute_max_prefix_len(len(fill_ids))
++        token_ids = list(fill_ids[: end // self.page_size * self.page_size])
++        if not token_ids:
++            return
++        self.flexkv_connector.prefetch_async(
++            req.rid,
++            token_ids,
++            namespace=_flexkv_namespace(req.extra_key, req.cache_salt),
++        )
++
+     def prefetch_from_storage(
+         self,
+         rid: str,
+@@ -1054,6 +1070,11 @@ class FlexKVRadixCache(RadixCache):
+     def pop_prefetch_loaded_tokens(self, rid: str) -> int:
+         return self.flexkv_connector.pop_prefetch_loaded_tokens(rid)
+
++    def pop_prefetch_loaded_span(self, rid: str) -> tuple[int, Optional[int]]:
++        if getattr(self.flexkv_connector, "_chunked_prefetch", False):
++            return self.flexkv_connector.pop_prefetch_loaded_span(rid)
++        return self.pop_prefetch_loaded_tokens(rid), None
++
+     @property
+     def storage_prefetch_uses_full_key(self) -> bool:
+         """Remote lookup is independent of GPU radix host-backup metadata."""
+diff --git a/test/registered/unit/managers/test_flexkv_restore_fallback_budget.py b/test/registered/unit/managers/test_flexkv_restore_fallback_budget.py
+index 5e94d28e50..3caa6e82ce 100644
+--- a/test/registered/unit/managers/test_flexkv_restore_fallback_budget.py
++++ b/test/registered/unit/managers/test_flexkv_restore_fallback_budget.py
+@@ -21,7 +21,8 @@ class Result(Enum):
+
+
+ @pytest.mark.parametrize("restored", [0, 60288, 120576])
+-def test_restore_fallback_keeps_admitted_compute_budget(restored):
++@pytest.mark.parametrize("storage_start", [None, 4096])
++def test_restore_fallback_keeps_admitted_compute_budget(restored, storage_start):
+     path = (
+         Path(__file__).resolve().parents[4]
+         / "python/sglang/srt/managers/schedule_policy.py"
+@@ -58,6 +59,7 @@ def test_restore_fallback_keeps_admitted_compute_budget(restored):
+         prefix_indices=torch.empty(0, dtype=torch.int64),
+         host_hit_length=120576,
+         storage_hit_length=120576,
++        storage_hit_start=storage_start,
+         last_node=None,
+         best_match_node=None,
+         retracted_stain=False,
+@@ -90,5 +92,5 @@ def test_restore_fallback_keeps_admitted_compute_budget(restored):
+     assert req.extend[0] == restored
+     assert req.extend[1] - req.extend[0] <= 10496
+     assert req.host_hit_length == restored
+-    assert req.storage_hit_length == restored
++    assert req.storage_hit_length == (restored if storage_start is None else 120576)
+     assert (getattr(adder, "new_chunked_req", None) is req) == (restored < 120576)
+diff --git a/test/registered/unit/managers/test_flexkv_restore_ownership.py b/test/registered/unit/managers/test_flexkv_restore_ownership.py
+index db73e9d7ac..e0349dfa5d 100644
+--- a/test/registered/unit/managers/test_flexkv_restore_ownership.py
++++ b/test/registered/unit/managers/test_flexkv_restore_ownership.py
+@@ -141,7 +141,14 @@ def test_prefetch_after_gpu_prefix_preserves_backend_contract(full_key, backed,
+         init_next_round_input=MagicMock(),
+     )
+     scheduler = SimpleNamespace(enable_hicache_storage=True, tree_cache=cache)
+-    invoke = _load_method("scheduler.py", "Scheduler", "_prefetch_kvcache", {})
++    # FlexKV has a dedicated queue path, covered in test_flexkv_prefetch.py.
++    # Keep checking the storage capability contract for the HiCache path.
++    invoke = _load_method(
++        "scheduler.py",
++        "Scheduler",
++        "_prefetch_kvcache",
++        {"get_memory": lambda: SimpleNamespace(enable_flexkv=False)},
++    )
+     invoke(scheduler, req)
+     req.init_next_round_input.assert_called_once_with(cache, cow_mamba=False)
+     if full_key or backed or root:
+@@ -168,7 +175,12 @@ def test_full_key_prefetch_skips_a_complete_gpu_or_host_hit(gpu, host):
+         init_next_round_input=MagicMock(),
+     )
+     scheduler = SimpleNamespace(enable_hicache_storage=True, tree_cache=cache)
+-    invoke = _load_method("scheduler.py", "Scheduler", "_prefetch_kvcache", {})
++    invoke = _load_method(
++        "scheduler.py",
++        "Scheduler",
++        "_prefetch_kvcache",
++        {"get_memory": lambda: SimpleNamespace(enable_flexkv=False)},
++    )
+     invoke(scheduler, req)
+     cache.prefetch_from_storage.assert_not_called()
+
+diff --git a/test/registered/unit/mem_cache/test_flexkv_prefetch.py b/test/registered/unit/mem_cache/test_flexkv_prefetch.py
+new file mode 100644
+index 0000000000..e7f533a976
+--- /dev/null
++++ b/test/registered/unit/mem_cache/test_flexkv_prefetch.py
+@@ -0,0 +1,163 @@
++"""Prefetch queue, namespace and tier-accounting contracts for the internal adapter."""
++
++import ast
++import json
++from pathlib import Path
++from types import SimpleNamespace as NS
++from unittest.mock import Mock
++
++import pytest
++
++from sglang.test.ci.ci_register import register_cpu_ci
++
++register_cpu_ci(est_time=2, suite="base-a-test-cpu")
++
++ROOT = Path(__file__).resolve().parents[4] / "python/sglang/srt"
++CACHE = ROOT / "mem_cache/storage/flexkv/flexkv_radix_cache.py"
++SCHEDULER = ROOT / "managers/scheduler.py"
++BATCH = ROOT / "managers/schedule_batch.py"
++
++
++def function(path, name, **scope):
++    tree = ast.parse(path.read_text())
++    body = next(
++        n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == name
++    )
++    module = ast.Module(
++        body=[
++            ast.ImportFrom(
++                module="__future__", names=[ast.alias(name="annotations")], level=0
++            ),
++            body,
++        ],
++        type_ignores=[],
++    )
++    exec(compile(ast.fix_missing_locations(module), str(path), "exec"), scope)
++    return scope[name]
++
++
++@pytest.mark.parametrize(
++    "extra,salt", [(None, None), ("tenant", None), (None, "salt"), ("a:b", "c")]
++)
++@pytest.mark.parametrize("chunked", [False, True])
++def test_queue_entry_keeps_complete_key_and_namespace(extra, salt, chunked):
++    connector = Mock(_chunked_prefetch=chunked)
++    cache = NS(page_size=4, flexkv_connector=connector)
++    req = NS(
++        rid="request",
++        full_untruncated_fill_ids=list(range(14)),
++        extra_key=extra,
++        cache_salt=salt,
++        init_next_round_input=Mock(),
++        _compute_max_prefix_len=lambda n: n - 1,
++    )
++    namespace = function(CACHE, "_flexkv_namespace", json=json)
++    function(CACHE, "prefetch_request", _flexkv_namespace=namespace)(cache, req)
++    req.init_next_round_input.assert_called_once_with(tree_cache=None, cow_mamba=False)
++    connector.prefetch_async.assert_called_once_with(
++        "request", list(range(12)), namespace=namespace(extra, salt)
++    )
++    connector.lookup_kv.assert_not_called()
++    connector.retrieve_kv.assert_not_called()
++
++
++@pytest.mark.parametrize("tokens", [[], [1], [1, 2, 3]])
++def test_no_complete_reusable_page_skips_prefetch(tokens):
++    connector = Mock()
++    req = NS(
++        rid="empty",
++        full_untruncated_fill_ids=tokens,
++        extra_key=None,
++        cache_salt=None,
++        init_next_round_input=Mock(),
++        _compute_max_prefix_len=lambda n: n - 1,
++    )
++    function(CACHE, "prefetch_request")(
++        NS(page_size=4, flexkv_connector=connector), req
++    )
++    connector.prefetch_async.assert_not_called()
++
++
++@pytest.mark.parametrize("hicache_gate", [False, True])
++def test_flexkv_queue_entry_bypasses_foreground_lookup(hicache_gate):
++    cache, req = Mock(), Mock()
++    scheduler = NS(tree_cache=cache, enable_hicache_storage=hicache_gate)
++    function(SCHEDULER, "_prefetch_kvcache", get_memory=lambda: NS(enable_flexkv=True))(
++        scheduler, req
++    )
++    cache.prefetch_request.assert_called_once_with(req)
++    req.init_next_round_input.assert_not_called()
++
++
++@pytest.mark.parametrize("chunked", [False, True])
++def test_adapter_preserves_published_span_or_legacy_count(chunked):
++    connector = Mock(_chunked_prefetch=chunked)
++    connector.pop_prefetch_loaded_span.return_value = (128, 256)
++    cache = NS(
++        flexkv_connector=connector, pop_prefetch_loaded_tokens=Mock(return_value=128)
++    )
++    assert function(CACHE, "pop_prefetch_loaded_span")(cache, "r") == (
++        128,
++        256 if chunked else None,
++    )
++    if chunked:
++        cache.pop_prefetch_loaded_tokens.assert_not_called()
++    else:
++        connector.pop_prefetch_loaded_span.assert_not_called()
++
++
++@pytest.mark.parametrize(
++    "prefix,host,loaded,start,expected",
++    [
++        (800, 300, 300, None, (500, 0, 300)),
++        (800, 300, 300, 400, (500, 100, 200)),
++        (400, 200, 300, 500, (200, 200, 0)),
++        (800, 300, 100, 100, (500, 300, 0)),
++        (1200, 100, 500, 1000, (1100, 0, 100)),
++        (1200, 0, 500, 1000, (1200, 0, 0)),
++    ],
++)
++def test_tier_accounting_uses_actual_restored_intersection(
++    prefix, host, loaded, start, expected
++):
++    assert (
++        function(BATCH, "split_cached_prefix_by_tier")(prefix, host, loaded, start)
++        == expected
++    )
++
++
++def test_scheduler_hands_absolute_span_to_request_before_restore():
++    tree = ast.parse(SCHEDULER.read_text())
++    gate = next(
++        n
++        for n in ast.walk(tree)
++        if isinstance(n, ast.If)
++        and ast.unparse(n.test) == "self.enable_hicache_storage"
++        and any(
++            isinstance(c, ast.Assign) and "prefetch_done" in ast.unparse(c.targets)
++            for c in n.body
++        )
++    )
++    module = ast.Module(
++        body=[
++            ast.For(
++                target=ast.Name(id="_", ctx=ast.Store()),
++                iter=ast.Tuple(elts=[ast.Constant(0)], ctx=ast.Load()),
++                body=[gate],
++                orelse=[],
++            )
++        ],
++        type_ignores=[],
++    )
++    cache = NS(
++        check_prefetch_progress=Mock(return_value=True),
++        pop_prefetch_loaded_span=Mock(return_value=(128, 256)),
++    )
++    req = NS(rid="r", storage_hit_length=0, storage_hit_start=None)
++    scope = dict(
++        self=NS(enable_hicache_storage=True, tree_cache=cache),
++        req=req,
++        get_memory=lambda: NS(enable_flexkv=True),
++    )
++    exec(compile(ast.fix_missing_locations(module), str(SCHEDULER), "exec"), scope)
++    assert (req.storage_hit_length, req.storage_hit_start) == (128, 256)
