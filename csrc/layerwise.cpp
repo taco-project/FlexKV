@@ -1533,12 +1533,32 @@ void LayerwiseTransferGroup::layerwise_transfer_multi_group(
 
   std::string mode = kv_shared_across_ranks_mode;
   if (num_kv_heads == 1 && mode != "sharded" && mode != "all_write" &&
-      mode != "rank0_only") {
+      mode != "rank0_only" && mode != "layer_sharded") {
     FLEXKV_LOG_WARNING(
         "operation=layerwise_config act=fallback status=degraded "
         "field=kv_shared_across_ranks_mode value=\"%s\" fallback=sharded",
         mode.c_str());
     mode = "sharded";
+  }
+
+  if (mode == "layer_sharded") {
+    if (kv_dim != 1 || num_kv_heads != 1) {
+      throw std::runtime_error("layer_sharded requires single-head combined KV");
+    }
+    for (const auto &gp : groups_) {
+      if (gp.num_tensors_per_gpu != gp.num_layers) {
+        throw std::runtime_error("layer_sharded requires one tensor per logical layer");
+      }
+      for (int layer = 0; layer < gp.num_layers; ++layer) {
+        int owners = 0;
+        for (int d = 0; d < num_gpus_; ++d) {
+          owners += gp.gpu_blocks_flat[d * gp.num_tensors_per_gpu + layer] != nullptr;
+        }
+        if (owners != 1) {
+          throw std::runtime_error("layer_sharded requires exactly one GPU owner per layer");
+        }
+      }
+    }
   }
 
   const bool swa_active = has_swa_ && (swa_h2d_src.numel() > 0);
@@ -1742,6 +1762,10 @@ void LayerwiseTransferGroup::layerwise_transfer_multi_group(
               int gi = member.first;
               int local_id = member.second;
               const GroupParams &gp = groups_[gi];
+              if (mode == "layer_sharded" &&
+                  gp.gpu_blocks_flat[d * gp.num_tensors_per_gpu + local_id] == nullptr) {
+                continue;
+              }
               int64_t cpu_startoff_inside_chunks = d * gp.cpu_tp_stride;
               if (num_kv_heads == 1) {
                 cpu_startoff_inside_chunks =
@@ -1834,7 +1858,10 @@ void LayerwiseTransferGroup::layerwise_transfer_multi_group(
       for (const auto &member : members) {
         const GroupParams &gp = groups_[member.first];
         for (int d = 0; d < num_gpus_; ++d) {
-          per_orig_bytes += gp.gpu_chunk_sizes[d] * kv_dim * num_blocks;
+          if (mode != "layer_sharded" ||
+              gp.gpu_blocks_flat[d * gp.num_tensors_per_gpu + member.second] != nullptr) {
+            per_orig_bytes += gp.gpu_chunk_sizes[d] * kv_dim * num_blocks;
+          }
         }
       }
       data_bytes_per_orig[ai] = per_orig_bytes;

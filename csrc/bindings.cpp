@@ -476,6 +476,7 @@ bool create_gds_file_binding(GDSManager &manager, const std::string &filename,
 #endif
 
 PYBIND11_MODULE(c_ext, m) {
+  m.attr("supports_layer_sharded_kv") = true;
   m.attr("__git_commit__") = FLEXKV_GIT_COMMIT;
 
   // Metrics configuration function - allows Python to configure C++ metrics

@@ -561,6 +561,16 @@ class TensorSharedHandle:
         if not tensor.is_cuda:
             raise ValueError("Only support CUDA tensor sharing")
 
+        if tensor.numel() == 0:
+            # A layer-sharded rank has no allocation for non-owned layers.
+            # Preserve its shape/device without exporting a null IPC pointer.
+            self.handle_type = "empty"
+            self.tensor_shape = tuple(tensor.shape)
+            self.tensor_dtype = tensor.dtype
+            self.tensor_numel = 0
+            self.device = tensor.device if device_id == -1 else torch.device(f"cuda:{device_id}")
+            return
+
         # VMM allocations (vLLM CuMemAllocator etc.) cannot be exported via
         # cudaIpcGetMemHandle at all — the legacy IPC API rejects them. We
         # must detect this up front and route to the driver-API export path,
@@ -816,6 +826,8 @@ class TensorSharedHandle:
         raise ValueError(f"Unsupported tensor dtype: {dtype}")
 
     def get_tensor(self) -> torch.Tensor:
+        if self.handle_type == "empty":
+            return torch.empty(self.tensor_shape, dtype=self.tensor_dtype, device=self.device)
         if self.handle_type == "vmm_fabric":
             return self._import_vmm_handle(
                 self.ipc_handle,
