@@ -254,7 +254,7 @@ class CETraceReplayer:
             ),
             "num_batches": len(batch_ids) - (1 if 0 in batch_ids else 0),
             "time_span_ns": (
-                self.entries[-1].ts_ns - self.entries[0].ts_ns
+                self.entries[len(self.entries) - 1].ts_ns - self.entries[0].ts_ns
                 if len(self.entries) > 1
                 else 0
             ),
@@ -282,6 +282,9 @@ class CETraceReplayer:
         """
         from flexkv import c_ext
 
+        # Release Cython builds use wraparound=False; resolve -1 before list index.
+        if entry_idx < 0:
+            entry_idx = len(self.entries) + entry_idx
         entry = self.entries[entry_idx]
 
         # Determine override params

@@ -208,9 +208,13 @@ def _split_mooncake_registration_regions(
                 f"size={size}, max_mr_size={max_mr_size}"
             )
 
-    if regions[-1][0] + regions[-1][1] != base_ptr + mapped_size:
+    # Use len()-based indexing (not regions[-1]): Cython lowers list[-1] to
+    # PyList_GET_ITEM(..., -1), which does not support negative indices and
+    # SIGSEGVs when the multi-MR split path runs (pool > max_mr_size).
+    last_ptr, last_size = regions[len(regions) - 1]
+    if last_ptr + last_size != base_ptr + mapped_size:
         raise ValueError("Mooncake MR split does not cover mapped extent")
-    if base_ptr + logical_size > regions[-1][0] + regions[-1][1]:
+    if base_ptr + logical_size > last_ptr + last_size:
         raise ValueError("Mooncake MR split does not cover logical KV pool")
     return regions
 
