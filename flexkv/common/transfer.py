@@ -507,7 +507,11 @@ class TransferOpGraph:
                     else:
                         first = block_ids[:max_show].tolist()
                         last = block_ids[-max_show:].tolist()
-                        return f"{first[:-1]}...{last[-1]}] (n={block_ids.size})"
+                        # Avoid list[:-1]/list[-1]: Cython wraparound=False.
+                        return (
+                            f"{first[: len(first) - 1]}...{last[len(last) - 1]}] "
+                            f"(n={block_ids.size})"
+                        )
 
                 src_str = format_blocks(op.src_block_ids)
                 dst_str = format_blocks(op.dst_block_ids)

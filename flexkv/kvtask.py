@@ -213,7 +213,8 @@ class KVTaskManager:
                 master_host=self.model_config.master_host,
                 master_ports=self.model_config.master_ports,
             ))
-            self.transfer_handles[-1]._handle.send_config_to_remotes()
+            # Avoid list[-1]: release Cython builds use wraparound=False.
+            self.transfer_handles[len(self.transfer_handles) - 1]._handle.send_config_to_remotes()
 
         # Task ownership must end through completion/drain, never TTL eviction.
         # expiring-dict 1.1.2 also treats those former constructor keywords as
