@@ -61,7 +61,7 @@ swa_multi_group: 0
 | `FLEXKV_MOONCAKE_MAX_MR_SIZE_BYTES` | int | 549755813888 | 单个 Mooncake external MR 的最大字节数，也可在 YAML/JSON 中使用 `mooncake_max_mr_size_bytes`；传输层限制为 2 GiB 时设为 `2147483648` |
 | `FLEXKV_MOONCAKE_MR_SPLIT_POLICY` | str | `strict` | Mooncake external MR 切分策略：`strict` 同时保持 KV block、指针和大小对齐；`block_boundary` 保证每个 KV block 完整位于单个 MR，同时允许派生 MR 的指针/大小不对齐。2 GiB 等小 MR 上限可在 YAML/JSON 中设置 `mooncake_mr_split_policy: block_boundary` |
 | `FLEXKV_SWA_MULTI_GROUP` | int | 未设置（归一化为 2） | DeepSeek-V4 下：`0` = 不注册 SWA / attention-state / indexer-state（unified_kv_triton 或 A/B 场景），`1` = 只注册 SWA KV，`2` = 三组全注册（默认）。旧的 `true` / `false` 值会在启动时被拒绝 |
-| `FLEXKV_CUDAHOST_CHUNK_SIZE_GB` | float | 0 | HugePage host buffer 执行 `cudaHostRegister` 时的分段大小，单位为 GB。默认 `0` 表示整块一次性注册；设为大于 0 时按该大小分段注册（并对应分段反注册），可避免超大 buffer 一次注册失败。分段大小会先向下对齐到 4 KiB 页边界（预留少量对齐余量），再向下对齐到 CPU block stride 的整数倍——kernel 传输路径要求单次传输不跨越 register 分段边界。因此该值存在下限 `lcm(block_stride, 4 KiB)`，例如 DSV4 的 block stride 为 2283008 B 时下限约 17.4 MiB（0.017 GB）；低于下限会在启动时报错，提示调大该值或设为 `0` |
+| `FLEXKV_CUDAHOST_CHUNK_SIZE_GB` | float | ROCm: 1; CUDA: 0 | 显式主存注册的分段上限，单位 GiB。ROCm 默认约 1 GiB，限制 USERPTR 失效后的整段映射重建开销；CUDA 默认 0。显式 0 表示整池注册。分段先预留 4 KiB 余量，再向下对齐到 `lcm(CPU block stride, 4 KiB)`，保证每个 block 不跨段；ROCm 自动默认至少容纳一个对齐量子。显式正值小于对齐量子时启动报错。注销使用实际注册分段，kernel 使用每段 device VA 地址表。 |
 
 ---
 
@@ -108,8 +108,8 @@ swa_multi_group: 0
 
 | 环境变量 | 类型 | 默认值 | 说明 |
 |--------|------|--------|------|
-| `FLEXKV_USE_CE_TRANSFER_H2D` | bool | 0 | 是否使用 cudaMemcpyAsync 实现 Host→Device 传输，可以避免占用 SM，但是传输速度会降低 |
-| `FLEXKV_USE_CE_TRANSFER_D2H` | bool | 0 |  是否使用 cudaMemcpyAsync 实现 Device→Host 传输，可以避免占用 SM，但是传输速度会降低 |
+| `FLEXKV_USE_CE_TRANSFER_H2D` | bool | 0 | Host→Device 传输方式：`0`（CUDA/ROCm 默认）使用经典 SM kernel；`1` 使用 cudaMemcpyAsync/hipMemcpyAsync 的 CE 路径 |
+| `FLEXKV_USE_CE_TRANSFER_D2H` | bool | 0 |  Device→Host 传输方式：`0`（CUDA/ROCm 默认）使用经典 SM kernel；`1` 使用 cudaMemcpyAsync/hipMemcpyAsync 的 CE 路径 |
 | `FLEXKV_TRANSFER_NUM_CTA_H2D` | int | 4 | H2D 传输使用的 CUDA thread block (CTA) 数量，仅在`FLEXKV_USE_CE_TRANSFER_H2D`为0时生效 |
 | `FLEXKV_TRANSFER_NUM_CTA_D2H` | int | 4 | D2H 传输使用的 CUDA thread block (CTA) 数量，仅在`FLEXKV_USE_CE_TRANSFER_D2H`为0时生效 |
 | `FLEXKV_CE_PATH_OPT` | bool | 1 | 是否启用 CE 优化路径（五路自适应策略）。`0` = baseline（`PER_BLOCK` 逐块 memcpy，无优化）；`1` = 优化路径（`CONTIG_DIRECT` / `SEGMENT_DIRECT` / `SEGMENT_SCATTER` / `GATHER_SCATTER` / `GATHER_DIRECT` 自动选择，**默认**）。仅在 `FLEXKV_USE_CE_TRANSFER_H2D` 或 `FLEXKV_USE_CE_TRANSFER_D2H` 为 1 时生效 |

@@ -91,7 +91,9 @@ apt install libhiredis-dev
 ./build.sh --rocm
 ```
 
-ROCm 目标默认使用 CE（SDMA）传输，也可通过 `use_ce_transfer=false` 选择经典 CTA kernel。不构建 GDS/cuFile、nvCOMP 压缩或 NVTX tracing。ROCm PyTorch 下默认 `FLEXKV_USE_CE_TRANSFER_H2D=1` 与 `FLEXKV_USE_CE_TRANSFER_D2H=1`；将对应环境变量设为 `0` 可切换为经典 kernel。
+ROCm 目标的 H2D、D2H 默认均使用经典 CTA kernel 传输。设置 `FLEXKV_USE_CE_TRANSFER_H2D=1` 或 `FLEXKV_USE_CE_TRANSFER_D2H=1` 可将对应方向切换为 CE（SDMA）；显式 `0` 选择 kernel。不构建 GDS/cuFile、nvCOMP 压缩或 NVTX tracing。
+
+ROCm 默认将显式注册的 CPU 池按约 1 GiB 分段，限制主存页面迁移引起的 USERPTR 映射重建代价；CUDA 默认仍为整池注册。`FLEXKV_CUDAHOST_CHUNK_SIZE_GB` 可覆盖该值，显式设为 `0` 恢复整池注册。分段保持 CPU block 与系统页对齐，并使用各段的 device VA 地址表；传输完成同步保持不变。详见[根因与复现方法](docs/rocm_userptr_revalidation.md)。
 
 FlexKV 启动时会尽力检测宿主机的 AMDGPU 内核驱动版本。版本小于等于
 `6.14.14` 时会输出 `ERROR`，说明长压环境中已观察到的风险：Layerwise

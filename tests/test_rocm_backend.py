@@ -7,13 +7,12 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def test_rocm_backend_defaults_to_ce():
+def test_rocm_backend_capabilities():
     from flexkv import c_ext
     from flexkv.common.config import GLOBAL_CONFIG_FROM_ENV
 
-    # Product default remains CE (SDMA); classic kernel is opt-in via env=0.
-    assert GLOBAL_CONFIG_FROM_ENV.use_ce_transfer_h2d
-    assert GLOBAL_CONFIG_FROM_ENV.use_ce_transfer_d2h
+    # Backend selection and per-direction overrides are covered in
+    # test_transfer_backend_config.py, independently of the runner environment.
     assert not GLOBAL_CONFIG_FROM_ENV.enable_ce_memcpy2d
     assert not hasattr(c_ext, "GDSManager")
     assert not hasattr(c_ext, "ANSTransferContext")

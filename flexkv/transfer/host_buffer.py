@@ -110,7 +110,12 @@ def _align_cudahost_chunk_bytes(chunk_bytes: int, align_bytes: int) -> int:
 
 
 def _get_cudahost_chunk_bytes(align_bytes: int = 0) -> int:
-    chunk_gb = float(os.getenv("FLEXKV_CUDAHOST_CHUNK_SIZE_GB", "0"))
+    # ROCm userptr invalidation pauses every queue in the process and rebuilds
+    # each invalidated BO. A single migrating 4 KiB page in a whole-pool 128 GiB
+    # registration can therefore stall otherwise millisecond transfers for
+    # seconds. Bound the invalidated BO instead of weakening completion waits.
+    default = "1" if _is_rocm() else "0"
+    chunk_gb = float(os.getenv("FLEXKV_CUDAHOST_CHUNK_SIZE_GB", default))
     if chunk_gb <= 0:
         return 0  # no chunking
     chunk = int(chunk_gb * (1024 ** 3)) - _FLEXKV_CUDAHOST_CHUNK_SAFETY_MARGIN_BYTES
@@ -160,9 +165,9 @@ def _unpublish_host_buffer_chunks(ptr_base: int) -> None:
 def cudaHostRegister(tensor: torch.Tensor, align_bytes: int = 0) -> None:
     """Register a CPU tensor with CUDA, optionally in chunks of FLEXKV_CUDAHOST_CHUNK_SIZE_GB.
 
-    Chunked registration keeps each cudaHostRegister call under the configured size,
-    which avoids failures on very large buffers. When the chunk size is 0 (default)
-    the whole tensor is registered in a single call.
+    Chunked registration bounds the cost of ROCm userptr revalidation and avoids
+    one-shot registration failures on very large buffers. The default is 1 GiB
+    on ROCm and 0 on CUDA. An explicit 0 registers the whole tensor in one call.
 
     ``align_bytes`` (typically the CPU block stride; see ``host_register_align_bytes``)
     rounds the register chunk size down so each logical CPU block lies entirely in
@@ -195,6 +200,12 @@ def cudaHostRegister(tensor: torch.Tensor, align_bytes: int = 0) -> None:
         _unpublish_host_buffer_chunks(ptr_base)
         return
 
+    if _is_rocm() and "FLEXKV_CUDAHOST_CHUNK_SIZE_GB" not in os.environ:
+        # Preserve block atomicity for unusually large strides: the automatic
+        # limit must fit at least one complete block/page alignment quantum.
+        # Explicit user limits retain their existing fail-fast validation.
+        if align_bytes > 0:
+            chunk_size = max(chunk_size, math.lcm(align_bytes, 4096))
     aligned_chunk_size = _align_cudahost_chunk_bytes(chunk_size, align_bytes)
     if aligned_chunk_size < chunk_size:
         flexkv_logger.info(
