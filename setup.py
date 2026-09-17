@@ -323,7 +323,7 @@ enable_metrics = os.environ.get("FLEXKV_ENABLE_METRICS", "0") == "1"
 
 if IS_ROCM_BUILD:
     if enable_gds or enable_nvcomp:
-        print("ROCm CE-only build: disabling unsupported GDS and nvCOMP modules")
+        print("ROCm build: disabling unsupported GDS and nvCOMP modules")
     enable_gds = False
     enable_nvcomp = False
     os.environ["FLEXKV_ENABLE_GDS"] = "0"

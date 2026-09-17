@@ -94,7 +94,9 @@ Use a ROCm PyTorch environment with `hipcc` available, then build with:
 ./build.sh --rocm
 ```
 
-The ROCm target supports CE (SDMA) transfers by default and the classic CTA kernel via `use_ce_transfer=false`. It does not build GDS/cuFile, nvCOMP compression, or NVTX tracing. On ROCm PyTorch, `FLEXKV_USE_CE_TRANSFER_H2D=1` and `FLEXKV_USE_CE_TRANSFER_D2H=1` are the defaults; set either env var to `0` to opt into the classic kernel for that direction.
+The ROCm target defaults to classic CTA kernel transfers in both directions. Set `FLEXKV_USE_CE_TRANSFER_H2D=1` or `FLEXKV_USE_CE_TRANSFER_D2H=1` to opt into CE (SDMA) for that direction; an explicit `0` selects the kernel. It does not build GDS/cuFile, nvCOMP compression, or NVTX tracing.
+
+On ROCm, explicitly registered CPU pools default to approximately 1 GiB chunks to bound USERPTR mapping revalidation after host page migration. CUDA keeps whole-buffer registration by default. `FLEXKV_CUDAHOST_CHUNK_SIZE_GB` overrides this limit; explicit `0` restores whole-buffer registration. Chunks preserve CPU-block/page alignment and use per-chunk device addresses. Transfer completion synchronization is unchanged. See [diagnosis and reproduction](docs/rocm_userptr_revalidation.md).
 
 At startup, FlexKV performs a best-effort check of the host AMDGPU kernel
 driver version. Versions at or below `6.14.14` emit an `ERROR` describing the

@@ -805,11 +805,9 @@ GLOBAL_CONFIG_FROM_ENV: Namespace = Namespace(
 
     enable_collective_sync=bool(int(os.getenv('FLEXKV_ENABLE_COLLECTIVE_SYNC', 1))),
 
-    # ROCm default: CE on for both directions; classic CTA is opt-in via env=0.
-    use_ce_transfer_h2d=bool(int(os.getenv('FLEXKV_USE_CE_TRANSFER_H2D',
-                                          '1' if _is_rocm_runtime() else '0'))),
-    use_ce_transfer_d2h=bool(int(os.getenv('FLEXKV_USE_CE_TRANSFER_D2H',
-                                          '1' if _is_rocm_runtime() else '0'))),
+    # Classic CTA kernel is the default on CUDA and ROCm; env=1 opts into CE.
+    use_ce_transfer_h2d=bool(int(os.getenv('FLEXKV_USE_CE_TRANSFER_H2D', '0'))),
+    use_ce_transfer_d2h=bool(int(os.getenv('FLEXKV_USE_CE_TRANSFER_D2H', '0'))),
     transfer_num_cta_h2d=int(os.getenv('FLEXKV_TRANSFER_NUM_CTA_H2D', 4)),
     transfer_num_cta_d2h=int(os.getenv('FLEXKV_TRANSFER_NUM_CTA_D2H', 4)),
 
