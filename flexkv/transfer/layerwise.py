@@ -115,7 +115,10 @@ class LayerwiseTransferWorker(TransferWorkerBase):
         # would create a default context on GPU0 and starve it.
         if gpu_blocks and gpu_blocks[0]:
             self._ensure_cuda_device(gpu_blocks[0][0].device)
-        self._pin_op_buffer()
+        # Layerwise ops carry their block IDs directly; launch_transfer pins
+        # those per-op tensors. No GPU work reads the shared op buffer here.
+        # Registering it would expose this worker's queues to unrelated
+        # USERPTR invalidations of the shared buffer on ROCm.
         imported_gpu_blocks = []
         for handles_in_one_gpu in gpu_blocks:
             imported_gpu_blocks.append(self._import_tensor_handles(handles_in_one_gpu))
