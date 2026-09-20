@@ -594,12 +594,15 @@ class TransferWorkerBase(ABC):
 
     def get_transfer_block_ids(self,
                                transfer_op: WorkerTransferOp,
-                               pinned: bool = True) ->tuple[torch.Tensor, torch.Tensor]:
+                               pinned: bool = True,
+                               stage_ids: bool = False) ->tuple[torch.Tensor, torch.Tensor]:
         """
         Get transfer block ids from op buffer tensor or directly from op
         Args:
             transfer_op: WorkerTransferOp
             pinned: whether to pin the block ids tensor
+            stage_ids: copy both ID lists into owned pinned storage. Classic
+                ROCm workers use this instead of registering SharedOpPool.
         Returns:
             tuple[torch.Tensor, torch.Tensor]: src_block_ids and dst_block_ids
         """
@@ -609,18 +612,32 @@ class TransferWorkerBase(ABC):
 
         if src_slot_id == -1:
             src_block_ids = torch.from_numpy(transfer_op.src_block_ids).to(dtype=torch.int64)
-            if pinned:
+            if pinned and not stage_ids:
                 src_block_ids = src_block_ids.pin_memory()
         else:
             src_block_ids = self.op_buffer_tensor[src_slot_id, :valid_block_num]
 
         if dst_slot_id == -1:
             dst_block_ids = torch.from_numpy(transfer_op.dst_block_ids).to(dtype=torch.int64)
-            if pinned:
+            if pinned and not stage_ids:
                 dst_block_ids = dst_block_ids.pin_memory()
         else:
             dst_block_ids = self.op_buffer_tensor[dst_slot_id, :valid_block_num]
 
+        if stage_ids:
+            if not pinned:
+                raise ValueError("ID staging requires pinned storage")
+            if src_block_ids.numel() != dst_block_ids.numel():
+                raise ValueError("Source and destination ID counts must match")
+            # One allocation per op; views keep the storage alive until the
+            # synchronous classic native call (including all TP futures) ends.
+            # Do not use pin_memory() on the source view: it may return an alias
+            # when that storage was already registered elsewhere in this process.
+            staged = torch.empty((2, src_block_ids.numel()), dtype=torch.int64,
+                                 device="cpu", pin_memory=True)
+            staged[0].copy_(src_block_ids)
+            staged[1].copy_(dst_block_ids)
+            return staged[0], staged[1]
         return src_block_ids, dst_block_ids
 
     def _log_transfer_performance(self,
@@ -913,6 +930,8 @@ class WorkerHandle:
             pass
 
 class GPUCPUTransferWorker(TransferWorkerBase):  # this worker only supports non-tp and non-dp case
+    _stage_shared_block_ids = bool(getattr(torch.version, "hip", None))
+
     def __init__(self,
                  worker_id: int,
                  transfer_conn: Connection,
@@ -938,7 +957,8 @@ class GPUCPUTransferWorker(TransferWorkerBase):  # this worker only supports non
         # Bind CUDA device BEFORE host-register / IPC import / Stream creation.
         self._ensure_cuda_device(gpu_device_id)
 
-        self._pin_op_buffer()
+        if not self._stage_shared_block_ids:
+            self._pin_op_buffer()
         # Register CPU tensors with CUDA
         cpu_blocks = materialize_worker_tensor(cpu_blocks)
         flexkv_logger.info(f"Pinning CPU Memory: {cpu_blocks.numel() * cpu_blocks.element_size() / (1024 ** 3):.2f} GB")
@@ -1288,7 +1308,8 @@ class GPUCPUTransferWorker(TransferWorkerBase):  # this worker only supports non
             message=f"GPUCPUWorker.launch_transfer[{transfer_op.transfer_op_id}]",
             color="purple")
 
-        src_block_ids, dst_block_ids = self.get_transfer_block_ids(transfer_op)
+        src_block_ids, dst_block_ids = self.get_transfer_block_ids(
+            transfer_op, stage_ids=self._stage_shared_block_ids)
 
         try:
             with torch.cuda.stream(self.transfer_stream):
@@ -1327,6 +1348,8 @@ class GPUCPUTransferWorker(TransferWorkerBase):  # this worker only supports non
         return True
 
 class tpGPUCPUTransferWorker(TransferWorkerBase):
+    _stage_shared_block_ids = bool(getattr(torch.version, "hip", None))
+
     def __init__(self,
                  worker_id: int,
                  transfer_conn: Connection,
@@ -1350,10 +1373,11 @@ class tpGPUCPUTransferWorker(TransferWorkerBase):
         super().__init__(worker_id, transfer_conn, finished_ops_queue, op_buffer_tensor)
         assert len(gpu_blocks) == tp_group_size
         cpu_blocks = materialize_worker_tensor(cpu_blocks)
-        # Bind primary GPU + pin op buffer before any CUDA IPC import.
+        # Bind primary GPU before pinned staging allocation / CUDA IPC import.
         if gpu_blocks and gpu_blocks[0]:
             self._ensure_cuda_device(gpu_blocks[0][0].device)
-        self._pin_op_buffer()
+        if not self._stage_shared_block_ids:
+            self._pin_op_buffer()
         # Handle tensor import for multi-process case — set_device per GPU first.
         imported_gpu_blocks = []
         for handles_in_one_gpu in gpu_blocks:
@@ -1738,7 +1762,8 @@ class tpGPUCPUTransferWorker(TransferWorkerBase):
 
 
     def launch_transfer(self, transfer_op: WorkerTransferOp) -> bool:
-        src_block_ids, dst_block_ids = self.get_transfer_block_ids(transfer_op)
+        src_block_ids, dst_block_ids = self.get_transfer_block_ids(
+            transfer_op, stage_ids=self._stage_shared_block_ids)
         if self.tp_group_transfer_groups is not None:
             # Multi-group (heterogeneous KV) path — compression not supported here.
             start_time = time.time()

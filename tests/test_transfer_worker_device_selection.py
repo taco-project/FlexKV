@@ -1,5 +1,6 @@
 import pytest
 import torch
+from types import SimpleNamespace
 
 from flexkv.transfer import worker
 
@@ -15,11 +16,15 @@ def stop_at_first_host_registration(monkeypatch, events):
         lambda device: events.append(("set_device", device)),
     )
 
-    def register(_tensor):
+    def register(_self, _tensor, label="", align_bytes=0):
         events.append(("register", None))
         raise RegistrationStopped
 
-    monkeypatch.setattr(worker, "cudaHostRegister", register)
+    monkeypatch.setattr(worker.TransferWorkerBase, "_register_host_tensor", register)
+    monkeypatch.setattr(worker, "host_register_align_bytes", lambda *args: 0)
+    # IPC import follows the initial device bind. Keep this test GPU-free.
+    monkeypatch.setattr(worker.TransferWorkerBase, "_import_tensor_handles",
+                        lambda _self, handles: handles)
 
 
 def test_gpu_cpu_worker_selects_device_before_host_registration(monkeypatch):
@@ -56,7 +61,7 @@ def test_tp_worker_selects_registered_device_before_host_registration(monkeypatc
             op_buffer_tensor=torch.empty(0),
             gpu_blocks=[[handle], [handle]],
             cpu_blocks=torch.empty(0),
-            gpu_kv_layouts=[],
+            gpu_kv_layouts=[SimpleNamespace(kv_dim=1, num_kv_heads=1)] * 2,
             cpu_kv_layout=None,
             dtype=torch.bfloat16,
             tp_group_size=2,
