@@ -63,3 +63,11 @@ invalidation of the actual KV pools or classic D2H workers, prove the cause of a
 previous natural 240-second timeout, or validate CUDA, SSD, SWA, full-capacity
 traffic and long-duration production behavior. It does not alter timeout or
 request-recovery semantics.
+
+## Combined classic and layerwise follow-up
+
+The [combined single-P comparison](classic_id_staging_e2e.md) now includes classic
+per-operation pinned ID staging and its NumPy copy optimization in the same
+change. Apply both worker modules: leaving either shared-op registration in place
+exposes that worker to migration-induced queue pauses. CPU KV registration
+remains exposed, and full P/D and natural long-soak acceptance remain open.

@@ -96,3 +96,13 @@ Existing full-model output-consistency and production-validation limits remain.
 The optimized module also completed a 38-request P-only integration run with
 seven D2H stores and 25 layerwise H2D restores. Cold/restore first-token comparison
 matched 29/31, so the previously observed output-consistency issue remains open.
+
+## Combined single-P page-migration validation
+
+The later [single-P comparison](classic_id_staging_e2e.md) tested classic staging
+and layerwise removal separately and together with the same compiled modules.
+All 106 requests completed. Combined removal eliminated KFD evictions during
+shared-op page migration; classic-only deployment retained the layerwise stall.
+CPU KV page migration and an untraced natural first-restore tail still caused
+seconds-scale delays. The new 8K/one-token checks do not supersede the output or
+small-block performance limits above.
