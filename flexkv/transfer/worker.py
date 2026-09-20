@@ -349,6 +349,7 @@ class TransferWorkerBase(ABC):
         self.finished_ops_queue: MPQueue = finished_ops_queue
 
         self.op_buffer_tensor = op_buffer_tensor
+        self._op_buffer_numpy = None
         self._op_buffer_pinned = False
         # (tensor, label) pairs registered via _register_host_tensor / _pin_op_buffer.
         self._host_registered: List[Tuple[torch.Tensor, str]] = []
@@ -609,6 +610,25 @@ class TransferWorkerBase(ABC):
         src_slot_id = transfer_op.src_slot_id
         dst_slot_id = transfer_op.dst_slot_id
         valid_block_num = transfer_op.valid_block_num
+
+        if stage_ids and src_slot_id >= 0 and dst_slot_id >= 0:
+            if not pinned:
+                raise ValueError("ID staging requires pinned storage")
+            # SharedOpPool is CPU int64. Cache only its CPU view; it is never
+            # registered here. NumPy copies avoid creating source Tensor views
+            # and invoking PyTorch dispatch twice for these tiny ID lists.
+            if self._op_buffer_numpy is None:
+                self._op_buffer_numpy = self.op_buffer_tensor.numpy()
+            src = self._op_buffer_numpy[src_slot_id, :valid_block_num]
+            dst = self._op_buffer_numpy[dst_slot_id, :valid_block_num]
+            staged = torch.empty((2, len(src)), dtype=torch.int64,
+                                 device="cpu", pin_memory=True)
+            staged_numpy = staged.numpy()
+            np.copyto(staged_numpy[0], src)
+            np.copyto(staged_numpy[1], dst)
+            # Each op still owns a separate allocation. Returned views keep it
+            # alive through all synchronous native calls and TP futures.
+            return staged.unbind(0)
 
         if src_slot_id == -1:
             src_block_ids = torch.from_numpy(transfer_op.src_block_ids).to(dtype=torch.int64)

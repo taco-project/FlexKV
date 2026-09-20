@@ -64,3 +64,35 @@ cause of the original natural 240-second timeout or production PD stability.
 Compression-specific paths and CUDA device execution were not validated here.
 Detailed measurements and run scripts are retained in the adjacent experiment
 workspace `classic-staging/`.
+
+## Reducing shared-slot preparation overhead
+
+The shared-slot path now caches a CPU NumPy view of the operation pool and uses
+`np.copyto` into each operation's independent pinned Tensor. `unbind(0)` returns
+the ID views. This avoids source Tensor slicing and two PyTorch copy dispatches;
+storage ownership and native synchronization remain unchanged. Direct-ID inputs
+retain the previous path. No reusable staging slab is introduced.
+
+A same-host three-version comparison on 2026-09-20 included both the registered
+baseline and the first staging implementation. With CPU 0–15 / NUMA node 0 bound,
+30 warmups and 400 samples per configuration, two processes per version:
+
+| TP8 CTA, one block | Registered | Previous staging | NumPy staging |
+|---|---:|---:|---:|
+| H2D median | 171.98 us | 182.00 us | 175.12 us |
+| D2H median | 56.79 us | 68.05 us | 62.26 us |
+
+The added worker-call cost decreased from 10.02 to 3.14 us for H2D and from 11.26
+to 5.47 us for D2H. Relative to registered baseline, residual median regressions
+are 1.83% and 9.63%; this is not a zero-overhead path. P95 also improved compared
+to previous staging. The wider unbound single/TP8, CTA/CE matrix and a focused
+repeat are retained in the adjacent `classic-staging-opt/` experiment directory.
+
+The compiled candidate passed the same 16 tests. Alternating NUMA migration of
+an unused op-pool page kept all candidate cases below 0.28 ms without observed
+KFD eviction/restore, versus 41.8–42.8 ms with eviction for registered baseline.
+Existing full-model output-consistency and production-validation limits remain.
+
+The optimized module also completed a 38-request P-only integration run with
+seven D2H stores and 25 layerwise H2D restores. Cold/restore first-token comparison
+matched 29/31, so the previously observed output-consistency issue remains open.
