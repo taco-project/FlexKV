@@ -37,3 +37,24 @@ print(json.dumps([config.use_ce_transfer_h2d, config.use_ce_transfer_d2h]))
         cwd=Path(__file__).resolve().parents[1],
     )
     assert json.loads(output.strip().splitlines()[-1]) == expected
+
+
+@pytest.mark.parametrize('hip_version', [None, '7.2'])
+@pytest.mark.parametrize('override', [None, '0', '1'])
+def test_memcpy2d_default_and_opt_in(hip_version, override):
+    env = os.environ.copy()
+    env.pop('FLEXKV_ENABLE_CE_MEMCPY2D', None)
+    if override is not None:
+        env['FLEXKV_ENABLE_CE_MEMCPY2D'] = override
+    code = f'''
+import json
+import torch
+import flexkv.common.memory_handle
+torch.version.hip = {hip_version!r}
+from flexkv.common.config import GLOBAL_CONFIG_FROM_ENV as config
+print(json.dumps(config.enable_ce_memcpy2d))
+'''
+    output = subprocess.check_output([sys.executable, '-c', code], env=env, text=True,
+                                     cwd=Path(__file__).resolve().parents[1])
+    expected = bool(int(override)) if override is not None else hip_version is None
+    assert json.loads(output.strip().splitlines()[-1]) == expected

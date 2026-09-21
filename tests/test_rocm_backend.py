@@ -1,3 +1,4 @@
+import os
 import pytest
 import torch
 
@@ -13,7 +14,8 @@ def test_rocm_backend_capabilities():
 
     # Backend selection and per-direction overrides are covered in
     # test_transfer_backend_config.py, independently of the runner environment.
-    assert not GLOBAL_CONFIG_FROM_ENV.enable_ce_memcpy2d
+    assert GLOBAL_CONFIG_FROM_ENV.enable_ce_memcpy2d == bool(
+        int(os.getenv('FLEXKV_ENABLE_CE_MEMCPY2D', '0')))
     assert not hasattr(c_ext, "GDSManager")
     assert not hasattr(c_ext, "ANSTransferContext")
 

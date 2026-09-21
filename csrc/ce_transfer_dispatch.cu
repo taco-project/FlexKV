@@ -190,14 +190,105 @@ void transfer_kv_blocks(
 #endif
   }
 
-  CETransferConfig rocm_ce_config = ce_config;
-  // The CUDA memcpy2D fast path is intentionally disabled on ROCm until
-  // independently tuned.
-  rocm_ce_config.enable_memcpy2d = false;
-
   const CEAnalysis analysis = analyze_ce_transfer(
       gpu_block_ids, cpu_block_ids, num_blocks, cpu_block_stride_in_bytes,
       chunk_size_in_bytes, gpu_block_stride_in_bytes);
+
+  // Opt-in ROCm H2D rectangles avoid CPU gather/staging and keep the caller's
+  // stream asynchronous. Each rectangle must remain within one hipHostRegister
+  // interval: adjacent host intervals can have unrelated device mappings.
+  const int64_t gpu_pitch =
+      gpu_tensor_handler.gpu_block_stride * static_cast<int64_t>(sizeof(int64_t));
+  if (ce_config.enable_memcpy2d && ce_config.path_opt_enabled &&
+      ce_config.force_path < 0 && is_host_to_device &&
+      analysis.gpu_phys_contig &&
+      analysis.num_segments <= ce_config.segment_threshold &&
+      gpu_pitch >= chunk_size_in_bytes &&
+      cpu_block_stride_in_bytes >= chunk_size_in_bytes) {
+    const HostBufferChunkMap chunk_map = lookup_host_buffer_chunk_map(cpu_ptr);
+    ce_trace_log(static_cast<int>(Type), true, num_blocks, start_layer_id,
+                 num_layers, kv_dim, chunk_size_in_bytes,
+                 gpu_tensor_handler.gpu_kv_stride * (int64_t)sizeof(int64_t),
+                 gpu_pitch,
+                 gpu_tensor_handler.gpu_layer_stride * (int64_t)sizeof(int64_t),
+                 cpu_kv_stride_in_bytes, cpu_layer_stride_in_bytes,
+                 cpu_block_stride_in_bytes, gpu_startoff_inside_chunks,
+                 cpu_startoff_inside_chunks, ce_config, analysis, true,
+                 CEPath::SEGMENT_SCATTER, gpu_block_ids, cpu_block_ids);
+    for (int layer = start_layer_id; layer < start_layer_id + num_layers; ++layer) {
+      for (int kv = 0; kv < kv_dim; ++kv) {
+        for (const auto &segment : analysis.segments) {
+          int copied = 0;
+          while (copied < segment.nr_blocks) {
+            const int index = segment.start_k + copied;
+            char *host = static_cast<char *>(cpu_ptr) +
+                         layer * cpu_layer_stride_in_bytes +
+                         kv * cpu_kv_stride_in_bytes + cpu_startoff_inside_chunks +
+                         cpu_block_ids[index] * cpu_block_stride_in_bytes;
+            char *device = reinterpret_cast<char *>(ptr_at<Type>(
+                               gpu_tensor_handler, layer, kv, gpu_block_ids[index])) +
+                           gpu_startoff_inside_chunks;
+            int64_t height = segment.nr_blocks - copied;
+            if (chunk_map.host_base != nullptr) {
+              const int64_t offset = host - chunk_map.host_base;
+              TORCH_CHECK(offset >= 0 && offset < chunk_map.total_bytes &&
+                              chunk_map.chunk_bytes > 0,
+                          "ROCm H2D rectangle is outside its registered host pool");
+              const int64_t chunk_remaining =
+                  chunk_map.chunk_bytes - offset % chunk_map.chunk_bytes;
+              const int64_t pool_remaining = chunk_map.total_bytes - offset;
+              // hipify rewrites std::min to ::min, which can select a 32-bit
+              // overload for int64_t on the host. Pools exceed 2/4 GiB here.
+              const int64_t available = chunk_remaining < pool_remaining
+                                            ? chunk_remaining : pool_remaining;
+              TORCH_CHECK(available >= chunk_size_in_bytes,
+                          "ROCm H2D row crosses a host registration boundary: offset=",
+                          offset, " chunk=", chunk_map.chunk_bytes,
+                          " remaining=", available, " width=", chunk_size_in_bytes,
+                          " stride=", cpu_block_stride_in_bytes,
+                          " block=", cpu_block_ids[index], " layer=", layer);
+              const int64_t rows_remaining =
+                  (available - chunk_size_in_bytes) / cpu_block_stride_in_bytes + 1;
+              if (height > rows_remaining) {
+                height = rows_remaining;
+              }
+            }
+            const cudaError_t status = cudaMemcpy2DAsync(
+                device, gpu_pitch, host, cpu_block_stride_in_bytes,
+                chunk_size_in_bytes, height, cudaMemcpyHostToDevice, stream);
+            TORCH_CHECK(status == cudaSuccess,
+                        "ROCm H2D rectangle submission failed: ",
+                        cudaGetErrorString(status));
+            copied += static_cast<int>(height);
+          }
+        }
+      }
+    }
+    if (sync) {
+      TORCH_CHECK(cudaStreamSynchronize(stream) == cudaSuccess,
+                  "ROCm H2D rectangle synchronization failed");
+    }
+    return;
+  }
+
+  // The opt-in is a rectangle-or-classic H2D policy. Fragmented requests must
+  // not regress to the CPU gather/staging CE path when rectangles are ineligible.
+  // Explicit CE path overrides still retain their original diagnostic behavior.
+  if (ce_config.enable_memcpy2d && ce_config.path_opt_enabled &&
+      ce_config.force_path < 0 && is_host_to_device) {
+    transfer_kv_blocks<Type>(
+        num_blocks, start_layer_id, num_layers, gpu_block_ids, gpu_tensor_handler,
+        gpu_startoff_inside_chunks, cpu_block_ids, cpu_ptr, cpu_kv_stride_in_bytes,
+        cpu_layer_stride_in_bytes, cpu_block_stride_in_bytes,
+        cpu_startoff_inside_chunks, chunk_size_in_bytes, stream, transfer_num_cta,
+        is_host_to_device, false, kv_dim, gpu_block_stride_in_bytes, sync,
+        ce_config, enable_trace);
+    return;
+  }
+
+  CETransferConfig rocm_ce_config = ce_config;
+  // Other ROCm cases retain the established CE paths, including D2H.
+  rocm_ce_config.enable_memcpy2d = false;
 
   if (!rocm_ce_config.path_opt_enabled) {
     ce_trace_log(static_cast<int>(Type), is_host_to_device,
