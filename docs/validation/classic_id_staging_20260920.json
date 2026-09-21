@@ -1,0 +1,2781 @@
+{
+  "date": "2026-09-20",
+  "source_head": "85b8b2e",
+  "image": "sha256:3c43ca89382aaab5aa53e791131a85443f08636f5515d7c98c1ad1e9122ff7f9",
+  "runtime": {
+    "torch": "2.11.0+rocm7.14.0",
+    "hip": "7.14.60850",
+    "loaded": {
+      "/opt/python/lib/python3.12/site-packages/flexkv/transfer/worker.cpython-312-x86_64-linux-gnu.so": "69b5d64ec6e811d0bc39a36fc0f5a76bc69cd4391ad43ee9a2cf77da7033da2f",
+      "/opt/python/lib/python3.12/site-packages/flexkv/transfer/layerwise.cpython-312-x86_64-linux-gnu.so": "2315755b1c2f7056a5cfd8e29b84cf9a0be55777fd0c1498331ab3564d3a044d"
+    }
+  },
+  "native_c_ext_sha256": "e72bf93451c83f47a546eb37daa0577b9aace128f5d11936ed8db49cc6a64af4",
+  "workload": {
+    "gpu": "8x MI308X",
+    "amdgpu": "6.14.14",
+    "model": "HY4 FP8",
+    "tp": 8,
+    "cp": 8,
+    "input_tokens": 8192,
+    "output_tokens": 1,
+    "bootstrap": "single-P fake decode bootstrap",
+    "concurrent_requests": "one L2 restore plus one independent cold request",
+    "cpu_kv_bytes": 68718094848,
+    "shared_op_pool_bytes": 318767104,
+    "hsa_userptr_for_paged_mem": 0,
+    "cpu_hugepages": false,
+    "registration_chunk_gib_config": 1,
+    "cpu_kv_aligned_chunk_bytes": 1046163456,
+    "copy_backend": "CTA",
+    "injection": "move_pages on one unused page; alternate NUMA nodes 0/1",
+    "injection_seconds": 6,
+    "requested_interval_ms": [
+      20,
+      1
+    ],
+    "trials_per_interval": 3,
+    "order": [
+      "A0",
+      "C0",
+      "B0",
+      "A1"
+    ]
+  },
+  "arms": {
+    "A0": {
+      "requests": {
+        "groups": 15,
+        "requests": 31,
+        "all_http_200": true,
+        "all_cold_store_confirmed": true
+      },
+      "shared_op_registrations": 2,
+      "all_actual_h2d": true,
+      "all_actual_store": true,
+      "signals": {
+        "Scheduler hit an exception": 0,
+        "status=timeout": 0,
+        "Health check failed": 0,
+        "Traceback (most recent call last)": 0
+      },
+      "foreign_gpu": false,
+      "guard_returncode": "0",
+      "unclosed_kfd_pairs": 0,
+      "first_token_text_matches": 15,
+      "first_token_text_comparisons": 15,
+      "groups": [
+        {
+          "case": "control-0",
+          "target": null,
+          "interval_ms": 0,
+          "restore_s": 4.267285346984863,
+          "cold_s": 4.268071889877319,
+          "cache_ready_s": 4.289612293243408,
+          "worker_s": {
+            "H2D": [
+              2.2893
+            ],
+            "D2H": [
+              0.0034
+            ]
+          },
+          "evictions_by_role": {
+            "tpGPUCPUTransferWorker": 16,
+            "LayerwiseTransferWorker": 16
+          },
+          "max_pause_s_by_role": {
+            "LayerwiseTransferWorker": 1.968253378989175,
+            "tpGPUCPUTransferWorker": 1.2813279959373176
+          },
+          "actual_h2d": true,
+          "actual_store": true
+        },
+        {
+          "case": "control-1",
+          "target": null,
+          "interval_ms": 0,
+          "restore_s": 2.1489615440368652,
+          "cold_s": 2.0257174968719482,
+          "cache_ready_s": 2.171283721923828,
+          "worker_s": {
+            "H2D": [
+              0.0381
+            ],
+            "D2H": [
+              0.0033
+            ]
+          },
+          "evictions_by_role": {},
+          "max_pause_s_by_role": {},
+          "actual_h2d": true,
+          "actual_store": true
+        },
+        {
+          "case": "control-2",
+          "target": null,
+          "interval_ms": 0,
+          "restore_s": 2.1503303050994873,
+          "cold_s": 2.027531385421753,
+          "cache_ready_s": 2.172668218612671,
+          "worker_s": {
+            "H2D": [
+              0.0383
+            ],
+            "D2H": [
+              0.0033
+            ]
+          },
+          "evictions_by_role": {},
+          "max_pause_s_by_role": {},
+          "actual_h2d": true,
+          "actual_store": true
+        },
+        {
+          "case": "op-20ms-0",
+          "target": "op",
+          "interval_ms": 20,
+          "restore_s": 2.4227163791656494,
+          "cold_s": 2.4238553047180176,
+          "cache_ready_s": 2.486983060836792,
+          "worker_s": {
+            "H2D": [
+              0.114
+            ],
+            "D2H": [
+              0.0419
+            ]
+          },
+          "evictions_by_role": {
+            "tpGPUCPUTransferWorker": 688,
+            "LayerwiseTransferWorker": 688
+          },
+          "max_pause_s_by_role": {
+            "LayerwiseTransferWorker": 0.06724925292655826,
+            "tpGPUCPUTransferWorker": 0.06424314598552883
+          },
+          "actual_h2d": true,
+          "actual_store": true,
+          "injection_result": {
+            "phase": "done",
+            "time": 1789903657.6519597,
+            "elapsed_s": 6.034927536034957,
+            "attempts": 172,
+            "statuses": [
+              {
+                "rc": 1,
+                "page_status": -999,
+                "errno": 0,
+                "count": 86
+              },
+              {
+                "rc": 0,
+                "page_status": 1,
+                "errno": 0,
+                "count": 86
+              }
+            ]
+          }
+        },
+        {
+          "case": "op-20ms-1",
+          "target": "op",
+          "interval_ms": 20,
+          "restore_s": 2.6470389366149902,
+          "cold_s": 2.492816925048828,
+          "cache_ready_s": 2.711333990097046,
+          "worker_s": {
+            "H2D": [
+              0.1195
+            ],
+            "D2H": [
+              0.0417
+            ]
+          },
+          "evictions_by_role": {
+            "tpGPUCPUTransferWorker": 696,
+            "LayerwiseTransferWorker": 696
+          },
+          "max_pause_s_by_role": {
+            "LayerwiseTransferWorker": 0.06274990201927722,
+            "tpGPUCPUTransferWorker": 0.06489665701519698
+          },
+          "actual_h2d": true,
+          "actual_store": true,
+          "injection_result": {
+            "phase": "done",
+            "time": 1789903664.084384,
+            "elapsed_s": 6.0243208589963615,
+            "attempts": 173,
+            "statuses": [
+              {
+                "rc": 1,
+                "page_status": -999,
+                "errno": 0,
+                "count": 87
+              },
+              {
+                "rc": 0,
+                "page_status": 1,
+                "errno": 0,
+                "count": 86
+              }
+            ]
+          }
+        },
+        {
+          "case": "op-20ms-2",
+          "target": "op",
+          "interval_ms": 20,
+          "restore_s": 2.46622371673584,
+          "cold_s": 2.4674084186553955,
+          "cache_ready_s": 2.5306925773620605,
+          "worker_s": {
+            "H2D": [
+              0.0998
+            ],
+            "D2H": [
+              0.059
+            ]
+          },
+          "evictions_by_role": {
+            "tpGPUCPUTransferWorker": 696,
+            "LayerwiseTransferWorker": 696
+          },
+          "max_pause_s_by_role": {
+            "LayerwiseTransferWorker": 0.06474118097685277,
+            "tpGPUCPUTransferWorker": 0.06461418198887259
+          },
+          "actual_h2d": true,
+          "actual_store": true,
+          "injection_result": {
+            "phase": "done",
+            "time": 1789903670.4820893,
+            "elapsed_s": 6.008261117036454,
+            "attempts": 173,
+            "statuses": [
+              {
+                "rc": 1,
+                "page_status": -999,
+                "errno": 0,
+                "count": 87
+              },
+              {
+                "rc": 0,
+                "page_status": 1,
+                "errno": 0,
+                "count": 86
+              }
+            ]
+          }
+        },
+        {
+          "case": "op-1ms-0",
+          "target": "op",
+          "interval_ms": 1,
+          "restore_s": 6.235992431640625,
+          "cold_s": 6.233766317367554,
+          "cache_ready_s": 6.258907794952393,
+          "worker_s": {
+            "H2D": [
+              5.5845
+            ],
+            "D2H": [
+              0.0032
+            ]
+          },
+          "evictions_by_role": {
+            "tpGPUCPUTransferWorker": 16,
+            "LayerwiseTransferWorker": 48
+          },
+          "max_pause_s_by_role": {
+            "LayerwiseTransferWorker": 5.740879358025268,
+            "tpGPUCPUTransferWorker": 5.797767701908015
+          },
+          "actual_h2d": true,
+          "actual_store": true,
+          "injection_result": {
+            "phase": "done",
+            "time": 1789903676.9000862,
+            "elapsed_s": 6.00086322997231,
+            "attempts": 5175,
+            "statuses": [
+              {
+                "rc": 1,
+                "page_status": -999,
+                "errno": 0,
+                "count": 2588
+              },
+              {
+                "rc": 0,
+                "page_status": 1,
+                "errno": 0,
+                "count": 2587
+              }
+            ]
+          }
+        },
+        {
+          "case": "op-1ms-1",
+          "target": "op",
+          "interval_ms": 1,
+          "restore_s": 7.923125743865967,
+          "cold_s": 7.922034978866577,
+          "cache_ready_s": 7.944262981414795,
+          "worker_s": {
+            "H2D": [
+              5.9425
+            ],
+            "D2H": [
+              0.0034
+            ]
+          },
+          "evictions_by_role": {
+            "tpGPUCPUTransferWorker": 8,
+            "LayerwiseTransferWorker": 8
+          },
+          "max_pause_s_by_role": {
+            "LayerwiseTransferWorker": 6.0163705709856,
+            "tpGPUCPUTransferWorker": 6.021500256028958
+          },
+          "actual_h2d": true,
+          "actual_store": true,
+          "injection_result": {
+            "phase": "done",
+            "time": 1789903683.6374984,
+            "elapsed_s": 6.000419749994762,
+            "attempts": 5326,
+            "statuses": [
+              {
+                "rc": 1,
+                "page_status": -999,
+                "errno": 0,
+                "count": 2663
+              },
+              {
+                "rc": 0,
+                "page_status": 1,
+                "errno": 0,
+                "count": 2663
+              }
+            ]
+          }
+        },
+        {
+          "case": "op-1ms-2",
+          "target": "op",
+          "interval_ms": 1,
+          "restore_s": 6.2157557010650635,
+          "cold_s": 6.213353157043457,
+          "cache_ready_s": 6.23866081237793,
+          "worker_s": {
+            "H2D": [
+              5.5973
+            ],
+            "D2H": [
+              0.0032
+            ]
+          },
+          "evictions_by_role": {
+            "tpGPUCPUTransferWorker": 8,
+            "LayerwiseTransferWorker": 72
+          },
+          "max_pause_s_by_role": {
+            "LayerwiseTransferWorker": 5.471134371939115,
+            "tpGPUCPUTransferWorker": 6.030959276948124
+          },
+          "actual_h2d": true,
+          "actual_store": true,
+          "injection_result": {
+            "phase": "done",
+            "time": 1789903692.0596,
+            "elapsed_s": 6.000906384899281,
+            "attempts": 5145,
+            "statuses": [
+              {
+                "rc": 1,
+                "page_status": -999,
+                "errno": 0,
+                "count": 2573
+              },
+              {
+                "rc": 0,
+                "page_status": 1,
+                "errno": 0,
+                "count": 2572
+              }
+            ]
+          }
+        },
+        {
+          "case": "kv-20ms-0",
+          "target": "kv",
+          "interval_ms": 20,
+          "restore_s": 2.3481647968292236,
+          "cold_s": 2.3492562770843506,
+          "cache_ready_s": 2.371495008468628,
+          "worker_s": {
+            "H2D": [
+              0.1815
+            ],
+            "D2H": [
+              0.0103
+            ]
+          },
+          "evictions_by_role": {
+            "tpGPUCPUTransferWorker": 480,
+            "LayerwiseTransferWorker": 488
+          },
+          "max_pause_s_by_role": {
+            "LayerwiseTransferWorker": 0.0989536140114069,
+            "tpGPUCPUTransferWorker": 0.1896200010087341
+          },
+          "actual_h2d": true,
+          "actual_store": true,
+          "injection_result": {
+            "phase": "done",
+            "time": 1789903698.8169308,
+            "elapsed_s": 6.040355043020099,
+            "attempts": 122,
+            "statuses": [
+              {
+                "rc": 1,
+                "page_status": -999,
+                "errno": 0,
+                "count": 61
+              },
+              {
+                "rc": 0,
+                "page_status": 0,
+                "errno": 0,
+                "count": 61
+              }
+            ]
+          }
+        },
+        {
+          "case": "kv-20ms-1",
+          "target": "kv",
+          "interval_ms": 20,
+          "restore_s": 2.3710074424743652,
+          "cold_s": 2.2244772911071777,
+          "cache_ready_s": 2.559122323989868,
+          "worker_s": {
+            "H2D": [
+              0.1603
+            ],
+            "D2H": [
+              0.1755
+            ]
+          },
+          "evictions_by_role": {
+            "tpGPUCPUTransferWorker": 400,
+            "LayerwiseTransferWorker": 488
+          },
+          "max_pause_s_by_role": {
+            "LayerwiseTransferWorker": 0.1016812059096992,
+            "tpGPUCPUTransferWorker": 0.8029292790452018
+          },
+          "actual_h2d": true,
+          "actual_store": true,
+          "injection_result": {
+            "phase": "done",
+            "time": 1789903705.230258,
+            "elapsed_s": 6.025774770998396,
+            "attempts": 121,
+            "statuses": [
+              {
+                "rc": 1,
+                "page_status": -999,
+                "errno": 0,
+                "count": 61
+              },
+              {
+                "rc": 0,
+                "page_status": 0,
+                "errno": 0,
+                "count": 60
+              }
+            ]
+          }
+        },
+        {
+          "case": "kv-20ms-2",
+          "target": "kv",
+          "interval_ms": 20,
+          "restore_s": 0.7426340579986572,
+          "cold_s": 2.6881492137908936,
+          "cache_ready_s": 2.7724757194519043,
+          "worker_s": {
+            "H2D": [
+              0.1001
+            ],
+            "D2H": [
+              0.0742
+            ]
+          },
+          "evictions_by_role": {
+            "tpGPUCPUTransferWorker": 480,
+            "LayerwiseTransferWorker": 488
+          },
+          "max_pause_s_by_role": {
+            "LayerwiseTransferWorker": 0.0981343958992511,
+            "tpGPUCPUTransferWorker": 0.19484613102395087
+          },
+          "actual_h2d": true,
+          "actual_store": true,
+          "injection_result": {
+            "phase": "done",
+            "time": 1789903711.6779587,
+            "elapsed_s": 6.019245687057264,
+            "attempts": 121,
+            "statuses": [
+              {
+                "rc": 1,
+                "page_status": -999,
+                "errno": 0,
+                "count": 61
+              },
+              {
+                "rc": 0,
+                "page_status": 0,
+                "errno": 0,
+                "count": 60
+              }
+            ]
+          }
+        },
+        {
+          "case": "kv-1ms-0",
+          "target": "kv",
+          "interval_ms": 1,
+          "restore_s": 7.956669330596924,
+          "cold_s": 7.957524061203003,
+          "cache_ready_s": 7.980191707611084,
+          "worker_s": {
+            "H2D": [
+              5.9848
+            ],
+            "D2H": [
+              0.0033
+            ]
+          },
+          "evictions_by_role": {
+            "tpGPUCPUTransferWorker": 8,
+            "LayerwiseTransferWorker": 16
+          },
+          "max_pause_s_by_role": {
+            "LayerwiseTransferWorker": 5.973041453980841,
+            "tpGPUCPUTransferWorker": 6.061492340057157
+          },
+          "actual_h2d": true,
+          "actual_store": true,
+          "injection_result": {
+            "phase": "done",
+            "time": 1789903718.0772727,
+            "elapsed_s": 6.000912221963517,
+            "attempts": 5322,
+            "statuses": [
+              {
+                "rc": 1,
+                "page_status": -999,
+                "errno": 0,
+                "count": 2661
+              },
+              {
+                "rc": 0,
+                "page_status": 0,
+                "errno": 0,
+                "count": 2661
+              }
+            ]
+          }
+        },
+        {
+          "case": "kv-1ms-1",
+          "target": "kv",
+          "interval_ms": 1,
+          "restore_s": 6.287549734115601,
+          "cold_s": 6.281855821609497,
+          "cache_ready_s": 6.310781955718994,
+          "worker_s": {
+            "H2D": [
+              5.6339
+            ],
+            "D2H": [
+              0.0033
+            ]
+          },
+          "evictions_by_role": {
+            "tpGPUCPUTransferWorker": 8,
+            "LayerwiseTransferWorker": 8
+          },
+          "max_pause_s_by_role": {
+            "LayerwiseTransferWorker": 6.063600877998397,
+            "tpGPUCPUTransferWorker": 6.068630922003649
+          },
+          "actual_h2d": true,
+          "actual_store": true,
+          "injection_result": {
+            "phase": "done",
+            "time": 1789903726.5350358,
+            "elapsed_s": 6.001075918087736,
+            "attempts": 5375,
+            "statuses": [
+              {
+                "rc": 1,
+                "page_status": -999,
+                "errno": 0,
+                "count": 2688
+              },
+              {
+                "rc": 0,
+                "page_status": 0,
+                "errno": 0,
+                "count": 2687
+              }
+            ]
+          }
+        },
+        {
+          "case": "kv-1ms-2",
+          "target": "kv",
+          "interval_ms": 1,
+          "restore_s": 6.517249584197998,
+          "cold_s": 8.192864656448364,
+          "cache_ready_s": 8.215306520462036,
+          "worker_s": {
+            "H2D": [
+              5.9454
+            ],
+            "D2H": [
+              0.0032
+            ]
+          },
+          "evictions_by_role": {
+            "tpGPUCPUTransferWorker": 16,
+            "LayerwiseTransferWorker": 24
+          },
+          "max_pause_s_by_role": {
+            "LayerwiseTransferWorker": 5.851087340968661,
+            "tpGPUCPUTransferWorker": 5.865916704991832
+          },
+          "actual_h2d": true,
+          "actual_store": true,
+          "injection_result": {
+            "phase": "done",
+            "time": 1789903733.3216767,
+            "elapsed_s": 6.000271810917184,
+            "attempts": 5210,
+            "statuses": [
+              {
+                "rc": 1,
+                "page_status": -999,
+                "errno": 0,
+                "count": 2605
+              },
+              {
+                "rc": 0,
+                "page_status": 0,
+                "errno": 0,
+                "count": 2605
+              }
+            ]
+          }
+        }
+      ],
+      "aggregated": {
+        "control": {
+          "restore_s": {
+            "n": 3,
+            "min": 2.1489615440368652,
+            "median": 2.1503303050994873,
+            "max": 4.267285346984863
+          },
+          "cold_s": {
+            "n": 3,
+            "min": 2.0257174968719482,
+            "median": 2.027531385421753,
+            "max": 4.268071889877319
+          },
+          "cache_ready_s": {
+            "n": 3,
+            "min": 2.171283721923828,
+            "median": 2.172668218612671,
+            "max": 4.289612293243408
+          },
+          "worker_s": {
+            "H2D": {
+              "n": 3,
+              "min": 0.0381,
+              "median": 0.0383,
+              "max": 2.2893
+            },
+            "D2H": {
+              "n": 3,
+              "min": 0.0033,
+              "median": 0.0033,
+              "max": 0.0034
+            }
+          },
+          "evictions_by_role": {
+            "tpGPUCPUTransferWorker": 16,
+            "LayerwiseTransferWorker": 16
+          }
+        },
+        "kv-1ms": {
+          "restore_s": {
+            "n": 3,
+            "min": 6.287549734115601,
+            "median": 6.517249584197998,
+            "max": 7.956669330596924
+          },
+          "cold_s": {
+            "n": 3,
+            "min": 6.281855821609497,
+            "median": 7.957524061203003,
+            "max": 8.192864656448364
+          },
+          "cache_ready_s": {
+            "n": 3,
+            "min": 6.310781955718994,
+            "median": 7.980191707611084,
+            "max": 8.215306520462036
+          },
+          "worker_s": {
+            "H2D": {
+              "n": 3,
+              "min": 5.6339,
+              "median": 5.9454,
+              "max": 5.9848
+            },
+            "D2H": {
+              "n": 3,
+              "min": 0.0032,
+              "median": 0.0033,
+              "max": 0.0033
+            }
+          },
+          "evictions_by_role": {
+            "tpGPUCPUTransferWorker": 32,
+            "LayerwiseTransferWorker": 48
+          }
+        },
+        "kv-20ms": {
+          "restore_s": {
+            "n": 3,
+            "min": 0.7426340579986572,
+            "median": 2.3481647968292236,
+            "max": 2.3710074424743652
+          },
+          "cold_s": {
+            "n": 3,
+            "min": 2.2244772911071777,
+            "median": 2.3492562770843506,
+            "max": 2.6881492137908936
+          },
+          "cache_ready_s": {
+            "n": 3,
+            "min": 2.371495008468628,
+            "median": 2.559122323989868,
+            "max": 2.7724757194519043
+          },
+          "worker_s": {
+            "H2D": {
+              "n": 3,
+              "min": 0.1001,
+              "median": 0.1603,
+              "max": 0.1815
+            },
+            "D2H": {
+              "n": 3,
+              "min": 0.0103,
+              "median": 0.0742,
+              "max": 0.1755
+            }
+          },
+          "evictions_by_role": {
+            "tpGPUCPUTransferWorker": 1360,
+            "LayerwiseTransferWorker": 1464
+          }
+        },
+        "op-1ms": {
+          "restore_s": {
+            "n": 3,
+            "min": 6.2157557010650635,
+            "median": 6.235992431640625,
+            "max": 7.923125743865967
+          },
+          "cold_s": {
+            "n": 3,
+            "min": 6.213353157043457,
+            "median": 6.233766317367554,
+            "max": 7.922034978866577
+          },
+          "cache_ready_s": {
+            "n": 3,
+            "min": 6.23866081237793,
+            "median": 6.258907794952393,
+            "max": 7.944262981414795
+          },
+          "worker_s": {
+            "H2D": {
+              "n": 3,
+              "min": 5.5845,
+              "median": 5.5973,
+              "max": 5.9425
+            },
+            "D2H": {
+              "n": 3,
+              "min": 0.0032,
+              "median": 0.0032,
+              "max": 0.0034
+            }
+          },
+          "evictions_by_role": {
+            "tpGPUCPUTransferWorker": 32,
+            "LayerwiseTransferWorker": 128
+          }
+        },
+        "op-20ms": {
+          "restore_s": {
+            "n": 3,
+            "min": 2.4227163791656494,
+            "median": 2.46622371673584,
+            "max": 2.6470389366149902
+          },
+          "cold_s": {
+            "n": 3,
+            "min": 2.4238553047180176,
+            "median": 2.4674084186553955,
+            "max": 2.492816925048828
+          },
+          "cache_ready_s": {
+            "n": 3,
+            "min": 2.486983060836792,
+            "median": 2.5306925773620605,
+            "max": 2.711333990097046
+          },
+          "worker_s": {
+            "H2D": {
+              "n": 3,
+              "min": 0.0998,
+              "median": 0.114,
+              "max": 0.1195
+            },
+            "D2H": {
+              "n": 3,
+              "min": 0.0417,
+              "median": 0.0419,
+              "max": 0.059
+            }
+          },
+          "evictions_by_role": {
+            "tpGPUCPUTransferWorker": 2080,
+            "LayerwiseTransferWorker": 2080
+          }
+        }
+      }
+    },
+    "A1": {
+      "requests": {
+        "groups": 6,
+        "requests": 13,
+        "all_http_200": true,
+        "all_cold_store_confirmed": true
+      },
+      "shared_op_registrations": 2,
+      "all_actual_h2d": true,
+      "all_actual_store": true,
+      "signals": {
+        "Scheduler hit an exception": 0,
+        "status=timeout": 0,
+        "Health check failed": 0,
+        "Traceback (most recent call last)": 0
+      },
+      "foreign_gpu": false,
+      "guard_returncode": "0",
+      "unclosed_kfd_pairs": 0,
+      "first_token_text_matches": 6,
+      "first_token_text_comparisons": 6,
+      "groups": [
+        {
+          "case": "control-0",
+          "target": null,
+          "interval_ms": 0,
+          "restore_s": 2.156726837158203,
+          "cold_s": 2.031355142593384,
+          "cache_ready_s": 2.1772661209106445,
+          "worker_s": {
+            "H2D": [
+              0.0963
+            ],
+            "D2H": [
+              0.0032
+            ]
+          },
+          "evictions_by_role": {},
+          "max_pause_s_by_role": {},
+          "actual_h2d": true,
+          "actual_store": true
+        },
+        {
+          "case": "control-1",
+          "target": null,
+          "interval_ms": 0,
+          "restore_s": 2.1464531421661377,
+          "cold_s": 2.0232644081115723,
+          "cache_ready_s": 2.1684906482696533,
+          "worker_s": {
+            "H2D": [
+              0.0375
+            ],
+            "D2H": [
+              0.0032
+            ]
+          },
+          "evictions_by_role": {},
+          "max_pause_s_by_role": {},
+          "actual_h2d": true,
+          "actual_store": true
+        },
+        {
+          "case": "control-2",
+          "target": null,
+          "interval_ms": 0,
+          "restore_s": 0.6621606349945068,
+          "cold_s": 2.334895372390747,
+          "cache_ready_s": 2.356173515319824,
+          "worker_s": {
+            "H2D": [
+              0.0216
+            ],
+            "D2H": [
+              0.0032
+            ]
+          },
+          "evictions_by_role": {},
+          "max_pause_s_by_role": {},
+          "actual_h2d": true,
+          "actual_store": true
+        },
+        {
+          "case": "op-1ms-0",
+          "target": "op",
+          "interval_ms": 1,
+          "restore_s": 6.255070447921753,
+          "cold_s": 6.2503814697265625,
+          "cache_ready_s": 6.27549409866333,
+          "worker_s": {
+            "H2D": [
+              5.6063
+            ],
+            "D2H": [
+              0.0032
+            ]
+          },
+          "evictions_by_role": {
+            "tpGPUCPUTransferWorker": 8,
+            "LayerwiseTransferWorker": 16
+          },
+          "max_pause_s_by_role": {
+            "LayerwiseTransferWorker": 5.975805370952003,
+            "tpGPUCPUTransferWorker": 6.032479036017321
+          },
+          "actual_h2d": true,
+          "actual_store": true,
+          "injection_result": {
+            "phase": "done",
+            "time": 1789904660.054419,
+            "elapsed_s": 6.001045936020091,
+            "attempts": 5329,
+            "statuses": [
+              {
+                "rc": 1,
+                "page_status": -999,
+                "errno": 0,
+                "count": 2665
+              },
+              {
+                "rc": 0,
+                "page_status": 0,
+                "errno": 0,
+                "count": 2664
+              }
+            ]
+          }
+        },
+        {
+          "case": "op-1ms-1",
+          "target": "op",
+          "interval_ms": 1,
+          "restore_s": 7.928325653076172,
+          "cold_s": 7.927527666091919,
+          "cache_ready_s": 7.9491143226623535,
+          "worker_s": {
+            "H2D": [
+              5.9513
+            ],
+            "D2H": [
+              0.0032
+            ]
+          },
+          "evictions_by_role": {
+            "tpGPUCPUTransferWorker": 8,
+            "LayerwiseTransferWorker": 16
+          },
+          "max_pause_s_by_role": {
+            "LayerwiseTransferWorker": 5.98549124004785,
+            "tpGPUCPUTransferWorker": 6.031305512995459
+          },
+          "actual_h2d": true,
+          "actual_store": true,
+          "injection_result": {
+            "phase": "done",
+            "time": 1789904666.8013945,
+            "elapsed_s": 6.000749952043407,
+            "attempts": 5337,
+            "statuses": [
+              {
+                "rc": 1,
+                "page_status": -999,
+                "errno": 0,
+                "count": 2669
+              },
+              {
+                "rc": 0,
+                "page_status": 0,
+                "errno": 0,
+                "count": 2668
+              }
+            ]
+          }
+        },
+        {
+          "case": "op-1ms-2",
+          "target": "op",
+          "interval_ms": 1,
+          "restore_s": 7.934890270233154,
+          "cold_s": 7.933926820755005,
+          "cache_ready_s": 7.955821514129639,
+          "worker_s": {
+            "H2D": [
+              5.9638
+            ],
+            "D2H": [
+              0.0032
+            ]
+          },
+          "evictions_by_role": {
+            "tpGPUCPUTransferWorker": 8,
+            "LayerwiseTransferWorker": 8
+          },
+          "max_pause_s_by_role": {
+            "LayerwiseTransferWorker": 6.04213032592088,
+            "tpGPUCPUTransferWorker": 6.044761046068743
+          },
+          "actual_h2d": true,
+          "actual_store": true,
+          "injection_result": {
+            "phase": "done",
+            "time": 1789904675.2282782,
+            "elapsed_s": 6.0001774749252945,
+            "attempts": 5380,
+            "statuses": [
+              {
+                "rc": 1,
+                "page_status": -999,
+                "errno": 0,
+                "count": 2690
+              },
+              {
+                "rc": 0,
+                "page_status": 0,
+                "errno": 0,
+                "count": 2690
+              }
+            ]
+          }
+        }
+      ],
+      "aggregated": {
+        "control": {
+          "restore_s": {
+            "n": 3,
+            "min": 0.6621606349945068,
+            "median": 2.1464531421661377,
+            "max": 2.156726837158203
+          },
+          "cold_s": {
+            "n": 3,
+            "min": 2.0232644081115723,
+            "median": 2.031355142593384,
+            "max": 2.334895372390747
+          },
+          "cache_ready_s": {
+            "n": 3,
+            "min": 2.1684906482696533,
+            "median": 2.1772661209106445,
+            "max": 2.356173515319824
+          },
+          "worker_s": {
+            "H2D": {
+              "n": 3,
+              "min": 0.0216,
+              "median": 0.0375,
+              "max": 0.0963
+            },
+            "D2H": {
+              "n": 3,
+              "min": 0.0032,
+              "median": 0.0032,
+              "max": 0.0032
+            }
+          },
+          "evictions_by_role": {}
+        },
+        "op-1ms": {
+          "restore_s": {
+            "n": 3,
+            "min": 6.255070447921753,
+            "median": 7.928325653076172,
+            "max": 7.934890270233154
+          },
+          "cold_s": {
+            "n": 3,
+            "min": 6.2503814697265625,
+            "median": 7.927527666091919,
+            "max": 7.933926820755005
+          },
+          "cache_ready_s": {
+            "n": 3,
+            "min": 6.27549409866333,
+            "median": 7.9491143226623535,
+            "max": 7.955821514129639
+          },
+          "worker_s": {
+            "H2D": {
+              "n": 3,
+              "min": 5.6063,
+              "median": 5.9513,
+              "max": 5.9638
+            },
+            "D2H": {
+              "n": 3,
+              "min": 0.0032,
+              "median": 0.0032,
+              "max": 0.0032
+            }
+          },
+          "evictions_by_role": {
+            "tpGPUCPUTransferWorker": 24,
+            "LayerwiseTransferWorker": 40
+          }
+        }
+      }
+    },
+    "B0": {
+      "requests": {
+        "groups": 15,
+        "requests": 31,
+        "all_http_200": true,
+        "all_cold_store_confirmed": true
+      },
+      "shared_op_registrations": 1,
+      "all_actual_h2d": true,
+      "all_actual_store": true,
+      "signals": {
+        "Scheduler hit an exception": 0,
+        "status=timeout": 0,
+        "Health check failed": 0,
+        "Traceback (most recent call last)": 0
+      },
+      "foreign_gpu": false,
+      "guard_returncode": "0",
+      "unclosed_kfd_pairs": 0,
+      "first_token_text_matches": 15,
+      "first_token_text_comparisons": 15,
+      "groups": [
+        {
+          "case": "control-0",
+          "target": null,
+          "interval_ms": 0,
+          "restore_s": 2.1802616119384766,
+          "cold_s": 2.0392680168151855,
+          "cache_ready_s": 2.2023351192474365,
+          "worker_s": {
+            "H2D": [
+              0.1931
+            ],
+            "D2H": [
+              0.0032
+            ]
+          },
+          "evictions_by_role": {},
+          "max_pause_s_by_role": {},
+          "actual_h2d": true,
+          "actual_store": true
+        },
+        {
+          "case": "control-1",
+          "target": null,
+          "interval_ms": 0,
+          "restore_s": 2.030691385269165,
+          "cold_s": 2.0314128398895264,
+          "cache_ready_s": 2.0527751445770264,
+          "worker_s": {
+            "H2D": [
+              0.0228
+            ],
+            "D2H": [
+              0.0032
+            ]
+          },
+          "evictions_by_role": {},
+          "max_pause_s_by_role": {},
+          "actual_h2d": true,
+          "actual_store": true
+        },
+        {
+          "case": "control-2",
+          "target": null,
+          "interval_ms": 0,
+          "restore_s": 2.0155725479125977,
+          "cold_s": 2.0148515701293945,
+          "cache_ready_s": 2.0361523628234863,
+          "worker_s": {
+            "H2D": [
+              0.0304
+            ],
+            "D2H": [
+              0.0031
+            ]
+          },
+          "evictions_by_role": {},
+          "max_pause_s_by_role": {},
+          "actual_h2d": true,
+          "actual_store": true
+        },
+        {
+          "case": "op-20ms-0",
+          "target": "op",
+          "interval_ms": 20,
+          "restore_s": 2.409377098083496,
+          "cold_s": 2.26696515083313,
+          "cache_ready_s": 2.4319045543670654,
+          "worker_s": {
+            "H2D": [
+              0.0803
+            ],
+            "D2H": [
+              0.0041
+            ]
+          },
+          "evictions_by_role": {
+            "LayerwiseTransferWorker": 896
+          },
+          "max_pause_s_by_role": {
+            "LayerwiseTransferWorker": 0.04026411205995828
+          },
+          "actual_h2d": true,
+          "actual_store": true,
+          "injection_result": {
+            "phase": "done",
+            "time": 1789904325.9675448,
+            "elapsed_s": 6.006639554980211,
+            "attempts": 223,
+            "statuses": [
+              {
+                "rc": 1,
+                "page_status": -999,
+                "errno": 0,
+                "count": 112
+              },
+              {
+                "rc": 0,
+                "page_status": 1,
+                "errno": 0,
+                "count": 111
+              }
+            ]
+          }
+        },
+        {
+          "case": "op-20ms-1",
+          "target": "op",
+          "interval_ms": 20,
+          "restore_s": 2.416755437850952,
+          "cold_s": 2.2736990451812744,
+          "cache_ready_s": 2.4392685890197754,
+          "worker_s": {
+            "H2D": [
+              0.071
+            ],
+            "D2H": [
+              0.0041
+            ]
+          },
+          "evictions_by_role": {
+            "LayerwiseTransferWorker": 896
+          },
+          "max_pause_s_by_role": {
+            "LayerwiseTransferWorker": 0.03794647194445133
+          },
+          "actual_h2d": true,
+          "actual_store": true,
+          "injection_result": {
+            "phase": "done",
+            "time": 1789904332.4065907,
+            "elapsed_s": 6.021763860946521,
+            "attempts": 223,
+            "statuses": [
+              {
+                "rc": 1,
+                "page_status": -999,
+                "errno": 0,
+                "count": 112
+              },
+              {
+                "rc": 0,
+                "page_status": 1,
+                "errno": 0,
+                "count": 111
+              }
+            ]
+          }
+        },
+        {
+          "case": "op-20ms-2",
+          "target": "op",
+          "interval_ms": 20,
+          "restore_s": 0.7082381248474121,
+          "cold_s": 2.552455186843872,
+          "cache_ready_s": 2.5741899013519287,
+          "worker_s": {
+            "H2D": [
+              0.0862
+            ],
+            "D2H": [
+              0.0032
+            ]
+          },
+          "evictions_by_role": {
+            "LayerwiseTransferWorker": 904
+          },
+          "max_pause_s_by_role": {
+            "LayerwiseTransferWorker": 0.03811274794861674
+          },
+          "actual_h2d": true,
+          "actual_store": true,
+          "injection_result": {
+            "phase": "done",
+            "time": 1789904338.8375027,
+            "elapsed_s": 6.016443323926069,
+            "attempts": 225,
+            "statuses": [
+              {
+                "rc": 1,
+                "page_status": -999,
+                "errno": 0,
+                "count": 113
+              },
+              {
+                "rc": 0,
+                "page_status": 1,
+                "errno": 0,
+                "count": 112
+              }
+            ]
+          }
+        },
+        {
+          "case": "op-1ms-0",
+          "target": "op",
+          "interval_ms": 1,
+          "restore_s": 7.925973892211914,
+          "cold_s": 7.9251954555511475,
+          "cache_ready_s": 7.94700026512146,
+          "worker_s": {
+            "H2D": [
+              5.9446
+            ],
+            "D2H": [
+              0.0032
+            ]
+          },
+          "evictions_by_role": {
+            "LayerwiseTransferWorker": 8
+          },
+          "max_pause_s_by_role": {
+            "LayerwiseTransferWorker": 6.02522220602259
+          },
+          "actual_h2d": true,
+          "actual_store": true,
+          "injection_result": {
+            "phase": "done",
+            "time": 1789904345.2435431,
+            "elapsed_s": 6.0007581589743495,
+            "attempts": 5350,
+            "statuses": [
+              {
+                "rc": 1,
+                "page_status": -999,
+                "errno": 0,
+                "count": 2675
+              },
+              {
+                "rc": 0,
+                "page_status": 1,
+                "errno": 0,
+                "count": 2675
+              }
+            ]
+          }
+        },
+        {
+          "case": "op-1ms-1",
+          "target": "op",
+          "interval_ms": 1,
+          "restore_s": 7.911395311355591,
+          "cold_s": 7.9123640060424805,
+          "cache_ready_s": 7.934001684188843,
+          "worker_s": {
+            "H2D": [
+              5.94
+            ],
+            "D2H": [
+              0.0032
+            ]
+          },
+          "evictions_by_role": {
+            "LayerwiseTransferWorker": 16
+          },
+          "max_pause_s_by_role": {
+            "LayerwiseTransferWorker": 5.9808918399503455
+          },
+          "actual_h2d": true,
+          "actual_store": true,
+          "injection_result": {
+            "phase": "done",
+            "time": 1789904353.6643348,
+            "elapsed_s": 6.000486999982968,
+            "attempts": 5376,
+            "statuses": [
+              {
+                "rc": 1,
+                "page_status": -999,
+                "errno": 0,
+                "count": 2688
+              },
+              {
+                "rc": 0,
+                "page_status": 1,
+                "errno": 0,
+                "count": 2688
+              }
+            ]
+          }
+        },
+        {
+          "case": "op-1ms-2",
+          "target": "op",
+          "interval_ms": 1,
+          "restore_s": 6.242981910705566,
+          "cold_s": 6.237945079803467,
+          "cache_ready_s": 6.263784408569336,
+          "worker_s": {
+            "H2D": [
+              5.579
+            ],
+            "D2H": [
+              0.0032
+            ]
+          },
+          "evictions_by_role": {
+            "LayerwiseTransferWorker": 8
+          },
+          "max_pause_s_by_role": {
+            "LayerwiseTransferWorker": 6.023012783029117
+          },
+          "actual_h2d": true,
+          "actual_store": true,
+          "injection_result": {
+            "phase": "done",
+            "time": 1789904362.0726042,
+            "elapsed_s": 6.000542275025509,
+            "attempts": 5389,
+            "statuses": [
+              {
+                "rc": 1,
+                "page_status": -999,
+                "errno": 0,
+                "count": 2695
+              },
+              {
+                "rc": 0,
+                "page_status": 1,
+                "errno": 0,
+                "count": 2694
+              }
+            ]
+          }
+        },
+        {
+          "case": "kv-20ms-0",
+          "target": "kv",
+          "interval_ms": 20,
+          "restore_s": 2.25882887840271,
+          "cold_s": 2.2595739364624023,
+          "cache_ready_s": 2.3019254207611084,
+          "worker_s": {
+            "H2D": [
+              0.1344
+            ],
+            "D2H": [
+              0.034
+            ]
+          },
+          "evictions_by_role": {
+            "tpGPUCPUTransferWorker": 584,
+            "LayerwiseTransferWorker": 584
+          },
+          "max_pause_s_by_role": {
+            "LayerwiseTransferWorker": 0.10253086593002081,
+            "tpGPUCPUTransferWorker": 0.10941863001789898
+          },
+          "actual_h2d": true,
+          "actual_store": true,
+          "injection_result": {
+            "phase": "done",
+            "time": 1789904368.8308392,
+            "elapsed_s": 6.017387883970514,
+            "attempts": 146,
+            "statuses": [
+              {
+                "rc": 1,
+                "page_status": -999,
+                "errno": 0,
+                "count": 73
+              },
+              {
+                "rc": 0,
+                "page_status": 1,
+                "errno": 0,
+                "count": 73
+              }
+            ]
+          }
+        },
+        {
+          "case": "kv-20ms-1",
+          "target": "kv",
+          "interval_ms": 20,
+          "restore_s": 2.5638256072998047,
+          "cold_s": 2.4061543941497803,
+          "cache_ready_s": 2.6276590824127197,
+          "worker_s": {
+            "H2D": [
+              0.0869
+            ],
+            "D2H": [
+              0.0463
+            ]
+          },
+          "evictions_by_role": {
+            "tpGPUCPUTransferWorker": 648,
+            "LayerwiseTransferWorker": 648
+          },
+          "max_pause_s_by_role": {
+            "LayerwiseTransferWorker": 0.10295786696951836,
+            "tpGPUCPUTransferWorker": 0.11167343507986516
+          },
+          "actual_h2d": true,
+          "actual_store": true,
+          "injection_result": {
+            "phase": "done",
+            "time": 1789904375.2148204,
+            "elapsed_s": 6.004185913014226,
+            "attempts": 161,
+            "statuses": [
+              {
+                "rc": 1,
+                "page_status": -999,
+                "errno": 0,
+                "count": 81
+              },
+              {
+                "rc": 0,
+                "page_status": 1,
+                "errno": 0,
+                "count": 80
+              }
+            ]
+          }
+        },
+        {
+          "case": "kv-20ms-2",
+          "target": "kv",
+          "interval_ms": 20,
+          "restore_s": 2.560973882675171,
+          "cold_s": 2.399831771850586,
+          "cache_ready_s": 2.604558229446411,
+          "worker_s": {
+            "H2D": [
+              0.0975
+            ],
+            "D2H": [
+              0.0239
+            ]
+          },
+          "evictions_by_role": {
+            "tpGPUCPUTransferWorker": 712,
+            "LayerwiseTransferWorker": 712
+          },
+          "max_pause_s_by_role": {
+            "LayerwiseTransferWorker": 0.10018999804742634,
+            "tpGPUCPUTransferWorker": 0.10707578295841813
+          },
+          "actual_h2d": true,
+          "actual_store": true,
+          "injection_result": {
+            "phase": "done",
+            "time": 1789904381.6408105,
+            "elapsed_s": 6.007988697965629,
+            "attempts": 178,
+            "statuses": [
+              {
+                "rc": 1,
+                "page_status": -999,
+                "errno": 0,
+                "count": 89
+              },
+              {
+                "rc": 0,
+                "page_status": 1,
+                "errno": 0,
+                "count": 89
+              }
+            ]
+          }
+        },
+        {
+          "case": "kv-1ms-0",
+          "target": "kv",
+          "interval_ms": 1,
+          "restore_s": 6.241895437240601,
+          "cold_s": 6.238726377487183,
+          "cache_ready_s": 6.264678001403809,
+          "worker_s": {
+            "H2D": [
+              5.5804
+            ],
+            "D2H": [
+              0.0033
+            ]
+          },
+          "evictions_by_role": {
+            "tpGPUCPUTransferWorker": 8,
+            "LayerwiseTransferWorker": 8
+          },
+          "max_pause_s_by_role": {
+            "LayerwiseTransferWorker": 6.018033285043202,
+            "tpGPUCPUTransferWorker": 6.021060850005597
+          },
+          "actual_h2d": true,
+          "actual_store": true,
+          "injection_result": {
+            "phase": "done",
+            "time": 1789904388.035027,
+            "elapsed_s": 6.001133761019446,
+            "attempts": 5407,
+            "statuses": [
+              {
+                "rc": 1,
+                "page_status": -999,
+                "errno": 0,
+                "count": 2704
+              },
+              {
+                "rc": 0,
+                "page_status": 1,
+                "errno": 0,
+                "count": 2703
+              }
+            ]
+          }
+        },
+        {
+          "case": "kv-1ms-1",
+          "target": "kv",
+          "interval_ms": 1,
+          "restore_s": 7.91576623916626,
+          "cold_s": 7.914973020553589,
+          "cache_ready_s": 7.93720555305481,
+          "worker_s": {
+            "H2D": [
+              5.9439
+            ],
+            "D2H": [
+              0.0032
+            ]
+          },
+          "evictions_by_role": {
+            "tpGPUCPUTransferWorker": 8,
+            "LayerwiseTransferWorker": 8
+          },
+          "max_pause_s_by_role": {
+            "LayerwiseTransferWorker": 6.020266312058084,
+            "tpGPUCPUTransferWorker": 6.01998454798013
+          },
+          "actual_h2d": true,
+          "actual_store": true,
+          "injection_result": {
+            "phase": "done",
+            "time": 1789904394.7786388,
+            "elapsed_s": 6.000706700026058,
+            "attempts": 5390,
+            "statuses": [
+              {
+                "rc": 1,
+                "page_status": -999,
+                "errno": 0,
+                "count": 2695
+              },
+              {
+                "rc": 0,
+                "page_status": 1,
+                "errno": 0,
+                "count": 2695
+              }
+            ]
+          }
+        },
+        {
+          "case": "kv-1ms-2",
+          "target": "kv",
+          "interval_ms": 1,
+          "restore_s": 6.597060918807983,
+          "cold_s": 8.265422582626343,
+          "cache_ready_s": 8.287524938583374,
+          "worker_s": {
+            "H2D": [
+              5.9472
+            ],
+            "D2H": [
+              0.0033
+            ]
+          },
+          "evictions_by_role": {
+            "tpGPUCPUTransferWorker": 8,
+            "LayerwiseTransferWorker": 8
+          },
+          "max_pause_s_by_role": {
+            "LayerwiseTransferWorker": 6.031611012062058,
+            "tpGPUCPUTransferWorker": 6.036621097009629
+          },
+          "actual_h2d": true,
+          "actual_store": true,
+          "injection_result": {
+            "phase": "done",
+            "time": 1789904403.1939142,
+            "elapsed_s": 6.000190645921975,
+            "attempts": 5347,
+            "statuses": [
+              {
+                "rc": 1,
+                "page_status": -999,
+                "errno": 0,
+                "count": 2674
+              },
+              {
+                "rc": 0,
+                "page_status": 1,
+                "errno": 0,
+                "count": 2673
+              }
+            ]
+          }
+        }
+      ],
+      "aggregated": {
+        "control": {
+          "restore_s": {
+            "n": 3,
+            "min": 2.0155725479125977,
+            "median": 2.030691385269165,
+            "max": 2.1802616119384766
+          },
+          "cold_s": {
+            "n": 3,
+            "min": 2.0148515701293945,
+            "median": 2.0314128398895264,
+            "max": 2.0392680168151855
+          },
+          "cache_ready_s": {
+            "n": 3,
+            "min": 2.0361523628234863,
+            "median": 2.0527751445770264,
+            "max": 2.2023351192474365
+          },
+          "worker_s": {
+            "H2D": {
+              "n": 3,
+              "min": 0.0228,
+              "median": 0.0304,
+              "max": 0.1931
+            },
+            "D2H": {
+              "n": 3,
+              "min": 0.0031,
+              "median": 0.0032,
+              "max": 0.0032
+            }
+          },
+          "evictions_by_role": {}
+        },
+        "kv-1ms": {
+          "restore_s": {
+            "n": 3,
+            "min": 6.241895437240601,
+            "median": 6.597060918807983,
+            "max": 7.91576623916626
+          },
+          "cold_s": {
+            "n": 3,
+            "min": 6.238726377487183,
+            "median": 7.914973020553589,
+            "max": 8.265422582626343
+          },
+          "cache_ready_s": {
+            "n": 3,
+            "min": 6.264678001403809,
+            "median": 7.93720555305481,
+            "max": 8.287524938583374
+          },
+          "worker_s": {
+            "H2D": {
+              "n": 3,
+              "min": 5.5804,
+              "median": 5.9439,
+              "max": 5.9472
+            },
+            "D2H": {
+              "n": 3,
+              "min": 0.0032,
+              "median": 0.0033,
+              "max": 0.0033
+            }
+          },
+          "evictions_by_role": {
+            "tpGPUCPUTransferWorker": 24,
+            "LayerwiseTransferWorker": 24
+          }
+        },
+        "kv-20ms": {
+          "restore_s": {
+            "n": 3,
+            "min": 2.25882887840271,
+            "median": 2.560973882675171,
+            "max": 2.5638256072998047
+          },
+          "cold_s": {
+            "n": 3,
+            "min": 2.2595739364624023,
+            "median": 2.399831771850586,
+            "max": 2.4061543941497803
+          },
+          "cache_ready_s": {
+            "n": 3,
+            "min": 2.3019254207611084,
+            "median": 2.604558229446411,
+            "max": 2.6276590824127197
+          },
+          "worker_s": {
+            "H2D": {
+              "n": 3,
+              "min": 0.0869,
+              "median": 0.0975,
+              "max": 0.1344
+            },
+            "D2H": {
+              "n": 3,
+              "min": 0.0239,
+              "median": 0.034,
+              "max": 0.0463
+            }
+          },
+          "evictions_by_role": {
+            "tpGPUCPUTransferWorker": 1944,
+            "LayerwiseTransferWorker": 1944
+          }
+        },
+        "op-1ms": {
+          "restore_s": {
+            "n": 3,
+            "min": 6.242981910705566,
+            "median": 7.911395311355591,
+            "max": 7.925973892211914
+          },
+          "cold_s": {
+            "n": 3,
+            "min": 6.237945079803467,
+            "median": 7.9123640060424805,
+            "max": 7.9251954555511475
+          },
+          "cache_ready_s": {
+            "n": 3,
+            "min": 6.263784408569336,
+            "median": 7.934001684188843,
+            "max": 7.94700026512146
+          },
+          "worker_s": {
+            "H2D": {
+              "n": 3,
+              "min": 5.579,
+              "median": 5.94,
+              "max": 5.9446
+            },
+            "D2H": {
+              "n": 3,
+              "min": 0.0032,
+              "median": 0.0032,
+              "max": 0.0032
+            }
+          },
+          "evictions_by_role": {
+            "LayerwiseTransferWorker": 32
+          }
+        },
+        "op-20ms": {
+          "restore_s": {
+            "n": 3,
+            "min": 0.7082381248474121,
+            "median": 2.409377098083496,
+            "max": 2.416755437850952
+          },
+          "cold_s": {
+            "n": 3,
+            "min": 2.26696515083313,
+            "median": 2.2736990451812744,
+            "max": 2.552455186843872
+          },
+          "cache_ready_s": {
+            "n": 3,
+            "min": 2.4319045543670654,
+            "median": 2.4392685890197754,
+            "max": 2.5741899013519287
+          },
+          "worker_s": {
+            "H2D": {
+              "n": 3,
+              "min": 0.071,
+              "median": 0.0803,
+              "max": 0.0862
+            },
+            "D2H": {
+              "n": 3,
+              "min": 0.0032,
+              "median": 0.0041,
+              "max": 0.0041
+            }
+          },
+          "evictions_by_role": {
+            "LayerwiseTransferWorker": 2696
+          }
+        }
+      }
+    },
+    "C0": {
+      "requests": {
+        "groups": 15,
+        "requests": 31,
+        "all_http_200": true,
+        "all_cold_store_confirmed": true
+      },
+      "shared_op_registrations": 0,
+      "all_actual_h2d": true,
+      "all_actual_store": true,
+      "signals": {
+        "Scheduler hit an exception": 0,
+        "status=timeout": 0,
+        "Health check failed": 0,
+        "Traceback (most recent call last)": 0
+      },
+      "foreign_gpu": false,
+      "guard_returncode": "0",
+      "unclosed_kfd_pairs": 0,
+      "first_token_text_matches": 15,
+      "first_token_text_comparisons": 15,
+      "groups": [
+        {
+          "case": "control-0",
+          "target": null,
+          "interval_ms": 0,
+          "restore_s": 4.219399690628052,
+          "cold_s": 5.884795904159546,
+          "cache_ready_s": 5.906078338623047,
+          "worker_s": {
+            "H2D": [
+              3.549
+            ],
+            "D2H": [
+              0.0033
+            ]
+          },
+          "evictions_by_role": {
+            "tpGPUCPUTransferWorker": 24,
+            "LayerwiseTransferWorker": 24
+          },
+          "max_pause_s_by_role": {
+            "LayerwiseTransferWorker": 2.1781997240614146,
+            "tpGPUCPUTransferWorker": 2.2225221530534327
+          },
+          "actual_h2d": true,
+          "actual_store": true
+        },
+        {
+          "case": "control-1",
+          "target": null,
+          "interval_ms": 0,
+          "restore_s": 2.024252414703369,
+          "cold_s": 2.0236122608184814,
+          "cache_ready_s": 2.0449342727661133,
+          "worker_s": {
+            "H2D": [
+              0.0235
+            ],
+            "D2H": [
+              0.0032
+            ]
+          },
+          "evictions_by_role": {},
+          "max_pause_s_by_role": {},
+          "actual_h2d": true,
+          "actual_store": true
+        },
+        {
+          "case": "control-2",
+          "target": null,
+          "interval_ms": 0,
+          "restore_s": 2.0025742053985596,
+          "cold_s": 2.003265142440796,
+          "cache_ready_s": 2.024648904800415,
+          "worker_s": {
+            "H2D": [
+              0.0307
+            ],
+            "D2H": [
+              0.0032
+            ]
+          },
+          "evictions_by_role": {},
+          "max_pause_s_by_role": {},
+          "actual_h2d": true,
+          "actual_store": true
+        },
+        {
+          "case": "op-20ms-0",
+          "target": "op",
+          "interval_ms": 20,
+          "restore_s": 2.0123300552368164,
+          "cold_s": 2.011298656463623,
+          "cache_ready_s": 2.0330982208251953,
+          "worker_s": {
+            "H2D": [
+              0.0316
+            ],
+            "D2H": [
+              0.0033
+            ]
+          },
+          "evictions_by_role": {},
+          "max_pause_s_by_role": {},
+          "actual_h2d": true,
+          "actual_store": true,
+          "injection_result": {
+            "phase": "done",
+            "time": 1789903997.9130025,
+            "elapsed_s": 6.006692554103211,
+            "attempts": 298,
+            "statuses": [
+              {
+                "rc": 0,
+                "page_status": 0,
+                "errno": 0,
+                "count": 149
+              },
+              {
+                "rc": 0,
+                "page_status": 1,
+                "errno": 0,
+                "count": 149
+              }
+            ]
+          }
+        },
+        {
+          "case": "op-20ms-1",
+          "target": "op",
+          "interval_ms": 20,
+          "restore_s": 0.6745481491088867,
+          "cold_s": 2.339877128601074,
+          "cache_ready_s": 2.361604928970337,
+          "worker_s": {
+            "H2D": [
+              0.0231
+            ],
+            "D2H": [
+              0.0033
+            ]
+          },
+          "evictions_by_role": {},
+          "max_pause_s_by_role": {},
+          "actual_h2d": true,
+          "actual_store": true,
+          "injection_result": {
+            "phase": "done",
+            "time": 1789904004.3409576,
+            "elapsed_s": 6.010397217003629,
+            "attempts": 298,
+            "statuses": [
+              {
+                "rc": 0,
+                "page_status": 0,
+                "errno": 0,
+                "count": 149
+              },
+              {
+                "rc": 0,
+                "page_status": 1,
+                "errno": 0,
+                "count": 149
+              }
+            ]
+          }
+        },
+        {
+          "case": "op-20ms-2",
+          "target": "op",
+          "interval_ms": 20,
+          "restore_s": 2.1495509147644043,
+          "cold_s": 2.0262911319732666,
+          "cache_ready_s": 2.1721692085266113,
+          "worker_s": {
+            "H2D": [
+              0.0428
+            ],
+            "D2H": [
+              0.0033
+            ]
+          },
+          "evictions_by_role": {},
+          "max_pause_s_by_role": {},
+          "actual_h2d": true,
+          "actual_store": true,
+          "injection_result": {
+            "phase": "done",
+            "time": 1789904010.745202,
+            "elapsed_s": 6.010837517096661,
+            "attempts": 298,
+            "statuses": [
+              {
+                "rc": 0,
+                "page_status": 0,
+                "errno": 0,
+                "count": 149
+              },
+              {
+                "rc": 0,
+                "page_status": 1,
+                "errno": 0,
+                "count": 149
+              }
+            ]
+          }
+        },
+        {
+          "case": "op-1ms-0",
+          "target": "op",
+          "interval_ms": 1,
+          "restore_s": 0.674013614654541,
+          "cold_s": 2.343883752822876,
+          "cache_ready_s": 2.3656482696533203,
+          "worker_s": {
+            "H2D": [
+              0.0245
+            ],
+            "D2H": [
+              0.0033
+            ]
+          },
+          "evictions_by_role": {},
+          "max_pause_s_by_role": {},
+          "actual_h2d": true,
+          "actual_store": true,
+          "injection_result": {
+            "phase": "done",
+            "time": 1789904017.1530066,
+            "elapsed_s": 6.000770763028413,
+            "attempts": 5446,
+            "statuses": [
+              {
+                "rc": 0,
+                "page_status": 0,
+                "errno": 0,
+                "count": 2723
+              },
+              {
+                "rc": 0,
+                "page_status": 1,
+                "errno": 0,
+                "count": 2723
+              }
+            ]
+          }
+        },
+        {
+          "case": "op-1ms-1",
+          "target": "op",
+          "interval_ms": 1,
+          "restore_s": 2.014718770980835,
+          "cold_s": 2.013942003250122,
+          "cache_ready_s": 2.0357728004455566,
+          "worker_s": {
+            "H2D": [
+              0.0309
+            ],
+            "D2H": [
+              0.0032
+            ]
+          },
+          "evictions_by_role": {},
+          "max_pause_s_by_role": {},
+          "actual_h2d": true,
+          "actual_store": true,
+          "injection_result": {
+            "phase": "done",
+            "time": 1789904023.5620728,
+            "elapsed_s": 6.000240040011704,
+            "attempts": 5463,
+            "statuses": [
+              {
+                "rc": 0,
+                "page_status": 0,
+                "errno": 0,
+                "count": 2732
+              },
+              {
+                "rc": 0,
+                "page_status": 1,
+                "errno": 0,
+                "count": 2731
+              }
+            ]
+          }
+        },
+        {
+          "case": "op-1ms-2",
+          "target": "op",
+          "interval_ms": 1,
+          "restore_s": 0.6792030334472656,
+          "cold_s": 2.340799331665039,
+          "cache_ready_s": 2.3626575469970703,
+          "worker_s": {
+            "H2D": [
+              0.0234
+            ],
+            "D2H": [
+              0.0032
+            ]
+          },
+          "evictions_by_role": {},
+          "max_pause_s_by_role": {},
+          "actual_h2d": true,
+          "actual_store": true,
+          "injection_result": {
+            "phase": "done",
+            "time": 1789904029.944821,
+            "elapsed_s": 6.000106565072201,
+            "attempts": 5429,
+            "statuses": [
+              {
+                "rc": 0,
+                "page_status": 1,
+                "errno": 0,
+                "count": 2715
+              },
+              {
+                "rc": 0,
+                "page_status": 0,
+                "errno": 0,
+                "count": 2714
+              }
+            ]
+          }
+        },
+        {
+          "case": "kv-20ms-0",
+          "target": "kv",
+          "interval_ms": 20,
+          "restore_s": 2.4453675746917725,
+          "cold_s": 2.4444289207458496,
+          "cache_ready_s": 2.487041711807251,
+          "worker_s": {
+            "H2D": [
+              0.1621
+            ],
+            "D2H": [
+              0.0271
+            ]
+          },
+          "evictions_by_role": {
+            "tpGPUCPUTransferWorker": 648,
+            "LayerwiseTransferWorker": 648
+          },
+          "max_pause_s_by_role": {
+            "LayerwiseTransferWorker": 0.10030158003792167,
+            "tpGPUCPUTransferWorker": 0.1075374010251835
+          },
+          "actual_h2d": true,
+          "actual_store": true,
+          "injection_result": {
+            "phase": "done",
+            "time": 1789904036.354228,
+            "elapsed_s": 6.007149592041969,
+            "attempts": 161,
+            "statuses": [
+              {
+                "rc": 1,
+                "page_status": -999,
+                "errno": 0,
+                "count": 81
+              },
+              {
+                "rc": 0,
+                "page_status": 1,
+                "errno": 0,
+                "count": 80
+              }
+            ]
+          }
+        },
+        {
+          "case": "kv-20ms-1",
+          "target": "kv",
+          "interval_ms": 20,
+          "restore_s": 2.6031012535095215,
+          "cold_s": 2.4418346881866455,
+          "cache_ready_s": 2.6670854091644287,
+          "worker_s": {
+            "H2D": [
+              0.0726
+            ],
+            "D2H": [
+              0.0481
+            ]
+          },
+          "evictions_by_role": {
+            "tpGPUCPUTransferWorker": 720,
+            "LayerwiseTransferWorker": 720
+          },
+          "max_pause_s_by_role": {
+            "LayerwiseTransferWorker": 0.10148120194207877,
+            "tpGPUCPUTransferWorker": 0.10680946696083993
+          },
+          "actual_h2d": true,
+          "actual_store": true,
+          "injection_result": {
+            "phase": "done",
+            "time": 1789904042.7452242,
+            "elapsed_s": 6.017731518950313,
+            "attempts": 180,
+            "statuses": [
+              {
+                "rc": 1,
+                "page_status": -999,
+                "errno": 0,
+                "count": 90
+              },
+              {
+                "rc": 0,
+                "page_status": 1,
+                "errno": 0,
+                "count": 90
+              }
+            ]
+          }
+        },
+        {
+          "case": "kv-20ms-2",
+          "target": "kv",
+          "interval_ms": 20,
+          "restore_s": 2.6243627071380615,
+          "cold_s": 2.4649133682250977,
+          "cache_ready_s": 2.686791181564331,
+          "worker_s": {
+            "H2D": [
+              0.1072
+            ],
+            "D2H": [
+              0.0459
+            ]
+          },
+          "evictions_by_role": {
+            "tpGPUCPUTransferWorker": 664,
+            "LayerwiseTransferWorker": 664
+          },
+          "max_pause_s_by_role": {
+            "LayerwiseTransferWorker": 0.1019898559898138,
+            "tpGPUCPUTransferWorker": 0.1068263160996139
+          },
+          "actual_h2d": true,
+          "actual_store": true,
+          "injection_result": {
+            "phase": "done",
+            "time": 1789904049.1888478,
+            "elapsed_s": 6.049397066934034,
+            "attempts": 166,
+            "statuses": [
+              {
+                "rc": 1,
+                "page_status": -999,
+                "errno": 0,
+                "count": 83
+              },
+              {
+                "rc": 0,
+                "page_status": 1,
+                "errno": 0,
+                "count": 83
+              }
+            ]
+          }
+        },
+        {
+          "case": "kv-1ms-0",
+          "target": "kv",
+          "interval_ms": 1,
+          "restore_s": 6.408042669296265,
+          "cold_s": 8.077208518981934,
+          "cache_ready_s": 8.099124193191528,
+          "worker_s": {
+            "H2D": [
+              5.9161
+            ],
+            "D2H": [
+              0.0033
+            ]
+          },
+          "evictions_by_role": {
+            "tpGPUCPUTransferWorker": 16,
+            "LayerwiseTransferWorker": 24
+          },
+          "max_pause_s_by_role": {
+            "LayerwiseTransferWorker": 5.657629727968015,
+            "tpGPUCPUTransferWorker": 5.659854746074416
+          },
+          "actual_h2d": true,
+          "actual_store": true,
+          "injection_result": {
+            "phase": "done",
+            "time": 1789904055.572878,
+            "elapsed_s": 6.000045058899559,
+            "attempts": 5275,
+            "statuses": [
+              {
+                "rc": 1,
+                "page_status": -999,
+                "errno": 0,
+                "count": 2638
+              },
+              {
+                "rc": 0,
+                "page_status": 1,
+                "errno": 0,
+                "count": 2637
+              }
+            ]
+          }
+        },
+        {
+          "case": "kv-1ms-1",
+          "target": "kv",
+          "interval_ms": 1,
+          "restore_s": 6.237864017486572,
+          "cold_s": 6.232921361923218,
+          "cache_ready_s": 6.2588584423065186,
+          "worker_s": {
+            "H2D": [
+              5.583
+            ],
+            "D2H": [
+              0.0032
+            ]
+          },
+          "evictions_by_role": {
+            "tpGPUCPUTransferWorker": 8,
+            "LayerwiseTransferWorker": 16
+          },
+          "max_pause_s_by_role": {
+            "LayerwiseTransferWorker": 5.951856725034304,
+            "tpGPUCPUTransferWorker": 6.027534806984477
+          },
+          "actual_h2d": true,
+          "actual_store": true,
+          "injection_result": {
+            "phase": "done",
+            "time": 1789904064.1485474,
+            "elapsed_s": 6.001073064981028,
+            "attempts": 5300,
+            "statuses": [
+              {
+                "rc": 1,
+                "page_status": -999,
+                "errno": 0,
+                "count": 2650
+              },
+              {
+                "rc": 0,
+                "page_status": 1,
+                "errno": 0,
+                "count": 2650
+              }
+            ]
+          }
+        },
+        {
+          "case": "kv-1ms-2",
+          "target": "kv",
+          "interval_ms": 1,
+          "restore_s": 7.9073567390441895,
+          "cold_s": 7.908259868621826,
+          "cache_ready_s": 7.9305198192596436,
+          "worker_s": {
+            "H2D": [
+              5.9357
+            ],
+            "D2H": [
+              0.0032
+            ]
+          },
+          "evictions_by_role": {
+            "tpGPUCPUTransferWorker": 8,
+            "LayerwiseTransferWorker": 8
+          },
+          "max_pause_s_by_role": {
+            "LayerwiseTransferWorker": 6.014880728907883,
+            "tpGPUCPUTransferWorker": 6.02241931296885
+          },
+          "actual_h2d": true,
+          "actual_store": true,
+          "injection_result": {
+            "phase": "done",
+            "time": 1789904070.883274,
+            "elapsed_s": 6.000152789056301,
+            "attempts": 5385,
+            "statuses": [
+              {
+                "rc": 1,
+                "page_status": -999,
+                "errno": 0,
+                "count": 2693
+              },
+              {
+                "rc": 0,
+                "page_status": 1,
+                "errno": 0,
+                "count": 2692
+              }
+            ]
+          }
+        }
+      ],
+      "aggregated": {
+        "control": {
+          "restore_s": {
+            "n": 3,
+            "min": 2.0025742053985596,
+            "median": 2.024252414703369,
+            "max": 4.219399690628052
+          },
+          "cold_s": {
+            "n": 3,
+            "min": 2.003265142440796,
+            "median": 2.0236122608184814,
+            "max": 5.884795904159546
+          },
+          "cache_ready_s": {
+            "n": 3,
+            "min": 2.024648904800415,
+            "median": 2.0449342727661133,
+            "max": 5.906078338623047
+          },
+          "worker_s": {
+            "H2D": {
+              "n": 3,
+              "min": 0.0235,
+              "median": 0.0307,
+              "max": 3.549
+            },
+            "D2H": {
+              "n": 3,
+              "min": 0.0032,
+              "median": 0.0032,
+              "max": 0.0033
+            }
+          },
+          "evictions_by_role": {
+            "tpGPUCPUTransferWorker": 24,
+            "LayerwiseTransferWorker": 24
+          }
+        },
+        "kv-1ms": {
+          "restore_s": {
+            "n": 3,
+            "min": 6.237864017486572,
+            "median": 6.408042669296265,
+            "max": 7.9073567390441895
+          },
+          "cold_s": {
+            "n": 3,
+            "min": 6.232921361923218,
+            "median": 7.908259868621826,
+            "max": 8.077208518981934
+          },
+          "cache_ready_s": {
+            "n": 3,
+            "min": 6.2588584423065186,
+            "median": 7.9305198192596436,
+            "max": 8.099124193191528
+          },
+          "worker_s": {
+            "H2D": {
+              "n": 3,
+              "min": 5.583,
+              "median": 5.9161,
+              "max": 5.9357
+            },
+            "D2H": {
+              "n": 3,
+              "min": 0.0032,
+              "median": 0.0032,
+              "max": 0.0033
+            }
+          },
+          "evictions_by_role": {
+            "tpGPUCPUTransferWorker": 32,
+            "LayerwiseTransferWorker": 48
+          }
+        },
+        "kv-20ms": {
+          "restore_s": {
+            "n": 3,
+            "min": 2.4453675746917725,
+            "median": 2.6031012535095215,
+            "max": 2.6243627071380615
+          },
+          "cold_s": {
+            "n": 3,
+            "min": 2.4418346881866455,
+            "median": 2.4444289207458496,
+            "max": 2.4649133682250977
+          },
+          "cache_ready_s": {
+            "n": 3,
+            "min": 2.487041711807251,
+            "median": 2.6670854091644287,
+            "max": 2.686791181564331
+          },
+          "worker_s": {
+            "H2D": {
+              "n": 3,
+              "min": 0.0726,
+              "median": 0.1072,
+              "max": 0.1621
+            },
+            "D2H": {
+              "n": 3,
+              "min": 0.0271,
+              "median": 0.0459,
+              "max": 0.0481
+            }
+          },
+          "evictions_by_role": {
+            "tpGPUCPUTransferWorker": 2032,
+            "LayerwiseTransferWorker": 2032
+          }
+        },
+        "op-1ms": {
+          "restore_s": {
+            "n": 3,
+            "min": 0.674013614654541,
+            "median": 0.6792030334472656,
+            "max": 2.014718770980835
+          },
+          "cold_s": {
+            "n": 3,
+            "min": 2.013942003250122,
+            "median": 2.340799331665039,
+            "max": 2.343883752822876
+          },
+          "cache_ready_s": {
+            "n": 3,
+            "min": 2.0357728004455566,
+            "median": 2.3626575469970703,
+            "max": 2.3656482696533203
+          },
+          "worker_s": {
+            "H2D": {
+              "n": 3,
+              "min": 0.0234,
+              "median": 0.0245,
+              "max": 0.0309
+            },
+            "D2H": {
+              "n": 3,
+              "min": 0.0032,
+              "median": 0.0032,
+              "max": 0.0033
+            }
+          },
+          "evictions_by_role": {}
+        },
+        "op-20ms": {
+          "restore_s": {
+            "n": 3,
+            "min": 0.6745481491088867,
+            "median": 2.0123300552368164,
+            "max": 2.1495509147644043
+          },
+          "cold_s": {
+            "n": 3,
+            "min": 2.011298656463623,
+            "median": 2.0262911319732666,
+            "max": 2.339877128601074
+          },
+          "cache_ready_s": {
+            "n": 3,
+            "min": 2.0330982208251953,
+            "median": 2.1721692085266113,
+            "max": 2.361604928970337
+          },
+          "worker_s": {
+            "H2D": {
+              "n": 3,
+              "min": 0.0231,
+              "median": 0.0316,
+              "max": 0.0428
+            },
+            "D2H": {
+              "n": 3,
+              "min": 0.0033,
+              "median": 0.0033,
+              "max": 0.0033
+            }
+          },
+          "evictions_by_role": {}
+        }
+      }
+    }
+  }
+}
