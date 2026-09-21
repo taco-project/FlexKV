@@ -435,6 +435,17 @@ class KVTPClient:
                         f"group={group_idx} spec={spec.num_layers} "
                         f"layout={layout.num_layer} handles={len(group_handles)}"
                     )
+                shard_size = getattr(spec, "layer_shard_size", 1)
+                if shard_size > 1:
+                    if self.pp_rank != 0 or not 0 <= self.intra_client_id < shard_size:
+                        raise ValueError("Invalid layer-sharded GPU registration identity")
+                    for layer_id, tensor in zip(spec.layer_indices, group_handles):
+                        owned = layer_id % shard_size == self.intra_client_id
+                        if bool(tensor.numel()) != owned:
+                            raise ValueError(
+                                f"layer-sharded buffer ownership mismatch: layer={layer_id} "
+                                f"rank={self.intra_client_id} owned={owned}"
+                            )
         if not kv_caches or not kv_caches[0].is_cuda:
             raise ValueError("GPU blocks must be CUDA tensors")
         swa_group_fields = (

@@ -243,6 +243,13 @@ class FlexKVConnector:
         self._deduplicate_indexer_group = os.getenv(
             "FLEXKV_DEDUP_INDEXER_GROUP", "0"
         ).strip().lower() in {"1", "true", "yes", "on"}
+        self._layer_split_registration = None
+        if getattr(kvcache, "layer_shard_enabled", False):
+            from flexkv.integration.sglang.layer_split import build_layer_split_registration
+
+            self._layer_split_registration = build_layer_split_registration(
+                kvcache, self.rank_info, self.cache_config, self.page_size
+            )
         kv_caches, indexer_group = self._resolve_kv_buffers(kvcache)
         if self._swa_kv_pool is not None and self.cache_config.swa is not None:
             buffers = self._swa_kv_pool.kv_buffer
@@ -2009,6 +2016,8 @@ class FlexKVConnector:
         self, kvcache: Any
     ) -> Tuple[List[torch.Tensor], Optional[_IndexerBufferGroup]]:
         """Resolve the GPU buffers and describe heterogeneous DSv4 pools."""
+        if getattr(self, "_layer_split_registration", None) is not None:
+            return list(kvcache.kv_buffer), None
         indexer_buffers = getattr(kvcache, "index_k_with_scale_buffer", None)
         if indexer_buffers:
             if self._deduplicate_indexer_group:
@@ -2285,7 +2294,9 @@ class FlexKVConnector:
     ) -> None:
         if self.model_config.layer_groups is None:
             layer_groups = None
-            if self._is_dsv4:
+            if getattr(self, "_layer_split_registration", None) is not None:
+                layer_groups = self._layer_split_registration.groups
+            elif self._is_dsv4:
                 layer_groups = self._build_dsv4_layer_group_specs()
             elif indexer_group is not None:
                 layer_groups = self._build_indexer_layer_group_specs(
@@ -2423,6 +2434,9 @@ class FlexKVConnector:
         kv_caches: List[torch.Tensor],
         indexer_group: Optional[_IndexerBufferGroup] = None,
     ) -> None:
+        if getattr(self, "_layer_split_registration", None) is not None:
+            self._layer_split_registration.register(self.tp_client)
+            return
         assert (
             kv_caches[0].ndim == 3
         ), f"Expected 3D KV cache tensor, got shape={kv_caches[0].shape}"

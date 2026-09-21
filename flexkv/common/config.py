@@ -67,6 +67,9 @@ class LayerGroupSpec:
     # (e.g. CSA at 4x, HCA at 128x). ``tokens_per_block % compress_ratio == 0``
     # is enforced when the KVCacheLayout is built.
     compress_ratio: int = 1
+    # Round-robin GPU layer ownership. CPU blocks still contain the complete
+    # logical group; zero-row GPU placeholders are never cache data.
+    layer_shard_size: int = 1
 
 
 @dataclass(frozen=True)
@@ -260,6 +263,11 @@ class ModelConfig:
                 raise ValueError(
                     f"[ModelConfig] layer_groups[{gi}].compress_ratio must be >= 1, "
                     f"got {g.compress_ratio}"
+                )
+            if not isinstance(g.layer_shard_size, int) or g.layer_shard_size < 1:
+                raise ValueError(
+                    f"[ModelConfig] layer_groups[{gi}].layer_shard_size "
+                    f"must be a positive integer, got {g.layer_shard_size}"
                 )
             for orig in g.layer_indices:
                 if not 0 <= orig < N:

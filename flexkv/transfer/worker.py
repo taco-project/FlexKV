@@ -1639,6 +1639,7 @@ class tpGPUCPUTransferWorker(TransferWorkerBase):
 
             self.tp_group_transfer_groups.append({
                 'tp_thread_group': tp_thread_group,
+                'layer_sharded': getattr(g, 'layer_shard_size', 1) > 1,
                 'cpu_kv_stride': cpu_kv_stride,
                 'cpu_layer_stride': cpu_layer_stride,
                 'cpu_block_stride': cpu_block_stride,
@@ -1760,7 +1761,7 @@ class tpGPUCPUTransferWorker(TransferWorkerBase):
                     gp['num_layers'],  # all layers in this group
                     gp['kv_dim'],
                     gp['num_kv_heads'],
-                    self.kv_shared_across_ranks_mode,
+                    "layer_sharded" if gp.get('layer_sharded', False) else self.kv_shared_across_ranks_mode,
                 )
         else:
             self.tp_transfer_thread_group.tp_group_transfer(

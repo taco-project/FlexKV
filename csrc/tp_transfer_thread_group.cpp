@@ -237,12 +237,28 @@ void TPTransferThreadGroup::tp_group_transfer(
   // Validate kv_shared_across_ranks_mode parameter (only meaningful for shared KV)
   std::string mode = kv_shared_across_ranks_mode;
   if (num_kv_heads == 1 && mode != "sharded" && mode != "all_write" && mode != "rank0_only"
-      && mode != "layer_parallel" && mode != "rank_rotate") {
+      && mode != "layer_parallel" && mode != "rank_rotate" && mode != "layer_sharded") {
     FLEXKV_LOG_WARNING(
         "operation=transfer_config act=fallback status=degraded "
         "field=kv_shared_across_ranks_mode value=\"%s\" fallback=sharded",
         mode.c_str());
     mode = "sharded";
+  }
+
+  if (mode == "layer_sharded") {
+    if (kv_dim != 1 || num_kv_heads != 1 || layer_id < 0 ||
+        layer_granularity < 0 || layer_id + layer_granularity > num_tensors_per_gpu_) {
+      throw std::runtime_error("layer_sharded requires per-layer single-head combined KV");
+    }
+    for (int layer = layer_id; layer < layer_id + layer_granularity; ++layer) {
+      int owners = 0;
+      for (int gpu = 0; gpu < num_gpus_; ++gpu) {
+        owners += gpu_blocks_[gpu * num_tensors_per_gpu_ + layer] != nullptr;
+      }
+      if (owners != 1) {
+        throw std::runtime_error("layer_sharded requires exactly one GPU owner per layer");
+      }
+    }
   }
 
   // In sharded D2H mode, chunk_size is divided by num_gpus_ and used as both
@@ -305,6 +321,28 @@ void TPTransferThreadGroup::tp_group_transfer(
         int64_t cpu_startoff_inside_chunks = 0;
         int64_t gpu_startoff_inside_chunks = 0;
         int64_t chunk_size = gpu_chunk_sizes_in_bytes_[i];
+
+        if (mode == "layer_sharded") {
+          // GPU KV is already partitioned by layer. Each owner transfers the
+          // entire page; splitting its bytes across CP ranks would lose data.
+          for (int layer = layer_id; layer < layer_id + layer_granularity; ++layer) {
+            if (gpu_blocks_[i * num_tensors_per_gpu_ + layer] == nullptr) {
+              continue;
+            }
+            flexkv::transfer_kv_blocks<BackendType::VLLM>(
+                num_blocks, layer, 1, gpu_block_ids,
+                gpu_tensor_handlers_[i], 0, cpu_block_ids, cpu_ptr,
+                cpu_kv_stride_in_bytes, cpu_layer_stride_in_bytes,
+                cpu_block_stride_in_bytes, 0, chunk_size, streams_[i],
+                transfer_num_cta, is_host_to_device, use_ce_transfer,
+                kv_dim, gpu_block_strides_in_bytes_[i], false, ce_config_);
+          }
+          cudaError_t err = cudaStreamSynchronize(streams_[i]);
+          if (err != cudaSuccess) {
+            append_gpu_error(i, cudaGetErrorString(err));
+          }
+          return;
+        }
 
         if (num_kv_heads > 1) {
           cpu_startoff_inside_chunks = i * cpu_tp_stride_in_bytes;

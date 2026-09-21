@@ -104,3 +104,36 @@ SGLang 侧的 `storage/flexkv/__init__.py` 通过 `importlib` 从 `flexkv.integr
 
 `sglang_flexkv_connector.patch` 仅作为 FlexKV 尚未合入 SGLang 主干前的历史参考保留。
 受支持的 SGLang 正式版本不需要它，上述 DeepSeek V4 路径也不能使用它。
+
+## DSA layer split（CP 按层切分）
+
+当 SGLang 使用 `--enable-dsa-cache-layer-split` 时，GPU KV 已经按原始
+`layer_id % CP` 分配 owner。FlexKV 自动选择按层 owner 传输：D2H 从 owner
+读取整页，H2D 只写回 owner；CP rank 的注册身份和同步保持完整。
+
+Index-K 根据 `skip_topk_layers` 只注册活跃层，并保留原始 layer id。
+非 owner 的空 buffer 通过空句柄传递，不导出无效 IPC，也不复用前一层。
+该模式固定使用活跃 Index-K 布局，不受普通 CP 的
+`FLEXKV_DEDUP_INDEXER_GROUP` 开关影响。CPU block 仍包含全模型的一份 KV。
+
+当前支持单节点、PP=1、attention TP=1 的 CP 拓扑，例如 SGLang TP4/CP4
+或 TP8/CP8。要求单头 combined KV 和 CPU 中转；混合 attention TP × CP、
+多节点、PP、GDS/NIXL 和 `all_write` 会在注册前报错。须同时更新 Python
+包与原生 `c_ext`；旧扩展会明确要求重新编译。
+
+SGLang 还必须包含 DSA layer split 与本版本 FlexKV connector 的接入。
+启动参数示例（其他模型/平台参数沿用对应 SGLang 配置）：
+
+```bash
+FLEXKV_ENABLE_LAYERWISE_TRANSFER=1 \
+python -m sglang.launch_server \
+  --model-path /path/to/model \
+  --tp 8 --attn-cp-size 8 --enable-prefill-cp --cp-strategy interleave \
+  --enable-dsa-cache-layer-split --disable-cuda-graph \
+  --enable-flexkv --flexkv-config-file /path/to/flexkv.yaml
+```
+
+跨进程 GPU 验证：`tests/test_dsa_layer_split_roundtrip.py` 覆盖 CP2/4/8、
+CE/SM、普通/逐层恢复及 hostfunc/polling 通知；核对 CPU 完整 block、清空
+GPU 后的主 KV/Index-K 恢复，以及所有 rank 每层恰好一次通知。
+此测试不替代目标模型精度、性能或生产验收。

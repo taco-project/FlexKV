@@ -115,3 +115,24 @@ disabling it reduces sync overhead and improves performance.
 `sglang_flexkv_connector.patch` is retained only as a legacy reference for the
 old pre-upstream integration. It is not required for supported SGLang releases,
 and it must not be used for the DeepSeek V4 path above.
+
+## DSA layer split
+
+With SGLang `--enable-dsa-cache-layer-split`, FlexKV transfers each complete
+KV page through its layer owner (`original_layer_id % CP`). It retains CP
+registration identities and notifies every rank after each original layer
+is restored. Non-owned buffers use explicit empty handles, without CUDA IPC
+export. Only active Index-K layers are registered, with their original layer
+IDs; this layout is independent of `FLEXKV_DEDUP_INDEXER_GROUP`.
+
+The initial topology is one node, PP=1, attention TP=1 and CP>1 (SGLang
+TP4/CP4 or TP8/CP8), single-head combined KV, with CPU-staged transfers.
+Mixed attention TP×CP, multiple nodes, PP, GDS/NIXL and `all_write` fail before
+registration. Update both Python and the native extension; the connector
+checks the extension's layer-sharded capability before registration.
+
+See [the Chinese guide](README_zh.md#dsa-layer-splitcp-按层切分) for launch flags.
+`tests/test_dsa_layer_split_roundtrip.py` checks cross-process CP2/4/8
+byte-exact roundtrips and per-rank completion notifications, with CE/SM and
+hostfunc/polling. Model accuracy, performance and deployment acceptance
+require separate evaluation.

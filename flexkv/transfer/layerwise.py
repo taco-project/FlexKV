@@ -272,6 +272,8 @@ class LayerwiseTransferWorker(TransferWorkerBase):
         self.h2d_cta_num = h2d_cta_num
         self.d2h_cta_num = d2h_cta_num
         self.kv_shared_across_ranks_mode = GLOBAL_CONFIG_FROM_ENV.kv_shared_across_ranks_mode
+        if layer_groups and any(getattr(g, "layer_shard_size", 1) > 1 for g in layer_groups):
+            self.kv_shared_across_ranks_mode = "layer_sharded"
         self.layerwise_notify_mode = GLOBAL_CONFIG_FROM_ENV.layerwise_notify_mode
 
         # initialize SSD storage (file count etc. — strides handled per-group below)
