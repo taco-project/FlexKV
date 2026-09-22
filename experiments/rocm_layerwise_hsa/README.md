@@ -1,4 +1,8 @@
-# Experimental ROCm layerwise HSA completion
+# Historical ROCm layerwise HSA prototype
+
+For the integrated backend, use [the native backend guide](../../docs/rocm_layerwise_hsa.md).
+This directory preserves the original measured source and provenance. Do not
+apply its monkey-patch installer to the integrated backend.
 
 **Draft research backend, disabled by default; not a production replacement.**
 This packages the direct-HSA prototype measured on MI355 without silently

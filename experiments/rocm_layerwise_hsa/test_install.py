@@ -3,12 +3,14 @@ import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location(
     "hsa_experiment_install", Path(__file__).with_name("install.py"))
 INSTALLER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(INSTALLER)
 WORKER = Path(__file__).resolve().parents[2] / "flexkv/transfer/layerwise.py"
+MEASURED_WORKER_SHA256 = INSTALLER.BASE_SHA256
 
 
 class PackagingTest(unittest.TestCase):
@@ -17,7 +19,12 @@ class PackagingTest(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.target = self.root / "layerwise.py"
-        self.original = WORKER.read_bytes()
+        # Packaging mechanics use a fixture trust anchor. The native worker no
+        # longer matches the historical prototype, and must remain rejected.
+        self.original = b"import os\n# packaging fixture\n"
+        trust_anchor = patch.object(INSTALLER, 'BASE_SHA256', INSTALLER.sha(self.original))
+        trust_anchor.start()
+        self.addCleanup(trust_anchor.stop)
         self.target.write_bytes(self.original)
         self.module = self.root / "hsa_layerwise.py"
         self.module.write_text("# test fixture only\n")
@@ -50,6 +57,15 @@ class PackagingTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             INSTALLER.restore(self.target, self.backup)
         self.assertEqual(self.target.read_bytes(), candidate)
+
+    def test_native_worker_is_not_a_historical_install_target(self):
+        current = WORKER.read_bytes()
+        self.target.write_bytes(current)
+        with patch.object(INSTALLER, 'BASE_SHA256', MEASURED_WORKER_SHA256):
+            with self.assertRaises(ValueError):
+                INSTALLER.install(self.target, self.backup, self.module)
+        self.assertEqual(self.target.read_bytes(), current)
+        self.assertFalse(self.backup.exists())
 
 
 if __name__ == "__main__":

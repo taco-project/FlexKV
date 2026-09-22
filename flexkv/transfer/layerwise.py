@@ -774,6 +774,31 @@ class LayerwiseTransferWorker(TransferWorkerBase):
             **self._swa_init_kwargs(),
         )
 
+        self._hsa_backend = None
+        if GLOBAL_CONFIG_FROM_ENV.rocm_layerwise_hsa:
+            from flexkv.transfer.hsa_layerwise import HsaLayerwiseBackend, UnsupportedLayout
+            reason = None
+            if not (torch.version.hip and not self.has_swa and not self.enable_ssd
+                    and self.use_ce_transfer_h2d and self.kv_dim == 1
+                    and self.num_kv_heads == 1
+                    and self.kv_shared_across_ranks_mode == 'layer_sharded'
+                    and self.layerwise_notify_mode == 'hostfunc'
+                    and self.num_gpus == tp_group_size
+                    and GLOBAL_CONFIG_FROM_ENV.enable_ce_memcpy2d
+                    and GLOBAL_CONFIG_FROM_ENV.ce_path_opt):
+                reason = 'requires_rocm_layer_sharded_l2_ce_rectangles'
+            else:
+                try:
+                    self._hsa_backend = HsaLayerwiseBackend(
+                        cpu_blocks, tables, layer_eventfds_tensor,
+                        self.num_gpus, self.num_layers,
+                        segment_threshold=GLOBAL_CONFIG_FROM_ENV.ce_segment_threshold,
+                        timeout_ms=GLOBAL_CONFIG_FROM_ENV.rocm_hsa_timeout_ms)
+                except UnsupportedLayout as e:
+                    reason = str(e)
+            flexkv_logger.info(f'[LayerwiseWorker] HSA backend '
+                               f'{"enabled" if reason is None else "fallback=" + reason}')
+
     def _receive_eventfds_from_sglang(self, tp_group_size: int,
                                        max_retries: int = 180,
                                        retry_interval: float = 1.0) -> torch.Tensor:
@@ -965,6 +990,14 @@ class LayerwiseTransferWorker(TransferWorkerBase):
             swa_src_block_ids_disk2h, swa_dst_block_ids_disk2h,
         )
 
+        hsa = getattr(self, '_hsa_backend', None)
+        if hsa is not None and not any(t is not None and t.numel() for t in (
+                src_block_ids_disk2h, dst_block_ids_disk2h,
+                swa_src_block_ids_h2d, swa_dst_block_ids_h2d,
+                swa_src_block_ids_disk2h, swa_dst_block_ids_disk2h)):
+            if hsa.transfer(src_block_ids_h2d, dst_block_ids_h2d, counter_id):
+                return
+
         # Use unified layerwise transfer C++ interface
         ssd_block_ids = src_block_ids_disk2h if src_block_ids_disk2h is not None else torch.empty(0, dtype=torch.int64)
         cpu_block_ids_d2h = dst_block_ids_disk2h if dst_block_ids_disk2h is not None \
@@ -1020,6 +1053,14 @@ class LayerwiseTransferWorker(TransferWorkerBase):
             enable_trace=GLOBAL_CONFIG_FROM_ENV.enable_transfer_trace,
             **swa_kwargs,
         )
+
+    def shutdown(self) -> None:
+        # HIP stream synchronization does not cover direct HSA submissions.
+        # Explicitly drain HSA before base shutdown unregisters the host pool.
+        hsa = getattr(self, '_hsa_backend', None)
+        if hsa is not None:
+            hsa.close()
+        super().shutdown()
 
     def launch_transfer(self, transfer_op: WorkerLayerwiseTransferOp) -> bool:
         src_block_ids_h2d = torch.from_numpy(transfer_op.src_block_ids_h2d).to(dtype=torch.int64).pin_memory()

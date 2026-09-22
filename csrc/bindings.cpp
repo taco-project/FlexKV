@@ -43,6 +43,9 @@
 #include "dist/redis_meta_channel.h"
 #endif
 #include "layerwise.h"
+#ifdef FLEXKV_USE_ROCM
+#include "layerwise_hsa.h"
+#endif
 #include "monitoring/metrics_manager.h"
 #include <deque>
 
@@ -476,6 +479,16 @@ bool create_gds_file_binding(GDSManager &manager, const std::string &filename,
 #endif
 
 PYBIND11_MODULE(c_ext, m) {
+#ifdef FLEXKV_USE_ROCM
+  py::class_<flexkv::LayerwiseHsaTransfer>(m, "LayerwiseHsaTransfer")
+      .def(py::init<const std::vector<int> &>())
+      .def("run", &flexkv::LayerwiseHsaTransfer::run,
+           py::arg("rectangles"), py::arg("eventfds"), py::arg("layers"),
+           py::arg("timeout_ms"), py::call_guard<py::gil_scoped_release>())
+      .def("cancel", &flexkv::LayerwiseHsaTransfer::cancel)
+      .def("close", &flexkv::LayerwiseHsaTransfer::close,
+           py::call_guard<py::gil_scoped_release>());
+#endif
   m.attr("supports_layer_sharded_kv") = true;
   m.attr("__git_commit__") = FLEXKV_GIT_COMMIT;
 

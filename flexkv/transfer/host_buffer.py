@@ -70,6 +70,11 @@ _FLEXKV_CUDAHOST_CHUNK_SAFETY_MARGIN_BYTES = 4 * 1024  # 4 KiB cushion for CUDA 
 _registered_chunk_bytes: dict[int, int] = {}
 
 
+def registered_host_chunk_bytes(host_base: int) -> Optional[int]:
+    """Registration geometry for transfer planners; None means unregistered."""
+    return _registered_chunk_bytes.get(host_base)
+
+
 def host_register_align_bytes(cpu_kv_layout, dtype: torch.dtype) -> int:
     """Return the byte quantum that keeps each CPU block inside one register chunk.
 

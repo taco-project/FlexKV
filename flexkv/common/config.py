@@ -827,6 +827,10 @@ GLOBAL_CONFIG_FROM_ENV: Namespace = Namespace(
 
     enable_ce_memcpy2d=bool(int(os.getenv(
         'FLEXKV_ENABLE_CE_MEMCPY2D', '0' if _is_rocm_runtime() else '1'))),
+    # Explicit ROCm-only opt-in. Deadline stops new submission, but accepted
+    # copies must drain before their host/GPU blocks can be released.
+    rocm_layerwise_hsa=bool(int(os.getenv('FLEXKV_ROCM_LAYERWISE_HSA', '0'))),
+    rocm_hsa_timeout_ms=int(os.getenv('FLEXKV_ROCM_HSA_TIMEOUT_MS', '30000')),
     ce_gather_threads=int(os.getenv('FLEXKV_CE_GATHER_THREADS', 4)),
     # NT store (AVX-512/AVX2 streaming store) for scatter/gather
     ce_gather_nt=bool(int(os.getenv('FLEXKV_CE_GATHER_NT', 1))),
