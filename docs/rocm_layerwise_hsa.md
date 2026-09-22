@@ -36,8 +36,10 @@ Disabling the opt-in and restarting restores the ordinary HIP path.
 
 The initial support scope is multi-group, single-head combined KV (`kv_dim=1`),
 `layer_sharded`, with exactly one GPU owner per local layer and contiguous GPU
-tensors whose block pitch equals copy width. The worker must be L2-only, without
-SSD or SWA sidecars, and its number of GPUs must equal the eventfd TP group size.
+tensors whose block pitch equals copy width. Validation covers L2-only deployments
+with L3 disabled. The worker rejects SSD/SWA sidecars, and its number of GPUs must
+equal the eventfd TP group size. The worker does not identify every upstream L3
+configuration; L3 end-to-end use is outside this validation scope.
 Host registration may use one region or multiple chunks, including HugeTLB
 backing; each rectangle is split at the actual registration boundary. Logical
 rank is mapped to the GPU's HSA agent by PCI domain and BDF, not ordinal guessing.
@@ -104,6 +106,57 @@ CPU fault injection covers rejected submissions, negative signals, pending
 signals after deadline, cancellation, dispatch/notification errors, and healthy
 work after a failed operation. Mock faults are not physical GPU-reset tests.
 
-Engineering validation results and performance measurements will be recorded
-in the PR after the final source has passed the MI355 checks. Historical prototype
-results must not be presented as measurements of this implementation.
+## Native implementation validation
+
+Measured source: `09052b9ce3408bc796ec05980a345324019d82d9`. The
+[machine-readable record](rocm_layerwise_hsa_validation.json) contains source and
+binary hashes, workload, exact measurements and evidence-archive SHA-256.
+Later documentation-only commits do not change the measured implementation.
+
+- MI355 / ROCm 7.2: 64 focused tests passed, including the real GPU tests and
+  nine CPU fault scenarios above. Four historical installer checks also pass.
+- The unchanged four-process realistic checker restored 4,640,256,000 bytes per
+  operation across 78 original layers with main/index KV, 1-GiB physical HugeTLB
+  and three counters. It checked every byte immediately after each layer eventfd.
+  Ordinary and split main/index ownership passed 16 native restores; fragmented
+  fallback passed eight HIP restores, including untouched-block checks.
+- End-to-end HY4: 102400 input / 97280 cached / 5120 new / one output token,
+  CP4TP4, FP8 KV, 256-GiB L2, L3 disabled and six hardware queues. Both HIP and
+  HSA included the same CPU prefix optimization. Identical inputs, alternating
+  AB/BA, matched preparation waits and fixed CPU affinities were retained.
+
+Loss is `100 * (1 - L2 throughput / paired L1 throughput)`; positive is slower.
+Each throughput counts only new tokens. Intervals use paired bootstrap and do
+not account for systematic bias.
+
+| Campaign / backend | Concurrency | L2 share of cached tokens | Loss | 95% interval | Pairs |
+|---|---:|---:|---:|---|---:|
+| Main / HIP control | 4 | 100% | +3.783% | [+3.544%, +4.011%] | 6 |
+| Main / native HSA | 1 | 100% | +0.601% | [-0.381%, +1.741%] | 6 |
+| Main / native HSA | 4 | 25% | +0.186% | [-0.876%, +1.140%] | 6 |
+| Main / native HSA | 4 | 50% | -0.055% | [-1.795%, +1.335%] | 6 |
+| Main / native HSA | 4 | 75% | -0.957% | [-1.670%, -0.257%] | 6 |
+| Main / native HSA | 4 | 100% | +0.001% | [-0.359%, +0.442%] | 6 |
+| Main / L1 vs L1 control | 4 | 0% | -1.245% | [-2.294%, -0.195%] | 4 |
+| Supplement / L1 vs L1 control | 4 | 0% | -0.054% | [-0.412%, +0.264%] | 12 |
+| Supplement / native HSA | 4 | 100% | +0.283% | [-0.439%, +1.041%] | 12 |
+
+The initial L1-only control also differed by -1.24%; the negative 75%-L2 result
+is therefore not asserted as a stable benefit. The additional controls were
+planned after observing this bias, in the same native deployment. Main and
+supplemental results remain separate; no slow rounds were removed or replaced.
+The larger all-L2 repeat supports substantially reduced loss, not strict zero
+loss or an equivalence guarantee below 1%.
+
+All 476 formal performance requests completed; 132 warmup requests are excluded.
+All 64 paired batch shapes match (C4: one then three sequences). All 150 formal
+native restores have verified backend logs with the exact byte count and 78
+layer notifications. Three synthetic input cases also produced identical eight
+output token IDs in L1, L2 and repeated-L1 arms (nine separate probe requests).
+This does not prove full-logit equivalence or general generation correctness.
+
+The host was shared. No foreign processes were observed on the four assigned
+GPUs in 1222 ownership samples, but sampling cannot exclude all shared-resource
+interference. Full-capacity, high-concurrency, long-duration, other-GPU and
+physical GPU-fault acceptance remain outside these checks. The service's six
+original files were restored with matching hashes and a successful health check.

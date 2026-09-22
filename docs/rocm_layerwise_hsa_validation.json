@@ -1,0 +1,417 @@
+{
+  "measured_source_commit": "09052b9ce3408bc796ec05980a345324019d82d9",
+  "source_files_sha256": {
+    "setup.py": "7f55bcaa425a951dc4f463a964061b9d4a5af59302bd5ed4352ca6d5f92f48d2",
+    "csrc/bindings.cpp": "8b7a57684d5ed22187ff36b954ff478de702f521af272ee1569bfb06a7cc1a57",
+    "csrc/layerwise_hsa.cpp": "505f327899ff64b0970f401541dab10f2162236d03a3465af8e039e94aae7a2d",
+    "csrc/layerwise_hsa.h": "f33cc13f9f4735cdf7e0d3a63495db9d1a5de305ee0ac8f1b044276dbb6cdd0f",
+    "csrc/layerwise_hsa_state.h": "abcaabac69adc65e95b774feb3c9f0ddaaa1e91abbf8ed214e6004af01d7b124",
+    "flexkv/common/config.py": "73e0aeacf31172955ee8a26ebbdeafb401ee570dfb70f9eda4ba994a6948aa79",
+    "flexkv/transfer/host_buffer.py": "49a50d06c8a8e9773fd69978f05accf043ab4b6d6317856c1a8b3fc8e752fa26",
+    "flexkv/transfer/layerwise.py": "965f495c7b5601ca45532e9e717c36330d960fb1b396f087581e531d8fe5310f",
+    "flexkv/transfer/hsa_layerwise.py": "b234f0730ba072784848ba3022a1495cfab28d64574a82743d7e3907a6574781",
+    "tests/test_hsa_layerwise_plan.py": "8a684f35d2be76bad59ea6e3cfccd124c8820ea8b02c5a045ec55a13bd7817cb",
+    "tests/test_hsa_layerwise_state.py": "7c3fb2297778bd2e32d01a882029c21481304a1c6b48bc9c58754f73440874bb",
+    "tests/test_hsa_layerwise_rocm.py": "6de88027c27eca1ab87e7be7f6f12777c34120101fcb9640564b04117b3f9ded",
+    "tests/cpp/test_layerwise_hsa_state.cpp": "1b76e9804da5e9d951ae6c577ea6068c6d25f7c97a8473240edd1ec1137d8a28",
+    "tests/test_transfer_backend_config.py": "aaabdba3cabfd4520b8b947d47d02f84bc60b6ad8c1a062087e00a61f7566eb5"
+  },
+  "extension_sha256": "5ea06d567ed72fe368cafef45122da31f744c1d206a6cc50cc687945d598d07b",
+  "build_label": "phase8-working-tree (built before commit; source hashes verified against measured_source_commit)",
+  "evidence_archive_sha256": "84a6033ba4084ac02c9078b543be3775309e2246cc6c16e2106e7c7f349c3e17",
+  "environment": {
+    "gpu": "4 x MI355, same container on a shared host",
+    "rocm": "7.2.26015",
+    "pytorch": "2.11.0+rocm7.2",
+    "model": "HY4",
+    "parallelism": "CP4TP4",
+    "moe_reduction": 2,
+    "mtp": "1/2",
+    "kv_dtype": "FP8",
+    "l2_gib": 256,
+    "l3": false,
+    "hugetlb_and_registration_bytes": 1073741824,
+    "gpu_max_hw_queues": 6,
+    "cpu_prefix_patch": "sglang-internal MR24, 7b83f3b4dd60699048d82414eaa97bae7deff724, enabled in both arms"
+  },
+  "plan": {
+    "scope": "Native engineering validation; original benchmark unchanged",
+    "formal_requests_planned": 284,
+    "repeats": 6,
+    "sham_repeats": 4,
+    "warmup_pairs": 2,
+    "workload": {
+      "input": 102400,
+      "cached": 97280,
+      "new": 5120,
+      "output": 1
+    },
+    "queues": 6,
+    "l2_gib": 256,
+    "page_bytes": 1073741824,
+    "cpu_candidate": "SGLang MR24 enabled for baseline and native arms",
+    "concurrencies": [
+      1,
+      4
+    ],
+    "l2_shares_c4": [
+      0,
+      0.5,
+      1,
+      0.25,
+      0.75
+    ],
+    "l2_shares_c1": [
+      1
+    ],
+    "baseline_c4_shares": [
+      1
+    ],
+    "preparation_settle_s": 5,
+    "model_cpu": "64-125,192-253",
+    "client_cpu": 126,
+    "sampler_cpu": 127,
+    "measurement_sha256": {
+      "run_ratio_case.py": "ea8a58faaa5e6cef31b0f8d54457cce55555bcdfd650cd24bd8b941a5921ab9b",
+      "run_with_telemetry.py": "6974bbb074b0090b3b02955093fcbdb736d9c362cffc5208edfe01c823ea6f1e",
+      "annotate_case.py": "62f4daa7ed57fd4b59860afd361e90cd3ffecf7e09406e77386a23b41c554c53",
+      "capture_affinity.py": "29e9d2e5f7bbcae25cf8f85defe0dfef24ae03eda4a53652af2e95d1127b11bd"
+    }
+  },
+  "checks": {
+    "focused_rocm_suite_passed": 64,
+    "cpu_fault_scenarios_included": 9,
+    "historical_installer_checks_passed": 4,
+    "realistic_bytes_per_restore": 4640256000,
+    "realistic_layers": 78,
+    "realistic_native_restores": 16,
+    "realistic_hip_fallback_restores": 8,
+    "realistic_visibility": "all bytes checked by four GPU-owner processes immediately after each layer notification; three counters"
+  },
+  "method": {
+    "loss_pct": "100 * (1 - paired_L2_new_token_throughput / paired_L1_new_token_throughput)",
+    "ci": "10000 paired bootstrap samples, seed 20260922, 95% percentile interval",
+    "inputs": "identical within each AB/BA pair, exact token and tier checks",
+    "preparation": "same 5-second wait after last GPU priming, outside timing; full restore inside timing",
+    "c4_batch_shape": [
+      1,
+      3
+    ],
+    "supplement": "planned after main sham bias was observed; reported separately; no discarded rounds"
+  },
+  "results": {
+    "formal_performance_requests": 476,
+    "warmup_requests_excluded": 132,
+    "native_formal_restores": 150,
+    "paired_batch_matches": 64,
+    "all_formal_inputs_reconstructed": true,
+    "cases": [
+      {
+        "concurrency": 4,
+        "l2_share": 1.0,
+        "hsa": false,
+        "sham": false,
+        "formal_requests": 48,
+        "warmup_requests": 16,
+        "pairs": 6,
+        "loss_pct": 3.78349532386838,
+        "ci95": [
+          3.5438561448090766,
+          4.0113038722681456
+        ],
+        "throughput": {
+          "l1": 12573.395572349915,
+          "l2": 12097.681738818583
+        },
+        "provider_coverage_complete": true,
+        "formal_hsa_operations": 0,
+        "batch_pairs_matched": 6,
+        "result_sha256": "5d5a907e95ae01caa6fc64c7179e296eb17380fcd233c8c7fd28012afd86ef12",
+        "group": "main",
+        "label": "hip-control-c4-l2-100",
+        "mean_ttft_ms": {
+          "l1": 1409.9188207510451,
+          "l2": 1475.634402208622
+        }
+      },
+      {
+        "concurrency": 1,
+        "l2_share": 1.0,
+        "hsa": true,
+        "sham": false,
+        "formal_requests": 12,
+        "warmup_requests": 4,
+        "pairs": 6,
+        "loss_pct": 0.6013196818115518,
+        "ci95": [
+          -0.38107836006833207,
+          1.7410713923521004
+        ],
+        "throughput": {
+          "l1": 9350.503213990263,
+          "l2": 9294.27679781612
+        },
+        "provider_coverage_complete": true,
+        "formal_hsa_operations": 6,
+        "batch_pairs_matched": 6,
+        "result_sha256": "2417e99bf7b130b4aa33ef0d2eb4bea31ef9bef7397d6c6c31c256d675c23533",
+        "group": "main",
+        "label": "native-c1-l2-100",
+        "mean_ttft_ms": {
+          "l1": 546.4580808426641,
+          "l2": 549.4674743288973
+        }
+      },
+      {
+        "concurrency": 4,
+        "l2_share": 0.0,
+        "hsa": true,
+        "sham": true,
+        "formal_requests": 32,
+        "warmup_requests": 16,
+        "pairs": 4,
+        "loss_pct": -1.2446926050573959,
+        "ci95": [
+          -2.294206262537535,
+          -0.19456616349471378
+        ],
+        "throughput": {
+          "l1": 12437.434581981519,
+          "l2": 12592.242410482295
+        },
+        "provider_coverage_complete": true,
+        "formal_hsa_operations": 0,
+        "batch_pairs_matched": 4,
+        "result_sha256": "dabedc3401f098a99f5f51c70f340cfabdf69e906f6a06f43a8ad03e627f8b97",
+        "group": "main",
+        "label": "native-c4-l2-000",
+        "mean_ttft_ms": {
+          "l1": 1425.5862154404895,
+          "l2": 1411.2204133689374
+        }
+      },
+      {
+        "concurrency": 4,
+        "l2_share": 0.5,
+        "hsa": true,
+        "sham": false,
+        "formal_requests": 48,
+        "warmup_requests": 16,
+        "pairs": 6,
+        "loss_pct": -0.055271159803615966,
+        "ci95": [
+          -1.7948061930113113,
+          1.334824687632219
+        ],
+        "throughput": {
+          "l1": 12584.828508709808,
+          "l2": 12591.784289385869
+        },
+        "provider_coverage_complete": true,
+        "formal_hsa_operations": 24,
+        "batch_pairs_matched": 6,
+        "result_sha256": "caabc5ee8a70ca0989041d3aabfda6fc2b86f1e76ee509c9f9aa64c4712aeac6",
+        "group": "main",
+        "label": "native-c4-l2-050",
+        "mean_ttft_ms": {
+          "l1": 1410.2486501675837,
+          "l2": 1411.2625620036852
+        }
+      },
+      {
+        "concurrency": 4,
+        "l2_share": 1.0,
+        "hsa": true,
+        "sham": false,
+        "formal_requests": 48,
+        "warmup_requests": 16,
+        "pairs": 6,
+        "loss_pct": 0.0005649847486077775,
+        "ci95": [
+          -0.358831213947175,
+          0.44166954366366973
+        ],
+        "throughput": {
+          "l1": 12581.438316377376,
+          "l2": 12581.367233169733
+        },
+        "provider_coverage_complete": true,
+        "formal_hsa_operations": 24,
+        "batch_pairs_matched": 6,
+        "result_sha256": "10b2a3ca51f8986260cbd66ff3aaa02d81d38883605f4de6c5fcb821c182152b",
+        "group": "main",
+        "label": "native-c4-l2-100",
+        "mean_ttft_ms": {
+          "l1": 1410.098147248694,
+          "l2": 1413.2687024587842
+        }
+      },
+      {
+        "concurrency": 4,
+        "l2_share": 0.25,
+        "hsa": true,
+        "sham": false,
+        "formal_requests": 48,
+        "warmup_requests": 16,
+        "pairs": 6,
+        "loss_pct": 0.18559742735410056,
+        "ci95": [
+          -0.8758138829248141,
+          1.1403545421281969
+        ],
+        "throughput": {
+          "l1": 12561.021967043327,
+          "l2": 12537.709033423112
+        },
+        "provider_coverage_complete": true,
+        "formal_hsa_operations": 24,
+        "batch_pairs_matched": 6,
+        "result_sha256": "3fb15ce3180266b902e465409de77742e0fd73f6d694ab4083a757f901bc19ce",
+        "group": "main",
+        "label": "native-c4-l2-025",
+        "mean_ttft_ms": {
+          "l1": 1412.618621630827,
+          "l2": 1419.7792310017878
+        }
+      },
+      {
+        "concurrency": 4,
+        "l2_share": 0.75,
+        "hsa": true,
+        "sham": false,
+        "formal_requests": 48,
+        "warmup_requests": 16,
+        "pairs": 6,
+        "loss_pct": -0.9573160303553818,
+        "ci95": [
+          -1.6695842984970177,
+          -0.2566866522562439
+        ],
+        "throughput": {
+          "l1": 12582.757160130415,
+          "l2": 12703.213911485034
+        },
+        "provider_coverage_complete": true,
+        "formal_hsa_operations": 24,
+        "batch_pairs_matched": 6,
+        "result_sha256": "5baca0937d4ccfc424c67d2d0293ffd6e2014ddbeb9a99a37b716d033071d486",
+        "group": "main",
+        "label": "native-c4-l2-075",
+        "mean_ttft_ms": {
+          "l1": 1408.8930847101437,
+          "l2": 1399.7918689625901
+        }
+      },
+      {
+        "concurrency": 4,
+        "l2_share": 0.0,
+        "hsa": true,
+        "sham": true,
+        "formal_requests": 96,
+        "warmup_requests": 16,
+        "pairs": 12,
+        "loss_pct": -0.05370655473535546,
+        "ci95": [
+          -0.4123873749679152,
+          0.26416174844233753
+        ],
+        "throughput": {
+          "l1": 12559.698235984559,
+          "l2": 12566.443617192264
+        },
+        "provider_coverage_complete": true,
+        "formal_hsa_operations": 0,
+        "batch_pairs_matched": 12,
+        "result_sha256": "f67ef9970a7027629cb6ab656f2c2749cfac8a40fa8037cf74b1bf0911d656c5",
+        "group": "supplement",
+        "label": "native-c4-sham-repeat12",
+        "mean_ttft_ms": {
+          "l1": 1414.9450370223349,
+          "l2": 1413.817808876047
+        }
+      },
+      {
+        "concurrency": 4,
+        "l2_share": 1.0,
+        "hsa": true,
+        "sham": false,
+        "formal_requests": 96,
+        "warmup_requests": 16,
+        "pairs": 12,
+        "loss_pct": 0.28272033064851154,
+        "ci95": [
+          -0.43858870141990636,
+          1.040523847985475
+        ],
+        "throughput": {
+          "l1": 12635.93578247904,
+          "l2": 12600.211423054283
+        },
+        "provider_coverage_complete": true,
+        "formal_hsa_operations": 48,
+        "batch_pairs_matched": 12,
+        "result_sha256": "2fc0fa7a45a0ab9fb79ed6a1e7cff702898c25da8f9e8dbba99220068e33aa2f",
+        "group": "supplement",
+        "label": "native-c4-all-l2-repeat12",
+        "mean_ttft_ms": {
+          "l1": 1410.4610316887072,
+          "l2": 1414.2981461263844
+        }
+      }
+    ],
+    "output_probe": {
+      "complete": true,
+      "all_identical": true,
+      "all_l1_repeats_identical": true,
+      "cases": [
+        {
+          "round": 0,
+          "l1_l2_equal": true,
+          "l1_repeat_equal": true,
+          "token_counts": {
+            "l1": 8,
+            "l2": 8,
+            "l1_repeat": 8
+          }
+        },
+        {
+          "round": 1,
+          "l1_l2_equal": true,
+          "l1_repeat_equal": true,
+          "token_counts": {
+            "l1": 8,
+            "l2": 8,
+            "l1_repeat": 8
+          }
+        },
+        {
+          "round": 2,
+          "l1_l2_equal": true,
+          "l1_repeat_equal": true,
+          "token_counts": {
+            "l1": 8,
+            "l2": 8,
+            "l1_repeat": 8
+          }
+        }
+      ]
+    },
+    "ownership": {
+      "samples": 1222,
+      "foreign_gpu_samples": 0,
+      "observation_errors": 0
+    }
+  },
+  "limits": [
+    "Small working set, C1/C4, shared host; not a zero-loss or <1% equivalence proof.",
+    "Main 75%-L2 negative loss is not asserted as a benefit: initial all-L1 sham also differed by -1.24%.",
+    "Three synthetic inputs with eight greedy tokens each are not full-model numerical equivalence.",
+    "No full-capacity, high-concurrency, long-duration, other-GPU or physical GPU-reset acceptance."
+  ],
+  "restoration": {
+    "restored_files": 6,
+    "all_original_hashes_match": true,
+    "health": 200,
+    "time": 1790087007.8129911
+  }
+}
