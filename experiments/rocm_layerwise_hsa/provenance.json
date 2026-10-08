@@ -1,0 +1,14 @@
+{
+  "hsa_layerwise.cpp": {
+    "source": "phase3-20260922/scripts/hsa_layerwise.cpp",
+    "source_sha256": "edade1af2e25fecff74102df16a0375e1d3fe556f65789b4916426f796cf3b4e",
+    "packaged_sha256": "edade1af2e25fecff74102df16a0375e1d3fe556f65789b4916426f796cf3b4e",
+    "change": "byte-identical"
+  },
+  "hsa_layerwise.py": {
+    "source": "phase7-20260922/scripts/hsa_layerwise.py",
+    "source_sha256": "d80ba3a37ef4c7740c42fffb39946996bc58ce5987bb32d5b82d03f35422080f",
+    "packaged_sha256": "e7c98d4f0ffaa571edc02dcfbd57cb8eb3cd0594d3fbe11a2e05769733a37d45",
+    "change": "shared-library path only"
+  }
+}

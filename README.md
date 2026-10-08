@@ -88,6 +88,10 @@ apt install libhiredis-dev
 
 ### ROCm dual-path build
 
+An optional [layerwise HSA completion backend](docs/rocm_layerwise_hsa.md) is
+available for supported L2-only layer-sharded layouts. It is disabled by default;
+the guide covers activation, fallback, ownership and validation boundaries.
+
 Use a ROCm PyTorch environment with `hipcc` available, then build with:
 
 ```bash

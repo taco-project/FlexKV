@@ -368,6 +368,10 @@ library_dirs = [lib_dir]
 extra_link_args = ["-lxxhash", "-lpthread", "-lrt", "-luring"]
 if not IS_ROCM_BUILD:
     extra_link_args.insert(0, "-lcuda")
+else:
+    cpp_sources.append("csrc/layerwise_hsa.cpp")
+    hpp_sources.extend(["csrc/layerwise_hsa.h", "csrc/layerwise_hsa_state.h"])
+    extra_link_args.append("-lhsa-runtime64")
 if enable_p2p:
     extra_link_args.append("-lhiredis")
 

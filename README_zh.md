@@ -85,6 +85,9 @@ apt install libhiredis-dev
 
 ### ROCm 双路径构建
 
+支持的纯 L2、逐层分片布局可显式开启[逐层 HSA 搬运后端](docs/rocm_layerwise_hsa.md)。
+默认关闭；启用条件、回退、资源生命周期和验证边界见该说明。
+
 请使用已安装 ROCm PyTorch 且 `hipcc` 在 `PATH` 中的环境，然后执行：
 
 ```bash
