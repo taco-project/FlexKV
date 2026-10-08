@@ -825,8 +825,8 @@ GLOBAL_CONFIG_FROM_ENV: Namespace = Namespace(
     ce_path_opt=bool(int(os.getenv('FLEXKV_CE_PATH_OPT', 1))),
     ssd_io_opt=bool(int(os.getenv('FLEXKV_SSD_IO_OPT', 1))),
 
-    enable_ce_memcpy2d=(bool(int(os.getenv('FLEXKV_ENABLE_CE_MEMCPY2D', 1)))
-                        and not _is_rocm_runtime()),
+    enable_ce_memcpy2d=bool(int(os.getenv(
+        'FLEXKV_ENABLE_CE_MEMCPY2D', '0' if _is_rocm_runtime() else '1'))),
     ce_gather_threads=int(os.getenv('FLEXKV_CE_GATHER_THREADS', 4)),
     # NT store (AVX-512/AVX2 streaming store) for scatter/gather
     ce_gather_nt=bool(int(os.getenv('FLEXKV_CE_GATHER_NT', 1))),
