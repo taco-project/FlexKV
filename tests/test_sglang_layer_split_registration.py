@@ -139,3 +139,45 @@ def test_physical_buffers_must_match_explicit_owner_plan():
     pool.layer_owner_ranks = [(i + 1) % 4 for i in range(78)]
     with pytest.raises(ValueError, match="expected shape"):
         build_layer_split_registration(pool, make_rank(0, 4), CacheConfig(), 64)
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("rank", range(4))
+def test_real_client_registration_accepts_owner_plan(monkeypatch, explicit, rank):
+    # Run the production client validation and request construction. Only CUDA
+    # IPC export/socket I/O are replaced; this caught a second modulo check
+    # missed by builder-only tests during the full HY4 model startup.
+    from unittest.mock import Mock
+    from flexkv.server import client as client_module
+
+    owners = [(i + i // 4) % 4 for i in range(78)] if explicit else None
+    reg = build_layer_split_registration(
+        make_pool(rank, 4, owners=owners), make_rank(rank, 4), CacheConfig(), 64
+    )
+    reg.buffers = [[SimpleNamespace(numel=t.numel, is_cuda=True) for t in group]
+                   for group in reg.buffers]
+    monkeypatch.setattr(client_module, "TensorSharedHandle", lambda tensor, device: tensor)
+    client = client_module.KVTPClient.__new__(client_module.KVTPClient)
+    client.pp_rank = client.dp_client_id = 0
+    client.intra_client_id = client.device_id = rank
+    client.send_to_server = Mock()
+    reg.register(client)
+    request = client.send_to_server.send_pyobj.call_args.args[0]
+    assert request.handles_per_group == reg.buffers
+
+    # Omitting the explicit plan must preserve the old modulo validation.
+    if explicit:
+        with pytest.raises(ValueError, match="ownership mismatch"):
+            client.register_to_server(
+                [t for group in reg.buffers for t in group], reg.layouts[0],
+                layer_groups=reg.groups, gpu_layouts=reg.layouts,
+                handles_per_group=reg.buffers,
+            )
+
+    bad_plan = reg.owner_ranks[:-1]
+    with pytest.raises(ValueError, match="owner plan"):
+        client.register_to_server(
+            [t for group in reg.buffers for t in group], reg.layouts[0],
+            layer_groups=reg.groups, gpu_layouts=reg.layouts,
+            handles_per_group=reg.buffers, layer_owner_ranks=bad_plan,
+        )

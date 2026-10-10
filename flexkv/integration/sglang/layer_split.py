@@ -15,6 +15,7 @@ class LayerSplitRegistration:
     groups: List[LayerGroupSpec]
     layouts: List[KVCacheLayout]
     buffers: List[List[torch.Tensor]]
+    owner_ranks: List[int]
 
     def register(self, client: Any) -> None:
         client.register_to_server(
@@ -23,6 +24,7 @@ class LayerSplitRegistration:
             layer_groups=self.groups,
             gpu_layouts=self.layouts,
             handles_per_group=self.buffers,
+            layer_owner_ranks=self.owner_ranks,
         )
 
 
@@ -145,4 +147,4 @@ def build_layer_split_registration(pool, rank_info, cache_config, page_size):
         count,
         len(active_ids),
     )
-    return LayerSplitRegistration(groups, layouts, buffers)
+    return LayerSplitRegistration(groups, layouts, buffers, owners)
