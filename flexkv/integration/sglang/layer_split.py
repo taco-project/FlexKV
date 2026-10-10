@@ -67,6 +67,18 @@ def build_layer_split_registration(pool, rank_info, cache_config, page_size):
     count = rank_info.num_layers_per_pp_stage
     if not (len(main) == len(index) == len(skip) == count and count > 0):
         raise ValueError("FlexKV layer-split buffer/skip-topk metadata length mismatch")
+    # Newer SGLang balances active Index-K layers and co-locates their KV.
+    # Preserve the legacy round-robin contract when no explicit plan exists.
+    owners = getattr(pool, "layer_owner_ranks", None)
+    if owners is None:
+        owners = [i % shard_size for i in range(count)]
+    else:
+        owners = list(owners)
+        if len(owners) != count or any(
+            type(owner) is not int or not 0 <= owner < shard_size
+            for owner in owners
+        ):
+            raise ValueError("FlexKV layer-split owner plan has invalid length/rank")
     active_ids = [i for i in range(count) if not skip[i]]
     if not active_ids:
         raise ValueError("FlexKV DSA layer split has no active indexer layers")
@@ -90,7 +102,7 @@ def build_layer_split_registration(pool, rank_info, cache_config, page_size):
             raise ValueError("FlexKV DSA layer-split buffer shape mismatch")
         for layer_id in ids:
             tensor = tensors[layer_id]
-            owned = layer_id % shard_size == rank_info.cp_rank
+            owned = owners[layer_id] == rank_info.cp_rank
             expected_shape = (rows if owned else 0, *expected_tail)
             if (
                 tuple(tensor.shape) != expected_shape
