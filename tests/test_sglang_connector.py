@@ -2,6 +2,8 @@ from array import array
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import numpy as np
+import pytest
 import torch
 
 from flexkv.integration.sglang.comm import FlexKVScatterChannel
@@ -31,3 +33,59 @@ def test_lookup_accepts_sglang_array_token_ids():
         rid="request",
     ) == (-1, 0)
     connector._log_cache_op.assert_called_once()
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+@pytest.mark.parametrize("cpu_only", [False, True])
+def test_local_probe_preserves_lookup_policy_and_releases_task(chunked, cpu_only):
+    connector = FlexKVConnector.__new__(FlexKVConnector)
+    connector.page_size = 4
+    connector._chunked_prefetch = chunked
+    connector._swa_kv_pool = None
+    connector.kv_manager = MagicMock()
+    connector.kv_manager.get_match.return_value = (
+        23, np.array([False] * 4 + [True] * 8)
+    )
+    connector._sync_ctx = SimpleNamespace(is_sync_leader=True, needs_sync=False)
+    connector._pending_lookups = {}
+    connector._pending_lookup_contexts = {}
+    connector._new_op_context = MagicMock(return_value=SimpleNamespace(task_id=-1))
+    connector._log_cache_op = MagicMock()
+    connector._release_prefetch_result = MagicMock()
+    namespace = ["sglang:radix:v1", '["tenant","salt"]']
+    token_mask = torch.tensor([False] * 4 + [True] * 8)
+    kwargs = {"cpu_only": True} if cpu_only else {}
+
+    assert connector.lookup_kv(
+        list(range(12)), token_mask, namespace=namespace, **kwargs
+    ) == (23, 8)
+
+    options = connector.kv_manager.get_match.call_args.kwargs
+    assert options["cpu_only"] is (cpu_only or chunked)
+    assert options["namespace"] == namespace
+    np.testing.assert_array_equal(options["token_mask"], token_mask.numpy())
+    connector.kv_manager.cancel.assert_called_once_with([23])
+    connector.kv_manager.launch.assert_not_called()
+    assert connector._pending_lookups == {}
+    assert connector._pending_lookup_contexts == {}
+    connector._release_prefetch_result.assert_not_called()
+
+
+def test_local_probe_broadcasts_hit_to_follower():
+    connector = FlexKVConnector.__new__(FlexKVConnector)
+    connector.page_size = 4
+    connector.kv_manager = None
+    connector._sync_ctx = SimpleNamespace(
+        is_sync_leader=False,
+        needs_sync=True,
+        scatter=MagicMock(return_value={"task_id": 23, "hit": 8}),
+    )
+    connector._new_op_context = MagicMock(return_value=SimpleNamespace(task_id=-1))
+    connector._log_cache_op = MagicMock()
+
+    assert connector.lookup_kv(
+        list(range(12)), torch.ones(12, dtype=torch.bool), cpu_only=True
+    ) == (23, 8)
+    assert connector._sync_ctx.scatter.call_args.kwargs == {
+        "channel": FlexKVScatterChannel.LOOKUP
+    }
