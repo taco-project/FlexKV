@@ -547,6 +547,8 @@ class FlexKVConnector:
         rid: Optional[str] = None,
         sglang_req_id: Any = _SGLANG_REQ_ID_UNSET,
         namespace: Optional[List[str]] = None,
+        *,
+        cpu_only: bool = False,
     ) -> Tuple[int, int]:
         """Page-aligned prefix lookup against FlexKV.
 
@@ -560,6 +562,9 @@ class FlexKVConnector:
             hit > 0 and the caller didn't ask to track it.
           sglang_req_id: business request ID used only for logs. This can be
             ``None`` when ``rid`` is an internal tracking key.
+          cpu_only: restrict this lookup to local CPU cache even when chunked
+            prefetch is disabled. With ``rid=None``, the temporary lookup task
+            is released before returning; no restore ownership is retained.
 
         Returns:
           ``(fkv_task_id, hit_count)``. ``hit_count`` is page-aligned
@@ -580,7 +585,7 @@ class FlexKVConnector:
                 res = self.kv_manager.get_match(
                     token_ids=tids_np,
                     token_mask=mask_np,
-                    cpu_only=getattr(self, "_chunked_prefetch", False),
+                    cpu_only=cpu_only or getattr(self, "_chunked_prefetch", False),
                     swa_aware=self._swa_kv_pool is not None,
                     namespace=namespace,
                 )
