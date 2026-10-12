@@ -89,3 +89,17 @@ def test_local_probe_broadcasts_hit_to_follower():
     assert connector._sync_ctx.scatter.call_args.kwargs == {
         "channel": FlexKVScatterChannel.LOOKUP
     }
+
+
+@pytest.mark.parametrize("local_ready", [False, True])
+@pytest.mark.parametrize("needs_sync", [False, True])
+def test_restore_allocation_ready_requires_all_ranks(local_ready, needs_sync):
+    connector = FlexKVConnector.__new__(FlexKVConnector)
+    connector._sync_ctx = SimpleNamespace(
+        needs_sync=needs_sync, all_reduce_min=MagicMock(return_value=0)
+    )
+    assert connector.sync_load_ready(local_ready) is (local_ready and not needs_sync)
+    if needs_sync:
+        connector._sync_ctx.all_reduce_min.assert_called_once_with(int(local_ready))
+    else:
+        connector._sync_ctx.all_reduce_min.assert_not_called()
