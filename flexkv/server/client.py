@@ -408,7 +408,12 @@ class KVTPClient:
         swa_gpu_layouts: Optional[List[KVCacheLayout]] = None,
         swa_handles_per_group: Optional[List[List[torch.Tensor]]] = None,
         resume: bool = False,
+        layer_owner_ranks: Optional[List[int]] = None,
     ) -> None:
+        # Indexed by original layer id, shared by main KV and Index-K groups.
+        # Legacy callers without a plan retain round-robin ownership checks.
+        if layer_owner_ranks is not None and layer_groups is None:
+            raise ValueError("layer_owner_ranks requires layer_groups")
         group_fields = (layer_groups, gpu_layouts, handles_per_group)
         if any(value is not None for value in group_fields) and not all(
             value is not None for value in group_fields
@@ -439,8 +444,17 @@ class KVTPClient:
                 if shard_size > 1:
                     if self.pp_rank != 0 or not 0 <= self.intra_client_id < shard_size:
                         raise ValueError("Invalid layer-sharded GPU registration identity")
+                    if layer_owner_ranks is not None and (
+                        any(type(owner) is not int or not 0 <= owner < shard_size
+                            for owner in layer_owner_ranks)
+                        or any(not 0 <= layer_id < len(layer_owner_ranks)
+                               for layer_id in spec.layer_indices)
+                    ):
+                        raise ValueError("Invalid layer-sharded GPU owner plan")
                     for layer_id, tensor in zip(spec.layer_indices, group_handles):
-                        owned = layer_id % shard_size == self.intra_client_id
+                        owner = (layer_id % shard_size if layer_owner_ranks is None
+                                 else layer_owner_ranks[layer_id])
+                        owned = owner == self.intra_client_id
                         if bool(tensor.numel()) != owned:
                             raise ValueError(
                                 f"layer-sharded buffer ownership mismatch: layer={layer_id} "
