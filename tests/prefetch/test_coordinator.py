@@ -10,6 +10,9 @@ from flexkv.prefetch.coordinator import PrefetchCoordinator
 from flexkv.prefetch.types import PrefetchOptions, PrefetchHandle
 
 
+pytestmark = pytest.mark.unit
+
+
 class Clock:
     now = 0.0
 
@@ -295,6 +298,76 @@ def test_capacity_terminal_no_deadlock():
     b.capacity = False
     c.tick()
     assert c.snapshot(h).terminal and c.snapshot(h).stop_reason == "capacity"
+
+
+def test_released_terminal_sessions_return_admission_before_ttl():
+    clock, backend = Clock(), Backend(target=0)
+    c = PrefetchCoordinator(backend, clock=clock, max_sessions=128)
+    handles = []
+    for _ in range(129):
+        h = c.start([1])
+        handles.append(h)
+        c.tick()
+        assert c.snapshot(h).terminal
+        c.release(h)
+    assert clock.now == 0  # Admission must not depend on advancing the TTL.
+    assert len(backend.releases) == 129 and not c.graphs
+    assert not c.snapshot(handles[0]).lease_valid
+
+
+def test_unreleased_terminal_results_keep_their_admission_lease():
+    clock, backend = Clock(), Backend(target=0)
+    c = PrefetchCoordinator(backend, clock=clock, max_sessions=1)
+    h = c.start([1])
+    c.tick()
+    c.reap()
+    assert c.snapshot(h).terminal and c.snapshot(h).lease_valid
+    assert not backend.releases
+    with pytest.raises(RuntimeError, match="capacity exhausted"):
+        c.start([1])
+    c.release(h)
+    assert c.start([1]) != h
+    assert len(backend.releases) == 1
+
+
+def test_released_session_keeps_admission_until_all_graphs_drain():
+    c, b, clock, h = setup()
+    c.max_sessions = 1
+    c.tick()
+    c.tick()
+    c.release(h)
+    c.reap()
+    with pytest.raises(RuntimeError, match="capacity exhausted"):
+        c.start([1])
+    finish(c, b.sent[1])  # A later graph cannot release an earlier graph's credit.
+    c.tick()
+    c.reap()
+    assert h in c.sessions and not b.releases and c.reserved_bytes > 0
+    finish(c, b.sent[0])
+    c.tick()
+    assert c.start([1]) != h
+    assert h not in c.sessions and not c.graphs and not b.allocations
+    assert c.reserved_bytes == 0 and len(b.releases) == 1
+
+
+def test_released_terminal_tombstones_stay_bounded_and_release_once():
+    clock, backend = Clock(), Backend(target=0)
+    c = PrefetchCoordinator(backend, clock=clock, max_sessions=2)
+    handles = []
+    for _ in range(20):
+        h = c.start([1])
+        handles.append(h)
+        c.tick()
+        c.release(h)
+        c.release(h)
+        c.reap()
+        snapshot = c.snapshot(h)
+        assert snapshot.terminal and not snapshot.lease_valid
+        c.release(h)
+    assert clock.now == 0 and len(backend.releases) == 20
+    assert not c.sessions and len(c.expired) == 8
+    with pytest.raises(KeyError):
+        c.snapshot(handles[0])
 
 
 def test_stale_handle_and_late_completion():

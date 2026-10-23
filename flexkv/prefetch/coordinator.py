@@ -375,7 +375,10 @@ class PrefetchCoordinator:
         for handle, session in list(self.sessions.items()):
             if session.terminal_at is None:
                 continue
-            if now - session.terminal_at >= self.result_ttl_s:
+            # Explicitly released terminal sessions no longer hold a result
+            # lease. Reclaim their admission slot immediately; only live result
+            # leases need the TTL. Inflight sessions remain protected above.
+            if session.released or now - session.terminal_at >= self.result_ttl_s:
                 self.release(handle)
                 self.expired[handle] = replace(
                     self.snapshot(handle),
