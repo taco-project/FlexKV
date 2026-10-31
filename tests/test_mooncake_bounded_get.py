@@ -1,5 +1,6 @@
 """SDK batching/completion contract, without a running Store or GPU allocation."""
 from types import SimpleNamespace
+import threading
 import pytest
 from flexkv.external.mooncake_store_utils import MooncakeStoreClient, MooncakeStoreConfig
 
@@ -8,6 +9,11 @@ def client(limit, responses=None):
     c = MooncakeStoreClient.__new__(MooncakeStoreClient)
     c._config = SimpleNamespace(max_get_batch_bytes=limit)
     c._is_setup = True
+    c._get_lock = threading.Lock()
+    c._get_closed = False
+    c._get_concurrency = 1
+    c._get_max_inflight_bytes = 512 * 1024 * 1024
+    c._get_executor = None
     calls = []
     def get(keys, ptrs, sizes):
         calls.append((list(keys),list(ptrs),list(sizes)))

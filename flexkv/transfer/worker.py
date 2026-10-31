@@ -919,10 +919,8 @@ class WorkerHandle:
         return reply.get("result")
 
     def shutdown(self) -> None:
-        try:
+        with contextlib.suppress(BrokenPipeError, OSError, EOFError):
             self.transfer_conn.send(None)
-        except (BrokenPipeError, OSError, EOFError):
-            pass  # Pipe already closed / peer gone
 
         timeout = float(GLOBAL_CONFIG_FROM_ENV.worker_shutdown_timeout_s)
         self.process.join(timeout=timeout)
@@ -937,10 +935,8 @@ class WorkerHandle:
                 self.process.kill()
                 self.process.join()
 
-        try:
+        with contextlib.suppress(Exception):
             self.transfer_conn.close()
-        except Exception:
-            pass
 
     def __del__(self) -> None:
         try:
@@ -4260,6 +4256,7 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
             client = getattr(self, "mooncake_client", None)
             regions = getattr(self, "_mooncake_registered_regions", [])
             if client is not None:
+                client.shutdown_get_workers()
                 _unregister_mooncake_regions(client, regions)
             self._mooncake_registered_regions = []
         finally:
