@@ -18,6 +18,8 @@ Three public objects are exposed:
 from __future__ import annotations
 
 import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Optional, Set, Union, Any, List, Tuple, TYPE_CHECKING
 
@@ -267,6 +269,21 @@ class MooncakeStoreClient:
 
     def __init__(self, config: MooncakeStoreConfig, query_only: bool = False) -> None:
         self._config = config
+        concurrency = int(os.getenv("FLEXKV_MOONCAKE_GET_CONCURRENCY", "1"))
+        if not 1 <= concurrency <= 8:
+            raise ValueError("FLEXKV_MOONCAKE_GET_CONCURRENCY must be in [1, 8]")
+        self._get_concurrency = 1 if query_only else concurrency
+        self._get_max_inflight_bytes = int(
+            os.getenv("FLEXKV_MOONCAKE_GET_MAX_INFLIGHT_BYTES", str(512 * 1024 * 1024))
+        )
+        if self._get_concurrency > 1 and self._get_max_inflight_bytes <= 0:
+            raise ValueError("parallel Get requires a positive aggregate byte budget")
+        self._get_lock = threading.Lock()
+        self._get_closed = False
+        self._get_executor = (
+            ThreadPoolExecutor(max_workers=self._get_concurrency, thread_name_prefix="flexkv-store-get")
+            if self._get_concurrency > 1 else None
+        )
         self._store = None  # created lazily in setup()
         self._is_setup = False
         self._query_only = query_only
@@ -604,42 +621,85 @@ class MooncakeStoreClient:
         assert buffer_ptr is not None and buffer_size is not None
         return self.batch_get([key], [buffer_ptr], [buffer_size])[0]
 
-    def batch_get(
-        self,
-        key_strs: list[str],
-        buffer_ptrs: list[int],
-        buffer_sizes: list[int],
-    ) -> List[bool]:
-        """Read blocks in bounded SDK batches, requiring every reported byte.
+    def shutdown_get_workers(self) -> None:
+        """Drain all SDK calls before the worker unregisters destination MRs."""
+        with self._get_lock:
+            self._get_closed = True
+            if self._get_executor is not None:
+                self._get_executor.shutdown(wait=True)
+                self._get_executor = None
 
-        Calls are sequential and never retried here. The SDK releases each
-        offload read buffer after RDMA completion; provider GC is fallback.
+    def batch_get(
+        self, key_strs: List[str], buffer_ptrs: List[int], buffer_sizes: List[int]
+    ) -> List[bool]:
+        # Serialize outer callers too: the aggregate byte bound applies to this
+        # client, rather than multiplying with concurrent batch_get invocations.
+        with self._get_lock:
+            return self._batch_get_bounded(key_strs, buffer_ptrs, buffer_sizes)
+
+    def _batch_get_bounded(
+        self, key_strs: List[str], buffer_ptrs: List[int], buffer_sizes: List[int]
+    ) -> List[bool]:
+        """Bounded windows with ordered byte-exact results and no retries.
+
+        All accepted futures drain even after an exception or submission error.
+        Callers cannot recycle or publish their destination blocks early.
         """
+        if self._get_closed:
+            raise RuntimeError("Mooncake Get workers are closed")
         self._ensure_setup()
         if not (len(key_strs) == len(buffer_ptrs) == len(buffer_sizes)):
             raise ValueError("Mooncake Get vector lengths differ")
         limit = self._config.max_get_batch_bytes
-        # The fixed offload provider rounds to 4 KiB and reserves two extra
-        # 4 KiB pages per object for pointer/read-tail alignment.
+        if self._get_concurrency > 1:
+            share = self._get_max_inflight_bytes // self._get_concurrency
+            limit = min(limit, share) if limit else share
+            if limit <= 0:
+                raise ValueError("parallel Get byte budget is too small")
         costs = [((int(size) + 4095) // 4096) * 4096 + 8192 for size in buffer_sizes]
         if any(size <= 0 for size in buffer_sizes):
             raise ValueError("Mooncake Get sizes must be positive")
         if limit and any(cost > limit for cost in costs):
             raise ValueError("A Mooncake Get object exceeds max_get_batch_bytes")
-        results = []
+        batches = []
         start = 0
         while start < len(key_strs):
-            end = start
-            cost = 0
+            end, cost = start, 0
             while end < len(key_strs) and (not limit or cost + costs[end] <= limit):
                 cost += costs[end]
                 end += 1
-            raw = self.zero_copy_get_impl(key_strs[start:end], buffer_ptrs[start:end], buffer_sizes[start:end])
-            if len(raw) != end - start:
-                raise RuntimeError("Mooncake Get result count does not match request")
-            results.extend(actual == expected for actual, expected in
-                           zip(raw, buffer_sizes[start:end], strict=True))
+            batches.append((start, end))
             start = end
+        results = []
+        for offset in range(0, len(batches), self._get_concurrency):
+            window = batches[offset:offset + self._get_concurrency]
+            if self._get_executor is None:
+                a, b = window[0]
+                raw_window = [self.zero_copy_get_impl(key_strs[a:b], buffer_ptrs[a:b], buffer_sizes[a:b])]
+            else:
+                futures, raw_window, error = [], [], None
+                try:
+                    for a, b in window:
+                        futures.append(
+                            self._get_executor.submit(
+                                self.zero_copy_get_impl, key_strs[a:b], buffer_ptrs[a:b], buffer_sizes[a:b]
+                            )
+                        )
+                except BaseException as exc:
+                    error = exc
+                for future in futures:
+                    try:
+                        raw_window.append(future.result())
+                    except BaseException as exc:
+                        if error is None:
+                            error = exc
+                if error is not None:
+                    raise error
+            for (a, b), raw in zip(window, raw_window, strict=True):
+                if len(raw) != b - a:
+                    raise RuntimeError("Mooncake Get result count does not match request")
+                results.extend(actual == expected for actual, expected in
+                               zip(raw, buffer_sizes[a:b], strict=True))
         return results
 
     def batch_exists(self, keys_strs: list[str]) -> int:
