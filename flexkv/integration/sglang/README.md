@@ -136,3 +136,17 @@ See [the Chinese guide](README_zh.md#dsa-layer-splitcp-按层切分) for launch 
 byte-exact roundtrips and per-rank completion notifications, with CE/SM and
 hostfunc/polling. Model accuracy, performance and deployment acceptance
 require separate evaluation.
+
+
+### Read-only prefix observation
+
+`pending_probe_plan(observed_times, interval=0.5)` makes the sync leader choose
+which observations to refresh and shares that decision before any TP metadata
+collective. All participating ranks must call the observation API together.
+`peek_cpu_prefix_tokens(token_ids, token_mask, namespace=None)` queries only
+local CPU metadata and releases the temporary matching task/pins. It does not
+start a restore, query the remote Store or create per-request lookup ownership.
+The return is page-aligned: `0` means a known miss; `None` means unavailable and
+must not be interpreted as zero pending compute. The caller owns scheduling and
+metric refresh policy. Run `pytest tests/test_sglang_read_only_prefix_probe.py`
+in a configured FlexKV environment to exercise ownership and TP-message rules.
