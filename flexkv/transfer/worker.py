@@ -34,6 +34,7 @@ except ImportError:
 
 from flexkv.common.debug import flexkv_logger
 from flexkv.transfer.cuda_sync import synchronize_cuda_devices
+from flexkv.transfer.worker_sender import OrderedPipeSender, SenderClosed, SenderFull
 from flexkv.common.memory_handle import TensorSharedHandle, release_vmm_tensor
 from flexkv.common.storage import KVCacheLayout, KVCacheLayoutType
 from flexkv.common.transfer import TransferOp, TransferType, PartitionBlockType
@@ -527,7 +528,14 @@ class TransferWorkerBase(ABC):
         )
         process.start()
 
-        return WorkerHandle(worker_id, parent_conn, process, ready_event)
+        return WorkerHandle(
+            worker_id,
+            parent_conn,
+            process,
+            ready_event,
+            finished_ops_queue,
+            isolate_remote=bool(getattr(cls, "_is_remote_worker", False)),
+        )
 
     @classmethod
     def _worker_process(cls, worker_id: int, transfer_conn: Connection, finished_ops_queue: MPQueue,
@@ -559,7 +567,6 @@ class TransferWorkerBase(ABC):
             flexkv_logger.warning(
                 f"[worker {worker_id}] failed to install shutdown signal handlers: {e}"
             )
-
 
         try:
             worker = cls.__new__(cls)
@@ -877,11 +884,51 @@ class TransferWorkerBase(ABC):
 
 class WorkerHandle:
     """handle for worker process"""
-    def __init__(self, worker_id: int, transfer_conn: Connection, process: mp.Process, ready_event: Any):
+    def __init__(
+        self,
+        worker_id: int,
+        transfer_conn: Connection,
+        process: mp.Process,
+        ready_event: Any,
+        finished_ops_queue: Any = None,
+        isolate_remote: bool = False,
+    ):
         self.worker_id = worker_id
         self.transfer_conn = transfer_conn
         self.process = process
         self.ready_event = ready_event
+        self.finished_ops_queue = finished_ops_queue
+        self._remote_sender = None
+        if isolate_remote:
+            if finished_ops_queue is None:
+                raise RuntimeError("Remote sender requires the original completion queue")
+            # Thread creation is deferred until the first command, after worker
+            # initialization. All commands share this one FIFO writer.
+            self._remote_sender = OrderedPipeSender(
+                self.transfer_conn,
+                self._fail_unsent,
+                capacity=2048,
+                name=f"flexkv-remote-pipe-{self.worker_id}",
+            )
+
+    def _fail_unsent(self, payload: Any, error: Exception) -> None:
+        op_id = getattr(payload, "transfer_op_id", None)
+        flexkv_logger.error(
+            "[WorkerHandle] remote pipe send failed worker_id=%s op_id=%s error=%r",
+            self.worker_id,
+            op_id,
+            error,
+        )
+        if op_id is not None:
+            # Identical to an existing worker failure, never a fabricated ACK.
+            self.finished_ops_queue.put((op_id, False, None))
+
+    def _send_remote(self, payload: Any) -> None:
+        assert self._remote_sender is not None
+        try:
+            self._remote_sender.submit(payload)
+        except (SenderClosed, SenderFull) as exc:
+            self._fail_unsent(payload, exc)
 
     def submit_transfer(self, op: Union[TransferOp, LayerwiseTransferOp]) -> None:
         if isinstance(op, LayerwiseTransferOp):
@@ -893,18 +940,28 @@ class WorkerHandle:
             worker_op.prof_submitted_ns = submitted_ns
             trace.set_submit_ns(op.op_id, submitted_ns)
             trace.inc_inflight()
-        self.transfer_conn.send(worker_op)
+        if self._remote_sender is not None:
+            self._send_remote(worker_op)
+        else:
+            # GPU/HSA dispatch and its normal compute overlap stay unchanged.
+            self.transfer_conn.send(worker_op)
 
     def control(
         self, command: str, payload: Any = None, timeout: float = 120.0
     ) -> Any:
         request_id = f"{self.worker_id}:{time.monotonic_ns()}"
-        self.transfer_conn.send({
+        command_payload = {
             "type": "control",
             "command": command,
             "payload": payload,
             "request_id": request_id,
-        })
+        }
+        if self._remote_sender is None:
+            self.transfer_conn.send(command_payload)
+        else:
+            # Preserve FIFO against prior remote operations and avoid writers
+            # interleaving a control packet with a blocked data packet.
+            self._remote_sender.submit(command_payload)
         if not self.transfer_conn.poll(timeout):
             raise TimeoutError(
                 f"Worker {self.worker_id} timed out handling {command}"
@@ -919,8 +976,11 @@ class WorkerHandle:
         return reply.get("result")
 
     def shutdown(self) -> None:
-        with contextlib.suppress(BrokenPipeError, OSError, EOFError):
-            self.transfer_conn.send(None)
+        with contextlib.suppress(BrokenPipeError, OSError, EOFError, SenderClosed, SenderFull):
+            if self._remote_sender is None:
+                self.transfer_conn.send(None)
+            else:
+                self._remote_sender.close()
 
         timeout = float(GLOBAL_CONFIG_FROM_ENV.worker_shutdown_timeout_s)
         self.process.join(timeout=timeout)
@@ -935,6 +995,8 @@ class WorkerHandle:
                 self.process.kill()
                 self.process.join()
 
+        if self._remote_sender is not None:
+            self._remote_sender.join(timeout=5)
         with contextlib.suppress(Exception):
             self.transfer_conn.close()
 
@@ -4158,6 +4220,8 @@ class PEER2CPUTransferWorker(TransferWorkerBase):
 
 class MooncakeStoreTransferWorker(TransferWorkerBase):
     """Mooncake-store remote KV I/O worker (main KV and SWA pools)."""
+
+    _is_remote_worker = True
 
     def __init__(
         self,
