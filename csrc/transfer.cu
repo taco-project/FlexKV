@@ -19,10 +19,11 @@
 
 #include <chrono>
 
-#include "monitoring/metrics_manager.h"
-#include "transfer.cuh"
+#include "ce_trace.h"
 #include "ce_transfer.h"
 #include "logging.h"
+#include "monitoring/metrics_manager.h"
+#include "transfer.cuh"
 
 namespace flexkv {
 
@@ -39,16 +40,16 @@ static bool use_float4_kernel_path(int64_t chunk_size_in_bytes,
          (cpu_startoff_inside_chunks % kFloat4AlignBytes == 0);
 }
 
-// 8-byte (int64) copy path for kv_shared_across_ranks D2H (num_kv_heads==1) where per-TP shard offsets are
-// 8-aligned but not 16-aligned (e.g. DSv4 bytes_per_page_padded=37440, TP=8).
+// 8-byte (int64) copy path for kv_shared_across_ranks D2H (num_kv_heads==1)
+// where per-TP shard offsets are 8-aligned but not 16-aligned (e.g. DSv4
+// bytes_per_page_padded=37440, TP=8).
 template <BackendType Type>
 __global__ void transfer_kv_blocks_kernel_8b(
     int num_blocks, int start_layer_id, int num_layers, int64_t *gpu_block_ids,
     GTensorHandler gpu_handler, int64_t gpu_startoff_inside_chunks,
     int64_t *cpu_block_ids, int64_t *cpu_ptr, int64_t cpu_kv_stride,
     int64_t cpu_layer_stride, int64_t cpu_block_stride,
-    int64_t cpu_startoff_inside_chunks, int64_t copy_size,
-    int kv_dim,
+    int64_t cpu_startoff_inside_chunks, int64_t copy_size, int kv_dim,
     bool is_host_to_device) {
   int num_chunks = num_layers * kv_dim * num_blocks;
 
@@ -84,8 +85,8 @@ __global__ void transfer_kv_blocks_kernel_8b(
                    : "=l"(element)
                    : "l"(&src_chunk_ptr[idx])
                    : "memory");
-      asm volatile("st.global.cg.u64 [%0], %1;"
-                   :: "l"(&dst_chunk_ptr[idx]), "l"(element)
+      asm volatile("st.global.cg.u64 [%0], %1;" ::"l"(&dst_chunk_ptr[idx]),
+                   "l"(element)
                    : "memory");
     }
   }
@@ -98,8 +99,7 @@ __global__ void transfer_kv_blocks_kernel(
     GTensorHandler gpu_handler, int64_t gpu_startoff_inside_chunks,
     int64_t *cpu_block_ids, int64_t *cpu_ptr, int64_t cpu_kv_stride,
     int64_t cpu_layer_stride, int64_t cpu_block_stride,
-    int64_t cpu_startoff_inside_chunks, int64_t copy_size,
-    int kv_dim,
+    int64_t cpu_startoff_inside_chunks, int64_t copy_size, int kv_dim,
     bool is_host_to_device) {
   // Fold kv_dim into an inner loop so each warp iteration processes all KV
   // slots of one (layer, block). For non-MLA this halves the outer iteration
@@ -169,9 +169,8 @@ void transfer_kv_blocks(
     int64_t cpu_layer_stride_in_bytes, int64_t cpu_block_stride_in_bytes,
     int64_t cpu_startoff_inside_chunks, int64_t chunk_size_in_bytes,
     cudaStream_t stream, int transfer_num_cta, bool is_host_to_device,
-    bool use_ce_transfer, int kv_dim,
-    int64_t gpu_block_stride_in_bytes, bool sync,
-    const CETransferConfig &ce_config, bool enable_trace) {
+    bool use_ce_transfer, int kv_dim, int64_t gpu_block_stride_in_bytes,
+    bool sync, const CETransferConfig &ce_config, bool enable_trace) {
 
   int64_t *cpu_ptr_int64 = reinterpret_cast<int64_t *>(cpu_ptr);
   int64_t cpu_kv_stride_int64 = cpu_kv_stride_in_bytes / sizeof(int64_t);
@@ -181,32 +180,33 @@ void transfer_kv_blocks(
       cpu_startoff_inside_chunks / sizeof(int64_t);
   int64_t gpu_startoff_inside_chunks_int64 =
       gpu_startoff_inside_chunks / sizeof(int64_t);
+  int64_t chunk_size_in_int64 = chunk_size_in_bytes / sizeof(int64_t);
+  dim3 blockDim(1024);
+  dim3 gridDim(transfer_num_cta);
+
   // CE transfer mode
   if (use_ce_transfer) {
     // Analyze block-id contiguity
     CEAnalysis analysis = analyze_ce_transfer(
-        gpu_block_ids, cpu_block_ids, num_blocks,
-        cpu_block_stride_in_bytes, chunk_size_in_bytes,
-        gpu_block_stride_in_bytes);
+        gpu_block_ids, cpu_block_ids, num_blocks, cpu_block_stride_in_bytes,
+        chunk_size_in_bytes, gpu_block_stride_in_bytes);
 
     // path_opt_enabled off → PER_BLOCK; else choose_path() picks a strategy.
     if (!ce_config.path_opt_enabled) {
-      ce_trace_log(static_cast<int>(Type), is_host_to_device,
-                   num_blocks, start_layer_id, num_layers, kv_dim,
-                   chunk_size_in_bytes,
+      ce_trace_log(static_cast<int>(Type), is_host_to_device, num_blocks,
+                   start_layer_id, num_layers, kv_dim, chunk_size_in_bytes,
                    gpu_tensor_handler.gpu_kv_stride * (int64_t)sizeof(int64_t),
                    gpu_block_stride_in_bytes,
-                   gpu_tensor_handler.gpu_layer_stride * (int64_t)sizeof(int64_t),
+                   gpu_tensor_handler.gpu_layer_stride *
+                       (int64_t)sizeof(int64_t),
                    cpu_kv_stride_in_bytes, cpu_layer_stride_in_bytes,
-                   cpu_block_stride_in_bytes,
-                   gpu_startoff_inside_chunks, cpu_startoff_inside_chunks,
-                   ce_config, analysis, true, CEPath::PER_BLOCK,
-                   gpu_block_ids, cpu_block_ids);
+                   cpu_block_stride_in_bytes, gpu_startoff_inside_chunks,
+                   cpu_startoff_inside_chunks, ce_config, analysis, true,
+                   CEPath::PER_BLOCK, gpu_block_ids, cpu_block_ids);
       ce_transfer_per_block<Type>(
-          num_blocks, start_layer_id, num_layers, kv_dim,
-          gpu_block_ids, gpu_tensor_handler,
-          gpu_startoff_inside_chunks_int64, cpu_block_ids, cpu_ptr_int64,
-          cpu_kv_stride_int64, cpu_layer_stride_int64,
+          num_blocks, start_layer_id, num_layers, kv_dim, gpu_block_ids,
+          gpu_tensor_handler, gpu_startoff_inside_chunks_int64, cpu_block_ids,
+          cpu_ptr_int64, cpu_kv_stride_int64, cpu_layer_stride_int64,
           cpu_block_stride_int64, cpu_startoff_inside_chunks_int64,
           chunk_size_in_bytes, stream, is_host_to_device);
     } else {
@@ -219,85 +219,81 @@ void transfer_kv_blocks(
       } else {
         // is_full_block: all layers*kv_dim in one call (rank0_only).
         // layer_parallel → !full_block; routes bfirst+rank-shared D2H to S_SCT.
-        bool is_full_block = ((int64_t)num_layers * kv_dim * chunk_size_in_bytes
-                              == cpu_block_stride_in_bytes);
+        bool is_full_block =
+            ((int64_t)num_layers * kv_dim * chunk_size_in_bytes ==
+             cpu_block_stride_in_bytes);
         path = choose_path(analysis, ce_config, chunk_size_in_bytes,
                            is_host_to_device, is_full_block);
       }
 
-      ce_trace_log(static_cast<int>(Type), is_host_to_device,
-                   num_blocks, start_layer_id, num_layers, kv_dim,
-                   chunk_size_in_bytes,
+      ce_trace_log(static_cast<int>(Type), is_host_to_device, num_blocks,
+                   start_layer_id, num_layers, kv_dim, chunk_size_in_bytes,
                    gpu_tensor_handler.gpu_kv_stride * (int64_t)sizeof(int64_t),
                    gpu_block_stride_in_bytes,
-                   gpu_tensor_handler.gpu_layer_stride * (int64_t)sizeof(int64_t),
+                   gpu_tensor_handler.gpu_layer_stride *
+                       (int64_t)sizeof(int64_t),
                    cpu_kv_stride_in_bytes, cpu_layer_stride_in_bytes,
-                   cpu_block_stride_in_bytes,
-                   gpu_startoff_inside_chunks, cpu_startoff_inside_chunks,
-                   ce_config, analysis, true, path,
+                   cpu_block_stride_in_bytes, gpu_startoff_inside_chunks,
+                   cpu_startoff_inside_chunks, ce_config, analysis, true, path,
                    gpu_block_ids, cpu_block_ids);
 
       switch (path) {
-        case CEPath::CONTIG_DIRECT:
-          ce_transfer_contig_direct<Type>(
-              num_blocks, start_layer_id, num_layers, kv_dim,
-              gpu_block_ids, gpu_tensor_handler,
-              gpu_startoff_inside_chunks_int64, cpu_block_ids, cpu_ptr_int64,
-              cpu_kv_stride_int64, cpu_layer_stride_int64,
-              cpu_block_stride_int64, cpu_startoff_inside_chunks_int64,
-              chunk_size_in_bytes, stream, is_host_to_device);
-          break;
-        case CEPath::SEGMENT_DIRECT:
-          ce_transfer_segment_direct<Type>(
-              num_blocks, start_layer_id, num_layers, kv_dim,
-              gpu_block_ids, gpu_tensor_handler,
-              gpu_startoff_inside_chunks_int64, cpu_block_ids, cpu_ptr_int64,
-              cpu_kv_stride_int64, cpu_layer_stride_int64,
-              cpu_block_stride_int64, cpu_startoff_inside_chunks_int64,
-              chunk_size_in_bytes, stream, is_host_to_device, analysis,
-              ce_config);
-          break;
-        case CEPath::SEGMENT_SCATTER:
-          ce_transfer_segment_scatter<Type>(
-              num_blocks, start_layer_id, num_layers, kv_dim,
-              gpu_block_ids, gpu_tensor_handler,
-              gpu_startoff_inside_chunks_int64, cpu_block_ids, cpu_ptr_int64,
-              cpu_kv_stride_int64, cpu_layer_stride_int64,
-              cpu_block_stride_int64, cpu_startoff_inside_chunks_int64,
-              chunk_size_in_bytes, stream, is_host_to_device, analysis,
-              ce_config);
-          break;
-        case CEPath::GATHER_SCATTER:
-          ce_transfer_gather_scatter<Type>(
-              num_blocks, start_layer_id, num_layers, kv_dim,
-              gpu_block_ids, gpu_tensor_handler,
-              gpu_startoff_inside_chunks_int64, cpu_block_ids, cpu_ptr_int64,
-              cpu_kv_stride_int64, cpu_layer_stride_int64,
-              cpu_block_stride_int64, cpu_startoff_inside_chunks_int64,
-              chunk_size_in_bytes, stream, is_host_to_device, analysis,
-              ce_config);
-          break;
-        case CEPath::GATHER_DIRECT:
-          ce_transfer_gather_direct<Type>(
-              num_blocks, start_layer_id, num_layers, kv_dim,
-              gpu_block_ids, gpu_tensor_handler,
-              gpu_startoff_inside_chunks_int64, cpu_block_ids, cpu_ptr_int64,
-              cpu_kv_stride_int64, cpu_layer_stride_int64,
-              cpu_block_stride_int64, cpu_startoff_inside_chunks_int64,
-              chunk_size_in_bytes, stream, is_host_to_device, analysis,
-              ce_config);
-          break;
-        default:
-          break;
+      case CEPath::CONTIG_DIRECT:
+        ce_transfer_contig_direct<Type>(
+            num_blocks, start_layer_id, num_layers, kv_dim, gpu_block_ids,
+            gpu_tensor_handler, gpu_startoff_inside_chunks_int64, cpu_block_ids,
+            cpu_ptr_int64, cpu_kv_stride_int64, cpu_layer_stride_int64,
+            cpu_block_stride_int64, cpu_startoff_inside_chunks_int64,
+            chunk_size_in_bytes, stream, is_host_to_device);
+        break;
+      case CEPath::SEGMENT_DIRECT:
+        ce_transfer_segment_direct<Type>(
+            num_blocks, start_layer_id, num_layers, kv_dim, gpu_block_ids,
+            gpu_tensor_handler, gpu_startoff_inside_chunks_int64, cpu_block_ids,
+            cpu_ptr_int64, cpu_kv_stride_int64, cpu_layer_stride_int64,
+            cpu_block_stride_int64, cpu_startoff_inside_chunks_int64,
+            chunk_size_in_bytes, stream, is_host_to_device, analysis,
+            ce_config);
+        break;
+      case CEPath::SEGMENT_SCATTER:
+        ce_transfer_segment_scatter<Type>(
+            num_blocks, start_layer_id, num_layers, kv_dim, gpu_block_ids,
+            gpu_tensor_handler, gpu_startoff_inside_chunks_int64, cpu_block_ids,
+            cpu_ptr_int64, cpu_kv_stride_int64, cpu_layer_stride_int64,
+            cpu_block_stride_int64, cpu_startoff_inside_chunks_int64,
+            chunk_size_in_bytes, stream, is_host_to_device, analysis,
+            ce_config);
+        break;
+      case CEPath::GATHER_SCATTER:
+        ce_transfer_gather_scatter<Type>(
+            num_blocks, start_layer_id, num_layers, kv_dim, gpu_block_ids,
+            gpu_tensor_handler, gpu_startoff_inside_chunks_int64, cpu_block_ids,
+            cpu_ptr_int64, cpu_kv_stride_int64, cpu_layer_stride_int64,
+            cpu_block_stride_int64, cpu_startoff_inside_chunks_int64,
+            chunk_size_in_bytes, stream, is_host_to_device, analysis,
+            ce_config);
+        break;
+      case CEPath::GATHER_DIRECT:
+        ce_transfer_gather_direct<Type>(
+            num_blocks, start_layer_id, num_layers, kv_dim, gpu_block_ids,
+            gpu_tensor_handler, gpu_startoff_inside_chunks_int64, cpu_block_ids,
+            cpu_ptr_int64, cpu_kv_stride_int64, cpu_layer_stride_int64,
+            cpu_block_stride_int64, cpu_startoff_inside_chunks_int64,
+            chunk_size_in_bytes, stream, is_host_to_device, analysis,
+            ce_config);
+        break;
+      default:
+        break;
       }
-    }  // end else (path_opt_enabled)
+    } // end else (path_opt_enabled)
   } else {
     // Custom kernel transfer. Choose the float4 (16B) vs int64 (8B) copy path
-    // based on alignment; the 8b path handles kv_shared_across_ranks D2H (num_kv_heads==1) where per-TP
-    // shard offsets are 8-aligned but not 16-aligned (e.g. DSv4).
-    const bool float4_path = use_float4_kernel_path(
-        chunk_size_in_bytes, gpu_startoff_inside_chunks,
-        cpu_startoff_inside_chunks);
+    // based on alignment; the 8b path handles kv_shared_across_ranks D2H
+    // (num_kv_heads==1) where per-TP shard offsets are 8-aligned but not
+    // 16-aligned (e.g. DSv4).
+    const bool float4_path =
+        use_float4_kernel_path(chunk_size_in_bytes, gpu_startoff_inside_chunks,
+                               cpu_startoff_inside_chunks);
 
     if (float4_path) {
       transfer_kv_blocks_kernel<Type><<<gridDim, blockDim, 0, stream>>>(
@@ -322,9 +318,8 @@ void transfer_kv_blocks(
       auto sync_t1 = std::chrono::steady_clock::now();
       double sync_ms =
           std::chrono::duration<double, std::milli>(sync_t1 - sync_t0).count();
-      FLEXKV_LOG_INFO(
-          "[XFER] type=%s blocks=%d sync_ms=%.3f",
-          is_host_to_device ? "H2D" : "D2H", num_blocks, sync_ms);
+      FLEXKV_LOG_INFO("[XFER] type=%s blocks=%d sync_ms=%.3f",
+                      is_host_to_device ? "H2D" : "D2H", num_blocks, sync_ms);
     }
   }
 }
