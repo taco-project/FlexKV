@@ -150,3 +150,41 @@ The return is page-aligned: `0` means a known miss; `None` means unavailable and
 must not be interpreted as zero pending compute. The caller owns scheduling and
 metric refresh policy. Run `pytest tests/test_sglang_read_only_prefix_probe.py`
 in a configured FlexKV environment to exercise ownership and TP-message rules.
+
+
+### DeepSeek V4.1 Flash on ROCm
+
+The internal connector registers Flash c1/c2 KV pools, independent FP4 indexer
+payload/scale groups, and paged SWA/state sidecars. Physical indexer blocks are
+normalized to the full-KV page size. Per-request Flash states are not persistent
+prefix data. Keep the internal tri-state `FLEXKV_SWA_MULTI_GROUP` policy.
+
+The hybrid SGLang adapter may supply `store_kv(..., swa_indices=...)`: this is a
+CPU int64 checkpoint-time translation with one entry per FULL token, including
+unmapped zero entries. The connector applies the same PUT unmatched mask to
+FULL and SWA before selecting the live SWA tail. Existing callers can omit the
+argument and retain synchronous translation. Asynchronous mapping is supported
+without PP; PP keeps the existing synchronous path.
+
+`sync_ready_store_rids(..., require_all_ranks=True)` intersects the leader's
+ready prefix with every rank's producer-stream fence. Source-node receipts must
+remain live through D2H completion, including after a local `wait_store` or a
+failed/timed-out wait. Only the synchronized completion sweep retires ownership.
+
+The HSA layerwise backend, CE H2D, batch layerwise restore, and existing indexer
+registration optimizations remain shared with HY4. This port changes no C++ ABI
+and adds no requirement to disable HIP CP4 or TBO. CPU metadata observations are
+opt-in; see `docs/design/cpu_prefix_observation.md`. Flash L3 and model-output
+equivalence require separate validation.
+
+
+Flash CP sharding also uses the opt-in HSA layerwise backend. For single-head shared
+KV, every CP rank reads the canonical CPU region (rank offset zero), matching
+the existing CE path; the `sharded` mode name does not imply per-TP-head offsets. Uniform layer-first SWA
+and heterogeneous block-first SWA/state pools keep independent source mappings,
+registration boundaries and pitches. The backend validates both complete plans
+before submitting any rectangle, then publishes a layer only after its main,
+indexer and SWA rectangles on all ranks have completed. Unsupported layouts or
+fragmentation fall back to HIP before submission; native submission errors drain
+and fail, without launching a second copy path. Existing HY4 layer-sharded plans
+retain their original single-owner geometry. No C++ ABI change is needed.

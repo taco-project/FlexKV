@@ -452,3 +452,9 @@ class KVManager:
             self.dp_client.reset()
         else:
             self.kv_task_engine.reset_cache()
+
+    def peek_cpu_prefix_batch(self, specs):
+        """Observation-only local prefix lengths; no restore ownership."""
+        if self.server_client_mode:
+            return self.dp_client.peek_cpu_prefix_batch(specs)
+        return self.kv_task_engine.peek_cpu_prefix_batch(specs)

@@ -277,4 +277,3 @@ def test_resolve_skips_state_sidecars_without_paged_swa():
     FlexKVConnector._resolve_kv_buffers(connector, kvcache)
     assert [g["name"] for g in connector._dsv4_layer_groups] == ["c4"]
     assert connector._dsv4_state_groups == []
-

@@ -91,7 +91,8 @@ def plan_rectangles(src, dst, regions, host_base, host_bytes, chunk_bytes,
 
 class HsaLayerwiseBackend:
     def __init__(self, cpu_blocks, tables, eventfds, ranks, layers, *,
-                 segment_threshold, timeout_ms):
+                 segment_threshold, timeout_ms, kv_shared_across_ranks_mode="layer_sharded",
+                 swa_pool=None):
         import torch
         from flexkv import c_ext
         from flexkv.transfer.host_buffer import registered_host_chunk_bytes
@@ -100,6 +101,9 @@ class HsaLayerwiseBackend:
             raise UnsupportedLayout('not_a_rocm_build')
         if timeout_ms <= 0:
             raise ValueError('FLEXKV_ROCM_HSA_TIMEOUT_MS must be positive')
+        if kv_shared_across_ranks_mode not in ('layer_sharded', 'sharded'):
+            raise UnsupportedLayout('requires_layer_or_cp_sharded_layout')
+        self.kv_shared_across_ranks_mode = kv_shared_across_ranks_mode
         self.cpu_blocks = cpu_blocks
         # Strong references are essential: these tensors own CUDA IPC mappings.
         self.gpu_tensors = tables['gpu_blocks_per_group_tensors']
@@ -117,30 +121,20 @@ class HsaLayerwiseBackend:
             self.eventfds = eventfds.reshape(-1, ranks * layers).tolist()
         else:
             self.eventfds = [[-1] * (ranks * layers)]
-        self.regions = []
         devices = [None] * ranks
-        for layer, members in enumerate(tables['layer_members']):
-            for gi, li in members:
-                tensors = self.gpu_tensors[gi]
-                if any(len(row) != tables['group_num_layers'][gi] for row in tensors):
-                    raise UnsupportedLayout('requires_one_tensor_per_local_layer')
-                owners = [d for d in range(ranks) if tensors[d][li].numel()]
-                if len(owners) != 1:
-                    raise UnsupportedLayout('requires_one_owner_per_layer')
-                rank = owners[0]
-                tensor = tensors[rank][li]
-                if not tensor.is_cuda or not tensor.is_contiguous():
-                    raise UnsupportedLayout('requires_contiguous_gpu_tensor')
-                if devices[rank] not in (None, tensor.device.index):
-                    raise ValueError('multiple GPU devices assigned to one HSA rank')
-                devices[rank] = tensor.device.index
-                self.regions.append(LayerRegion(
-                    layer, rank, tensor.data_ptr(), tensor.numel() * tensor.element_size(),
-                    tables['group_gpu_chunk_sizes'][gi * ranks + rank],
-                    tables['group_gpu_block_strides'][gi * ranks + rank],
-                    tables['group_cpu_block_strides'][gi],
-                    tables['group_cpu_offset_bytes'][gi]
-                    + li * tables['group_h2d_cpu_layer_strides'][gi]))
+        self.regions = self._build_regions(tables, devices)
+        self.swa_pool = swa_pool
+        self.swa_regions = []
+        if swa_pool is not None:
+            swa_cpu, swa_tables = swa_pool
+            self.swa_gpu_tensors = swa_tables['gpu_blocks_per_group_tensors']
+            self.swa_host_base = swa_cpu.data_ptr()
+            self.swa_host_bytes = swa_cpu.numel() * swa_cpu.element_size()
+            swa_chunk = registered_host_chunk_bytes(self.swa_host_base)
+            if swa_chunk is None:
+                raise UnsupportedLayout('unregistered_swa_host_pool')
+            self.swa_chunk_bytes = swa_chunk or self.swa_host_bytes
+            self.swa_regions = self._build_regions(swa_tables, devices)
         # Ranks without an owned layer are valid; use their empty CUDA tensor's
         # device, never assume logical rank equals physical GPU ordinal.
         for rank in range(ranks):
@@ -153,20 +147,68 @@ class HsaLayerwiseBackend:
         self.last_result = None
         self.operation_sequence = 0
 
-    def transfer(self, src, dst, counter_id):
+    def _build_regions(self, tables, devices):
+        regions = []
+        ranks = self.ranks
+        sharded = self.kv_shared_across_ranks_mode == 'sharded'
+        if len(tables['layer_members']) != self.layers:
+            raise UnsupportedLayout('inconsistent_original_layer_count')
+        for layer, members in enumerate(tables['layer_members']):
+            for gi, li in members:
+                tensors = tables['gpu_blocks_per_group_tensors'][gi]
+                if len(tensors) != ranks or any(len(row) != tables['group_num_layers'][gi] for row in tensors):
+                    raise UnsupportedLayout('requires_one_tensor_per_local_layer')
+                owners = [d for d in range(ranks) if tensors[d][li].numel()]
+                if not owners or (not sharded and len(owners) != 1):
+                    raise UnsupportedLayout('requires_one_owner_per_layer')
+                for rank in owners:
+                    tensor = tensors[rank][li]
+                    if not tensor.is_cuda or not tensor.is_contiguous():
+                        raise UnsupportedLayout('requires_contiguous_gpu_tensor')
+                    if devices[rank] not in (None, tensor.device.index):
+                        raise ValueError('multiple GPU devices assigned to one HSA rank')
+                    devices[rank] = tensor.device.index
+                    # Match the single-head CE path: `sharded` shares one
+                    # canonical CPU KV view across CP ranks. It is not a
+                    # per-TP-head partition, so the CPU rank offset is zero.
+                    regions.append(LayerRegion(
+                        layer, rank, tensor.data_ptr(), tensor.numel() * tensor.element_size(),
+                        tables['group_gpu_chunk_sizes'][gi * ranks + rank],
+                        tables['group_gpu_block_strides'][gi * ranks + rank],
+                        tables['group_cpu_block_strides'][gi],
+                        tables['group_cpu_offset_bytes'][gi]
+                        + li * tables['group_h2d_cpu_layer_strides'][gi]))
+        return regions
+
+    def transfer(self, src, dst, counter_id, *, swa_src=None, swa_dst=None):
         import torch
         from flexkv.common.debug import flexkv_logger
 
-        if (src.dtype != torch.int64 or dst.dtype != torch.int64
-                or src.device.type != 'cpu' or dst.device.type != 'cpu'
-                or src.ndim != 1 or dst.ndim != 1):
-            raise ValueError('HSA block IDs must be one-dimensional CPU int64 tensors')
+        mappings = [(src, dst)]
+        if swa_src is not None or swa_dst is not None:
+            if swa_src is None or swa_dst is None or self.swa_pool is None:
+                raise ValueError('HSA SWA mappings require a registered sidecar pool')
+            mappings.append((swa_src, swa_dst))
+        for source, destination in mappings:
+            if (source.dtype != torch.int64 or destination.dtype != torch.int64
+                    or source.device.type != 'cpu' or destination.device.type != 'cpu'
+                    or source.ndim != 1 or destination.ndim != 1):
+                raise ValueError('HSA block IDs must be one-dimensional CPU int64 tensors')
         if not 0 <= counter_id < len(self.eventfds):
             raise ValueError('HSA counter_id out of range')
         started_ns = time.monotonic_ns()
         try:
-            rectangles, segments = plan_rectangles(src.tolist(), dst.tolist(), self.regions,
-                self.host_base, self.host_bytes, self.chunk_bytes, self.segment_threshold)
+            rectangles, segments = [], 0
+            if src.numel() or dst.numel():
+                rectangles, segments = plan_rectangles(src.tolist(), dst.tolist(), self.regions,
+                    self.host_base, self.host_bytes, self.chunk_bytes, self.segment_threshold)
+            if swa_src is not None and (swa_src.numel() or swa_dst.numel()):
+                sidecars, swa_segments = plan_rectangles(swa_src.tolist(), swa_dst.tolist(), self.swa_regions,
+                    self.swa_host_base, self.swa_host_bytes, self.swa_chunk_bytes, self.segment_threshold)
+                rectangles.extend(sidecars)
+                segments += swa_segments
+            if not rectangles:
+                raise UnsupportedLayout('empty_operation')
         except UnsupportedLayout as e:
             self.last_result = {'backend': 'hip_layerwise', 'reason': str(e)}
             flexkv_logger.info(f'[XFER] backend=hip_layerwise fallback={e}')

@@ -64,6 +64,16 @@ def test_cancel_accepts_a_list(server_client_mode):
     backend.cancel_tasks.assert_called_once_with([1, 2, 3])
 
 
+@pytest.mark.parametrize("server_client_mode", [True, False])
+def test_cpu_prefix_probe_reaches_backend(server_client_mode):
+    manager = _manager(server_client_mode)
+    backend = manager.dp_client if server_client_mode else manager.kv_task_engine
+    backend.peek_cpu_prefix_batch.return_value = ([64], [None])
+    queries = [object()]
+    assert manager.peek_cpu_prefix_batch(queries) == ([64], [None])
+    backend.peek_cpu_prefix_batch.assert_called_once_with(queries)
+
+
 @pytest.mark.parametrize("server_client_mode", [True, False],
                          ids=["server_client_mode", "engine_mode"])
 def test_wait_reaches_backend(server_client_mode):

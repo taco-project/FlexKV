@@ -1,3 +1,4 @@
+from flexkv.server.request import CpuPrefixProbeRequest, CpuPrefixProbeResponse
 from collections import deque
 from dataclasses import fields
 from typing import Optional, Dict, List, Union
@@ -202,6 +203,7 @@ class KVServer:
             GetRequest: self._handle_get_request,
             PutRequest: self._handle_put_request,
             GetMatchRequest: self._handle_get_match_request,
+            CpuPrefixProbeRequest: self._handle_cpu_prefix_probe_request,
             PutMatchRequest: self._handle_put_match_request,
             PrefetchRequest: self._handle_prefetch_request,
             WaitRequest: self._handle_wait_request,
@@ -464,6 +466,15 @@ class KVServer:
                 raise ValueError("unsupported prefetch protocol version")
             if req.dp_client_id not in self.client_manager.client_dict:
                 raise ValueError("unregistered prefetch client")
+            if req.action == "cpu_prefix_probe_capabilities":
+                cache = self.kv_task_engine.cache_engine
+                self._reply_prefetch_control(req, {
+                    "protocol_version": 1,
+                    "tokens_per_block": cache.tokens_per_block,
+                    "supported": bool(cache.index_accel and cache.cache_config.enable_cpu
+                                      and not cache.cache_config.enable_p2p_cpu),
+                }, None)
+                return
             # Retain ownership only while the bounded coordinator ledger does.
             runtime = self.kv_task_engine._runtime
             live = runtime.call(
@@ -492,6 +503,9 @@ class KVServer:
                 raise ValueError("unknown prefetch control action")
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
+        self._reply_prefetch_control(req, result, error)
+
+    def _reply_prefetch_control(self, req, result, error):
         reply = get_zmq_socket(self.context, zmq.SocketType.PUSH, req.reply_port, False)
         try:
             reply.setsockopt(zmq.SNDTIMEO, 100)
@@ -605,6 +619,17 @@ class KVServer:
 
     def __del__(self) -> None:
         self.kv_task_engine.shutdown()
+
+    def _handle_cpu_prefix_probe_request(self, req):
+        try:
+            if req.protocol_version != 1:
+                raise ValueError("unsupported CPU probe protocol version")
+            hits, errors = self.kv_task_engine.peek_cpu_prefix_batch(req.specs)
+            response = CpuPrefixProbeResponse(hits, errors)
+        except Exception as exc:
+            response = CpuPrefixProbeResponse(error_msg=f"{type(exc).__name__}: {exc}")
+        self.client_manager.get_zmq(req.dp_client_id).send_pyobj(response)
+
 
 if __name__ == "__main__":
     import torch

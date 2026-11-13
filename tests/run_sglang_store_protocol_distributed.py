@@ -19,15 +19,22 @@ from flexkv.integration.sglang.connector import FlexKVConnector
 
 
 class _FakeKVManager:
-    def put_match(self, *, token_ids, token_mask):
+    explicit_waits = 0
+
+    def put_match(self, *, token_ids, token_mask, namespace=None):
         del token_mask
         return 17, np.ones(len(token_ids), dtype=np.bool_)
 
     def launch(self, **kwargs):
         del kwargs
 
-    def try_wait(self, *, task_ids):
+    def wait(self, task_ids, *, timeout, completely):
         assert task_ids == [17]
+        assert completely is True
+        if timeout:
+            self.explicit_waits += 1
+            if self.explicit_waits == 1:
+                return {17: SimpleNamespace(status=SimpleNamespace(value="timeout"))}
         return {17: SimpleNamespace(status=SimpleNamespace(value="success"))}
 
 
@@ -68,6 +75,13 @@ def main() -> None:
         torch.arange(4, dtype=torch.int64),
     )
     assert task_id == 17
+    assert connector._inflight_stores == {"request": 17}
+
+    # Every rank retains ownership after a timed-out explicit leader wait,
+    # and after a successful local wait until the synchronized sweep.
+    assert connector.wait_store("request", timeout=0.001) is False
+    assert connector._inflight_stores == {"request": 17}
+    assert connector.wait_store("request", timeout=0.001) is (rank == 0)
     assert connector._inflight_stores == {"request": 17}
 
     completed = connector.check_completed_stores()

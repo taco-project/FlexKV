@@ -1367,7 +1367,17 @@ class FlexKVConnector:
             self._swa_kv_pool is None
         )
 
-    def sync_ready_store_rids(self, ready_rids: List[str]) -> List[str]:
+    @property
+    def supports_async_swa_store_slot_mapping(self) -> bool:
+        """Accept a checkpoint-time FULL/SWA mapping snapshot without PP."""
+        return not bool(getattr(self._sync_ctx, "is_pp_active", False)) and (
+            self._swa_kv_pool is None
+            or callable(getattr(self._kvcache, "translate_loc_from_full_to_swa", None))
+        )
+
+    def sync_ready_store_rids(
+        self, ready_rids: List[str], *, require_all_ranks: bool = False
+    ) -> List[str]:
         """Fan out the leader's ready pinned-copy set to every cache rank."""
         payload = list(ready_rids) if self._sync_ctx.is_sync_leader else []
         if self._sync_ctx.needs_sync:
@@ -1375,6 +1385,17 @@ class FlexKVConnector:
                 payload,
                 channel=FlexKVScatterChannel.STORE_READY,
             )
+        if require_all_ranks and payload and self._sync_ctx.needs_sync:
+            ready = set(ready_rids)
+            count = 0
+            for rid in payload:
+                if rid not in ready:
+                    break
+                count += 1
+            # Every rank fences its own producer stream. The leader's pinned
+            # mapping completion alone does not fence other GPUs' KV writes.
+            count = self._sync_ctx.all_reduce_min(count)
+            payload = payload[:count]
         return list(payload)
 
     def store_kv(
@@ -1384,6 +1405,8 @@ class FlexKVConnector:
         kv_indices: torch.Tensor,
         sglang_req_id: Any = _SGLANG_REQ_ID_UNSET,
         namespace: Optional[List[str]] = None,
+        *,
+        swa_indices: Optional[torch.Tensor] = None,
     ) -> int:
         """Schedule a write back from GPU into FlexKV.
 
@@ -1395,15 +1418,20 @@ class FlexKVConnector:
         Returns the FlexKV task id of the in-flight store, or -1 if
         nothing needed to be written.
         """
+        if rid in self._inflight_stores:
+            raise RuntimeError(f"[FlexKV] store still owns source slots for rid={rid!r}")
         context = self._new_op_context("store", rid, sglang_req_id)
-        with self._store_profile_scope("flexkv.connector.store.tokens_to_numpy"):
-            token_ids_np = np.asarray(token_ids, dtype=np.int64)
-        n = len(token_ids_np)
+        n = len(token_ids)
         if n != len(kv_indices):
             raise ValueError(
                 f"store_kv: token_ids has {n} entries but kv_indices "
                 f"has {len(kv_indices)} entries"
             )
+        if swa_indices is not None and (
+            swa_indices.device.type != "cpu" or swa_indices.dtype != torch.int64
+            or swa_indices.ndim != 1 or len(swa_indices) != n
+        ):
+            raise ValueError("store_kv: swa_indices must be an aligned CPU int64 FULL-length snapshot")
 
         # Page-align inputs *before* put_match so the FlexKV allocator
         # only reserves slots that line up with the slot_mapping we send.
@@ -1420,8 +1448,10 @@ class FlexKVConnector:
                 )
                 return -1
             if aligned_len < n:
-                token_ids_np = token_ids_np[:aligned_len]
+                token_ids = token_ids[:aligned_len]
                 kv_indices = kv_indices[:aligned_len]
+                if swa_indices is not None:
+                    swa_indices = swa_indices[:aligned_len]
                 n = aligned_len
 
         store_start = {
@@ -1434,6 +1464,8 @@ class FlexKVConnector:
             "error": "",
         }
         if self._sync_ctx.is_sync_leader and self.kv_manager is not None:
+            with self._store_profile_scope("flexkv.connector.store.tokens_to_numpy"):
+                token_ids_np = np.asarray(token_ids, dtype=np.int64)
             match_error: Optional[Exception] = None
             try:
                 with self._store_profile_scope("flexkv.connector.store.put_match"):
@@ -1487,7 +1519,11 @@ class FlexKVConnector:
                         "flexkv.connector.store.slot_mapping_to_cpu"
                     ):
                         slot_mapping_cpu = self._to_cpu_int64(filtered)
-                        swa_slot_mapping = self._build_swa_slot_mapping(filtered)
+                        swa_slot_mapping = (
+                            self._mapped_swa_tail(swa_indices[unmatched_mask])
+                            if swa_indices is not None
+                            else self._build_swa_slot_mapping(filtered)
+                        )
                     swa_slots = (
                         0
                         if swa_slot_mapping is None
@@ -1651,17 +1687,21 @@ class FlexKVConnector:
         return completed_rids
 
     def wait_store(self, rid: str, timeout: float = 30.0) -> bool:
-        """Block until a single store task identified by ``rid`` finishes."""
-        fkv_task_id = self._inflight_stores.pop(rid, -1)
+        """Wait on the leader; the synchronized completion sweep retires it.
+
+        Timeout, error and a local successful wait do not release another
+        rank's source ownership before STORE_COMPLETION reaches every rank.
+        """
+        fkv_task_id = self._inflight_stores.get(rid, -1)
         if fkv_task_id < 0:
             return True
-        context = self._pop_context(
-            "_inflight_store_contexts", rid, "store", fkv_task_id
+        context = self._inflight_store_contexts.get(rid) or self._new_op_context(
+            "store", rid, task_id=fkv_task_id
         )
         if not self._sync_ctx.is_sync_leader or self.kv_manager is None:
-            return True
+            return False
         try:
-            resp = self.kv_manager.wait([fkv_task_id], timeout=timeout) or {}
+            resp = self.kv_manager.wait([fkv_task_id], timeout=timeout, completely=True) or {}
         except Exception as exc:  # noqa: BLE001
             self._log_cache_op(
                 context,
@@ -2727,6 +2767,11 @@ class FlexKVConnector:
         if translate is None:
             return None
         swa_indices = translate(full_indices).to(device="cpu", dtype=torch.int64)
+        return self._mapped_swa_tail(swa_indices)
+
+    @staticmethod
+    def _mapped_swa_tail(swa_indices: torch.Tensor) -> Optional[torch.Tensor]:
+        """Keep the contiguous live tail, after applying the FULL PUT mask."""
         mapped = swa_indices > 0
         if not bool(mapped.any()):
             return None
@@ -3150,3 +3195,44 @@ class FlexKVConnector:
             f"[FlexKV] Failed to send eventfds to {self._layerwise_socket} "
             f"after {max_send_retries} attempts: {last_error}"
         )
+
+    def peek_cpu_prefix_batch(self, queries):
+        """Observe (tokens, begin_token, end_token, namespace) in one RPC/frame."""
+        if not queries:
+            return []
+        payload = {"hits": [None] * len(queries), "errors": [None] * len(queries)}
+        if self._sync_ctx.is_sync_leader:
+            try:
+                from flexkv.common.block import SequenceMeta
+                from flexkv.server.request import CpuPrefixProbeSpec
+                specs = []
+                positions = []
+                for i, (tokens, begin, end, namespace) in enumerate(queries):
+                    try:
+                        if not 0 <= begin <= end <= len(tokens) or begin % self.page_size or end % self.page_size:
+                            raise ValueError("observation range must be page-aligned")
+                        seq = SequenceMeta(np.asarray(tokens, dtype=np.int64), self.page_size, namespace)
+                        specs.append(CpuPrefixProbeSpec(
+                            np.asarray(seq.block_hashes, dtype=np.int64),
+                            begin // self.page_size, end // self.page_size,
+                            self.page_size, self._swa_kv_pool is not None,
+                        ))
+                        positions.append(i)
+                    except Exception as exc:
+                        payload["errors"][i] = str(exc)
+                if specs:
+                    hits, errors = self.kv_manager.peek_cpu_prefix_batch(specs)
+                    for i, spec, hit, error in zip(positions, specs, hits, errors):
+                        if error is None and (isinstance(hit, bool) or not isinstance(hit, int)
+                                or not 0 <= hit <= (spec.block_end - spec.block_start) * self.page_size
+                                or hit % self.page_size):
+                            raise RuntimeError("CPU probe hit outside requested range")
+                        payload["hits"][i] = hit if error is None else None
+                        payload["errors"][i] = error
+            except Exception as exc:
+                payload = {"hits": [None] * len(queries), "errors": [str(exc)] * len(queries)}
+        if self._sync_ctx.needs_sync:
+            payload = self._sync_ctx.scatter(payload, channel=FlexKVScatterChannel.LOOKUP)
+        if len(payload["hits"]) != len(queries):
+            raise RuntimeError("CPU observation manifest size mismatch")
+        return payload["hits"]

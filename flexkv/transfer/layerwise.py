@@ -2,6 +2,7 @@ import time
 import os
 import socket
 import struct
+from contextlib import suppress
 from torch.multiprocessing import Queue as MPQueue
 from multiprocessing.connection import Connection
 from typing import List, Any, Dict, Union, Optional, Tuple
@@ -314,6 +315,8 @@ class LayerwiseTransferWorker(TransferWorkerBase):
 
         if self.has_swa_multi_group:
             self._bind_swa_multi_group(tp_group_size)
+        if self.has_multi_group:
+            self._init_hsa_backend(tp_group_size)
 
         flexkv_logger.info(f"[LayerwiseWorker] __init__ completed successfully, worker_id={worker_id}")
 
@@ -323,13 +326,13 @@ class LayerwiseTransferWorker(TransferWorkerBase):
         swa_dtype_size = self.swa_dtype.itemsize if self.swa_dtype is not None else self.dtype.itemsize
 
         self.swa_gpu_chunk_sizes_in_bytes = [
-            l.get_chunk_size() * swa_dtype_size for l in self._swa_gpu_kv_layouts]
+            layout.get_chunk_size() * swa_dtype_size for layout in self._swa_gpu_kv_layouts]
         self.swa_gpu_kv_strides_in_bytes = [
-            l.get_kv_stride() * swa_dtype_size for l in self._swa_gpu_kv_layouts]
+            layout.get_kv_stride() * swa_dtype_size for layout in self._swa_gpu_kv_layouts]
         self.swa_gpu_block_strides_in_bytes = [
-            l.get_block_stride() * swa_dtype_size for l in self._swa_gpu_kv_layouts]
+            layout.get_block_stride() * swa_dtype_size for layout in self._swa_gpu_kv_layouts]
         self.swa_gpu_layer_strides_in_bytes = [
-            l.get_layer_stride() * swa_dtype_size for l in self._swa_gpu_kv_layouts]
+            layout.get_layer_stride() * swa_dtype_size for layout in self._swa_gpu_kv_layouts]
 
         self.swa_cpu_chunk_size_in_bytes = swa_cpu_layout.get_chunk_size() * swa_dtype_size
         self.swa_cpu_block_stride_in_bytes = swa_cpu_layout.get_block_stride() * swa_dtype_size
@@ -581,6 +584,7 @@ class LayerwiseTransferWorker(TransferWorkerBase):
         self.swa_gpu_blocks_per_group_tensors = tables[
             "gpu_blocks_per_group_tensors"
         ]
+        self._hsa_swa_tables = tables
         flexkv_logger.info(
             f"[LayerwiseWorker] Binding SWA multi-group: "
             f"{len(self._swa_layer_groups)} groups, "
@@ -774,30 +778,54 @@ class LayerwiseTransferWorker(TransferWorkerBase):
             **self._swa_init_kwargs(),
         )
 
+        self._hsa_main_tables = tables
+        self._hsa_main_cpu_blocks = cpu_blocks
+        self._hsa_eventfds = layer_eventfds_tensor
         self._hsa_backend = None
+
+    def _init_hsa_backend(self, tp_group_size: int) -> None:
         if GLOBAL_CONFIG_FROM_ENV.rocm_layerwise_hsa:
             from flexkv.transfer.hsa_layerwise import HsaLayerwiseBackend, UnsupportedLayout
             reason = None
-            if not (torch.version.hip and not self.has_swa and not self.enable_ssd
+            if not (torch.version.hip and not self.enable_ssd and not self._swa_enable_ssd
                     and self.use_ce_transfer_h2d and self.kv_dim == 1
                     and self.num_kv_heads == 1
-                    and self.kv_shared_across_ranks_mode == 'layer_sharded'
+                    and self.kv_shared_across_ranks_mode in ('layer_sharded', 'sharded')
                     and self.layerwise_notify_mode == 'hostfunc'
                     and self.num_gpus == tp_group_size
                     and GLOBAL_CONFIG_FROM_ENV.enable_ce_memcpy2d
                     and GLOBAL_CONFIG_FROM_ENV.ce_path_opt):
-                reason = 'requires_rocm_layer_sharded_l2_ce_rectangles'
+                reason = 'requires_rocm_sharded_l2_ce_rectangles'
             else:
                 try:
                     self._hsa_backend = HsaLayerwiseBackend(
-                        cpu_blocks, tables, layer_eventfds_tensor,
+                        self._hsa_main_cpu_blocks, self._hsa_main_tables, self._hsa_eventfds,
                         self.num_gpus, self.num_layers,
                         segment_threshold=GLOBAL_CONFIG_FROM_ENV.ce_segment_threshold,
-                        timeout_ms=GLOBAL_CONFIG_FROM_ENV.rocm_hsa_timeout_ms)
+                        timeout_ms=GLOBAL_CONFIG_FROM_ENV.rocm_hsa_timeout_ms,
+                        kv_shared_across_ranks_mode=self.kv_shared_across_ranks_mode,
+                        swa_pool=(self.swa_cpu_blocks, self._hsa_swa_tables_for_backend()) if self.has_swa else None)
                 except UnsupportedLayout as e:
                     reason = str(e)
             flexkv_logger.info(f'[LayerwiseWorker] HSA backend '
                                f'{"enabled" if reason is None else "fallback=" + reason}')
+
+    def _hsa_swa_tables_for_backend(self) -> dict:
+        if self.has_swa_multi_group:
+            return self._hsa_swa_tables
+        # Uniform SWA is layer-first in host memory. Keep its own independent
+        # source IDs, layer pitch and registered allocation in the HSA plan.
+        return dict(
+            gpu_blocks_per_group_tensors=[self.swa_gpu_blocks],
+            group_num_layers=[self.swa_num_layers],
+            layer_members=[[(0, layer)] for layer in range(self.swa_num_layers)],
+            group_gpu_chunk_sizes=self.swa_gpu_chunk_sizes_in_bytes,
+            group_gpu_block_strides=self.swa_gpu_block_strides_in_bytes,
+            group_cpu_block_strides=[self.swa_cpu_block_stride_in_bytes],
+            group_cpu_tp_strides=[self.swa_cpu_tp_stride_in_bytes],
+            group_cpu_offset_bytes=[0],
+            group_h2d_cpu_layer_strides=[self.swa_h2d_cpu_layer_stride_in_bytes],
+        )
 
     def _receive_eventfds_from_sglang(self, tp_group_size: int,
                                        max_retries: int = 180,
@@ -900,19 +928,15 @@ class LayerwiseTransferWorker(TransferWorkerBase):
 
                         all_rank_eventfds[rank_key] = rank_eventfds
                         # Send ACK to client so it knows the fds were received
-                        try:
+                        with suppress(Exception):
                             conn.sendall(b"\x01")
-                        except Exception:
-                            pass
                         flexkv_logger.info(
                             f"[LayerwiseWorker] Received all eventfds from effective_tp_rank={rank_key} "
                             f"on {socket_path}")
                 except Exception as e:
                     # Send NACK so client knows to retry
-                    try:
+                    with suppress(Exception):
                         conn.sendall(b"\x00")
-                    except Exception:
-                        pass
                     flexkv_logger.warning(
                         f"[LayerwiseWorker] Failed to receive eventfds from connection {conn_idx} "
                         f"on {socket_path}: {e}. "
@@ -991,12 +1015,12 @@ class LayerwiseTransferWorker(TransferWorkerBase):
         )
 
         hsa = getattr(self, '_hsa_backend', None)
-        if hsa is not None and not any(t is not None and t.numel() for t in (
+        if (hsa is not None and not any(t is not None and t.numel() for t in (
                 src_block_ids_disk2h, dst_block_ids_disk2h,
-                swa_src_block_ids_h2d, swa_dst_block_ids_h2d,
-                swa_src_block_ids_disk2h, swa_dst_block_ids_disk2h)):
-            if hsa.transfer(src_block_ids_h2d, dst_block_ids_h2d, counter_id):
-                return
+                swa_src_block_ids_disk2h, swa_dst_block_ids_disk2h))
+                and hsa.transfer(src_block_ids_h2d, dst_block_ids_h2d, counter_id,
+                                 swa_src=swa_src_block_ids_h2d, swa_dst=swa_dst_block_ids_h2d)):
+            return
 
         # Use unified layerwise transfer C++ interface
         ssd_block_ids = src_block_ids_disk2h if src_block_ids_disk2h is not None else torch.empty(0, dtype=torch.int64)
