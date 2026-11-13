@@ -2,6 +2,7 @@ import ctypes
 from contextlib import suppress
 import mmap
 import os
+import tempfile
 import weakref
 from dataclasses import dataclass
 from abc import ABC, abstractmethod
@@ -262,8 +263,10 @@ def _ensure_hugetlbfs_mount(mnt_dir: str) -> None:
 def _create_hugetlbfs_file(aligned: int) -> tuple[str, int]:
     mnt_dir = os.environ.get("FLEXKV_HUGETLBFS_DIR", DEFAULT_HUGETLBFS_DIR)
     _ensure_hugetlbfs_mount(mnt_dir)
-    path = os.path.join(mnt_dir, f"flexkv_hugepage_{os.getpid()}_{id(object()):x}")
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_EXCL, 0o600)
+    # Temporary object ids can be reused immediately while an earlier mapping
+    # still owns its file (e.g. main KV followed by SWA). Reserve a unique name
+    # atomically; mkstemp also keeps the file private to the current user.
+    fd, path = tempfile.mkstemp(prefix=f"flexkv_hugepage_{os.getpid()}_", dir=mnt_dir)
     try:
         ctypes.set_errno(0)
         if _libc.ftruncate(fd, aligned) != 0:
