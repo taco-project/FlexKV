@@ -115,7 +115,8 @@ def start(engine):
             else:
                 prefix = prefix[:count]
             namespace = ([layout["format"]] if layout.get("format") else []) + [
-                json.dumps(["sglang-cache-v1", None, item["cache_salt"]], separators=(",", ":"))
+                "sglang:radix:v1",
+                json.dumps([None, item["cache_salt"]], ensure_ascii=True, separators=(",", ":")),
             ]
             seq = SequenceMeta(np.asarray(prefix, dtype=np.int64), block, namespace=namespace)
             match = remote.match(seq)

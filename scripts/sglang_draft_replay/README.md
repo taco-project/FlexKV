@@ -1,5 +1,11 @@
 # SGLang speculative draft replay benchmark
 
+This internal port uses SGLang-internal's `sglang:radix:v1` namespace. Pair it
+with the matching internal SGLang draft-cache change; the public adapter uses
+a different namespace encoding. The full-model H20 results were measured on
+the public implementation. This internal port still needs native transfer and
+full-model validation against its own binaries.
+
 `../bench_sglang_draft_replay.py` compares cold computation with device, host,
 and remote cache replay. It requires the SGLang draft-aware FlexKV adapter and
 the matching FlexKV connector. The fixture in this directory is for an
