@@ -41,19 +41,21 @@ def make_pool(ranks, layers, blocks, widths, *, layer_first=False):
 
 @pytest.mark.parametrize('ranks', [1, 4])
 @pytest.mark.parametrize('swa_multi_group', [False, True])
-def test_hsa_cp_shards_main_indexer_and_swa_visible_at_each_layer(monkeypatch, ranks, swa_multi_group):
+@pytest.mark.parametrize('main_segments', [2, 32])
+def test_hsa_cp_shards_main_indexer_and_swa_visible_at_each_layer(monkeypatch, ranks, swa_multi_group, main_segments):
     if torch.cuda.device_count() < ranks:
         pytest.skip('not enough GPUs')
     monkeypatch.setenv('FLEXKV_CUDAHOST_CHUNK_SIZE_GB', '0.0009765625')
-    layers, blocks = 6, 12
+    layers, blocks = 6, 12 if main_segments == 2 else 80
     main = make_pool(ranks, layers, blocks, [128, 64, 16])
     swa = make_pool(ranks, layers, blocks, [64, 16] if swa_multi_group else [64],
                     layer_first=not swa_multi_group)
     fds = [os.eventfd(0, os.EFD_NONBLOCK | os.EFD_SEMAPHORE) for _ in range(2 * ranks * layers)]
     backend = HsaLayerwiseBackend(main[0], main[2], torch.tensor(fds, dtype=torch.int32),
-        ranks, layers, segment_threshold=8, timeout_ms=30000,
+        ranks, layers, segment_threshold=max(8, main_segments), timeout_ms=30000,
         kv_shared_across_ranks_mode='sharded', swa_pool=(swa[0], swa[2]))
-    src, dst = torch.tensor([1, 2, 4]), torch.tensor([2, 3, 6])
+    src, dst = (torch.tensor([1, 2, 4]), torch.tensor([2, 3, 6])) if main_segments == 2 else (
+        torch.arange(1, 65, 2), torch.arange(2, 66, 2))
     swa_src, swa_dst = torch.tensor([3]), torch.tensor([7])
     try:
         for counter in [0, 1, 0]:

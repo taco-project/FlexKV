@@ -1375,6 +1375,19 @@ class FlexKVConnector:
             or callable(getattr(self._kvcache, "translate_loc_from_full_to_swa", None))
         )
 
+    @property
+    def skip_empty_store_polls(self) -> bool:
+        """Opt-in idle fast path for the replicated non-PP store ledger.
+
+        STORE_START adds an owner on every rank and STORE_COMPLETION removes
+        it on every rank. Empty polling need not create frames; an active
+        ledger still consumes every queued completion frame before retiring.
+        Keep the existing protocol for PP and unknown topologies.
+        """
+        return os.getenv("FLEXKV_SKIP_EMPTY_STORE_POLLS", "0") == "1" and (
+            getattr(self._sync_ctx, "is_pp_active", True) is False
+        )
+
     def sync_ready_store_rids(
         self, ready_rids: List[str], *, require_all_ranks: bool = False
     ) -> List[str]:
@@ -1625,6 +1638,8 @@ class FlexKVConnector:
 
     def check_completed_stores(self) -> List[str]:
         """Return rids whose stores have completed since the last call."""
+        if not self._inflight_stores and self.skip_empty_store_polls:
+            return []
         completed_rids: List[str] = []
         completed_by_rid: Dict[str, Any] = {}
 
