@@ -55,7 +55,8 @@ def main():
     connector._inflight_store_contexts = {}
     connector._build_swa_slot_mapping = lambda indices: None
     connector._log_cache_op = lambda *args, **kwargs: None
-    assert connector.skip_empty_store_polls is True
+    assert connector.skip_empty_store_completion_polls is True
+    assert connector.skip_empty_store_polls is False
     for generation in range(12):
         # There is intentionally no synchronized number of idle scheduler ticks.
         # An empty completion frame here can be consumed by the next generation.

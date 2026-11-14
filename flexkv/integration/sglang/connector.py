@@ -1377,12 +1377,25 @@ class FlexKVConnector:
 
     @property
     def skip_empty_store_polls(self) -> bool:
-        """Opt-in idle fast path for the replicated non-PP store ledger.
+        """Legacy combined idle capability, safe only without rank sync.
+
+        SGLang also consults this capability before STORE_READY. Preparations
+        precede STORE_START and can arrive on different local ticks; skipping
+        their readiness protocol on just one CP/TP rank can leave another rank
+        in its readiness all-reduce while peers enter the scheduler broadcast.
+        Retain collective participation for distributed or unknown contexts.
+        """
+        return self.skip_empty_store_completion_polls and (
+            getattr(self._sync_ctx, "needs_sync", True) is False
+        )
+
+    @property
+    def skip_empty_store_completion_polls(self) -> bool:
+        """Skip only the replicated non-PP completion ledger when empty.
 
         STORE_START adds an owner on every rank and STORE_COMPLETION removes
-        it on every rank. Empty polling need not create frames; an active
-        ledger still consumes every queued completion frame before retiring.
-        Keep the existing protocol for PP and unknown topologies.
+        it on every rank. Active ledgers still consume their completion frames.
+        This capability does not apply to local, pre-START preparations.
         """
         return os.getenv("FLEXKV_SKIP_EMPTY_STORE_POLLS", "0") == "1" and (
             getattr(self._sync_ctx, "is_pp_active", True) is False
@@ -1638,7 +1651,7 @@ class FlexKVConnector:
 
     def check_completed_stores(self) -> List[str]:
         """Return rids whose stores have completed since the last call."""
-        if not self._inflight_stores and self.skip_empty_store_polls:
+        if not self._inflight_stores and self.skip_empty_store_completion_polls:
             return []
         completed_rids: List[str] = []
         completed_by_rid: Dict[str, Any] = {}

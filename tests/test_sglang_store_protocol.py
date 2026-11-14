@@ -335,3 +335,25 @@ def test_empty_completion_optimization_keeps_pp_and_unknown_protocol(monkeypatch
         assert connector.skip_empty_store_polls is False
         assert connector.check_completed_stores() == []
         connector._sync_ctx.scatter.assert_called_once()
+
+
+def test_preparation_skip_requires_no_collective_participation(monkeypatch):
+    monkeypatch.setenv("FLEXKV_SKIP_EMPTY_STORE_POLLS", "1")
+    for needs_sync in (True, False, None):
+        connector = _follower_connector([])
+        connector._sync_ctx.is_pp_active = False
+        if needs_sync is not None:
+            connector._sync_ctx.needs_sync = needs_sync
+        else:
+            del connector._sync_ctx.needs_sync
+        assert connector.skip_empty_store_completion_polls is True
+        assert connector.skip_empty_store_polls is (needs_sync is False)
+
+
+def test_disabling_idle_capability_keeps_both_protocol_paths(monkeypatch):
+    monkeypatch.setenv("FLEXKV_SKIP_EMPTY_STORE_POLLS", "0")
+    connector = _follower_connector([])
+    connector._sync_ctx.is_pp_active = False
+    connector._sync_ctx.needs_sync = False
+    assert connector.skip_empty_store_completion_polls is False
+    assert connector.skip_empty_store_polls is False
