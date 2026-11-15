@@ -280,30 +280,35 @@ class FlexKVConnector:
             )
         kv_caches, indexer_group = self._resolve_kv_buffers(kvcache)
         if self._draft_kv_pools:
-            if self._layer_split_registration is not None:
-                raise NotImplementedError("FlexKV draft cache layer-split pools need a shared slot contract")
             if self.model_config.pp_size != 1 or self.model_config.kv_dim != 1:
                 raise NotImplementedError("FlexKV draft caches currently require PP1 MLA/DeepSeek pools")
             from flexkv.integration.sglang.draft_cache import (
                 build_draft_cache_plan, standard_target_groups,
             )
             target_layers = self.rank_info.num_layers_per_pp_stage
-            target_groups = (self._dsv4_layer_groups if self._is_dsv4 else
-                             standard_target_groups(kvcache, self.page_size, target_layers, indexer_group))
-            self._draft_cache_plan = build_draft_cache_plan(
-                target_pool=kvcache, draft_pools=self._draft_kv_pools,
-                target_layers=target_layers, page_size=self.page_size,
-                target_groups=target_groups, is_dsv4=self._is_dsv4,
-                identity={key: getattr(server_args, key, None) for key in (
-                    "model_path", "revision", "speculative_algorithm",
-                    "speculative_draft_model_path", "speculative_draft_model_revision",
-                    "kv_cache_dtype", "speculative_draft_kv_cache_dtype",
-                    "tp_size", "pp_size", "dp_size", "attn_dp_size", "attn_cp_size",
-                    "dcp_size", "nnodes", "enable_dp_attention", "speculative_draft_tp_size")},
-            )
+            identity = {key: getattr(server_args, key, None) for key in (
+                "model_path", "revision", "speculative_algorithm",
+                "speculative_draft_model_path", "speculative_draft_model_revision",
+                "kv_cache_dtype", "speculative_draft_kv_cache_dtype",
+                "tp_size", "pp_size", "dp_size", "attn_dp_size", "attn_cp_size",
+                "dcp_size", "nnodes", "enable_dp_attention", "speculative_draft_tp_size")}
+            if self._layer_split_registration is not None:
+                from flexkv.integration.sglang.layer_split import append_layer_split_drafts
+
+                self._layer_split_registration, self._draft_cache_plan = append_layer_split_drafts(
+                    self._layer_split_registration, kvcache, self._draft_kv_pools,
+                    self.rank_info, self.page_size, identity)
+                kv_caches = [buffer for group in self._layer_split_registration.buffers for buffer in group]
+            else:
+                target_groups = (self._dsv4_layer_groups if self._is_dsv4 else
+                                 standard_target_groups(kvcache, self.page_size, target_layers, indexer_group))
+                self._draft_cache_plan = build_draft_cache_plan(
+                    target_pool=kvcache, draft_pools=self._draft_kv_pools,
+                    target_layers=target_layers, page_size=self.page_size,
+                    target_groups=target_groups, is_dsv4=self._is_dsv4, identity=identity)
+                self._dsv4_layer_groups = self._draft_cache_plan.full_groups
+                kv_caches = [buffer for group in self._dsv4_layer_groups for buffer in group["buffers"]]
             self.cache_format_namespace = "sglang-draft-cache-v1:" + self._draft_cache_plan.fingerprint
-            self._dsv4_layer_groups = self._draft_cache_plan.full_groups
-            kv_caches = [buffer for group in self._dsv4_layer_groups for buffer in group["buffers"]]
             indexer_group = None
             model_config = replace(self.model_config,
                 num_layers=self._draft_cache_plan.transfer_layers, layer_groups=None)
@@ -2705,7 +2710,9 @@ class FlexKVConnector:
         indexer_group: Optional[_IndexerBufferGroup] = None,
     ) -> None:
         assert len(kv_caches) > 0
-        if self._is_dsv4 or getattr(self, "_draft_cache_plan", None) is not None:
+        if getattr(self, "_layer_split_registration", None) is not None:
+            self._layer_split_registration.register(self.tp_client)
+        elif self._is_dsv4 or getattr(self, "_draft_cache_plan", None) is not None:
             self._register_dsv4_to_server(kv_caches)
         else:
             self._register_standard_to_server(kv_caches, indexer_group)

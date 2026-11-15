@@ -9,7 +9,10 @@ from flexkv.common.config import (
     RankInfo,
     block_size_in_bytes_for_cache,
 )
-from flexkv.integration.sglang.layer_split import build_layer_split_registration
+from flexkv.integration.sglang.layer_split import (
+    append_layer_split_drafts,
+    build_layer_split_registration,
+)
 
 
 def make_pool(rank, cp, count=78, device="cpu", blocks=8, owners=None):
@@ -58,29 +61,18 @@ def make_rank(rank, cp, count=78):
 @pytest.mark.parametrize("cp,count", [(2, 78), (4, 78), (8, 78), (4, 3)])
 def test_global_metadata_matches_and_each_layer_has_one_owner(cp, count):
     registrations = [
-        build_layer_split_registration(
-            make_pool(rank, cp, count), make_rank(rank, cp, count), CacheConfig(), 64
-        )
+        build_layer_split_registration(make_pool(rank, cp, count), make_rank(rank, cp, count), CacheConfig(), 64)
         for rank in range(cp)
     ]
     assert all(reg.groups == registrations[0].groups for reg in registrations)
     for gi, group in enumerate(registrations[0].groups):
         for local, layer in enumerate(group.layer_indices):
-            owners = [
-                rank
-                for rank, reg in enumerate(registrations)
-                if reg.buffers[gi][local].numel()
-            ]
+            owners = [rank for rank, reg in enumerate(registrations) if reg.buffers[gi][local].numel()]
             assert owners == [layer % cp]
     model = make_rank(0, cp, count).model_config
     model.layer_groups = registrations[0].groups
-    expected = (
-        count * 64 * 576 * 2 + len(registrations[0].groups[1].layer_indices) * 8448
-    )
-    assert (
-        block_size_in_bytes_for_cache(model, CacheConfig(tokens_per_block=64))
-        == expected
-    )
+    expected = count * 64 * 576 * 2 + len(registrations[0].groups[1].layer_indices) * 8448
+    assert block_size_in_bytes_for_cache(model, CacheConfig(tokens_per_block=64)) == expected
 
 
 def test_nonowned_active_indexer_is_not_aliased_to_previous_layer():
@@ -94,9 +86,7 @@ def test_nonowned_active_indexer_is_not_aliased_to_previous_layer():
 @pytest.mark.parametrize("layer", [0, 1])
 def test_wrong_physical_ownership_rejected_before_registration(layer):
     pool = make_pool(0, 4)
-    pool.kv_buffer[layer] = torch.zeros(
-        (0 if layer == 0 else 512, 1, 576), dtype=torch.bfloat16
-    )
+    pool.kv_buffer[layer] = torch.zeros((0 if layer == 0 else 512, 1, 576), dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="expected shape"):
         build_layer_split_registration(pool, make_rank(0, 4), CacheConfig(), 64)
 
@@ -114,19 +104,22 @@ def test_explicit_owner_plan_preserves_logical_ids_and_unique_owners(cp):
     # no longer all land on their original modulo owner.
     count = 78
     owners = [(i + i // cp) % cp for i in range(count)]
-    regs = [build_layer_split_registration(
-        make_pool(rank, cp, count, owners=owners),
-        make_rank(rank, cp, count), CacheConfig(), 64,
-    ) for rank in range(cp)]
+    regs = [
+        build_layer_split_registration(
+            make_pool(rank, cp, count, owners=owners),
+            make_rank(rank, cp, count),
+            CacheConfig(),
+            64,
+        )
+        for rank in range(cp)
+    ]
     assert all(reg.groups == regs[0].groups for reg in regs)
     for gi, group in enumerate(regs[0].groups):
         for local, layer in enumerate(group.layer_indices):
-            assert [rank for rank, reg in enumerate(regs)
-                    if reg.buffers[gi][local].numel()] == [owners[layer]]
+            assert [rank for rank, reg in enumerate(regs) if reg.buffers[gi][local].numel()] == [owners[layer]]
 
 
-@pytest.mark.parametrize("owners", [[0] * 77, [4] * 78, [-1] * 78,
-                                   [False] * 78, [0.0] * 78])
+@pytest.mark.parametrize("owners", [[0] * 77, [4] * 78, [-1] * 78, [False] * 78, [0.0] * 78])
 def test_invalid_explicit_owner_plan_rejected(owners):
     pool = make_pool(0, 4)
     pool.layer_owner_ranks = owners
@@ -151,11 +144,8 @@ def test_real_client_registration_accepts_owner_plan(monkeypatch, explicit, rank
     from flexkv.server import client as client_module
 
     owners = [(i + i // 4) % 4 for i in range(78)] if explicit else None
-    reg = build_layer_split_registration(
-        make_pool(rank, 4, owners=owners), make_rank(rank, 4), CacheConfig(), 64
-    )
-    reg.buffers = [[SimpleNamespace(numel=t.numel, is_cuda=True) for t in group]
-                   for group in reg.buffers]
+    reg = build_layer_split_registration(make_pool(rank, 4, owners=owners), make_rank(rank, 4), CacheConfig(), 64)
+    reg.buffers = [[SimpleNamespace(numel=t.numel, is_cuda=True) for t in group] for group in reg.buffers]
     monkeypatch.setattr(client_module, "TensorSharedHandle", lambda tensor, device: tensor)
     client = client_module.KVTPClient.__new__(client_module.KVTPClient)
     client.pp_rank = client.dp_client_id = 0
@@ -169,15 +159,109 @@ def test_real_client_registration_accepts_owner_plan(monkeypatch, explicit, rank
     if explicit:
         with pytest.raises(ValueError, match="ownership mismatch"):
             client.register_to_server(
-                [t for group in reg.buffers for t in group], reg.layouts[0],
-                layer_groups=reg.groups, gpu_layouts=reg.layouts,
+                [t for group in reg.buffers for t in group],
+                reg.layouts[0],
+                layer_groups=reg.groups,
+                gpu_layouts=reg.layouts,
                 handles_per_group=reg.buffers,
             )
 
     bad_plan = reg.owner_ranks[:-1]
     with pytest.raises(ValueError, match="owner plan"):
         client.register_to_server(
-            [t for group in reg.buffers for t in group], reg.layouts[0],
-            layer_groups=reg.groups, gpu_layouts=reg.layouts,
-            handles_per_group=reg.buffers, layer_owner_ranks=bad_plan,
+            [t for group in reg.buffers for t in group],
+            reg.layouts[0],
+            layer_groups=reg.groups,
+            gpu_layouts=reg.layouts,
+            handles_per_group=reg.buffers,
+            layer_owner_ranks=bad_plan,
         )
+
+
+def make_draft(device="cpu", dtype=torch.bfloat16, blocks=8):
+    return SimpleNamespace(
+        layer_num=1,
+        start_layer=78,
+        kv_buffer=[torch.zeros(blocks * 64, 1, 576, dtype=dtype, device=device)],
+        index_k_with_scale_buffer=[torch.zeros(blocks, 8448, dtype=torch.uint8, device=device)],
+        skip_topk_layers=[False],
+    )
+
+
+@pytest.mark.parametrize("dtype,mode", [(torch.bfloat16, "packed"), (torch.uint8, "sidecar")])
+def test_cp_draft_replicas_have_unique_owners_and_exact_host_budget(dtype, mode):
+    regs, plans = [], []
+    for rank in range(4):
+        pool = make_pool(rank, 4)
+        target = build_layer_split_registration(pool, make_rank(rank, 4), CacheConfig(), 64)
+        draft = make_draft(dtype=dtype)
+        reg, plan = append_layer_split_drafts(target, pool, [draft], make_rank(rank, 4), 64, {"model": "test"})
+        regs.append(reg)
+        plans.append(plan)
+        assert plan.modes == [mode, "packed"]
+        assert plan.target_layers == 78 and plan.transfer_layers == 82
+        assert reg.owner_ranks == [i % 4 for i in range(78)] + list(range(4))
+        for group, tensors in zip(reg.groups, reg.buffers, strict=True):
+            for layer, tensor in zip(group.layer_indices, tensors, strict=True):
+                assert bool(tensor.numel()) == (reg.owner_ranks[layer] == rank)
+                if layer == 78 + rank:
+                    expected = draft.kv_buffer[0] if group.compress_ratio == 1 else draft.index_k_with_scale_buffer[0]
+                    assert tensor is expected  # export the real arena, no GPU repacking
+        # Sidecars must not truncate the primary registration namespace.
+        from unittest.mock import Mock
+
+        client = Mock()
+        reg.register(client)
+        assert client.register_to_server.call_args.kwargs["kv_layout"].num_layer == 82
+    assert all(reg.groups == regs[0].groups for reg in regs)
+    assert len({plan.fingerprint for plan in plans}) == 1
+    original = make_rank(0, 4).model_config
+    base = build_layer_split_registration(make_pool(0, 4), make_rank(0, 4), CacheConfig(), 64)
+    original.layer_groups = base.groups
+    before = block_size_in_bytes_for_cache(original, CacheConfig(tokens_per_block=64))
+    original.layer_groups = regs[0].groups
+    after = block_size_in_bytes_for_cache(original, CacheConfig(tokens_per_block=64))
+    assert after - before == 4 * (64 * 576 * dtype.itemsize + 8448)
+
+
+@pytest.mark.parametrize("member", ["kv", "indexer"])
+def test_cp_draft_cannot_reference_a_smaller_slot_space(member):
+    pool = make_pool(0, 4)
+    reg = build_layer_split_registration(pool, make_rank(0, 4), CacheConfig(), 64)
+    draft = make_draft()
+    if member == "kv":
+        draft.kv_buffer[0] = draft.kv_buffer[0][:-64]
+    else:
+        draft.index_k_with_scale_buffer[0] = draft.index_k_with_scale_buffer[0][:-1]
+    with pytest.raises(ValueError, match="physical slot space"):
+        append_layer_split_drafts(reg, pool, [draft], make_rank(0, 4), 64, {})
+
+
+def test_cp_draft_format_includes_owner_plan_but_excludes_capacity():
+    def fingerprint(blocks=8, owners=None):
+        pool = make_pool(0, 4, blocks=blocks, owners=owners)
+        reg = build_layer_split_registration(pool, make_rank(0, 4), CacheConfig(), 64)
+        return append_layer_split_drafts(reg, pool, [make_draft(blocks=blocks)], make_rank(0, 4), 64, {})[1].fingerprint
+
+    assert fingerprint() == fingerprint(blocks=16)
+    assert fingerprint() != fingerprint(owners=[(i + 1) % 4 for i in range(78)])
+
+
+@pytest.mark.parametrize("rank", range(4))
+def test_cp_draft_sidecar_uses_production_client_owner_validation(monkeypatch, rank):
+    from unittest.mock import Mock
+    from flexkv.server import client as client_module
+
+    pool = make_pool(rank, 4)
+    reg = build_layer_split_registration(pool, make_rank(rank, 4), CacheConfig(), 64)
+    reg, _ = append_layer_split_drafts(reg, pool, [make_draft(dtype=torch.uint8)], make_rank(rank, 4), 64, {})
+    reg.buffers = [[SimpleNamespace(numel=t.numel, is_cuda=True) for t in group] for group in reg.buffers]
+    monkeypatch.setattr(client_module, "TensorSharedHandle", lambda tensor, device: tensor)
+    client = client_module.KVTPClient.__new__(client_module.KVTPClient)
+    client.pp_rank = client.dp_client_id = 0
+    client.intra_client_id = client.device_id = rank
+    client.send_to_server = Mock()
+    reg.register(client)
+    request = client.send_to_server.send_pyobj.call_args.args[0]
+    assert request.layer_groups == reg.groups
+    assert request.gpu_layout.num_layer == 82
