@@ -248,6 +248,22 @@ def test_cp_draft_format_includes_owner_plan_but_excludes_capacity():
 
 
 @pytest.mark.parametrize("rank", range(4))
+def test_cp_draft_skip_topk_alias_is_backed_up_only_by_its_active_layer(rank):
+    pool = make_pool(rank, 4)
+    reg = build_layer_split_registration(pool, make_rank(rank, 4), CacheConfig(), 64)
+    draft = make_draft()
+    draft.layer_num = 2
+    draft.kv_buffer.append(torch.zeros_like(draft.kv_buffer[0]))
+    draft.index_k_with_scale_buffer.append(draft.index_k_with_scale_buffer[0])
+    draft.skip_topk_layers = [False, True]
+    reg, plan = append_layer_split_drafts(reg, pool, [draft], make_rank(rank, 4), 64, {})
+    assert plan.transfer_layers == 86
+    assert plan.modes == ["packed", "packed", "packed"]
+    indexer_ids = [layer for group in reg.groups if group.compress_ratio == 64 for layer in group.layer_indices]
+    assert [layer for layer in indexer_ids if layer >= 78] == list(range(78, 82))
+
+
+@pytest.mark.parametrize("rank", range(4))
 def test_cp_draft_sidecar_uses_production_client_owner_validation(monkeypatch, rank):
     from unittest.mock import Mock
     from flexkv.server import client as client_module

@@ -169,3 +169,29 @@ The return is page-aligned: `0` means a known miss; `None` means unavailable and
 must not be interpreted as zero pending compute. The caller owns scheduling and
 metric refresh policy. Run `pytest tests/test_sglang_read_only_prefix_probe.py`
 in a configured FlexKV environment to exercise ownership and TP-message rules.
+
+## Draft-cache adapter contract
+
+Pair a draft-aware SGLang adapter with a connector exposing
+`supports_draft_cache = True`. The adapter forwards the ordered union of
+packed and sidecar device pools, deduplicating by object identity; a distinct
+sidecar must not be lost when packed pools are also present. Separate Mamba
+draft state, fused/request-ring envelopes and unsupported sharded draft pools
+are rejected rather than treated as target-only hits.
+
+The SDK chooses physical packing and retains every active Index-K layer's
+original logical ID. Skip-topk layers may be empty or alias an earlier active
+buffer. Paged draft SWA must share the target mapping, page size and sufficient
+physical capacity; two missing mappings are not a shared-slot contract. All
+supported members use the existing cache entry, budget and completion path.
+
+| SDK | Ordinary replicated MLA/DSA and paged DSpark SWA | DSA CP layer split |
+| --- | --- | --- |
+| Public FlexKV | Supported by the draft-aware grouped registration | Explicitly rejected: native per-layer owners are unavailable |
+| FlexKV-internal | Supported by the draft-aware grouped registration | Single-node PP1, attention TP1, CP>1; ordinary replicated drafts, owner-aware native ABI required |
+
+The public SGLang adapter retains its public namespace schema. Internal
+`master_dev` and `main-20260922` adapters use `sglang:radix:v1` with JSON
+extra-key/salt components and the optional draft-format prefix. Native ABI,
+GPU transfer, full-model quality and production throughput remain separate
+validation boundaries; a connector capability flag alone proves none of them.

@@ -236,8 +236,8 @@ def append_layer_split_drafts(registration, target_pool, draft_pools, rank_info,
             if index:
                 idx = index[li]
                 if skip[li]:
-                    if idx.numel():
-                        raise ValueError("Skipped draft replica indexer must be empty")
+                    # Replicated drafts can expose ordinary skip-topk aliases.
+                    # The active owner's logical layer already carries them.
                     continue
                 if idx.ndim != 2 or idx.shape[0] < (target_pool.size + page_size) // page_size:
                     raise ValueError("Draft replica indexer does not cover the target physical slot space")
