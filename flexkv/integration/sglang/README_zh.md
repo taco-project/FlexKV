@@ -137,3 +137,27 @@ python -m sglang.launch_server \
 CE/SM、普通/逐层恢复及 hostfunc/polling 通知；核对 CPU 完整 block、清空
 GPU 后的主 KV/Index-K 恢复，以及所有 rank 每层恰好一次通知。
 此测试不替代目标模型精度、性能或生产验收。
+
+### 预取字节额度
+
+保留 `prefetch_max_pinned_bytes` 作为唯一的可调驻留额度入口，默认
+**137438953472 字节（128 GiB）**。对应已有环境变量是
+`FLEXKV_PREFETCH_MAX_PINNED_BYTES`。显式配置优先；旧文件中写了 2 GiB，
+就仍按 2 GiB 生效，需删除旧值或更新到期望额度。不增加固定 K 或第二套额度参数。
+
+有效额度为：
+
+```text
+min(prefetch_max_pinned_bytes,
+    max(0, floor(实际 Full-KV L2 block 数 / 2) - 1) × 物理 block 字节数)
+```
+
+先将 L2 一半容量向下取整到完整 block，再减一个 block，为前台保留余量。
+后端 planner 和配套 SGLang 窗口共用 `resolve_prefetch_budget`；压缩层组、
+已注册 SWA/state snapshot 和 all_write 副本均计入额度，不额外分配内存。
+
+SGLang 默认使用 `timeout`，上面的示例也显式选择该策略；直接调用的
+`PrefetchOptions` 保留 `wait_complete` API 默认值。
+整个后端池共用 pin/reservation 账本，在飞数据及已完成未消费结果持续占额度。
+在飞 staging 并发限额独立生效，完成块转入 pin 额度后，后续窗口可以继续填充。
+取消仍需 drain，H2D 源数据由原有 GET 引用保护，Full/SWA allocator 继续施加物理背压。

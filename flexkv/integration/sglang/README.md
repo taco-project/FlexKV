@@ -233,3 +233,31 @@ The public SGLang adapter retains its public namespace schema. Internal
 extra-key/salt components and the optional draft-format prefix. Native ABI,
 GPU transfer, full-model quality and production throughput remain separate
 validation boundaries; a connector capability flag alone proves none of them.
+
+### Prefetch byte budget
+
+`prefetch_max_pinned_bytes` is the single configurable residency ceiling,
+with a default of **137438953472 bytes (128 GiB)**. The existing environment
+spelling is `FLEXKV_PREFETCH_MAX_PINNED_BYTES`. An explicit value is honored;
+for example, an existing 2 GiB setting remains 2 GiB until removed or updated.
+No request-count window or second byte-limit setting is introduced.
+
+The effective budget is:
+
+```text
+min(prefetch_max_pinned_bytes,
+    max(0, floor(actual Full-KV L2 block count / 2) - 1) * physical block bytes)
+```
+
+The half-pool bound is rounded down to whole blocks; one additional block is
+left for foreground work. Backend and paired SGLang admission share
+`resolve_prefetch_budget`. Sizing includes compressed groups, registered
+SWA/state snapshots and all_write replicas, within the existing pool.
+
+SGLang defaults to `timeout`; the example above selects it explicitly.
+Standalone `PrefetchOptions` retains its `wait_complete` API default.
+The backend pool's shared pin/reservation ledger counts in-flight and completed,
+unconsumed data. The existing staging-byte limit separately bounds concurrent
+transfers; completed blocks move to pin credit and later windows can refill.
+Cancellation still drains, foreground GET references protect H2D sources, and
+physical Full/SWA allocators retain backpressure.
