@@ -119,7 +119,8 @@ and it must not be used for the DeepSeek V4 path above.
 ## DSA layer split
 
 With SGLang `--enable-dsa-cache-layer-split`, FlexKV transfers each complete
-KV page through its layer owner (`original_layer_id % CP`). It retains CP
+KV page through its explicit layer owner (legacy pools use
+`original_layer_id % CP`). It retains CP
 registration identities and notifies every rank after each original layer
 is restored. Non-owned buffers use explicit empty handles, without CUDA IPC
 export. Only active Index-K layers are registered, with their original layer
@@ -136,6 +137,24 @@ See [the Chinese guide](README_zh.md#dsa-layer-splitcp-按层切分) for launch 
 byte-exact roundtrips and per-rank completion notifications, with CE/SM and
 hostfunc/polling. Model accuracy, performance and deployment acceptance
 require separate evaluation.
+
+Replicated NextN/MTP draft pools can join a layer-split target registration.
+Each draft layer receives one transfer-only logical layer per CP replica,
+owned by that rank. This preserves different rank-local bytes without changing
+the model's GPU arena or inserting a broadcast into the model stream. A
+78-layer target with one draft layer at CP4 has 82 transfer-layer IDs; it still
+has one model draft layer. KV/indexer rows join existing physical groups when
+their layout and ownership semantics match, or use sidecar groups within the
+same cache entry. Host block sizing includes all replicas, and target/draft
+completion counters drain every member before retiring the restore. The cache
+format fingerprint includes the owner plan and replica topology.
+
+This path uses the existing layer-sharded native ABI and host/remote pool,
+with no separate draft index or storage budget. It requires ordinary replicated
+MLA/DSA draft pools covering the target allocator's slot space. Fused/request
+rings, draft SWA pools and independently layer-sharded draft pools remain
+unsupported. `test_replicated_draft_roundtrip` checks distinct per-rank draft
+bytes after slot poisoning, for packed/sidecar and whole/layerwise transfers.
 
 
 ### Read-only prefix observation
@@ -188,3 +207,29 @@ indexer and SWA rectangles on all ranks have completed. Unsupported layouts or
 fragmentation fall back to HIP before submission; native submission errors drain
 and fail, without launching a second copy path. Existing HY4 layer-sharded plans
 retain their original single-owner geometry. No C++ ABI change is needed.
+
+## Draft-cache adapter contract
+
+Pair a draft-aware SGLang adapter with a connector exposing
+`supports_draft_cache = True`. The adapter forwards the ordered union of
+packed and sidecar device pools, deduplicating by object identity; a distinct
+sidecar must not be lost when packed pools are also present. Separate Mamba
+draft state, fused/request-ring envelopes and unsupported sharded draft pools
+are rejected rather than treated as target-only hits.
+
+The SDK chooses physical packing and retains every active Index-K layer's
+original logical ID. Skip-topk layers may be empty or alias an earlier active
+buffer. Paged draft SWA must share the target mapping, page size and sufficient
+physical capacity; two missing mappings are not a shared-slot contract. All
+supported members use the existing cache entry, budget and completion path.
+
+| SDK | Ordinary replicated MLA/DSA and paged DSpark SWA | DSA CP layer split |
+| --- | --- | --- |
+| Public FlexKV | Supported by the draft-aware grouped registration | Explicitly rejected: native per-layer owners are unavailable |
+| FlexKV-internal | Supported by the draft-aware grouped registration | Single-node PP1, attention TP1, CP>1; ordinary replicated drafts, owner-aware native ABI required |
+
+The public SGLang adapter retains its public namespace schema. Internal
+`master_dev` and `main-20260922` adapters use `sglang:radix:v1` with JSON
+extra-key/salt components and the optional draft-format prefix. Native ABI,
+GPU transfer, full-model quality and production throughput remain separate
+validation boundaries; a connector capability flag alone proves none of them.
