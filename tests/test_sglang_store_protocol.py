@@ -304,3 +304,56 @@ def test_store_reset_waits_for_leader_drain_on_follower():
         "blocking": True,
     }
     assert connector._inflight_stores == {}
+
+
+def test_empty_completion_poll_skips_frames_but_retains_active_ownership(monkeypatch):
+    monkeypatch.setenv("FLEXKV_SKIP_EMPTY_STORE_POLLS", "1")
+    connector = _follower_connector([])
+    connector._sync_ctx.is_pp_active = False
+    for _ in range(7):
+        assert connector.check_completed_stores() == []
+    connector._sync_ctx.scatter.assert_not_called()
+    connector._inflight_stores = {"request": 17}
+    connector._inflight_store_contexts = {"request": object()}
+    assert connector.check_completed_stores() == []
+    assert connector._inflight_stores == {"request": 17}
+    connector._sync_ctx.scatter.return_value = ["request"]
+    assert connector.check_completed_stores() == ["request"]
+    assert not connector._inflight_stores
+    calls = connector._sync_ctx.scatter.call_count
+    for _ in range(13):
+        assert connector.check_completed_stores() == []
+    assert connector._sync_ctx.scatter.call_count == calls
+
+
+def test_empty_completion_optimization_keeps_pp_and_unknown_protocol(monkeypatch):
+    monkeypatch.setenv("FLEXKV_SKIP_EMPTY_STORE_POLLS", "1")
+    for topology in (True, None):
+        connector = _follower_connector([])
+        if topology is not None:
+            connector._sync_ctx.is_pp_active = topology
+        assert connector.skip_empty_store_polls is False
+        assert connector.check_completed_stores() == []
+        connector._sync_ctx.scatter.assert_called_once()
+
+
+def test_preparation_skip_requires_no_collective_participation(monkeypatch):
+    monkeypatch.setenv("FLEXKV_SKIP_EMPTY_STORE_POLLS", "1")
+    for needs_sync in (True, False, None):
+        connector = _follower_connector([])
+        connector._sync_ctx.is_pp_active = False
+        if needs_sync is not None:
+            connector._sync_ctx.needs_sync = needs_sync
+        else:
+            del connector._sync_ctx.needs_sync
+        assert connector.skip_empty_store_completion_polls is True
+        assert connector.skip_empty_store_polls is (needs_sync is False)
+
+
+def test_disabling_idle_capability_keeps_both_protocol_paths(monkeypatch):
+    monkeypatch.setenv("FLEXKV_SKIP_EMPTY_STORE_POLLS", "0")
+    connector = _follower_connector([])
+    connector._sync_ctx.is_pp_active = False
+    connector._sync_ctx.needs_sync = False
+    assert connector.skip_empty_store_completion_polls is False
+    assert connector.skip_empty_store_polls is False

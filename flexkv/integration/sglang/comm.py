@@ -634,6 +634,9 @@ class FlexKVLayerLoadingEvent:
         self._finished = True
         self._wait_started = False
         self.wait_remaining: List[int] = [0] * num_layers
+        self._source_reuse_quiescent = False
+        self._source_reuse_wait_active = False
+        self._source_reuse_wait_failed = False
 
     def _drain(self) -> None:
         """Consume all pending eventfd signals without blocking."""
@@ -664,6 +667,9 @@ class FlexKVLayerLoadingEvent:
         self._finished = False
         self._wait_started = False
         self.wait_remaining = [0] * self._num_layers
+        self._source_reuse_quiescent = False
+        self._source_reuse_wait_active = False
+        self._source_reuse_wait_failed = False
 
     def add_transfer(self) -> None:
         """Add one load to the current prefill batch.
@@ -674,6 +680,7 @@ class FlexKVLayerLoadingEvent:
         """
         if self._finished or self._wait_started:
             raise RuntimeError("Cannot add a transfer after layer waits have started")
+        self._source_reuse_quiescent = False
         for layer_index in range(self._num_layers):
             self.wait_remaining[layer_index] += 1
 
@@ -688,6 +695,9 @@ class FlexKVLayerLoadingEvent:
         self._finished = True
         self._wait_started = False
         self.wait_remaining = [0] * self._num_layers
+        self._source_reuse_quiescent = False
+        self._source_reuse_wait_active = False
+        self._source_reuse_wait_failed = False
 
     def pending_transfers(self) -> int:
         """Return the number of signals still expected for every layer."""
@@ -699,6 +709,41 @@ class FlexKVLayerLoadingEvent:
                 "Layerwise event has inconsistent per-layer transfer counts"
             )
         return self.wait_remaining[0]
+
+    def transfers_quiescent(self) -> bool:
+        """Peek completed copy notifications without consuming model fences.
+
+        With one merged operation, readability of every outstanding semaphore
+        proves all layer copies have completed. Multiple signals cannot be
+        counted non-destructively, so retain the conservative path for them.
+        No task, counter, host block or GPU lease is retired by this query.
+        """
+        import select
+
+        if self._source_reuse_wait_active or self._source_reuse_wait_failed:
+            return False
+        pending = [(fd, count) for fd, count in zip(self.load_event_fds, self.wait_remaining)
+                   if count]
+        if not pending:
+            return True
+        if any(count != 1 for _, count in pending):
+            return False
+        if self._source_reuse_quiescent:
+            return True
+        try:
+            poller = select.poll()
+            for fd, _ in pending:
+                poller.register(fd, select.POLLIN)
+            ready = poller.poll(0)
+        except (OSError, ValueError):
+            return False
+        errors = select.POLLERR | select.POLLHUP | select.POLLNVAL
+        if len(ready) != len(pending) or any(
+            not flags & select.POLLIN or flags & errors for _, flags in ready
+        ):
+            return False
+        self._source_reuse_quiescent = True
+        return True
 
     def remove_transfer(self) -> None:
         """Undo one pre-launch ``add_transfer`` during coordinated rollback."""
@@ -957,6 +1002,9 @@ class FlexKVLayerDoneCounter:
         if wait_count <= 0:
             return
         event.wait_remaining[threshold] = 0
+        tracking = hasattr(event, "_source_reuse_wait_active")
+        if tracking:
+            event._source_reuse_wait_active = True
         try:
             event.wait(
                 threshold,
@@ -964,6 +1012,8 @@ class FlexKVLayerDoneCounter:
                 timeout_s=getattr(self, "wait_timeout_s", None),
             )
         except TimeoutError as exc:
+            if tracking:
+                event._source_reuse_wait_failed = True
             task_ids = list(getattr(self, "_consumer_task_ids", []))
             rank = getattr(self, "world_rank", -1)
             timeout_s = getattr(self, "wait_timeout_s", None)
@@ -984,9 +1034,24 @@ class FlexKVLayerDoneCounter:
                 f"rank={rank}, task_ids={task_ids}, counter_id={self.consumer_index}, "
                 f"layer={threshold}, wait_count={wait_count}"
             ) from exc
+        except BaseException:
+            if tracking:
+                event._source_reuse_wait_failed = True
+            raise
+        finally:
+            if tracking:
+                event._source_reuse_wait_active = False
         if threshold == self.num_layers - 1:
             self.consumer_index = -1
             self._consumer_task_ids.clear()
+
+    def can_reuse_dequant_source(self) -> bool:
+        """Prove copy quiescence while preserving every ordinary layer wait."""
+        for event in self.events:
+            query = getattr(event, "transfers_quiescent", None)
+            if not callable(query) or query() is not True:
+                return False
+        return True
 
     def reset(self) -> None:
         # FlexKVConnector.reset() completely waits for every launched transfer

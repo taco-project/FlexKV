@@ -37,6 +37,7 @@ from flexkv.transfer_manager import TransferManagerHandle, TransferManagerOnRemo
 from flexkv.common.request import KVResponseStatus, KVResponse
 from flexkv.cache.redis_meta import RedisMeta
 from flexkv.integration.dynamo.collector import KVEventCollector
+from flexkv.integration.sglang.l2_runtime.compact_lookup import selected_placeholder as _l2_lookup_placeholder
 from flexkv.metrics.collector import get_global_collector
 from flexkv.transfer_manager import TransferManagerMultiNodeHandle
 
@@ -1399,7 +1400,7 @@ class KVTaskEngine(KVTaskManager):
         self._update_tasks(timeout=0)
         if token_mask is None:
             token_mask = np.ones_like(token_ids, dtype=bool)
-        fake_slot_mapping = np.zeros_like(token_ids[token_mask])
+        fake_slot_mapping = _l2_lookup_placeholder(self, token_ids, token_mask)
         result_task_id, return_mask = self._get_match_impl(token_ids,
                                                            fake_slot_mapping,
                                                            is_fake_slot_mapping=True,

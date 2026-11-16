@@ -1,0 +1,2 @@
+include flexkv_l2_runtime.pth
+include flexkv_l2_bootstrap.py
