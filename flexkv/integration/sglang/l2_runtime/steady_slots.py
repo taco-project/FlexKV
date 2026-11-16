@@ -142,7 +142,7 @@ def snapshot_status(allocator):
 
 
 def enabled():
-    import cpu_slot_ab
+    from . import cpu_slots as cpu_slot_ab
 
     return FLAG.exists() and cpu_slot_ab.FLAG.exists()
 
@@ -241,7 +241,7 @@ def attach_receipt(result, pages, page_size):
 
 def install_allocators():
     import torch
-    import cpu_slot_ab
+    from . import cpu_slots as cpu_slot_ab
     from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator as Paged
     from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator as SWA
 
