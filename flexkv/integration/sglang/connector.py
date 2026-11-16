@@ -68,6 +68,60 @@ _INFO_STATUSES = {"hit", "miss", "skipped", "success"}
 _WARNING_STATUSES = {"cancelled", "failed", "missing", "not_found", "timeout"}
 
 
+def _pack_dsv4_indexer_full_pages(
+    buffers: Sequence[torch.Tensor],
+    *,
+    full_page_size: int,
+    compress_ratio: int,
+    physical_page_size: int,
+) -> Tuple[List[torch.Tensor], int]:
+    """View indexer rows so one GPU row is one FlexKV (full) page.
+
+    V4.1 ratio-1/2 indexers page at 64 or 128 tokens, while FlexKV addresses
+    every main-KV group by the full ``page_size`` id. SGLang's PD path already
+    groups ``(full_page_size // ratio) / physical_page_size`` indexer rows
+    into one transfer item; this view lets the existing DSv4
+    ``LayerGroupSpec`` path do the same without a new transfer mode.
+
+    Returns ``(buffers, logical_tokens_per_full_page)``.
+    """
+    if compress_ratio < 1 or full_page_size % compress_ratio != 0:
+        raise RuntimeError(
+            f"FlexKV DSv4 indexer compress_ratio={compress_ratio} does not "
+            f"divide page_size={full_page_size}"
+        )
+    slots_per_full_page = full_page_size // compress_ratio
+    if physical_page_size < 1 or slots_per_full_page % physical_page_size != 0:
+        raise RuntimeError(
+            f"FlexKV DSv4 ratio-{compress_ratio} indexer page_size="
+            f"{physical_page_size} does not tile a full page of "
+            f"{slots_per_full_page} slots"
+        )
+    pages_per = slots_per_full_page // physical_page_size
+    if pages_per <= 1:
+        return list(buffers), slots_per_full_page
+    packed: List[torch.Tensor] = []
+    for buf in buffers:
+        if buf.ndim != 2:
+            raise RuntimeError(
+                "FlexKV DSv4 indexer buffers must be 2D page rows, "
+                f"got shape={tuple(buf.shape)}"
+            )
+        usable_rows = (buf.shape[0] // pages_per) * pages_per
+        if usable_rows == 0:
+            raise RuntimeError(
+                "FlexKV DSv4 indexer is shorter than one full page: "
+                f"rows={buf.shape[0]}, pages_per_full_page={pages_per}"
+            )
+        packed.append(
+            buf[:usable_rows].reshape(
+                usable_rows // pages_per, pages_per * buf.shape[1]
+            )
+        )
+    return packed, slots_per_full_page
+
+
+
 @dataclass
 class _CacheOpContext:
     operation: str
@@ -262,7 +316,8 @@ class FlexKVConnector:
         # MLA/MHA models keep the single-layout path.
         self._kvcache = kvcache
         self._swa_kv_pool = getattr(kvcache, "swa_kv_pool", None)
-        self._is_dsv4 = hasattr(kvcache, "c4_kv_pool")
+        self._is_dsv4 = (hasattr(kvcache, "compression_ratios") and
+                          (hasattr(kvcache, "kv_pools") or hasattr(kvcache, "c4_kv_pool")))
         self._dsv4_layer_groups: List[Dict[str, Any]] = []
         self._dsv4_state_groups: List[Dict[str, Any]] = []
         self._draft_cache_plan = None
@@ -279,6 +334,8 @@ class FlexKVConnector:
                 kvcache, self.rank_info, self.cache_config, self.page_size
             )
         kv_caches, indexer_group = self._resolve_kv_buffers(kvcache)
+        self._resolve_dsv4_swa_geometry()
+
         if self._draft_kv_pools:
             if self.model_config.pp_size != 1 or self.model_config.kv_dim != 1:
                 raise NotImplementedError("FlexKV draft caches currently require PP1 MLA/DeepSeek pools")
@@ -1379,7 +1436,17 @@ class FlexKVConnector:
             self._swa_kv_pool is None
         )
 
-    def sync_ready_store_rids(self, ready_rids: List[str]) -> List[str]:
+    @property
+    def supports_async_swa_store_slot_mapping(self) -> bool:
+        """Accept a checkpoint-time FULL/SWA mapping snapshot without PP."""
+        return not bool(getattr(self._sync_ctx, "is_pp_active", False)) and (
+            self._swa_kv_pool is None
+            or callable(getattr(self._kvcache, "translate_loc_from_full_to_swa", None))
+        )
+
+    def sync_ready_store_rids(
+        self, ready_rids: List[str], *, require_all_ranks: bool = False
+    ) -> List[str]:
         """Fan out the leader's ready pinned-copy set to every cache rank."""
         payload = list(ready_rids) if self._sync_ctx.is_sync_leader else []
         if self._sync_ctx.needs_sync:
@@ -1387,6 +1454,17 @@ class FlexKVConnector:
                 payload,
                 channel=FlexKVScatterChannel.STORE_READY,
             )
+        if require_all_ranks and payload and self._sync_ctx.needs_sync:
+            ready = set(ready_rids)
+            count = 0
+            for rid in payload:
+                if rid not in ready:
+                    break
+                count += 1
+            # Every rank fences its own producer stream. The leader's pinned
+            # mapping completion alone does not fence other GPUs' KV writes.
+            count = self._sync_ctx.all_reduce_min(count)
+            payload = payload[:count]
         return list(payload)
 
     def store_kv(
@@ -1396,6 +1474,8 @@ class FlexKVConnector:
         kv_indices: torch.Tensor,
         sglang_req_id: Any = _SGLANG_REQ_ID_UNSET,
         namespace: Optional[List[str]] = None,
+        *,
+        swa_indices: Optional[torch.Tensor] = None,
     ) -> int:
         """Schedule a write back from GPU into FlexKV.
 
@@ -1407,15 +1487,20 @@ class FlexKVConnector:
         Returns the FlexKV task id of the in-flight store, or -1 if
         nothing needed to be written.
         """
+        if rid in self._inflight_stores:
+            raise RuntimeError(f"[FlexKV] store still owns source slots for rid={rid!r}")
         context = self._new_op_context("store", rid, sglang_req_id)
-        with self._store_profile_scope("flexkv.connector.store.tokens_to_numpy"):
-            token_ids_np = np.asarray(token_ids, dtype=np.int64)
-        n = len(token_ids_np)
+        n = len(token_ids)
         if n != len(kv_indices):
             raise ValueError(
                 f"store_kv: token_ids has {n} entries but kv_indices "
                 f"has {len(kv_indices)} entries"
             )
+        if swa_indices is not None and (
+            swa_indices.device.type != "cpu" or swa_indices.dtype != torch.int64
+            or swa_indices.ndim != 1 or len(swa_indices) != n
+        ):
+            raise ValueError("store_kv: swa_indices must be an aligned CPU int64 FULL-length snapshot")
 
         # Page-align inputs *before* put_match so the FlexKV allocator
         # only reserves slots that line up with the slot_mapping we send.
@@ -1432,8 +1517,10 @@ class FlexKVConnector:
                 )
                 return -1
             if aligned_len < n:
-                token_ids_np = token_ids_np[:aligned_len]
+                token_ids = token_ids[:aligned_len]
                 kv_indices = kv_indices[:aligned_len]
+                if swa_indices is not None:
+                    swa_indices = swa_indices[:aligned_len]
                 n = aligned_len
 
         store_start = {
@@ -1446,6 +1533,8 @@ class FlexKVConnector:
             "error": "",
         }
         if self._sync_ctx.is_sync_leader and self.kv_manager is not None:
+            with self._store_profile_scope("flexkv.connector.store.tokens_to_numpy"):
+                token_ids_np = np.asarray(token_ids, dtype=np.int64)
             match_error: Optional[Exception] = None
             try:
                 with self._store_profile_scope("flexkv.connector.store.put_match"):
@@ -1499,7 +1588,11 @@ class FlexKVConnector:
                         "flexkv.connector.store.slot_mapping_to_cpu"
                     ):
                         slot_mapping_cpu = self._to_cpu_int64(filtered)
-                        swa_slot_mapping = self._build_swa_slot_mapping(filtered)
+                        swa_slot_mapping = (
+                            self._mapped_swa_tail(swa_indices[unmatched_mask])
+                            if swa_indices is not None
+                            else self._build_swa_slot_mapping(filtered)
+                        )
                     swa_slots = (
                         0
                         if swa_slot_mapping is None
@@ -1663,17 +1756,21 @@ class FlexKVConnector:
         return completed_rids
 
     def wait_store(self, rid: str, timeout: float = 30.0) -> bool:
-        """Block until a single store task identified by ``rid`` finishes."""
-        fkv_task_id = self._inflight_stores.pop(rid, -1)
+        """Wait on the leader; the synchronized completion sweep retires it.
+
+        Timeout, error and a local successful wait do not release another
+        rank's source ownership before STORE_COMPLETION reaches every rank.
+        """
+        fkv_task_id = self._inflight_stores.get(rid, -1)
         if fkv_task_id < 0:
             return True
-        context = self._pop_context(
-            "_inflight_store_contexts", rid, "store", fkv_task_id
+        context = self._inflight_store_contexts.get(rid) or self._new_op_context(
+            "store", rid, task_id=fkv_task_id
         )
         if not self._sync_ctx.is_sync_leader or self.kv_manager is None:
-            return True
+            return False
         try:
-            resp = self.kv_manager.wait([fkv_task_id], timeout=timeout) or {}
+            resp = self.kv_manager.wait([fkv_task_id], timeout=timeout, completely=True) or {}
         except Exception as exc:  # noqa: BLE001
             self._log_cache_op(
                 context,
@@ -2298,6 +2395,35 @@ class FlexKVConnector:
             logical_layer_count=len(buffers),
         )
 
+    def _resolve_dsv4_swa_geometry(self) -> None:
+        """Discover physical SWA stride before constructing any host pool."""
+        if not self._is_dsv4:
+            return
+        config = self.cache_config.swa
+        if self._swa_kv_pool is None:
+            self.cache_config.swa = None
+            self.cache_config.enable_swa_transfer = False
+            return
+        if config is None:
+            # Internal enum 0 intentionally disables the entire SWA plane.
+            self._swa_kv_pool = None
+            return
+        buffers = list(self._swa_kv_pool.kv_buffer)
+        page = int(self._swa_kv_pool.page_size)
+        if page != self.page_size or not buffers:
+            raise RuntimeError("DSv4 SWA pool must use the full FlexKV page size")
+        sample = buffers[0]
+        if sample.ndim != 2 or not sample.is_contiguous() or sample.shape[1] % page:
+            raise RuntimeError("DSv4 SWA pool has an invalid physical page stride")
+        if any(b.shape != sample.shape or b.dtype != sample.dtype for b in buffers):
+            raise RuntimeError("DSv4 SWA pool has inconsistent per-layer geometry")
+        width = sample.shape[1] * sample.element_size() // page
+        config.num_swa_layers = len(buffers)
+        config.bytes_per_token_per_layer = width
+        config.tokens_per_block = page
+        logger.info("[FlexKV-DSv4] physical SWA geometry: layers=%d page=%d bytes/token=%d",
+                    len(buffers), page, width)
+
     def _resolve_kv_buffers(
         self, kvcache: Any
     ) -> Tuple[List[torch.Tensor], Optional[_IndexerBufferGroup]]:
@@ -2353,17 +2479,26 @@ class FlexKVConnector:
         compression_ratios = list(kvcache.compression_ratios)
         stage_start = int(getattr(kvcache, "_stage_start", 0))
         stage_end = int(getattr(kvcache, "_stage_end", len(compression_ratios)))
-        c4_global_layer_ids = [
-            i for i in range(stage_start, stage_end) if compression_ratios[i] == 4
-        ]
-        c128_global_layer_ids = [
-            i for i in range(stage_start, stage_end) if compression_ratios[i] == 128
-        ]
+        sources_by_ratio = getattr(kvcache, "sources_by_ratio", None) or {}
         # FlexKV's transfer workers and layerwise eventfds use PP-stage-local
         # layer coordinates. Keep the global ids only for indexing SGLang's
         # full-model state-pool arrays.
-        c4_layer_ids = [i - stage_start for i in c4_global_layer_ids]
-        c128_layer_ids = [i - stage_start for i in c128_global_layer_ids]
+
+        def stage_global_layer_ids(ratio: int) -> List[int]:
+            if ratio in sources_by_ratio:
+                return [
+                    i
+                    for i in sources_by_ratio[ratio]
+                    if stage_start <= i < stage_end
+                ]
+            return [
+                i
+                for i in range(stage_start, stage_end)
+                if compression_ratios[i] == ratio
+            ]
+
+        def stage_local_layer_ids(ratio: int) -> List[int]:
+            return [i - stage_start for i in stage_global_layer_ids(ratio)]
 
         def add_kv_group(
             name: str,
@@ -2386,66 +2521,131 @@ class FlexKVConnector:
                     }
                 )
 
-        c4_pool = getattr(kvcache, "c4_kv_pool", None)
-        c128_pool = getattr(kvcache, "c128_kv_pool", None)
-        if c4_pool is not None:
+        kv_pools = getattr(kvcache, "kv_pools", None)
+        if not isinstance(kv_pools, dict):
+            kv_pools = {}
+        else:
+            kv_pools = dict(kv_pools)
+        for ratio, attr in ((4, "c4_kv_pool"), (128, "c128_kv_pool")):
+            if kv_pools.get(ratio) is None:
+                pool = getattr(kvcache, attr, None)
+                if pool is not None:
+                    kv_pools[ratio] = pool
+
+        for ratio in (4, 128, 1, 2):
+            pool = kv_pools.get(ratio)
+            if pool is None:
+                continue
+            layer_ids = stage_local_layer_ids(ratio)
+            buffers = list(getattr(pool, "kv_buffer", None) or [])
+            if not buffers or not layer_ids:
+                continue
+            if len(buffers) != len(layer_ids):
+                raise RuntimeError(
+                    f"FlexKV DSv4 group c{ratio}: {len(buffers)} GPU buffers "
+                    f"vs {len(layer_ids)} source layers"
+                )
             add_kv_group(
-                "c4",
-                4,
-                c4_layer_ids,
-                c4_pool.kv_buffer,
-                c4_pool.page_size,
-                c4_pool.get_bytes_per_token(),
-            )
-        if c128_pool is not None:
-            add_kv_group(
-                "c128",
-                128,
-                c128_layer_ids,
-                c128_pool.kv_buffer,
-                c128_pool.page_size,
-                c128_pool.get_bytes_per_token(),
+                f"c{ratio}",
+                ratio,
+                layer_ids,
+                buffers,
+                pool.page_size,
+                pool.get_bytes_per_token(),
             )
 
-        indexer_pool = getattr(kvcache, "c4_indexer_kv_pool", None)
-        dsv4_indexer_buffers = (
-            list(getattr(indexer_pool, "index_k_with_scale_buffer", []))
-            if indexer_pool is not None
-            else []
-        )
-        if dsv4_indexer_buffers:
-            sample = dsv4_indexer_buffers[0]
-            add_kv_group(
-                "c4_indexer",
-                4,
-                list(c4_layer_ids),
-                dsv4_indexer_buffers,
-                indexer_pool.page_size,
-                sample.shape[1] // indexer_pool.page_size,
-            )
+        index_pools = getattr(kvcache, "index_pools", None)
+        if not isinstance(index_pools, dict):
+            index_pools = {}
+        else:
+            index_pools = dict(index_pools)
+        if index_pools.get(4) is None:
+            c4_indexer = getattr(kvcache, "c4_indexer_kv_pool", None)
+            if c4_indexer is not None:
+                index_pools[4] = c4_indexer
 
-        # Compress states share the SWA physical-page mapping. The FlexKV
-        # user option is intentionally tri-state: omitted/None enables the
+        for ratio in (4, 1, 2):
+            indexer_pool = index_pools.get(ratio)
+            if indexer_pool is None:
+                continue
+            layer_ids = stage_local_layer_ids(ratio)
+            if not layer_ids:
+                continue
+            row_getter = getattr(indexer_pool, "contiguous_page_row_buffers", None)
+            rows = list(row_getter()) if row_getter is not None else list(
+                getattr(indexer_pool, "index_k_with_scale_buffer", None) or []
+            )
+            if not rows:
+                continue
+            if len(rows) == len(layer_ids):
+                components = [("", rows)]
+            elif len(rows) == 2 * len(layer_ids) and bool(
+                getattr(indexer_pool, "uses_aiter_fp4_layout", False)
+            ):
+                # ROCm FP4 stores payload then scale as independent tensors.
+                components = [("_payload", rows[:len(layer_ids)]),
+                              ("_scale", rows[len(layer_ids):])]
+            else:
+                raise RuntimeError(
+                    f"FlexKV DSv4 c{ratio} indexer: {len(rows)} buffers "
+                    f"vs {len(layer_ids)} source layers"
+                )
+            for suffix, raw_buffers in components:
+                packed, logical_page = _pack_dsv4_indexer_full_pages(
+                    raw_buffers, full_page_size=self.page_size,
+                    compress_ratio=ratio,
+                    physical_page_size=int(indexer_pool.page_size),
+                )
+                sample = packed[0]
+                if sample.shape[1] % logical_page:
+                    raise RuntimeError(
+                        f"FlexKV DSv4 c{ratio} indexer{suffix} stride "
+                        f"{sample.shape[1]} is not divisible by {logical_page}"
+                    )
+                add_kv_group(f"c{ratio}_indexer{suffix}", ratio, list(layer_ids),
+                             packed, logical_page, sample.shape[1] // logical_page)
+
+        # Compress states share the SWA physical-page mapping. Only paged
+        # (non-request-scoped) pools tile a SWA page: classic DSv4 ratio-4
+        # attention/indexer state. DSv4.1 ratio-2 pair state and ratio-128
+        # online state are request-scoped rings and must not ride this path.
+        # The FlexKV user option is tri-state: omitted/None enables the
         # correctness-preserving default; explicit false keeps SWA-only I/O.
         swa_multi_group = getattr(
             getattr(self.flexkv_config, "user_config", None),
             "swa_multi_group",
             None,
         )
-        if swa_multi_group is not False:
-            self._append_dsv4_state_group(
-                "c4_attention_state",
-                c4_layer_ids,
-                [kvcache.compress_state_pools[i] for i in c4_global_layer_ids],
+        if getattr(self, "_swa_kv_pool", None) is None:
+            logger.info(
+                "[FlexKV-DSv4] no paged SWA pool; skipping SWA and "
+                "compress-state sidecars"
             )
-            self._append_dsv4_state_group(
-                "c4_indexer_state",
-                c4_layer_ids,
-                [kvcache.indexer_compress_state_pools[i] for i in c4_global_layer_ids],
+        elif swa_multi_group in (None, 2):
+            attn_state_pools = getattr(kvcache, "compress_state_pools", None) or []
+            indexer_state_pools = (
+                getattr(kvcache, "indexer_compress_state_pools", None) or []
             )
+            for ratio in (4, 128, 1, 2):
+                global_ids = stage_global_layer_ids(ratio)
+                local_ids = stage_local_layer_ids(ratio)
+                self._append_dsv4_state_group(
+                    f"c{ratio}_attention_state",
+                    local_ids,
+                    [attn_state_pools[i] for i in global_ids]
+                    if global_ids
+                    else [],
+                )
+                self._append_dsv4_state_group(
+                    f"c{ratio}_indexer_state",
+                    local_ids,
+                    [indexer_state_pools[i] for i in global_ids]
+                    if global_ids
+                    else [],
+                )
         else:
             logger.info(
-                "[FlexKV-DSv4] swa_multi_group=false; registering SWA without "
+                "[FlexKV-DSv4] swa_multi_group=1; registering SWA without "
                 "compress-state sidecars"
             )
 
@@ -2474,8 +2674,27 @@ class FlexKVConnector:
         layer_ids: List[int],
         pools: List[Any],
     ) -> None:
-        if not pools or any(pool is None for pool in pools):
+        if not pools:
             return
+        if any(pool is None for pool in pools):
+            if all(pool is None for pool in pools):
+                return
+            raise RuntimeError(
+                f"FlexKV DSv4 state group {name!r} has a mix of missing and "
+                f"present compress-state pools for layers {layer_ids}"
+            )
+        if any(bool(getattr(pool, "request_scoped", False)) for pool in pools):
+            logger.info(
+                "[FlexKV-DSv4] skipping request-scoped state group %s "
+                "(not SWA-page mapped)",
+                name,
+            )
+            return
+        if len(pools) != len(layer_ids):
+            raise RuntimeError(
+                f"FlexKV DSv4 state group {name!r}: {len(pools)} pools vs "
+                f"{len(layer_ids)} layers"
+            )
         ring_sizes = {int(pool.ring_size) for pool in pools}
         if len(ring_sizes) != 1:
             raise RuntimeError(
@@ -2628,6 +2847,11 @@ class FlexKVConnector:
         if translate is None:
             return None
         swa_indices = translate(full_indices).to(device="cpu", dtype=torch.int64)
+        return self._mapped_swa_tail(swa_indices)
+
+    @staticmethod
+    def _mapped_swa_tail(swa_indices: torch.Tensor) -> Optional[torch.Tensor]:
+        """Keep the contiguous live tail, after applying the FULL PUT mask."""
         mapped = swa_indices > 0
         if not bool(mapped.any()):
             return None
@@ -3086,3 +3310,44 @@ class FlexKVConnector:
             f"[FlexKV] Failed to send eventfds to {self._layerwise_socket} "
             f"after {max_send_retries} attempts: {last_error}"
         )
+
+    def peek_cpu_prefix_batch(self, queries):
+        """Observe (tokens, begin_token, end_token, namespace) in one RPC/frame."""
+        if not queries:
+            return []
+        payload = {"hits": [None] * len(queries), "errors": [None] * len(queries)}
+        if self._sync_ctx.is_sync_leader:
+            try:
+                from flexkv.common.block import SequenceMeta
+                from flexkv.server.request import CpuPrefixProbeSpec
+                specs = []
+                positions = []
+                for i, (tokens, begin, end, namespace) in enumerate(queries):
+                    try:
+                        if not 0 <= begin <= end <= len(tokens) or begin % self.page_size or end % self.page_size:
+                            raise ValueError("observation range must be page-aligned")
+                        seq = SequenceMeta(np.asarray(tokens, dtype=np.int64), self.page_size, namespace)
+                        specs.append(CpuPrefixProbeSpec(
+                            np.asarray(seq.block_hashes, dtype=np.int64),
+                            begin // self.page_size, end // self.page_size,
+                            self.page_size, self._swa_kv_pool is not None,
+                        ))
+                        positions.append(i)
+                    except Exception as exc:
+                        payload["errors"][i] = str(exc)
+                if specs:
+                    hits, errors = self.kv_manager.peek_cpu_prefix_batch(specs)
+                    for i, spec, hit, error in zip(positions, specs, hits, errors):
+                        if error is None and (isinstance(hit, bool) or not isinstance(hit, int)
+                                or not 0 <= hit <= (spec.block_end - spec.block_start) * self.page_size
+                                or hit % self.page_size):
+                            raise RuntimeError("CPU probe hit outside requested range")
+                        payload["hits"][i] = hit if error is None else None
+                        payload["errors"][i] = error
+            except Exception as exc:
+                payload = {"hits": [None] * len(queries), "errors": [str(exc)] * len(queries)}
+        if self._sync_ctx.needs_sync:
+            payload = self._sync_ctx.scatter(payload, channel=FlexKVScatterChannel.LOOKUP)
+        if len(payload["hits"]) != len(queries):
+            raise RuntimeError("CPU observation manifest size mismatch")
+        return payload["hits"]

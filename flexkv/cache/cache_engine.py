@@ -3352,3 +3352,54 @@ class GlobalCacheEngine:
         start_idx = mask_idx[0].item() // self.tokens_per_block
         end_idx = mask_idx[-1].item() // self.tokens_per_block
         return start_idx, end_idx + 1
+
+    @_synchronized_cache_tree
+    def peek_cpu_prefix_batch(self, specs):
+        """Read one local metadata snapshot without LRU promotion or pinning.
+
+        No GET plan, task, allocation, SWA reservation, remote IO or lease is
+        created. The observations must be revalidated by normal admission.
+        """
+        if not self.index_accel or self.cache_config.enable_p2p_cpu:
+            raise NotImplementedError("local no-pin probe requires CacheEngineAccel without P2P")
+        hits, errors = [], []
+        for spec in specs:
+            try:
+                hashes = spec.block_hashes
+                begin, end = spec.block_start, spec.block_end
+                if (isinstance(spec.tokens_per_block, (bool, np.bool_))
+                        or not isinstance(spec.tokens_per_block, (int, np.integer))
+                        or spec.tokens_per_block != self.tokens_per_block):
+                    raise ValueError("probe page size differs from cache geometry")
+                if not isinstance(hashes, np.ndarray) or hashes.dtype != np.int64 or hashes.ndim != 1:
+                    raise ValueError("probe hashes must be a one-dimensional int64 array")
+                if any(isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, np.integer)) for v in (begin, end)):
+                    raise ValueError("probe bounds must be integers")
+                if not 0 <= begin <= end <= len(hashes):
+                    raise ValueError("probe block range outside sequence")
+                if not isinstance(spec.swa_aware, bool):
+                    raise ValueError("swa_aware must be bool")
+                cpu = self.cpu_cache_engine
+                if begin == end or cpu is None or not self.cache_config.enable_cpu:
+                    hit = 0
+                else:
+                    # False is essential: observation must not promote either
+                    # Full-KV or SWA LRU entries as though they were consumed.
+                    match = cpu.index.match_prefix(torch.from_numpy(hashes), len(hashes), False)
+                    usable = min(int(match.num_ready_matched_blocks), end)
+                    if spec.swa_aware:
+                        swa_end = int(getattr(match, "swa_hit_blocks", 0))
+                        source = getattr(match, "last_swa_node", None)
+                        if (not self.swa_op_constructor.enabled or not cpu.swa_enabled
+                                or source is None or not begin < swa_end <= end
+                                or int(source.swa_host_slot) < 0):
+                            usable = begin
+                        else:
+                            usable = min(usable, swa_end)
+                    hit = max(0, usable - begin) * self.tokens_per_block
+                hits.append(int(hit))
+                errors.append(None)
+            except Exception as exc:
+                hits.append(None)
+                errors.append(f"{type(exc).__name__}: {exc}")
+        return hits, errors

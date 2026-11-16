@@ -1,3 +1,4 @@
+from flexkv.server.request import CpuPrefixProbeRequest, CpuPrefixProbeResponse
 import time
 import os
 from contextlib import suppress
@@ -316,6 +317,41 @@ class KVDPClient:
         """Detach this client without stopping the shared KVServer."""
         req = UnregisterDPClientRequest(self.dp_client_id)
         self.send_to_server.send_pyobj(req)
+
+    def peek_cpu_prefix_batch(self, specs):
+        if not specs:
+            return [], []
+        with self._rpc_lock:
+            supported = getattr(self, "_cpu_prefix_probe_supported", None)
+            if supported is None:
+                # Use the existing isolated control envelope first. Older
+                # servers reject its unknown action with an ordinary response,
+                # rather than receiving a request class they cannot unpickle.
+                try:
+                    caps = self.prefetch_control("cpu_prefix_probe_capabilities")
+                    supported = (isinstance(caps, dict)
+                                 and caps.get("protocol_version") == 1
+                                 and caps.get("supported") is True)
+                except (RuntimeError, TimeoutError):
+                    supported = False
+                self._cpu_prefix_probe_supported = supported
+            if not supported:
+                raise NotImplementedError("server does not support local no-pin CPU probes")
+            self.send_to_server.send_pyobj(CpuPrefixProbeRequest(self.dp_client_id, specs))
+            response = self.recv_from_server.recv_pyobj()
+        if not isinstance(response, CpuPrefixProbeResponse):
+            raise RuntimeError("unexpected CPU probe response")
+        if response.error_msg is not None:
+            raise RuntimeError(response.error_msg)
+        if len(response.hits) != len(specs) or len(response.errors) != len(specs):
+            raise RuntimeError("CPU probe result count mismatch")
+        for spec, hit, error in zip(specs, response.hits, response.errors):
+            if error is not None and not isinstance(error, str):
+                raise RuntimeError("malformed CPU probe error")
+            if error is None and (isinstance(hit, bool) or not isinstance(hit, int) or hit < 0):
+                raise RuntimeError("malformed CPU probe hit")
+        return response.hits, response.errors
+
 
 
 class KVTPClient:

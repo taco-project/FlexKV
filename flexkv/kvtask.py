@@ -1743,3 +1743,11 @@ class KVTaskEngine(KVTaskManager):
         # and the pure-Python RadixTreeIndex both expose reset(); GlobalCacheEngine
         # fans out to whichever tier engines are enabled.
         self.cache_engine.reset()  # GlobalCacheEngine.reset()
+
+    @on_runtime
+    def peek_cpu_prefix_batch(self, specs):
+        """Publish ready completions once, then observe without creating tasks."""
+        if not specs:
+            return [], []
+        self._update_tasks(timeout=0)
+        return self.cache_engine.peek_cpu_prefix_batch(specs)

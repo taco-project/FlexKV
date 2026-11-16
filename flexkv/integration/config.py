@@ -20,6 +20,20 @@ if TYPE_CHECKING:
 logger = flexkv_logger
 
 
+def _is_sglang_dsv4(config: object) -> bool:
+    """Recognize current HF architecture metadata and the legacy SGLang flag."""
+    if bool(getattr(config, "is_deepseek_v4_arch", False)):
+        return True
+    hf_config = getattr(config, "hf_config", config)
+    architectures = getattr(hf_config, "architectures", None) or []
+    return bool(architectures) and architectures[0] in (
+        "DeepseekV4ForCausalLM",
+        "DeepseekV4ForCausalLMNextN",
+        "DeepseekV4ForCausalLMDSpark",
+    )
+
+
+
 def _dsv4_swa_transfer_enabled_from_env() -> bool:
     return bool(int(os.getenv("FLEXKV_ENABLE_SWA_TRANSFER", "1")))
 
@@ -525,7 +539,7 @@ class FlexKVConfig:
 
         # Rank identity always includes cp_rank. Physical layout and rank-sharing
         # semantics are represented by kv_dim and num_kv_heads respectively.
-        is_dsv4 = bool(getattr(sglang_config, "is_deepseek_v4_arch", False))
+        is_dsv4 = _is_sglang_dsv4(sglang_config)
         if is_dsv4:
             logger.info(
                 "[FlexKV sglang] DSv4 physical layout: "
@@ -608,7 +622,7 @@ class FlexKVConfig:
         #   - 0 -> register nothing SWA-related; skip SWAPoolConfig entirely.
         #   - 1 -> register SWA KV only (no attention/indexer state sidecar).
         #   - 2 -> register SWA + attention state + indexer state (default).
-        is_dsv4 = bool(getattr(sglang_config, "is_deepseek_v4_arch", False))
+        is_dsv4 = _is_sglang_dsv4(sglang_config)
         flexkv_logger.info(
             f"[FlexKV SGLang] is_dsv4={is_dsv4}, "
             f"has_combined_kv={has_combined_kv}, "
