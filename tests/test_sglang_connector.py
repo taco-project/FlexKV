@@ -10,6 +10,38 @@ from flexkv.integration.sglang.comm import FlexKVScatterChannel
 from flexkv.integration.sglang.connector import FlexKVConnector
 
 
+def test_draft_swa_registration_keeps_native_dtype_and_state_page_rows():
+    connector = FlexKVConnector.__new__(FlexKVConnector)
+    target = [torch.zeros(4, 32, dtype=torch.uint8) for _ in range(2)]
+    draft = [torch.zeros(4, 32, dtype=torch.bfloat16)]
+    state = [torch.zeros(16, 8, dtype=torch.float32)]
+    connector._draft_cache_plan = SimpleNamespace(
+        transfer_layers=3,
+        swa_groups=[
+            dict(buffers=target, sub_page_size=4, layer_ids=[0, 1], ratio=1),
+            dict(buffers=draft, sub_page_size=4, layer_ids=[2], ratio=1),
+        ],
+    )
+    connector._dsv4_state_groups = [
+        dict(buffers=state, sub_page_size=4, head_size=8, layer_ids=[1], ratio=4)
+    ]
+    buffers, primary, specs, layouts, handles = connector._build_draft_swa_registration()
+    assert primary.num_layer == 3
+    assert [spec.dtype for spec in specs] == [torch.uint8, torch.bfloat16, torch.float32]
+    assert [spec.layer_indices for spec in specs] == [[0, 1], [2], [1]]
+    assert [(layout.num_block, layout.tokens_per_block, layout.head_size) for layout in layouts] == [
+        (4, 4, 8), (4, 4, 8), (4, 4, 8)
+    ]
+    assert [[tensor.data_ptr() for tensor in group] for group in handles] == [
+        [tensor.data_ptr() for tensor in target],
+        [tensor.data_ptr() for tensor in draft],
+        [tensor.data_ptr() for tensor in state],
+    ]
+    assert [tensor.data_ptr() for tensor in buffers] == [
+        tensor.data_ptr() for tensor in target + draft + state
+    ]
+
+
 def test_lookup_accepts_sglang_array_token_ids():
     connector = FlexKVConnector.__new__(FlexKVConnector)
     connector.page_size = 1
