@@ -14,10 +14,10 @@ from flexkv.common.config import CacheConfig
 from flexkv.common.memory_handle import TensorSharedHandle
 from flexkv.common.storage import KVCacheLayout, KVCacheLayoutType
 from flexkv.common.transfer import TransferType
-from flexkv.integration.sglang.layer_split import build_layer_split_registration
+from flexkv.integration.sglang.layer_split import append_layer_split_drafts, build_layer_split_registration
 from flexkv.transfer.layerwise import LayerwiseTransferWorker
 from flexkv.transfer.worker import tpGPUCPUTransferWorker
-from test_sglang_layer_split_registration import make_pool, make_rank
+from test_sglang_layer_split_registration import make_draft, make_pool, make_rank
 
 SRC = [6, 1, 4]
 HOST = [2, 5, 0]
@@ -28,15 +28,19 @@ def pattern(rank, group, layer, block):
     return (group * 13 + layer * 17 + block * 3 + rank * 7) % 251
 
 
-def _owner(rank, cp, pipe, register_port=None):
+def _owner(rank, cp, pipe, register_port=None, draft_kind=None):
     try:
         torch.cuda.set_device(rank)
+        pool = make_pool(rank, cp, device=f"cuda:{rank}")
         reg = build_layer_split_registration(
-            make_pool(rank, cp, device=f"cuda:{rank}"),
+            pool,
             make_rank(rank, cp),
             CacheConfig(),
             64,
         )
+        if draft_kind:
+            draft = make_draft(device=f"cuda:{rank}", dtype=torch.bfloat16 if draft_kind == "packed" else torch.uint8)
+            reg, _ = append_layer_split_drafts(reg, pool, [draft], make_rank(rank, cp), 64, {})
         for gi, group in enumerate(reg.buffers):
             for li, tensor in enumerate(group):
                 if tensor.numel():
@@ -57,9 +61,7 @@ def _owner(rank, cp, pipe, register_port=None):
             reg.register(client)
             pipe.send("ok")
         else:
-            handles = [
-                [TensorSharedHandle(t, rank) for t in group] for group in reg.buffers
-            ]
+            handles = [[TensorSharedHandle(t, rank) for t in group] for group in reg.buffers]
             pipe.send((reg.groups, reg.layouts, handles))
         while True:
             command = pipe.recv()
@@ -76,10 +78,8 @@ def _owner(rank, cp, pipe, register_port=None):
                     for li, tensor in enumerate(group):
                         if tensor.numel():
                             view = tensor.view(8, -1).view(torch.uint8).cpu()
-                            for src, back in zip(SRC, BACK):
-                                assert torch.all(
-                                    view[back] == pattern(rank, gi, li, src)
-                                ), (rank, gi, li)
+                            for src, back in zip(SRC, BACK, strict=True):
+                                assert torch.all(view[back] == pattern(rank, gi, li, src)), (rank, gi, li)
                             assert not torch.count_nonzero(view[0])
             pipe.send("ok")
     except BaseException:
@@ -98,17 +98,18 @@ def _recv(pipe):
 @pytest.mark.parametrize("cp", [2, 4, 8])
 @pytest.mark.parametrize("notify_mode", [None, "hostfunc", "polling"])
 @pytest.mark.parametrize("use_ce", [False, True])
-def test_owner_aware_roundtrip(cp, notify_mode, use_ce):
+def test_owner_aware_roundtrip(cp, notify_mode, use_ce, draft_kind=None):
     if torch.cuda.device_count() < cp:
         pytest.skip(f"requires {cp} GPUs")
     ctx = mp.get_context("spawn")
     pipes, processes = [], []
     writer = reader = None
     eventfds = []
+    layers = 78 + (cp if draft_kind else 0)
     try:
         for rank in range(cp):
             parent, child = ctx.Pipe()
-            process = ctx.Process(target=_owner, args=(rank, cp, child))
+            process = ctx.Process(target=_owner, args=(rank, cp, child, None, draft_kind))
             process.start()
             child.close()
             pipes.append(parent)
@@ -121,7 +122,7 @@ def test_owner_aware_roundtrip(cp, notify_mode, use_ce):
         back_ids = torch.tensor(BACK, dtype=torch.int64).pin_memory()
         layout = KVCacheLayout(
             type=KVCacheLayoutType.BLOCKFIRST,
-            num_layer=78,
+            num_layer=layers,
             num_block=8,
             tokens_per_block=64,
             num_head=1,
@@ -146,25 +147,21 @@ def test_owner_aware_roundtrip(cp, notify_mode, use_ce):
             use_ce_transfer_h2d=use_ce,
             use_ce_transfer_d2h=use_ce,
             layer_groups=groups,
-            gpu_blocks_per_group=[
-                [handles[rank][gi] for rank in range(cp)] for gi in range(2)
-            ],
-            gpu_layouts_per_group=[
-                [reg[1][gi] for reg in registrations] for gi in range(2)
-            ],
+            gpu_blocks_per_group=[[handles[rank][gi] for rank in range(cp)] for gi in range(len(groups))],
+            gpu_layouts_per_group=[[reg[1][gi] for reg in registrations] for gi in range(len(groups))],
         )
         writer = tpGPUCPUTransferWorker(**common)
         writer._transfer_impl(gpu_ids, host_ids, TransferType.D2H)
         oracle = []
         for gi, group in enumerate(groups):
-            chunk = (64 if gi == 0 else 1) * group.head_size * group.dtype.itemsize
+            chunk = (64 // group.compress_ratio) * group.head_size * group.dtype.itemsize
             for li, layer in enumerate(group.layer_indices):
                 oracle.append(
                     torch.stack(
                         [
                             torch.full(
                                 (chunk,),
-                                pattern(layer % cp, gi, li, block),
+                                pattern((layer if layer < 78 else layer - 78) % cp, gi, li, block),
                                 dtype=torch.uint8,
                             )
                             for block in SRC
@@ -180,11 +177,8 @@ def test_owner_aware_roundtrip(cp, notify_mode, use_ce):
             writer.shutdown()
             writer = None
             gc.collect()
-            eventfds = [
-                os.eventfd(0, os.EFD_NONBLOCK | os.EFD_SEMAPHORE)
-                for _ in range(cp * 78)
-            ]
-            fd_tensor = torch.tensor(eventfds, dtype=torch.int32).reshape(1, cp, 78)
+            eventfds = [os.eventfd(0, os.EFD_NONBLOCK | os.EFD_SEMAPHORE) for _ in range(cp * layers)]
+            fd_tensor = torch.tensor(eventfds, dtype=torch.int32).reshape(1, cp, layers)
             with patch.object(
                 LayerwiseTransferWorker,
                 "_receive_eventfds_from_sglang",
@@ -201,14 +195,14 @@ def test_owner_aware_roundtrip(cp, notify_mode, use_ce):
             reader.layerwise_notify_mode = notify_mode
             assert not select.select(eventfds, [], [], 0)[0]
             reader._transfer_impl(host_ids, back_ids, None, None)
+            if os.environ.get("FLEXKV_ROCM_LAYERWISE_HSA") == "1":
+                assert reader._hsa_backend is not None
+                assert reader._hsa_backend.last_result["backend"] == "hsa_layerwise"
+                assert reader._hsa_backend.last_result["status"] == "complete"
             for fd in eventfds:
-                assert select.select([fd], [], [], 10)[
-                    0
-                ], "missing completion for a rank/layer"
+                assert select.select([fd], [], [], 10)[0], "missing completion for a rank/layer"
                 assert os.eventfd_read(fd) == 1
-            assert not select.select(eventfds, [], [], 0)[
-                0
-            ], "duplicate layer notification"
+            assert not select.select(eventfds, [], [], 0)[0], "duplicate layer notification"
         else:
             writer._transfer_impl(host_ids, back_ids, TransferType.H2D)
         for rank in range(cp):
@@ -226,7 +220,7 @@ def test_owner_aware_roundtrip(cp, notify_mode, use_ce):
         gc.collect()
         for fd in eventfds:
             os.close(fd)
-        for pipe, process in zip(pipes, processes):
+        for pipe, process in zip(pipes, processes, strict=False):
             if process.is_alive():
                 pipe.send("stop")
             process.join(15)
@@ -234,3 +228,11 @@ def test_owner_aware_roundtrip(cp, notify_mode, use_ce):
                 process.terminate()
                 process.join(5)
             pipe.close()
+
+
+@pytest.mark.parametrize("draft_kind", ["packed", "sidecar"])
+@pytest.mark.parametrize("notify_mode", [None, "hostfunc", "polling"])
+def test_replicated_draft_roundtrip(draft_kind, notify_mode):
+    # Each CP replica has different bytes. A rank0 broadcast or shared host
+    # draft slot would fail this poisoned, nonidentity source/destination test.
+    test_owner_aware_roundtrip(4, notify_mode, True, draft_kind)
