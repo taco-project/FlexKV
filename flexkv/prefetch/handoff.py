@@ -29,7 +29,9 @@ class HandoffRuntime:
         self.error = None
         self.stopping = False
         self.accepting = True
-        self.thread = threading.Thread(target=self._run, name="flexkv-cpu-store-owner", daemon=True)
+        self.thread = threading.Thread(
+            target=self._run, name="flexkv-cpu-store-owner", daemon=True
+        )
 
     @property
     def is_owner(self):
@@ -40,7 +42,9 @@ class HandoffRuntime:
 
     def _check(self):
         if self.error:
-            raise RuntimeError("FlexKV CPU owner failed; source slots retained") from self.error
+            raise RuntimeError(
+                "FlexKV CPU owner failed; source slots retained"
+            ) from self.error
         if self.stopping:
             raise RuntimeError("FlexKV CPU owner is stopped")
         if not self.accepting and threading.current_thread() is not self.thread:
@@ -92,12 +96,16 @@ class HandoffRuntime:
             with self.permission:
                 self.permission.wait_for(
                     lambda: (
-                        not self.paused and (not self.prefer_callers or self.callers_waiting == 0) or not self.accepting
+                        not self.paused
+                        and (not self.prefer_callers or self.callers_waiting == 0)
+                        or not self.accepting
                     )
                 )
             with self.gate:
                 with self.permission:
-                    if self.accepting and (self.paused or (self.prefer_callers and self.callers_waiting)):
+                    if self.accepting and (
+                        self.paused or (self.prefer_callers and self.callers_waiting)
+                    ):
                         self.priority_yields += 1
                         continue
                 return self._execute_owned(fn, *args, **kwargs)
@@ -136,7 +144,7 @@ class HandoffRuntime:
                 try:
                     if command is None:
                         return
-                    (future, fn, args, kwargs) = command
+                    future, fn, args, kwargs = command
                     try:
                         result = self._queued_call(fn, *args, **kwargs)
                     except Exception as exc:
@@ -158,7 +166,11 @@ class HandoffRuntime:
                     break
                 try:
                     if command is not None:
-                        command[0].set_exception(RuntimeError("FlexKV CPU owner stopped; source slots retained"))
+                        command[0].set_exception(
+                            RuntimeError(
+                                "FlexKV CPU owner stopped; source slots retained"
+                            )
+                        )
                 finally:
                     self.commands.task_done()
             with self.changed:

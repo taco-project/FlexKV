@@ -6,8 +6,8 @@ import time
 from types import SimpleNamespace as NS
 import pytest
 import torch
-from flexkv.integration.sglang.l2_runtime.handoff_runtime import HandoffRuntime as TaskRuntime
-from flexkv.integration.sglang.l2_runtime.async_store import StoreLedger
+from flexkv.prefetch.handoff import HandoffRuntime as TaskRuntime
+from flexkv.integration.sglang.async_store import StoreLedger
 
 
 class Connector:
@@ -57,7 +57,9 @@ def fixture():
     def store(shadow, rid, tokens, full, **kwargs):
         assert engine._runtime.is_owner and (not shadow._sync_ctx.needs_sync)
         assert full.device.type == kwargs["swa_indices"].device.type == "cpu"
-        observed.append((threading.get_ident(), rid, full.clone(), kwargs["swa_indices"].clone()))
+        observed.append(
+            (threading.get_ident(), rid, full.clone(), kwargs["swa_indices"].clone())
+        )
         entered.set()
         if options.block:
             assert unblock.wait(3)
@@ -154,7 +156,11 @@ def test_queue_full_is_retryable_and_keeps_no_unaccepted_receipt(fixture):
     runtime = f.engine._runtime
     old = runtime.submit
     runtime.submit = lambda *a, **k: (_ for _ in ()).throw(queue.Full())
-    assert not f.ledger.enqueue(pending()) and (not f.ledger.jobs) and (f.ledger.error is None)
+    assert (
+        not f.ledger.enqueue(pending())
+        and (not f.ledger.jobs)
+        and (f.ledger.error is None)
+    )
     runtime.submit = old
     assert f.ledger.enqueue(pending())
 
@@ -203,7 +209,9 @@ def test_fence_waits_for_actual_graph_drain_then_advances_generation(fixture):
         thread.join(3)
 
 
-@pytest.mark.parametrize("kind", ["generation", "unknown_rid", "duplicate", "wrong_frame"])
+@pytest.mark.parametrize(
+    "kind", ["generation", "unknown_rid", "duplicate", "wrong_frame"]
+)
 def test_invalid_completion_never_releases_source(fixture, kind):
     f = fixture
     assert f.ledger.enqueue(pending())
@@ -233,9 +241,26 @@ def test_follower_keeps_lease_until_leader_complete_frame(fixture):
     f.connector._sync_ctx.needs_sync = True
     frames = deque(
         [
-            dict(frame="flexkv.async-store.probe.v1", generation=0, rid="a", accepted=True, error=""),
-            [dict(frame="flexkv.async-store.probe.v1", generation=0, done=[], error="")],
-            [dict(frame="flexkv.async-store.probe.v1", generation=0, done=["a"], error="")],
+            dict(
+                frame="flexkv.async-store.probe.v1",
+                generation=0,
+                rid="a",
+                accepted=True,
+                error="",
+            ),
+            [
+                dict(
+                    frame="flexkv.async-store.probe.v1", generation=0, done=[], error=""
+                )
+            ],
+            [
+                dict(
+                    frame="flexkv.async-store.probe.v1",
+                    generation=0,
+                    done=["a"],
+                    error="",
+                )
+            ],
         ]
     )
     f.connector._sync_ctx.scatter = lambda value, channel: frames.popleft()
@@ -274,40 +299,22 @@ def test_missing_swa_snapshot_is_rejected_by_owner(fixture):
 
 def test_submit_is_single_owner_and_preserves_fifo(fixture):
     f = fixture
-    futures = [f.engine._runtime.submit(lambda i=i: (threading.get_ident(), i)) for i in range(200)]
+    futures = [
+        f.engine._runtime.submit(lambda i=i: (threading.get_ident(), i))
+        for i in range(200)
+    ]
     result = [x.result(2) for x in futures]
     assert [i for (_, i) in result] == list(range(200))
     assert {owner for (owner, _) in result} == {f.engine._runtime.thread.ident}
-
-
-def test_cache_fence_rejects_unsubmitted_preparations_on_every_rank():
-    from flexkv.integration.sglang.l2_runtime.async_store import install_cache
-
-    for local_pending in [False, True]:
-
-        class Cache:
-            _l2_async_store_mode = True
-
-            def _launch_ready_store_copies(self):
-                pass
-
-            def _fence_store_preparations(self):
-                pass
-
-        cache = Cache()
-        cache._pending_store_copies = {"held": object()} if local_pending else {}
-        cache.flexkv_connector = NS(_sync_ctx=NS(needs_sync=True, all_reduce_min=lambda ready: 0))
-        install_cache(NS(FlexKVHybridRadixCache=Cache))
-        with pytest.raises(RuntimeError, match="source slots retained"):
-            cache._fence_store_preparations()
-        assert bool(cache._pending_store_copies) == local_pending
 
 
 def test_failed_completion_fanout_latches_without_retiring_lease(fixture):
     f = fixture
     assert f.ledger.enqueue(pending())
     f.connector._sync_ctx.needs_sync = True
-    f.connector._sync_ctx.scatter = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("uncertain fanout"))
+    f.connector._sync_ctx.scatter = lambda *a, **k: (_ for _ in ()).throw(
+        RuntimeError("uncertain fanout")
+    )
     with pytest.raises(RuntimeError, match="uncertain fanout"):
         f.ledger.poll()
     assert f.ledger.error and "a" in f.ledger.jobs

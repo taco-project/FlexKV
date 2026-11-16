@@ -7,8 +7,13 @@ _FALSE = {"0", "false", "no", "off"}
 
 
 class Switch:
-    def __init__(self, name, default=False):
+    def __init__(self, name, default=None):
         self.name = name
+        if default is None:
+            default = (
+                os.getenv("FLEXKV_L2_PROFILE") == "dsv41"
+                and FLASH_DEFAULTS.get(name) == "1"
+            )
         value = os.environ.get(name, "1" if default else "0").strip().lower()
         if value not in _TRUE | _FALSE:
             raise ValueError(f"{name} must be a boolean, got {value!r}")
@@ -38,19 +43,12 @@ FLASH_DEFAULTS = {
 }
 
 
-def configure(profile):
-    if profile not in {"glm52", "dsv41"}:
+def configuration():
+    profile = os.environ.get("FLEXKV_L2_PROFILE", "")
+    if profile not in {"", "glm52", "dsv41"}:
         raise ValueError("FLEXKV_L2_PROFILE must be glm52 or dsv41")
-    if profile == "glm52":
-        # The Flash task owner and batch-control candidates were not retained
-        # on this model. Its accepted tail-admission change belongs to SGLang.
-        os.environ.setdefault("FLEXKV_WHOLE_RESTORE_TAIL", "1")
-        return {
-            "profile": profile,
-            "runtime_hooks": False,
-            "whole_restore_tail": os.environ["FLEXKV_WHOLE_RESTORE_TAIL"],
-        }
-    for name, value in FLASH_DEFAULTS.items():
-        os.environ.setdefault(name, value)
-        Switch(name)  # Reject malformed values before registering any hook.
-    return {"profile": profile, "runtime_hooks": True, "features": {name: os.environ[name] for name in FLASH_DEFAULTS}}
+    values = {name: Switch(name).exists() for name in FLASH_DEFAULTS}
+    # Explicitly disabling the owner keeps PUTs on the original caller path.
+    values["FLEXKV_L2_ASYNC_STORE"] &= values["FLEXKV_L2_ASYNC_RUNTIME"]
+    values["FLEXKV_L2_ASYNC_BATCH_ENQUEUE"] &= values["FLEXKV_L2_ASYNC_STORE"]
+    return values

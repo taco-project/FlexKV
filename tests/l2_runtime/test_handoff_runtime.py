@@ -2,7 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 import threading
 import time
 import pytest
-from flexkv.integration.sglang.l2_runtime.handoff_runtime import HandoffRuntime
+from flexkv.prefetch.handoff import HandoffRuntime
 
 
 @pytest.fixture
@@ -53,7 +53,10 @@ def test_try_call_skips_busy_owner_without_running_second_mutation(runtime):
     f = runtime.submit(lambda: (entered.set(), release.wait(2)))
     try:
         assert entered.wait(2)
-        assert runtime.try_call(lambda: pytest.fail("second owner executed")) == (False, None)
+        assert runtime.try_call(lambda: pytest.fail("second owner executed")) == (
+            False,
+            None,
+        )
         assert not release.is_set()
     finally:
         release.set()

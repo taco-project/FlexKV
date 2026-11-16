@@ -1,88 +1,56 @@
-# Shared ROCm L2 wheel
+# Native SGLang / FlexKV L2 delivery
 
-One FlexKV wheel supports GLM52 and DeepSeek V4.1 Flash. Both measured images
-use CPython 3.12, PyTorch 2.11.0 + ROCm 7.2 and Linux x86_64. The delivery
-preserves the measured native `c_ext.so`; its SHA256 and the Python source
-commit are recorded in `flexkv/_l2_wheel_build.json` and the delivery lock.
+One wheel supports GLM52 (HY4 r22-3) and DeepSeek V4.1 Flash on Linux x86_64,
+CPython 3.12, PyTorch 2.11.0 + ROCm 7.2. The validated `c_ext.so` is preserved;
+its SHA256 and the Python source commit are recorded in `flexkv/_l2_wheel_build.json`.
 
-The model geometries use the same connector and transfer implementation.
-Startup presets retain the optimizations selected for each model. The Flash
-task-owner candidates were not retained on GLM52, so enabling every Flash
-runtime option on that model is not the accepted configuration.
-
-## Install
-
-Install the wheel into the Python environment used by every SGLang worker:
+## Installation
 
 ```bash
 python3 -m pip install --no-deps --force-reinstall "$FLEXKV_WHEEL"
-python3 -c 'import importlib.metadata, flexkv; print(importlib.metadata.version("flexkv"), flexkv.__file__)'
 ```
 
-Remove any older FlexKV source checkout from `PYTHONPATH`. Keep the existing
-SGLang and AITER paths, model weights, TP/CP, MTP and TBO configuration.
+Use the paired SGLang source revisions in the delivery lock. Remove old FlexKV
+checkouts from `PYTHONPATH`; keep the model, AITER, TP/CP, MTP and TBO settings.
+Start SGLang with its existing command. There is no launcher, `.pth` bootstrap,
+import hook, method replacement or source rewriting in this wheel.
 
-The accompanying deployment bundle supplies a hash-checked SGLang companion
-installer and two environment presets:
+Set `FLEXKV_L2_PROFILE=glm52` for the accepted GLM52 whole-tail admission default.
+Its scheduler implementation belongs to SGLang and can be explicitly disabled
+with `FLEXKV_WHOLE_RESTORE_TAIL=0`. Flash-only task-owner candidates stay disabled.
+
+Set `FLEXKV_L2_PROFILE=dsv41` for the accepted Flash defaults. CPU slot snapshots,
+request-wire work state and scheduler scopes belong to SGLang. Owned mapping
+receipts, async task ownership, completion accounting, compact lookup and batched
+enqueue belong to FlexKV. Both sides call these implementations directly.
+Feature switches are read at process/connector initialization; there are no live
+file selectors. To inspect the SDK settings:
 
 ```bash
-# GLM52 r22-3
-python3 apply_sglang_companion.py --profile glm52 --sglang-python /opt/sglang/python
-source glm52.env
-
-# DeepSeek V4.1 Flash, experiment-bs64-final-candidates-v1 adaptation
-python3 apply_sglang_companion.py --profile dsv41 --sglang-python /sgl-workspace/sglang/python
-source dsv41.env
+python3 -c 'from flexkv.integration.sglang.l2_config import configuration; print(configuration())'
 ```
 
-Choose the matching pair, then run the existing SGLang launch command. The
-opt-in `.pth` bootstrap is loaded in spawned Python workers as well as the
-parent. It does not enable test control endpoints, synthetic requests, poison
-checks, traces, file selectors or an alternative model backend.
+The Flash async CPU-L2 preset rejects SSD/remote/Mooncake configuration before
+engine workers start. The underlying SDK still supports L3 when that preset is
+disabled. This delivery does not establish new L3 or full-model performance results.
 
-To inspect the selected preset without starting a model:
+## Merge order
 
-```bash
-python3 -m flexkv.integration.sglang.l2_runtime.launch --print-runtime-config
-```
+FlexKV [#42](https://github.com/taco-project/FlexKV-internal/pull/42) (Flash),
+[#43](https://github.com/taco-project/FlexKV-internal/pull/43) (MTP), and
+[#45](https://github.com/taco-project/FlexKV-internal/pull/45) (prefetch) are already
+merged into `master`. Merge [#46](https://github.com/taco-project/FlexKV-internal/pull/46)
+for the native shared L2 implementation and removal of the old startup hooks.
 
-`FLEXKV_L2_PROFILE=glm52` retains the SGLang whole-tail admission optimization
-and leaves the Flash runtime hooks off. `FLEXKV_L2_PROFILE=dsv41` enables the
-accepted owned mapping snapshots, compact lookup metadata, task-owner handoff,
-replicated idle/completion receipts and batched store enqueue. Feature values
-are fixed when the process starts; changing environment variables is not a
-live reconfiguration interface.
+For `sglang-internal`, merge MTP !110, whole-tail !114, then prefetch !109.
+For `taco/sglang`, merge Flash adaptation !83, native L2 !84, MTP !85,
+then prefetch !86. The final wheel must be paired with the corresponding final
+SGLang revision; installing it alone does not add scheduler or allocator changes.
 
-The Flash preset was evaluated for CPU-only L2. It rejects remote/SSD cache
-configuration before starting the engine. The underlying SDK retains its L3
-support when this optional preset is disabled; this wheel handoff does not
-add a new L3 acceptance result.
+## Validation boundary
 
-## Source integration
-
-Merge the Flash adaptation [#42](https://github.com/taco-project/FlexKV-internal/pull/42)
-first. Then change the performance [#44](https://github.com/taco-project/FlexKV-internal/pull/44)
-base to `master` and merge it. The already-merged draft-cache [#43](https://github.com/taco-project/FlexKV-internal/pull/43)
-is preserved in both branches. No merge is performed by the build tool.
-
-The Flash SGLang adaptation/performance MRs are
-[!83](https://git.woa.com/taco/sglang/-/merge_requests/83) and
-[!84](https://git.woa.com/taco/sglang/-/merge_requests/84). The companion bundle
-contains the additional measured aligned-restore changes for that source
-snapshot and the separate r22-3 tail-admission patch. Installing a FlexKV wheel
-alone does not add those scheduler/allocator changes to SGLang.
-
-## Build and validation boundary
-
-`tools/build_validated_runtime_wheel.py --native PATH --output DIR` packs the
-current Python source with the explicitly supplied ELF. It does not rebuild
-or relabel a different native library as the measured artifact. A normal
-source build also includes the worker bootstrap; runtime helper modules stay
-as Python source so the SGLang compatibility layer can inspect the paired
-adapter where needed.
-
-The delivery lock distinguishes source/CPU and real multi-rank Gloo checks,
-installed-wheel import/spawn checks, earlier GPU model measurements and work
-that was not rerun after consolidation. Earlier short-run performance figures
-are specific to their recorded source, model and workload; they are not a new
-full-model acceptance result for the consolidated wheel.
+`tools/build_validated_runtime_wheel.py --native PATH --output DIR` packages the
+current Python source with the explicitly supplied ELF, without recompiling it.
+The delivery records CPU lifecycle regressions, real multi-rank Gloo protocol
+checks, installed-wheel imports and spawned workers separately from historical
+GPU model measurements. No full-model GPU performance claim follows from CPU tests.

@@ -1,7 +1,7 @@
 import unittest
 from types import SimpleNamespace
 import numpy as np
-from flexkv.integration.sglang.l2_runtime import compact_lookup as c
+from flexkv.integration.sglang import lookup_metadata as c
 
 
 class Contracts(unittest.TestCase):
@@ -50,7 +50,9 @@ class Contracts(unittest.TestCase):
     def test_integer_masks_keep_original_index_and_sum_semantics(self):
         ids = np.arange(12, dtype=np.int64)
         mask = np.array([2, 2, 5], dtype=np.int64)
-        np.testing.assert_array_equal(c.placeholder(ids, mask), np.zeros_like(ids[mask]))
+        np.testing.assert_array_equal(
+            c.placeholder(ids, mask), np.zeros_like(ids[mask])
+        )
         self.assertEqual(c.count_mask(mask), 9)
 
     def test_shape_and_dtype_errors_preserve_numpy_failure(self):
@@ -68,68 +70,6 @@ class Contracts(unittest.TestCase):
         self.assertEqual(got.dtype, np.int32)
         self.assertTrue(got.flags.writeable)
         self.assertTrue(got.flags.owndata)
-
-    def test_rewrite_preserves_decorated_callable_and_exception_path(self):
-        from functools import wraps
-
-        calls = []
-
-        def decorator(fn):
-
-            @wraps(fn)
-            def wrapped(*args, **kwargs):
-                calls.append("before")
-                try:
-                    return fn(*args, **kwargs)
-                finally:
-                    calls.append("after")
-
-            return wrapped
-
-        class Target:
-            @decorator
-            def run(self, values):
-                return np.zeros_like(values)
-
-        old = Target.run
-        body = old.__wrapped__
-        original_code = body.__code__
-
-        def replacement(values):
-            if values is None:
-                raise ValueError("original replacement error")
-            return np.ones_like(values)
-
-        try:
-            c.rewrite(
-                Target,
-                "run",
-                globals(),
-                [("np.zeros_like(values)", "_compact_test_replacement(values)")],
-                dict(_compact_test_replacement=replacement),
-            )
-            self.assertIs(Target.run, old)
-            self.assertIs(Target.run.__wrapped__, body)
-            np.testing.assert_array_equal(Target().run(np.arange(3)), np.ones(3))
-            with self.assertRaisesRegex(ValueError, "original replacement error"):
-                Target().run(None)
-            self.assertEqual(calls, ["before", "after", "before", "after"])
-        finally:
-            body.__code__ = original_code
-            body.__globals__.pop("_compact_test_replacement", None)
-
-    def test_numpy_mask_exactly_selects_gpu_suffix(self):
-        old = c.FLAG
-        c.FLAG = SimpleNamespace(exists=lambda: True)
-        try:
-            cache = SimpleNamespace()
-            for n in [0, 1, 256, 102400]:
-                for prefix in [0, n // 2, n]:
-                    got = c.selected_mask(cache, n, prefix)
-                    self.assertEqual(got.dtype, np.bool_)
-                    np.testing.assert_array_equal(got, np.arange(n) >= prefix)
-        finally:
-            c.FLAG = old
 
 
 if __name__ == "__main__":

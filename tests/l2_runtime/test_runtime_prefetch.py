@@ -5,7 +5,7 @@ import threading
 import time
 from types import SimpleNamespace as NS
 import pytest
-from flexkv.integration.sglang.l2_runtime.runtime import QueuedTransferHandle, TaskRuntime, on_runtime
+from flexkv.prefetch.runtime import QueuedTransferHandle, TaskRuntime, on_runtime
 
 
 class Engine:
@@ -77,7 +77,9 @@ def test_idle_runtime_sleeps_and_command_wakes_it():
         assert idle.wait(2)
         initial = engine.ticks
         with engine._runtime.changed:
-            assert not engine._runtime.changed.wait_for(lambda: engine.ticks != initial, timeout=0.04)
+            assert not engine._runtime.changed.wait_for(
+                lambda: engine.ticks != initial, timeout=0.04
+            )
         with ThreadPoolExecutor(max_workers=1) as pool:
             assert pool.submit(engine.mutation).result(timeout=2) == initial
     finally:
@@ -116,8 +118,8 @@ def test_stop_between_loop_entry_and_event_clear_does_not_sleep():
 
 
 def test_outbox_hides_blocked_send_and_serializes_writes():
-    (entered, unblock) = (threading.Event(), threading.Event())
-    (threads, received) = (set(), [])
+    entered, unblock = (threading.Event(), threading.Event())
+    threads, received = (set(), [])
 
     class Handle:
         _handle = None

@@ -17,13 +17,15 @@ if TYPE_CHECKING:
     from flexkv.integration.sglang.connector import FlexKVConnector
 
 
-def snapshot_mappings(connector: FlexKVConnector, members: list) -> None:
+def _snapshot_mapping_group(connector: FlexKVConnector, members: list) -> None:
     if not members:
         return
     full = [member.slot_mapping for member in members]
     raw_swa = [member.swa_slot_mapping for member in members]
     for tensors in (full, [value for value in raw_swa if value is not None]):
-        if tensors and any(value.ndim != 1 or value.device != tensors[0].device for value in tensors):
+        if tensors and any(
+            value.ndim != 1 or value.device != tensors[0].device for value in tensors
+        ):
             raise RuntimeError("Batch mappings must be vectors on one device")
     sizes = [int(value.numel()) for value in full]
     cpu_full = connector._to_cpu_int64(torch.cat(full))
@@ -34,7 +36,11 @@ def snapshot_mappings(connector: FlexKVConnector, members: list) -> None:
     offset = 0
     for value in raw_swa:
         size = 0 if value is None else int(value.numel())
-        tail = None if value is None else connector._mapped_swa_tail(cpu_swa[offset : offset + size])
+        tail = (
+            None
+            if value is None
+            else connector._mapped_swa_tail(cpu_swa[offset : offset + size])
+        )
         swa_views.append(tail)
         offset += size
     # Publish only after every snapshot and tail validation succeeds. Views
@@ -42,6 +48,53 @@ def snapshot_mappings(connector: FlexKVConnector, members: list) -> None:
     for member, full_view, swa_view in zip(members, full_views, swa_views, strict=True):
         member.slot_mapping = full_view
         member.swa_slot_mapping = swa_view
+
+
+def snapshot_mappings(connector: FlexKVConnector, members: list) -> None:
+    from .allocation_receipts import tensor_version
+
+    cpu, gpu = [], []
+    for member in members:
+        source = getattr(member, "_l2_gpu_receipt_source", None)
+        if source is not None and tensor_version(source[0]) != source[1]:
+            member.slot_mapping = source[0]
+            translate = getattr(
+                getattr(connector, "_kvcache", None),
+                "translate_loc_from_full_to_swa",
+                None,
+            )
+            member.swa_slot_mapping = (
+                translate(source[0])
+                if connector._swa_kv_pool is not None and translate
+                else None
+            )
+        if (
+            source is not None
+            and member.slot_mapping.device.type == "cpu"
+            and (
+                member.swa_slot_mapping is None
+                or member.swa_slot_mapping.device.type == "cpu"
+            )
+        ):
+            full, swa = member.slot_mapping, member.swa_slot_mapping
+            if (
+                full.dtype != torch.int64
+                or full.ndim != 1
+                or full.numel() != source[0].numel()
+            ):
+                raise RuntimeError("Invalid owned CPU slot snapshot")
+            if swa is not None and (swa.dtype != torch.int64 or swa.ndim != 1):
+                raise RuntimeError("Invalid owned CPU SWA snapshot")
+            member.swa_slot_mapping = (
+                None if swa is None else connector._mapped_swa_tail(swa)
+            )
+            connector._l2_cpu_slot_nocopy = (
+                getattr(connector, "_l2_cpu_slot_nocopy", 0) + 1
+            )
+            continue
+        (cpu if member.slot_mapping.device.type == "cpu" else gpu).append(member)
+    _snapshot_mapping_group(connector, cpu)
+    _snapshot_mapping_group(connector, gpu)
 
 
 def flush_batched_mappings(connector: FlexKVConnector, request_ids: List[str]) -> None:

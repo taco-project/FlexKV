@@ -1,7 +1,6 @@
 from concurrent.futures import Future
 from types import SimpleNamespace as NS
 import pytest
-from flexkv.integration.sglang.l2_runtime.async_store import install_poll_receiver
 from test_async_store import fixture as async_fixture, pending, until
 
 
@@ -67,19 +66,3 @@ def test_fence_ignores_stale_empty_announcement(fixture):
     f.connector._l2_async_poll_announced = False
     f.ledger.fence()
     assert not f.ledger.jobs and f.ledger.generation == 1
-
-
-def test_receiver_invalidates_prior_announcement_before_skipped_receive(monkeypatch):
-    from flexkv.integration.sglang.l2_runtime import idle_store as idle_store_ab
-
-    connector = NS(_l2_async_poll_announced=False)
-    cache = NS(flexkv_connector=connector)
-    monkeypatch.setattr(idle_store_ab, "cache", lambda: cache)
-
-    class Receiver:
-        def recv_requests(self):
-            assert connector._l2_async_poll_announced is None
-            return "skipped"
-
-    install_poll_receiver(NS(SchedulerRequestReceiver=Receiver))
-    assert Receiver().recv_requests() == "skipped"

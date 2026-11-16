@@ -4,7 +4,7 @@ import unittest
 from concurrent.futures import Future
 from types import SimpleNamespace as NS
 from unittest.mock import patch
-from flexkv.integration.sglang.l2_runtime import batch_enqueue as probe
+from flexkv.integration.sglang import batch_enqueue as probe
 
 
 class Owner:
@@ -25,7 +25,11 @@ class Owner:
 class Ledger:
     def __init__(self, leader=True, needs_sync=False, capacity=8):
         self.connector = NS(
-            _sync_ctx=NS(is_sync_leader=leader, needs_sync=needs_sync, all_reduce_min=lambda value: value)
+            _sync_ctx=NS(
+                is_sync_leader=leader,
+                needs_sync=needs_sync,
+                all_reduce_min=lambda value: value,
+            )
         )
         self.owner = Owner()
         self.capacity = capacity
@@ -51,7 +55,14 @@ def members(n=4):
 
 
 def scope():
-    return patch.dict(sys.modules, {"flexkv.integration.sglang.comm": NS(FlexKVScatterChannel=NS(STORE_START="start"))})
+    return patch.dict(
+        sys.modules,
+        {
+            "flexkv.integration.sglang.comm": NS(
+                FlexKVScatterChannel=NS(STORE_START="start")
+            )
+        },
+    )
 
 
 class Tests(unittest.TestCase):
@@ -63,32 +74,37 @@ class Tests(unittest.TestCase):
         return (value, result)
 
     def test_each_original_put_keeps_its_future_and_source(self):
-        (owner, result) = self.call()
+        owner, result = self.call()
         self.assertEqual(result, [v.store_key for (v, _) in owner.owner.calls])
         self.assertEqual(len(owner.frames), 1)
         self.assertEqual(owner.enqueued, 4)
         self.assertEqual(owner.batch_enqueue_receipts, 4)
         self.assertEqual(owner._unresolved_batch, [])
-        self.assertTrue(all(owner.jobs[rid] is pair[1] for (rid, pair) in zip(result, owner.owner.calls, strict=False)))
+        self.assertTrue(
+            all(
+                owner.jobs[rid] is pair[1]
+                for (rid, pair) in zip(result, owner.owner.calls, strict=False)
+            )
+        )
 
     def test_capacity_backpressure_accepts_only_prefix(self):
         value = Ledger(capacity=3)
         value.jobs["older"] = None
-        (owner, result) = self.call(value)
+        owner, result = self.call(value)
         self.assertEqual(result, ["source0", "source1"])
         self.assertEqual(len(owner.jobs), 3)
 
     def test_queue_full_preserves_partial_acceptance_without_retries(self):
         value = Ledger()
         value.owner = Owner(2)
-        (owner, result) = self.call(value)
+        owner, result = self.call(value)
         self.assertEqual(result, ["source0", "source1"])
         self.assertEqual(len(owner.owner.calls), 2)
         self.assertIsNone(owner.error)
 
     def test_zero_queue_capacity_keeps_every_source_in_caller(self):
         value = Ledger(capacity=0)
-        (owner, result) = self.call(value)
+        owner, result = self.call(value)
         self.assertEqual(result, [])
         self.assertEqual(owner.owner.calls, [])
 
@@ -121,7 +137,9 @@ class Tests(unittest.TestCase):
 
     def test_uncertain_fanout_keeps_futures_and_source_receipts(self):
         value = Ledger()
-        value._fanout = lambda *args: (_ for _ in ()).throw(RuntimeError("wire failure"))
+        value._fanout = lambda *args: (_ for _ in ()).throw(
+            RuntimeError("wire failure")
+        )
         with scope(), self.assertRaises(RuntimeError):
             probe.enqueue_many(value, members())
         self.assertEqual(len(value._unresolved_batch), 4)
@@ -136,7 +154,9 @@ class Tests(unittest.TestCase):
             ("frame", "wrong"),
         ]:
             value = Ledger()
-            value._fanout = lambda frame, channel, field=field, bad=bad: dict(frame, **{field: bad})
+            value._fanout = lambda frame, channel, field=field, bad=bad: dict(
+                frame, **{field: bad}
+            )
             with scope(), self.assertRaises(RuntimeError):
                 probe.enqueue_many(value, members())
             self.assertEqual(len(value._unresolved_batch), 4)
@@ -154,14 +174,16 @@ class Tests(unittest.TestCase):
     def test_followers_keep_replicated_receipts_without_futures(self):
         value = Ledger(leader=False, needs_sync=True)
         value._fanout = lambda frame, channel: dict(frame, accepted=3)
-        (owner, result) = self.call(value)
+        owner, result = self.call(value)
         self.assertEqual(result, ["source0", "source1", "source2"])
         self.assertEqual(owner.jobs, dict.fromkeys(result))
         self.assertEqual(owner.owner.calls, [])
 
     def test_failed_batch_cannot_be_reentered_or_cleared_silently(self):
         value = Ledger()
-        value._fanout = lambda *args: (_ for _ in ()).throw(RuntimeError("wire failure"))
+        value._fanout = lambda *args: (_ for _ in ()).throw(
+            RuntimeError("wire failure")
+        )
         with scope(), self.assertRaises(RuntimeError):
             probe.enqueue_many(value, members())
         saved = value._unresolved_batch

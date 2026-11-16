@@ -7,7 +7,6 @@ from typing import NamedTuple
 
 
 from setuptools import find_packages, setup
-from setuptools.command.build_py import build_py as _build_py
 from torch.utils import cpp_extension
 
 
@@ -490,8 +489,6 @@ if not debug:
     # Exclude __init__.py files and test files
     python_files = ["flexkv/**/*.py"]
     excluded_files = ["flexkv/**/__init__.py",
-                      "flexkv/integration/sglang/l2_runtime/*.py",
-                      "flexkv/integration/sglang/l2_runtime/**/*.py",
                       "flexkv/**/test_*.py",
                       "flexkv/**/benchmark_*.py",
                       "flexkv/benchmark/**/*.py",
@@ -543,12 +540,6 @@ class CustomBuildExt(cpp_extension.BuildExtension):
                     print(f"Copied {source_file} to {dest_file}")
 
 
-class RuntimeBuildPy(_build_py):
-    def run(self):
-        super().run()
-        # Keep the opt-in worker bootstrap at site-packages root in the wheel.
-        self.copy_file("flexkv_l2_runtime.pth", os.path.join(self.build_lib, "flexkv_l2_runtime.pth"))
-
 with open("requirements.txt") as f:
     install_requires = f.read().splitlines()
 
@@ -557,7 +548,6 @@ setup(
     description="A global KV-Cache manager for LLM inference",
     version=get_version(),
     packages=find_packages(exclude=("benchmarks", "csrc", "examples", "tests")),
-    py_modules=["flexkv_l2_bootstrap"],
     package_data={
         "flexkv": ["*.so", "lib/*.so", "lib/*.so.*"],
     },
@@ -565,7 +555,6 @@ setup(
     install_requires=install_requires,
     ext_modules=ext_modules,  # Now contains both C++ and Cython modules as needed
     cmdclass={
-        "build_py": RuntimeBuildPy,
         "build_ext": CustomBuildExt.with_options(
             include_dirs=os.path.join(build_dir, "include"),  # Include directory for xxhash
             no_python_abi_suffix=True,
