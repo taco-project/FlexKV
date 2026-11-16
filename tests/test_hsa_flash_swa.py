@@ -9,7 +9,8 @@ import torch
 from flexkv.transfer.host_buffer import cudaHostRegister, cudaHostUnregister
 from flexkv.transfer.hsa_layerwise import HsaLayerwiseBackend
 
-pytestmark = pytest.mark.skipif(not torch.version.hip, reason='requires ROCm')
+pytestmark = pytest.mark.skipif(not torch.version.hip or not torch.cuda.is_available(),
+                                reason='requires an accessible ROCm GPU')
 
 
 def make_pool(ranks, layers, blocks, widths, *, layer_first=False):

@@ -39,6 +39,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
+from flexkv.integration.sglang.l2_runtime.compact_lookup import selected_count as _l2_mask_count
 
 from flexkv.integration.sglang.comm import (
     CMD_LAYERWISE,
@@ -789,7 +790,7 @@ class FlexKVConnector:
                 hit_length = 0
             else:
                 fkv_task_id, matched_mask = res
-                hit_length = int(matched_mask.sum()) if matched_mask is not None else 0
+                hit_length = int(_l2_mask_count(matched_mask)) if matched_mask is not None else 0
 
         if self._sync_ctx.needs_sync:
             payload = self._sync_ctx.scatter(
