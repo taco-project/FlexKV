@@ -11,16 +11,22 @@ the existing session/byte limits, and the legacy control framing.
 | `FLEXKV_PREFETCH_DATA_CONCURRENCY` | `0` | Maximum sessions performing data I/O; 0 uses the existing unrestricted policy. Metadata admission and retained result leases still count against `max_sessions`. |
 | `FLEXKV_CONTROL_INLINE_BYTES` | `0` | 0, 256, 512, 1024, or 4096; enable the same value on every rank. Enabled only for PP=1. |
 
-Each Get object's budget cost is `ceil(size / 4096) * 4096 + 8192`. Parallel
-windows give each call at most the aggregate budget divided by concurrency,
-further limited by `max_get_batch_bytes` when configured. A single oversized
+Each Get object's budget cost is `ceil(size / 4096) * 4096 + 8192`. Configured
+concurrency is an upper bound: large objects reduce actual concurrency so that
+each call fits an equal share of the aggregate budget. Small batches spread
+objects across the available workers. As any read finishes, another batch can
+start without waiting for its slow peers. Each call also respects internal's
+existing **padded-byte** `max_get_batch_bytes` limit; this differs from public
+FlexKV's raw-byte limit. Serial behavior is unchanged. A single oversized
 object fails before SDK submission. Results preserve input order; short reads,
 failed reads, and result-count mismatches do not become successful cache hits.
 All accepted calls drain before an error escapes. Worker shutdown drains Get
 calls before unregistering destination memory regions.
 
-A session waiting for a peer's byte credits remains pending. It only takes the
-permanent-capacity fallback when no outstanding I/O holds credits. Data-session
+A session waiting for a peer's byte credits remains pending, including initial
+CPU-prefix pinning and cancellation drain. A prefix whose retained leases
+cannot fit even after all in-flight I/O drains remains a permanent capacity
+miss. Data-session
 slots remain occupied until all submitted graphs drain, including cancelled
 sessions; finishing I/O does not drop the CPU result/pin lease.
 
