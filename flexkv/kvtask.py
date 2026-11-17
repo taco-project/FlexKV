@@ -37,8 +37,13 @@ from flexkv.transfer_manager import TransferManagerHandle, TransferManagerOnRemo
 from flexkv.common.request import KVResponseStatus, KVResponse
 from flexkv.cache.redis_meta import RedisMeta
 from flexkv.integration.dynamo.collector import KVEventCollector
+from flexkv.integration.sglang.lookup_metadata import (
+    selected_placeholder as _l2_lookup_placeholder,
+)
+from flexkv.integration.sglang.l2_config import Switch
 from flexkv.metrics.collector import get_global_collector
 from flexkv.transfer_manager import TransferManagerMultiNodeHandle
+
 
 class TaskStatus(Enum):
     # slot mapping is not ready
@@ -54,12 +59,14 @@ class TaskStatus(Enum):
     # transfer failed
     FAILED = "failed"
 
+
 class TaskType(Enum):
     GET = "get"
     PUT = "put"
     PREFETCH = "prefetch"
     BATCH_GET = "batch_get"
     BATCH_PUT = "batch_put"
+
 
 @dataclass
 class KVTask:
@@ -118,12 +125,14 @@ class KVTask:
         self.token_mask = None
         self.callback = None
 
+
 TASK_STATUS_TO_RESPONSE_STATUS = {
     TaskStatus.COMPLETED: KVResponseStatus.SUCCESS,
     TaskStatus.CANCELLED: KVResponseStatus.CANCELLED,
     TaskStatus.FAILED: KVResponseStatus.FAILED,
     TaskStatus.RUNNING: KVResponseStatus.SUCCESS, # for early return: still running, but success
 }
+
 
 def convert_to_response_status(task_status: TaskStatus) -> KVResponseStatus:
     return TASK_STATUS_TO_RESPONSE_STATUS[task_status]
@@ -1072,6 +1081,7 @@ class KVTaskManager:
             block_results=block_results,
         )
 
+
 class KVTaskEngine(KVTaskManager):
     def __init__(self,
                  model_config: ModelConfig,
@@ -1121,7 +1131,25 @@ class KVTaskEngine(KVTaskManager):
             self._terminal_tasks = OrderedDict()
 
     def start(self) -> None:
+        async_l2 = Switch("FLEXKV_L2_ASYNC_RUNTIME").exists()
+        if async_l2 and any(
+            getattr(self.cache_config, name, False)
+            for name in ("enable_remote", "enable_ssd", "use_mooncake_store_backend")
+        ):
+            raise RuntimeError("Flash async task ownership requires CPU-only L2")
         super().start()
+        if async_l2 and self._runtime is None and not hasattr(self, "_prefetch"):
+            from flexkv.prefetch.handoff import HandoffRuntime
+            from flexkv.prefetch.runtime import QueuedTransferHandle, TaskRuntime
+
+            if Switch("FLEXKV_L2_ASYNC_HANDOFF").exists():
+                self._runtime = HandoffRuntime(self)
+            else:
+                self.transfer_handles = [
+                    QueuedTransferHandle(h) for h in self.transfer_handles
+                ]
+                self._runtime = TaskRuntime(self)
+            self._runtime.start()
         if hasattr(self, "_prefetch") and self._runtime is None:
             from flexkv.prefetch.runtime import QueuedTransferHandle, TaskRuntime
             self.transfer_handles = [QueuedTransferHandle(h) for h in self.transfer_handles]
@@ -1134,9 +1162,11 @@ class KVTaskEngine(KVTaskManager):
         if any(self.tasks[tid].status == TaskStatus.RUNNING
                for tid in self.graph_to_task.values()):
             return poll_s
-        delay = self._prefetch.next_wakeup(poll_s)
-        if self._terminal_tasks:
-            completed_at = next(iter(self._terminal_tasks.values()))
+        coordinator = getattr(self, "_prefetch", None)
+        delay = coordinator.next_wakeup(poll_s) if coordinator is not None else 1.0
+        terminal = getattr(self, "_terminal_tasks", {})
+        if terminal:
+            completed_at = next(iter(terminal.values()))
             expiry = max(0, completed_at + 1800 - time.monotonic())
             delay = expiry if delay is None else min(delay, expiry)
         return delay
@@ -1197,20 +1227,39 @@ class KVTaskEngine(KVTaskManager):
         runtime = getattr(self, "_runtime", None)
         if runtime is not None:
             if runtime.error:
-                raise RuntimeError("runtime failed: registered buffers retained") from runtime.error
-            runtime.call(self._prefetch.stop_all, "shutdown")
+                raise RuntimeError(
+                    "runtime failed: registered buffers retained"
+                ) from runtime.error
+            coordinator = getattr(self, "_prefetch", None)
+            if coordinator is not None:
+                runtime.call(coordinator.stop_all, "shutdown")
+            if hasattr(runtime, "flush"):
+                runtime.flush(timeout=30)
             deadline = time.monotonic() + 30
-            while not runtime.call(lambda: self._prefetch.drained and
-                                   all(t.status != TaskStatus.RUNNING for t in self.tasks.values())):
+
+            def drained():
+                return (coordinator is None or coordinator.drained) and all(
+                    t.status != TaskStatus.RUNNING for t in self.tasks.values()
+                )
+
+            while not runtime.call(drained):
                 if time.monotonic() >= deadline:
-                    raise TimeoutError("shutdown drain timed out; inflight buffers retained")
+                    raise TimeoutError(
+                        "shutdown drain timed out; inflight buffers retained"
+                    )
+                if coordinator is None:
+                    runtime.call(self._update_tasks, timeout=0)
                 with runtime.changed:
                     runtime.changed.wait(0.01)
             runtime.call(lambda: [self._cancel_task(tid) for tid in list(self.tasks)])
-            runtime.call(lambda: [self._prefetch.release(h) for h in list(self._prefetch.sessions)])
+            if coordinator is not None:
+                runtime.call(
+                    lambda: [coordinator.release(h) for h in list(coordinator.sessions)]
+                )
             runtime.stop()
             self._runtime = None
-            self._prefetch_backend.shutdown()
+            if coordinator is not None:
+                self._prefetch_backend.shutdown()
         super().shutdown()
 
     @on_runtime
@@ -1399,7 +1448,7 @@ class KVTaskEngine(KVTaskManager):
         self._update_tasks(timeout=0)
         if token_mask is None:
             token_mask = np.ones_like(token_ids, dtype=bool)
-        fake_slot_mapping = np.zeros_like(token_ids[token_mask])
+        fake_slot_mapping = _l2_lookup_placeholder(self, token_ids, token_mask)
         result_task_id, return_mask = self._get_match_impl(token_ids,
                                                            fake_slot_mapping,
                                                            is_fake_slot_mapping=True,

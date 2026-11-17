@@ -39,6 +39,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
+from flexkv.integration.sglang.lookup_metadata import selected_count as _l2_mask_count
 
 from flexkv.integration.sglang.comm import (
     CMD_LAYERWISE,
@@ -119,7 +120,6 @@ def _pack_dsv4_indexer_full_pages(
             )
         )
     return packed, slots_per_full_page
-
 
 
 @dataclass
@@ -206,6 +206,7 @@ class FlexKVConnector:
       * ``reset`` / ``shutdown``.
     """
 
+    supports_native_l2_optimizations = True
     supports_draft_cache = True
     _chunked_namespace_supported = True
 
@@ -499,6 +500,21 @@ class FlexKVConnector:
         self._completed_layerwise: List[int] = []
         self._launched_load_tids: List[int] = []  # leader-only, for periodic drain
         self._prepared_layerwise_loads: Dict[str, _PreparedLayerwiseLoad] = {}
+        from .l2_config import configuration
+
+        self._l2_features = configuration()
+        if self._sync_ctx.needs_sync:
+            self._l2_features = {
+                name: bool(self._sync_ctx.all_reduce_min(int(enabled)))
+                for name, enabled in self._l2_features.items()
+            }
+        self.l2_features = self._l2_features
+        self._async_store_ledger = None
+        self._batch_mapping_snapshots = (
+            self._l2_features["FLEXKV_BATCH_MAPPING_SNAPSHOT"]
+            and self.enable_layerwise
+            and self._sync_ctx.pp_size == 1
+        )
         self._layerwise_batch_launch_error: Optional[str] = None
         self._launched_load_contexts: Dict[int, _CacheOpContext] = {}
         # Stores
@@ -784,7 +800,7 @@ class FlexKVConnector:
                 hit_length = 0
             else:
                 fkv_task_id, matched_mask = res
-                hit_length = int(matched_mask.sum()) if matched_mask is not None else 0
+                hit_length = int(_l2_mask_count(matched_mask)) if matched_mask is not None else 0
 
         if self._sync_ctx.needs_sync:
             payload = self._sync_ctx.scatter(
@@ -880,11 +896,12 @@ class FlexKVConnector:
         if prepared is not None:
             if getattr(self, "_layerwise_batch_launch_error", None):
                 raise RuntimeError("Cannot cancel a layerwise batch with unknown launch status")
-            if self._sync_ctx.is_sync_leader:
+            if self._sync_ctx.is_sync_leader and prepared.task_id >= 0:
                 self.kv_manager.cancel([prepared.task_id])
-            self.layer_done_counter.rollback_prepared_transfer(
-                prepared.task_id, prepared.producer_id, transfer_added=True
-            )
+            if prepared.producer_id >= 0:
+                self.layer_done_counter.rollback_prepared_transfer(
+                    prepared.task_id, prepared.producer_id, transfer_added=True
+                )
             del self._prepared_layerwise_loads[rid]
             self._log_cache_op(prepared.context, "complete", "cancelled",
                                reason="prepared_layerwise_cancel")
@@ -1002,7 +1019,12 @@ class FlexKVConnector:
     ) -> Tuple[int, int]:
         """Layerwise load. Fires ``launch(layerwise_transfer=True)`` and
         returns ``(n_slots, producer_id)`` after registering the producer
-        with the layer hook so the KV pool blocks on the right eventfds."""
+        with the layer hook so the KV pool blocks on the right eventfds.
+
+        With deferred batched mapping snapshots, return ``(n_slots, -1)``;
+        ``flush_layerwise_loads`` selects and registers the producer before
+        submitting any DMA.
+        """
         assert self.enable_layerwise and self.layer_done_counter is not None, (
             "start_load_kv_layerwise called but layerwise transfer is "
             "disabled. Set FLEXKV_ENABLE_LAYERWISE_TRANSFER=1."
@@ -1011,6 +1033,78 @@ class FlexKVConnector:
             raise RuntimeError("Previous layerwise batch has unknown launch status")
         if rid in getattr(self, "_prepared_layerwise_loads", {}):
             raise RuntimeError(f"Duplicate prepared layerwise load: rid={rid}")
+        receipt = getattr(slot_mapping, "_l2_cpu_slot_receipt", None)
+        if (
+            receipt is not None
+            and defer_launch
+            and getattr(self, "_batch_mapping_snapshots", False)
+            and not self._sync_ctx.should_send_slot_mapping_to_remote
+        ):
+            from .allocation_receipts import tensor_version
+
+            owner, version, full, swa = receipt
+            if (
+                owner() is slot_mapping
+                and version is not None
+                and version == tensor_version(slot_mapping)
+            ):
+                if (
+                    full.device.type != "cpu"
+                    or swa.device.type != "cpu"
+                    or full.dtype != torch.int64
+                    or swa.dtype != torch.int64
+                    or full.numel() != slot_mapping.numel()
+                    or swa.numel() > full.numel()
+                ):
+                    raise RuntimeError("Invalid CPU allocation receipt")
+                if any(
+                    m.producer_id >= 0 for m in self._prepared_layerwise_loads.values()
+                ):
+                    raise RuntimeError("Cannot mix registered and deferred mappings")
+                task_id = self._pending_lookups.pop(rid, -1)
+                context = self._pop_context(
+                    "_pending_lookup_contexts", rid, "load", task_id
+                )
+                prepared = _PreparedLayerwiseLoad(
+                    task_id,
+                    -1,
+                    full,
+                    swa if self._swa_kv_pool is not None else None,
+                    context,
+                    time.perf_counter_ns(),
+                )
+                prepared._l2_gpu_receipt_source = (slot_mapping, version)
+                self._prepared_layerwise_loads[rid] = prepared
+                self._l2_cpu_slot_restores = (
+                    getattr(self, "_l2_cpu_slot_restores", 0) + 1
+                )
+                return int(slot_mapping.numel()), -1
+        if defer_launch and getattr(self, "_batch_mapping_snapshots", False):
+            if self._sync_ctx.should_send_slot_mapping_to_remote:
+                raise RuntimeError("Batched mapping snapshots require PP1")
+            if any(m.producer_id >= 0 for m in self._prepared_layerwise_loads.values()):
+                raise RuntimeError("Cannot mix registered and deferred mappings")
+            translate = getattr(
+                getattr(self, "_kvcache", None), "translate_loc_from_full_to_swa", None
+            )
+            swa = (
+                translate(slot_mapping)
+                if self._swa_kv_pool is not None and translate is not None
+                else None
+            )
+            fkv_task_id = self._pending_lookups.pop(rid, -1)
+            context = self._pop_context(
+                "_pending_lookup_contexts", rid, "load", fkv_task_id
+            )
+            self._prepared_layerwise_loads[rid] = _PreparedLayerwiseLoad(
+                fkv_task_id, -1, slot_mapping, swa, context, time.perf_counter_ns()
+            )
+            return int(slot_mapping.numel()), -1
+        if any(
+            m.producer_id < 0
+            for m in getattr(self, "_prepared_layerwise_loads", {}).values()
+        ):
+            raise RuntimeError("Cannot mix registered and deferred mappings")
         fkv_task_id = self._pending_lookups.pop(rid, -1)
         context = self._pop_context(
             "_pending_lookup_contexts", rid, "load", fkv_task_id
@@ -1271,10 +1365,15 @@ class FlexKVConnector:
     def flush_layerwise_loads(self, request_ids: List[str]) -> None:
         """Submit the admitted compute batch through the existing graph merger.
 
-        Preparation retains each request's destinations and runs the existing
-        all-rank preflight, but submits no DMA. The scheduler calls this once
-        after admission and before preparing/executing the forward batch.
+        Preparation retains each request's destinations but submits no DMA.
+        With batched snapshots, counter negotiation and CPU readback also wait
+        for this call. The scheduler invokes it after admission and before
+        preparing/executing the forward batch.
         """
+        if getattr(self, "_batch_mapping_snapshots", False):
+            from flexkv.integration.sglang.batch_restore import flush_batched_mappings
+
+            return flush_batched_mappings(self, request_ids)
         prepared = getattr(self, "_prepared_layerwise_loads", {})
         if not prepared:
             return
@@ -1316,6 +1415,12 @@ class FlexKVConnector:
             # or reset; never let the model consume an incomplete batch.
             raise RuntimeError(local_error or "Another rank rejected the layerwise batch")
 
+        self._launch_prepared_layerwise_batch(members, task_ids, producer_id)
+
+    def _launch_prepared_layerwise_batch(
+        self, members: List[_PreparedLayerwiseLoad], task_ids: List[int], producer_id: int
+    ) -> None:
+        """Submit only after all-rank preflight, retaining ambiguous ownership."""
         self.layer_done_counter.coalesce_prepared_batch(task_ids, producer_id)
         result = {"error": None, "task_ids": []}
         # From this point, failure may mean the server accepted the launch.
@@ -1347,7 +1452,7 @@ class FlexKVConnector:
             self._layerwise_batch_launch_error = result["error"]
             raise RuntimeError(f"Layerwise batch launch failed: {result['error']}")
         self._layerwise_batch_launch_error = None
-        prepared.clear()
+        self._prepared_layerwise_loads.clear()
         for m in members:
             self._log_cache_op(
                 m.context, "launch", "running", direction="H2D",
@@ -1365,6 +1470,46 @@ class FlexKVConnector:
         # or stores remain. Otherwise the final graph can keep CPU blocks pinned
         # until the next request happens to poll the engine.
         if not self._launched_load_tids:
+            runtime = getattr(
+                getattr(self.kv_manager, "kv_task_engine", None), "_runtime", None
+            )
+            if runtime is not None and hasattr(runtime, "try_call"):
+
+                def progress():
+                    engine = self.kv_manager.kv_task_engine
+                    if (
+                        not engine.graph_to_task
+                        and not engine._prefetch_queue
+                        and not hasattr(engine, "_prefetch")
+                    ):
+                        now = time.monotonic()
+                        last = getattr(self, "_l2_last_idle_owner_poll", None)
+                        if last is not None and now - last < 1:
+                            return
+                        self._l2_last_idle_owner_poll = now
+                    self.kv_manager.try_wait(task_ids=[])
+
+                runtime.try_call(progress)
+                return
+            if runtime is not None and getattr(runtime, "background_polling", True):
+                if runtime.error or runtime.stopping:
+                    raise RuntimeError(
+                        "Task owner failed; source buffers retained"
+                    ) from runtime.error
+                return
+            if self.__dict__.get("_l2_features", {}).get("FLEXKV_L2_IDLE_STORE", False):
+                engine = getattr(self.kv_manager, "kv_task_engine", None)
+                if (
+                    engine is not None
+                    and not getattr(engine, "graph_to_task", None)
+                    and not getattr(engine, "_prefetch_queue", ())
+                    and not hasattr(engine, "_prefetch")
+                ):
+                    now = time.monotonic()
+                    previous = getattr(self, "_l2_last_idle_graph_poll", None)
+                    if previous is not None and now - previous < 1:
+                        return
+                    self._l2_last_idle_graph_poll = now
             self.kv_manager.try_wait(task_ids=[])
             return
         if len(self._launched_load_tids) < threshold:
@@ -1442,6 +1587,32 @@ class FlexKVConnector:
         return not bool(getattr(self._sync_ctx, "is_pp_active", False)) and (
             self._swa_kv_pool is None
             or callable(getattr(self._kvcache, "translate_loc_from_full_to_swa", None))
+        )
+
+    @property
+    def skip_empty_store_polls(self) -> bool:
+        """Legacy combined idle capability, safe only without rank sync.
+
+        SGLang also consults this capability before STORE_READY. Preparations
+        precede STORE_START and can arrive on different local ticks; skipping
+        their readiness protocol on just one CP/TP rank can leave another rank
+        in its readiness all-reduce while peers enter the scheduler broadcast.
+        Retain collective participation for distributed or unknown contexts.
+        """
+        return self.skip_empty_store_completion_polls and (
+            getattr(self._sync_ctx, "needs_sync", True) is False
+        )
+
+    @property
+    def skip_empty_store_completion_polls(self) -> bool:
+        """Skip only the replicated non-PP completion ledger when empty.
+
+        STORE_START adds an owner on every rank and STORE_COMPLETION removes
+        it on every rank. Active ledgers still consume their completion frames.
+        This capability does not apply to local, pre-START preparations.
+        """
+        return os.getenv("FLEXKV_SKIP_EMPTY_STORE_POLLS", "0") == "1" and (
+            getattr(self._sync_ctx, "is_pp_active", True) is False
         )
 
     def sync_ready_store_rids(
@@ -1692,19 +1863,36 @@ class FlexKVConnector:
         self._inflight_store_contexts[rid] = context
         return fkv_task_id
 
+    def async_store_ledger(self):
+        from .async_store import StoreLedger
+
+        if self._async_store_ledger is None:
+            self._async_store_ledger = StoreLedger(
+                self, type(self).store_kv, type(self)._check_completed_stores
+            )
+        return self._async_store_ledger
+
     def check_completed_stores(self) -> List[str]:
+        ledger = getattr(self, "_async_store_ledger", None)
+        extra = ledger.poll() if ledger is not None else []
+        return extra + self._check_completed_stores()
+
+    def _check_completed_stores(self) -> List[str]:
         """Return rids whose stores have completed since the last call."""
+        if not self._inflight_stores and self.skip_empty_store_completion_polls:
+            return []
         completed_rids: List[str] = []
         completed_by_rid: Dict[str, Any] = {}
 
-        if (self._sync_ctx.is_sync_leader and self.kv_manager is not None
-                and self._inflight_stores):
+        if (
+            self._sync_ctx.is_sync_leader
+            and self.kv_manager is not None
+            and self._inflight_stores
+        ):
             fk_to_rid = {v: k for k, v in self._inflight_stores.items()}
             try:
                 completed_dict = (
-                    self.kv_manager.wait(
-                        list(fk_to_rid), timeout=0.0, completely=True
-                    )
+                    self.kv_manager.wait(list(fk_to_rid), timeout=0.0, completely=True)
                     or {}
                 )
             except Exception as exc:  # noqa: BLE001
@@ -2079,6 +2267,9 @@ class FlexKVConnector:
     # ------------------------------------------------------------------
 
     def reset(self) -> None:
+        ledger = getattr(self, "_async_store_ledger", None)
+        if ledger is not None:
+            ledger.fence()
         if getattr(self, "_layerwise_batch_launch_error", None):
             raise RuntimeError(
                 "Cannot reset after an unacknowledged layerwise batch launch: "

@@ -49,8 +49,17 @@ class TaskRuntime:
     def call(self, fn, *args, **kwargs):
         if self.is_owner:
             return fn(*args, **kwargs)
+        return self.submit(fn, *args, **kwargs).result()
+
+    def submit(self, fn, *args, **kwargs):
+        """Return an owned Future; background jobs never perform rank I/O."""
         future = Future()
-        # Atomically check liveness and enqueue against the final drain.
+        if self.is_owner:
+            try:
+                future.set_result(fn(*args, **kwargs))
+            except Exception as exc:
+                future.set_exception(exc)
+            return future
         with self.state_lock:
             if self.error:
                 raise RuntimeError(
@@ -60,7 +69,7 @@ class TaskRuntime:
                 raise RuntimeError("FlexKV task runtime is stopped")
             self.commands.put_nowait((future, fn, args, kwargs))
             self.wake.set()
-        return future.result()
+        return future
 
     def _run(self):
         try:
@@ -82,12 +91,15 @@ class TaskRuntime:
                         ) from handle.error
                 self.engine._update_tasks(timeout=0)
                 self.engine._reap_completed_tasks()
-                submitted = self.engine._prefetch.tick()
+                coordinator = getattr(self.engine, "_prefetch", None)
+                submitted = coordinator.tick() if coordinator is not None else False
                 with self.changed:
                     self.changed.notify_all()
                 # Do not sleep while a second window slot can be filled. Once
                 # the window is full, wait for completion/command, not busy-spin.
-                active = self.engine._prefetch.sessions.values()
+                active = (
+                    coordinator.sessions.values() if coordinator is not None else ()
+                )
                 runnable = any(
                     s.reason is None
                     and s.target is not None

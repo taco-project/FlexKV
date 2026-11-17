@@ -209,6 +209,10 @@ class HsaLayerwiseBackend:
                 segments += swa_segments
             if not rectangles:
                 raise UnsupportedLayout('empty_operation')
+            # Main KV and SWA are planned independently. Publish a layer only
+            # after both have arrived, and submit its copies before later
+            # layers so a late main-KV source cannot hold up early SWA fences.
+            rectangles.sort(key=lambda rectangle: rectangle[7])
         except UnsupportedLayout as e:
             self.last_result = {'backend': 'hip_layerwise', 'reason': str(e)}
             flexkv_logger.info(f'[XFER] backend=hip_layerwise fallback={e}')
