@@ -2317,13 +2317,6 @@ class GlobalCacheEngine:
             if op_d2h is not None:
                 transfer_graph.add_dependency(op_h2remote.op_id, op_d2h.op_id)
 
-        if op_d2h is None:
-            assert defer_put_commit
-            if op_h2disk is not None:
-                finished_ops_ids.append(op_h2disk.op_id)
-            if op_h2remote is not None:
-                finished_ops_ids.append(op_h2remote.op_id)
-
         if cpu_swa_slot >= 0:
             empty = np.array([], dtype=np.int64)
             put_remote_via_mooncake = (
@@ -2352,6 +2345,14 @@ class GlobalCacheEngine:
             if put_to_remote and (remote_swa_slot >= 0 or put_remote_via_mooncake):
                 assert swa_ops.h2remote_id is not None
             finished_ops_ids.append(swa_ops.d2h_id)
+
+        if not finished_ops_ids:
+            # No GPU reader exists in this graph. Keep a storage completion
+            # point for remote-only retries; never add it to a SWA D2H fence.
+            if op_h2disk is not None:
+                finished_ops_ids.append(op_h2disk.op_id)
+            if op_h2remote is not None:
+                finished_ops_ids.append(op_h2remote.op_id)
 
         if defer_put_commit:
             deferred_inserts: List[DeferredCacheInsert] = []
