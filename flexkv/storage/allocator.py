@@ -1,11 +1,11 @@
 import ctypes
-from contextlib import suppress
 import mmap
 import os
 import tempfile
 import weakref
 from dataclasses import dataclass
 from abc import ABC, abstractmethod
+from multiprocessing.reduction import DupFd
 from typing import Tuple, List, Union, Dict, Any, BinaryIO
 try:
     from flexkv.c_ext import Pcfs
@@ -162,8 +162,6 @@ _libc.mmap.argtypes = [
 ]
 _libc.munmap.restype = ctypes.c_int
 _libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
-_libc.ftruncate.restype = ctypes.c_int
-_libc.ftruncate.argtypes = [ctypes.c_int, ctypes.c_long]
 _libc.close.restype = ctypes.c_int
 _libc.close.argtypes = [ctypes.c_int]
 
@@ -192,7 +190,7 @@ _libc.statfs.argtypes = [ctypes.c_char_p, ctypes.POINTER(_StatFS)]
 class _HugePageMapping:
     finalizer: Any
     aligned: int
-    path: str | None = None
+    backing_file: BinaryIO | None = None
 
 
 _live_hugepage_mappings: "Dict[int, _HugePageMapping]" = {}
@@ -200,43 +198,60 @@ _live_hugepage_mappings: "Dict[int, _HugePageMapping]" = {}
 
 @dataclass(frozen=True)
 class HugePageTensorHandle:
-    path: str
+    backing_file: BinaryIO
     num_elements: int
     dtype: torch.dtype
     aligned: int
 
+    def __reduce__(self) -> tuple:
+        # A storage handle can start several workers. Give each serialization
+        # its own descriptor transfer, including when using the spawn context.
+        return (
+            _rebuild_hugepage_handle,
+            (DupFd(self.backing_file.fileno()), self.num_elements, self.dtype, self.aligned),
+        )
+
     def get_tensor(self) -> torch.Tensor:
         return _materialize_shareable_hugepage_tensor(
-            path=self.path,
+            backing_file=self.backing_file,
             num_elements=self.num_elements,
             dtype=self.dtype,
             aligned=self.aligned,
         )
 
 
+def _take_backing_file(fd: int) -> BinaryIO:
+    try:
+        return os.fdopen(fd, "r+b", buffering=0)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _rebuild_hugepage_handle(
+    fd: Any, num_elements: int, dtype: torch.dtype, aligned: int
+) -> HugePageTensorHandle:
+    return HugePageTensorHandle(_take_backing_file(fd.detach()), num_elements, dtype, aligned)
+
+
 def _cleanup_hugepage_mapping(addr: int, aligned: int, fd: int,
-                              path: str | None, data_ptr: int) -> None:
+                              data_ptr: int) -> None:
     _munmap_huge(addr, aligned)
     if fd >= 0:
         _libc.close(fd)
-    if path is not None:
-        try:
-            os.unlink(path)
-        except FileNotFoundError:
-            pass
     _live_hugepage_mappings.pop(data_ptr, None)
 
 
-def _cleanup_hugepage_mmap(mm: mmap.mmap, path: str | None, data_ptr: int) -> None:
+def _cleanup_hugepage_mmap(mm: mmap.mmap, backing_file: BinaryIO | None,
+                          data_ptr: int) -> None:
     try:
         mm.close()
     finally:
-        if path is not None:
-            try:
-                os.unlink(path)
-            except FileNotFoundError:
-                pass
-        _live_hugepage_mappings.pop(data_ptr, None)
+        try:
+            if backing_file is not None:
+                backing_file.close()
+        finally:
+            _live_hugepage_mappings.pop(data_ptr, None)
 
 
 def _statfs_type(path: str) -> int:
@@ -260,63 +275,57 @@ def _ensure_hugetlbfs_mount(mnt_dir: str) -> None:
         )
 
 
-def _create_hugetlbfs_file(aligned: int) -> tuple[str, int]:
+def _create_hugetlbfs_file(aligned: int) -> int:
     mnt_dir = os.environ.get("FLEXKV_HUGETLBFS_DIR", DEFAULT_HUGETLBFS_DIR)
     _ensure_hugetlbfs_mount(mnt_dir)
-    # Temporary object ids can be reused immediately while an earlier mapping
-    # still owns its file (e.g. main KV followed by SWA). Reserve a unique name
-    # atomically; mkstemp also keeps the file private to the current user.
     fd, path = tempfile.mkstemp(prefix=f"flexkv_hugepage_{os.getpid()}_", dir=mnt_dir)
     try:
-        ctypes.set_errno(0)
-        if _libc.ftruncate(fd, aligned) != 0:
-            err = ctypes.get_errno()
-            raise RuntimeError(
-                f"HugePage: ftruncate({path}, {aligned}) failed: "
-                f"{os.strerror(err)} (errno={err})"
-            )
-    except Exception:
+        # Remove the name before reserving or faulting any pages. An abrupt
+        # exit can no longer leave a linked file pinning the huge pages.
+        os.unlink(path)
+        os.ftruncate(fd, aligned)
+    except BaseException:
         os.close(fd)
-        try:
-            os.unlink(path)
-        except FileNotFoundError:
-            pass
         raise
-    return path, fd
+    return fd
 
 
 def _wrap_mmap_tensor(mm: mmap.mmap,
                       aligned: int,
                       num_elements: int,
                       dtype: torch.dtype,
-                      cleanup_path: str | None) -> torch.Tensor:
+                      backing_file: BinaryIO | None) -> torch.Tensor:
     num_bytes = num_elements * dtype.itemsize
     tensor = torch.frombuffer(mm, dtype=torch.uint8, count=num_bytes).view(dtype)[:num_elements]
     ptr = tensor.data_ptr()
-    finalizer = weakref.finalize(tensor, _cleanup_hugepage_mmap, mm, cleanup_path, ptr)
+    finalizer = weakref.finalize(tensor, _cleanup_hugepage_mmap, mm, backing_file, ptr)
     _live_hugepage_mappings[ptr] = _HugePageMapping(
         finalizer=finalizer,
         aligned=aligned,
-        path=cleanup_path,
+        backing_file=backing_file,
     )
     return tensor
 
 
-def _materialize_shareable_hugepage_tensor(path: str,
+def _materialize_shareable_hugepage_tensor(backing_file: BinaryIO,
                                            num_elements: int,
                                            dtype: torch.dtype,
-                                           aligned: int) -> torch.Tensor:
-    fd = os.open(path, os.O_RDWR)
+                                           aligned: int,
+                                           *,
+                                           owns_backing_file: bool = False) -> torch.Tensor:
+    mm = mmap.mmap(
+        backing_file.fileno(),
+        aligned,
+        flags=mmap.MAP_SHARED,
+        prot=mmap.PROT_READ | mmap.PROT_WRITE,
+    )
     try:
-        mm = mmap.mmap(
-            fd,
-            aligned,
-            flags=mmap.MAP_SHARED,
-            prot=mmap.PROT_READ | mmap.PROT_WRITE,
+        return _wrap_mmap_tensor(
+            mm, aligned, num_elements, dtype, backing_file if owns_backing_file else None
         )
-    finally:
-        os.close(fd)
-    return _wrap_mmap_tensor(mm, aligned, num_elements, dtype, cleanup_path=None)
+    except BaseException:
+        mm.close()
+        raise
 
 
 def materialize_worker_tensor(data: Union[torch.Tensor, HugePageTensorHandle]) -> torch.Tensor:
@@ -331,10 +340,10 @@ def get_worker_hugepage_handle(tensor: torch.Tensor,
                                num_elements: int,
                                dtype: torch.dtype) -> HugePageTensorHandle | None:
     mapping = _live_hugepage_mappings.get(tensor.data_ptr())
-    if mapping is None or mapping.path is None:
+    if mapping is None or mapping.backing_file is None:
         return None
     return HugePageTensorHandle(
-        path=mapping.path,
+        backing_file=mapping.backing_file,
         num_elements=num_elements,
         dtype=dtype,
         aligned=mapping.aligned,
@@ -432,11 +441,7 @@ def _mmap_huge(num_bytes: int, page_size_bytes: int) -> Tuple[int, int, int]:
     # never silently succeed on regular 4 KiB pages.
     fd = -1
     try:
-        path, fd = _create_hugetlbfs_file(aligned)
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
+        fd = _create_hugetlbfs_file(aligned)
 
         ctypes.set_errno(0)
         ret = _libc.mmap(
@@ -450,7 +455,7 @@ def _mmap_huge(num_bytes: int, page_size_bytes: int) -> Tuple[int, int, int]:
         if ret is None or ret == _MAP_FAILED:
             err = ctypes.get_errno()
             raise RuntimeError(
-                f"HugePage: mmap({path}, {aligned}) failed: "
+                f"HugePage: file-backed mmap({aligned}) failed: "
                 f"{os.strerror(err)} (errno={err})"
             )
         return int(ret), aligned, fd
@@ -483,6 +488,10 @@ def alloc_hugepage_tensor(num_elements: int,
     otherwise it will be released when the tensor (and all references to it)
     are garbage-collected.
 
+    Shareable allocations use unlinked files on the configured hugetlbfs
+    mount. Their pages are released after the last descriptor and mapping are
+    gone, including when the processes exit without running finalizers.
+
     Raises:
         RuntimeError: if the mmap fails or if the resulting VMA is not backed
             by huge pages of the requested size (i.e. no silent fallback).
@@ -498,22 +507,14 @@ def alloc_hugepage_tensor(num_elements: int,
                 f"logical_bytes={num_bytes}, mapped_bytes={aligned}, "
                 f"mapping_alignment={mapping_alignment}"
             )
-        path, fd = _create_hugetlbfs_file(aligned)
-        mm = None
+        backing_file = _take_backing_file(_create_hugetlbfs_file(aligned))
         try:
-            mm = mmap.mmap(fd, aligned, flags=mmap.MAP_SHARED,
-                           prot=mmap.PROT_READ | mmap.PROT_WRITE)
-            return _wrap_mmap_tensor(mm, aligned, num_elements, dtype, cleanup_path=path)
+            return _materialize_shareable_hugepage_tensor(
+                backing_file, num_elements, dtype, aligned, owns_backing_file=True
+            )
         except BaseException:
-            try:
-                if mm is not None:
-                    mm.close()
-            finally:
-                with suppress(FileNotFoundError):
-                    os.unlink(path)
+            backing_file.close()
             raise
-        finally:
-            os.close(fd)
 
     addr, aligned, fd = _mmap_huge(num_bytes, page_size_bytes)
 
@@ -529,11 +530,10 @@ def alloc_hugepage_tensor(num_elements: int,
 
     ptr = tensor.data_ptr()
     finalizer = weakref.finalize(tensor, _cleanup_hugepage_mapping,
-                                 addr, aligned, fd, None, ptr)
+                                 addr, aligned, fd, ptr)
     _live_hugepage_mappings[ptr] = _HugePageMapping(
         finalizer=finalizer,
         aligned=aligned,
-        path=None,
     )
     return tensor
 

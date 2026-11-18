@@ -163,8 +163,9 @@ def test_start_wait_has_deadline(monkeypatch):
 def test_hugepage_failure_removes_only_new_file_and_closes_fd(tmp_path, monkeypatch, fail_wrap):
     path = tmp_path / 'owned-hugepage'
     fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    path.unlink()
     mapping = MagicMock()
-    monkeypatch.setattr(allocator, '_create_hugetlbfs_file', lambda size: (str(path), fd))
+    monkeypatch.setattr(allocator, '_create_hugetlbfs_file', lambda size: fd)
     if fail_wrap:
         monkeypatch.setattr(allocator.mmap, 'mmap', lambda *a, **k: mapping)
         monkeypatch.setattr(allocator, '_wrap_mmap_tensor', MagicMock(side_effect=OSError('injected wrap')))
