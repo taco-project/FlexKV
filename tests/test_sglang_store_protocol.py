@@ -10,6 +10,23 @@ from flexkv.integration.sglang.connector import FlexKVConnector
 from flexkv.common.request import KVResponseStatus
 
 
+def test_device_prefix_agreement_avoids_collective_for_one_rank():
+    connector = FlexKVConnector.__new__(FlexKVConnector)
+    connector._sync_ctx = SimpleNamespace(needs_sync=False, all_reduce_minmax=MagicMock())
+    assert connector.agree_device_prefix_length(97280, rid="r") == 97280
+    connector._sync_ctx.all_reduce_minmax.assert_not_called()
+
+
+def test_device_prefix_agreement_requires_identical_swa_boundary():
+    connector = FlexKVConnector.__new__(FlexKVConnector)
+    connector._sync_ctx = SimpleNamespace(needs_sync=True, all_reduce_minmax=MagicMock(return_value=(97280,97280)))
+    assert connector.agree_device_prefix_length(97280, rid="r") == 97280
+    connector._sync_ctx.all_reduce_minmax.return_value = (0,97280)
+    assert connector.agree_device_prefix_length(97280, rid="r") == 0
+    assert connector.agree_device_prefix_length(0, rid="r") == 0
+    assert connector._device_prefix_mismatch_count == 2
+
+
 def _follower_connector(payload):
     connector = FlexKVConnector.__new__(FlexKVConnector)
     connector.page_size = 1
@@ -335,6 +352,19 @@ def test_empty_completion_optimization_keeps_pp_and_unknown_protocol(monkeypatch
         assert connector.skip_empty_store_polls is False
         assert connector.check_completed_stores() == []
         connector._sync_ctx.scatter.assert_called_once()
+
+
+def test_dsv41_default_skips_only_replicated_empty_nonpp_ledger(monkeypatch):
+    monkeypatch.delenv("FLEXKV_SKIP_EMPTY_STORE_POLLS", raising=False)
+    for profile, expected in [("dsv41", True), ("glm52", False), ("", False)]:
+        monkeypatch.setenv("FLEXKV_L2_PROFILE", profile)
+        connector = _follower_connector([])
+        connector._sync_ctx.is_pp_active = False
+        assert connector.skip_empty_store_completion_polls is expected
+        # Local preparations still participate in distributed STORE_READY.
+        assert connector.skip_empty_store_polls is False
+        connector._sync_ctx.is_pp_active = True
+        assert connector.skip_empty_store_completion_polls is False
 
 
 def test_preparation_skip_requires_no_collective_participation(monkeypatch):

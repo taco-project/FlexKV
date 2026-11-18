@@ -101,6 +101,8 @@ class HsaLayerwiseBackend:
             raise UnsupportedLayout('not_a_rocm_build')
         if timeout_ms <= 0:
             raise ValueError('FLEXKV_ROCM_HSA_TIMEOUT_MS must be positive')
+        if segment_threshold <= 0:
+            raise ValueError('FLEXKV_ROCM_HSA_SEGMENT_THRESHOLD must be positive')
         if kv_shared_across_ranks_mode not in ('layer_sharded', 'sharded'):
             raise UnsupportedLayout('requires_layer_or_cp_sharded_layout')
         self.kv_shared_across_ranks_mode = kv_shared_across_ranks_mode
@@ -214,9 +216,12 @@ class HsaLayerwiseBackend:
             # layers so a late main-KV source cannot hold up early SWA fences.
             rectangles.sort(key=lambda rectangle: rectangle[7])
         except UnsupportedLayout as e:
-            self.last_result = {'backend': 'hip_layerwise', 'reason': str(e)}
+            self.last_result = dict(backend='hip_layerwise', reason=str(e),
+                segment_threshold=self.segment_threshold,
+                planning_ms=(time.monotonic_ns() - started_ns) / 1e6)
             flexkv_logger.info(f'[XFER] backend=hip_layerwise fallback={e}')
             return False
+        planned_ns = time.monotonic_ns()
         try:
             ready = self.native.run(rectangles, self.eventfds[counter_id], self.layers,
                                     self.timeout_ms)
@@ -228,6 +233,9 @@ class HsaLayerwiseBackend:
         self.last_result = dict(backend='hsa_layerwise', status='complete',
             pid=os.getpid(), op_index=self.operation_sequence,
             blocks=src.numel(), segments=segments, rectangles=len(rectangles),
+            segment_threshold=self.segment_threshold,
+            planning_ms=(planned_ns - started_ns) / 1e6,
+            first_layer_ready_ms=(min(t for t in ready if t) - started_ns) / 1e6 if any(ready) else None,
             bytes=sum(r[4] * r[5] for r in rectangles), counter_id=counter_id,
             start_ns=started_ns, end_ns=ended_ns, notified_layers=sum(bool(t) for t in ready),
             ready_ns=ready, elapsed_ms=(ended_ns - started_ns) / 1e6)
