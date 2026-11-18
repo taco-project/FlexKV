@@ -30,7 +30,9 @@ class _FakeKVManager:
 
     def wait(self, task_ids, *, timeout, completely):
         assert task_ids == [17]
-        assert completely is True
+        if completely:
+            status = "not_found" if getattr(self, "tail_done", False) else "timeout"
+            return {17: SimpleNamespace(status=SimpleNamespace(value=status))}
         if timeout:
             self.explicit_waits += 1
             if self.explicit_waits == 1:
@@ -87,6 +89,15 @@ def main() -> None:
     completed = connector.check_completed_stores()
     assert completed == ["request"]
     assert connector._inflight_stores == {}
+
+    # GPU ownership is released on both ranks while the leader still drives
+    # a delayed storage tail. Tail completion must not emit the rid twice.
+    assert connector.check_completed_stores() == []
+    assert bool(getattr(connector, "_store_tail_tasks", {})) is (rank == 0)
+    if rank == 0:
+        connector.kv_manager.tail_done = True
+    assert connector.check_completed_stores() == []
+    assert not getattr(connector, "_store_tail_tasks", {})
     print(
         json.dumps(
             {
