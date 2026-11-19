@@ -886,6 +886,34 @@ class FlexKVConnector:
             self._release_prefetch_result(rid)
         return fkv_task_id, hit_length
 
+    def drain_profile_work(self) -> None:
+        waited = self._sync_ctx.drain_profile_work()
+        logger.info(
+            "FlexKV profiler boundary rank=%d waited_gloo_sends=%d",
+            self._sync_ctx.world_rank,
+            waited,
+        )
+
+    def agree_device_prefix_length(self, local_length: int, *, rid: str) -> int:
+        """Use L1 only when every cache rank can reuse the same SWA boundary.
+
+        The leader's GET mask is broadcast to every rank. A longer local L1
+        prefix must not be concatenated with a GET planned for another rank's
+        shorter prefix. Falling back to a full L2 lookup also avoids inventing
+        an SWA snapshot at an arbitrary truncated FULL edge.
+        """
+        if not self._sync_ctx.needs_sync:
+            return local_length
+        low, high = self._sync_ctx.all_reduce_minmax(local_length)
+        if low == high:
+            return local_length
+        self._device_prefix_mismatch_count = getattr(self, "_device_prefix_mismatch_count", 0) + 1
+        logger.warning(
+            "FlexKV GPU prefix disagreement: rid=%s local=%d min=%d max=%d; retrying from a common L2 boundary",
+            rid, local_length, low, high,
+        )
+        return 0
+
     def sync_load_ready(self, local_ready: bool) -> bool:
         """Agree on GPU allocation before any rank enters a restore launch."""
         if self._sync_ctx.needs_sync:
@@ -1614,7 +1642,8 @@ class FlexKVConnector:
         it on every rank. Active ledgers still consume their completion frames.
         This capability does not apply to local, pre-START preparations.
         """
-        return os.getenv("FLEXKV_SKIP_EMPTY_STORE_POLLS", "0") == "1" and (
+        default = "1" if os.getenv("FLEXKV_L2_PROFILE") == "dsv41" else "0"
+        return os.getenv("FLEXKV_SKIP_EMPTY_STORE_POLLS", default) == "1" and (
             getattr(self._sync_ctx, "is_pp_active", True) is False
         )
 

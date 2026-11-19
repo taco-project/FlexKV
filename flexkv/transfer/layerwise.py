@@ -801,7 +801,7 @@ class LayerwiseTransferWorker(TransferWorkerBase):
                     self._hsa_backend = HsaLayerwiseBackend(
                         self._hsa_main_cpu_blocks, self._hsa_main_tables, self._hsa_eventfds,
                         self.num_gpus, self.num_layers,
-                        segment_threshold=GLOBAL_CONFIG_FROM_ENV.ce_segment_threshold,
+                        segment_threshold=GLOBAL_CONFIG_FROM_ENV.rocm_hsa_segment_threshold,
                         timeout_ms=GLOBAL_CONFIG_FROM_ENV.rocm_hsa_timeout_ms,
                         kv_shared_across_ranks_mode=self.kv_shared_across_ranks_mode,
                         swa_pool=(self.swa_cpu_blocks, self._hsa_swa_tables_for_backend()) if self.has_swa else None)

@@ -51,6 +51,21 @@ def test_fragmented_plan_uses_fallback_without_truncating_ids():
         plan([0, 2, 4], [0, 1, 2], threshold=2)
 
 
+def test_large_contiguous_request_segments_fit_independent_hsa_budget():
+    # Thirteen long request runs are not scattered individual blocks. Raising
+    # the HSA budget preserves exactly the source/destination byte mapping.
+    src = [i for request in range(13) for i in range(request * 32, request * 32 + 16)]
+    dst = list(range(len(src)))
+    regions = [Region(0, 0, 100000, 1 << 20, 64, 64, 256, 0)]
+    with pytest.raises(planner.UnsupportedLayout, match='fragmentation_threshold'):
+        plan(src, dst, regions=regions, size=1 << 20, chunk=1 << 20, threshold=8)
+    rects, segments = plan(src, dst, regions=regions, size=1 << 20, chunk=1 << 20, threshold=64)
+    assert segments == 13
+    assert sum(r[4] * r[5] for r in rects) == len(src) * 64
+    assert [(r[1] + j * r[3], r[0] + j * r[2]) for r in rects for j in range(r[5])] == [
+        (10000 + s * 256, 100000 + d * 64) for s, d in zip(src, dst)]
+
+
 def test_registration_boundary_inside_one_row_falls_back():
     with pytest.raises(planner.UnsupportedLayout, match='registration_boundary'):
         plan([0], [0], regions=[Region(0, 0, 100000, 4096, 64, 64, 256, 1000)])

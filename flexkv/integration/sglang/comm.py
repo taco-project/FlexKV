@@ -381,6 +381,22 @@ class FlexKVComm:
             self._bcast_to_stage_members(tensor, self._TAG_AR_BCAST)
         return int(tensor.item())
 
+    def all_reduce_minmax(self, value: int) -> tuple[int, int]:
+        """Agree on a host-side length with one collective per topology axis."""
+        tensor = torch.tensor([value, -value], dtype=torch.int64)
+        if self.attn_tp_size > 1 and self.attn_tp_cpu_group is not None:
+            dist.all_reduce(tensor, op=dist.ReduceOp.MIN, group=self.attn_tp_cpu_group)
+        if self.attn_cp_size > 1 and self.attn_cp_cpu_group is not None:
+            dist.all_reduce(tensor, op=dist.ReduceOp.MIN, group=self.attn_cp_cpu_group)
+        if self.pp_size > 1 and self.is_pp_stage_leader:
+            # The PP control protocol carries one scalar per exchange.
+            for item in tensor.unbind():
+                self._pp_all_reduce_min_p2p(item)
+        if self.pp_size > 1:
+            self._bcast_to_stage_members(tensor, self._TAG_AR_BCAST)
+        low, negative_high = tensor.tolist()
+        return low, -negative_high
+
     def barrier(self) -> None:
         if self.attn_tp_size > 1 and self.attn_tp_cpu_group is not None:
             dist.barrier(group=self.attn_tp_cpu_group)
@@ -423,19 +439,27 @@ class FlexKVComm:
             return data
         return self._recv(group_ranks[0], tag, self._world_cpu_group)
 
+    def _wait_control_sends(self, limit: int) -> int:
+        drained = 0
+        try:
+            for work in self._async_works[:limit]:
+                work.wait()
+                drained += 1
+        finally:
+            # Keep the failed work and its successors owned on error.
+            del self._async_works[:drained]
+        return drained
+
+    def drain_profile_work(self) -> int:
+        """End outstanding scheduler-side Gloo records before profiler transitions."""
+        return self._wait_control_sends(len(self._async_works))
+
     def _reap_completed_async_works(self) -> None:
         n = len(self._async_works)
         if n <= self._reap_high:
             return
 
-        drained = 0
-        for _ in range(self._REAP_MAX_DRAIN):
-            if not self._async_works:
-                break
-            w = self._async_works[0]
-            w.wait()
-            self._async_works.pop(0)
-            drained += 1
+        drained = self._wait_control_sends(self._REAP_MAX_DRAIN)
 
         self._reap_calls += 1
         self._reap_drained_total += drained
