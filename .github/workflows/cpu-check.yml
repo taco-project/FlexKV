@@ -13,11 +13,10 @@ concurrency:
 
 jobs:
   cpu-check:
-    # A repository maintainer can route one same-repository PR to a dedicated runner.
+    # The host controller starts a separate ARM64 VM for each run attempt.
     runs-on: >-
       ${{ github.event.pull_request.head.repo.full_name == github.repository
-          && vars.FLEXKV_CPU_SELF_HOSTED_PR == format('{0}', github.event.pull_request.number)
-          && fromJSON(format('["self-hosted","linux","flexkv-cpu-pr-{0}"]', github.event.pull_request.number))
+          && fromJSON(format('["self-hosted","linux","arm64","flexkv-cpu-{0}-{1}"]', github.run_id, github.run_attempt))
           || 'ubuntu-22.04' }}
     timeout-minutes: 10
     steps:
