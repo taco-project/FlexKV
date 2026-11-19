@@ -1,0 +1,15 @@
+[environment]
+python-version = "3.10"
+python-platform = "linux"
+
+[src]
+exclude = ["third_party"]
+respect-ignore-files = false
+
+[rules]
+all = "ignore"
+unknown-argument = "error"
+missing-argument = "error"
+too-many-positional-arguments = "error"
+incompatible-method-override = "error"
+lost-keyword-for-regular-parameter = "error"
