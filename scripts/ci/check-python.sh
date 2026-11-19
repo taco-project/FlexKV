@@ -27,5 +27,5 @@ printf 'Generating the ty baseline from %s\n' "$base_commit"
 printf 'Checking %s for new ty diagnostics\n' "$candidate_commit"
 (
     cd "$check_dir/candidate"
-    ty check --baseline "$baseline" --output-format github
+    ty check --baseline "$baseline" --output-format concise
 )
