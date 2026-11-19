@@ -93,11 +93,11 @@ def _make_single_group_tensors(num_layers, num_blocks, tpb, head_dim, num_gpus):
     gpu_layout = KVCacheLayout(
         type=KVCacheLayoutType.LAYERFIRST, num_layer=num_layers,
         num_block=num_blocks, tokens_per_block=tpb, num_head=heads_per_rank,
-        head_size=head_dim, is_mla=True)
+        head_size=head_dim, kv_dim=kv_dim)
     cpu_layout = KVCacheLayout(
         type=KVCacheLayoutType.BLOCKFIRST, num_layer=num_layers,
         num_block=num_blocks, tokens_per_block=tpb, num_head=1,
-        head_size=head_dim, is_mla=True)
+        head_size=head_dim, kv_dim=kv_dim)
     all_gpu = []
     for g in range(num_gpus):
         full = torch.zeros(
