@@ -1,0 +1,54 @@
+version: v2.0
+name: FlexKV CPU checks
+
+on:
+  mr:
+    target-branches: [master]
+    action: [open, reopen, push-update]
+    report-commit-check: true
+    block-mr: true
+
+jobs:
+  cpu-check:
+    runs-on: docker
+    timeout-minutes: 15
+    steps:
+      - checkout: self
+        name: Check out the MR merge result
+        with:
+          strategy: FRESH_CHECKOUT
+          fetchDepth: 0
+          enableSubmodule: false
+          enableVirtualMergeBranch: true
+
+      - checkout: https://git.woa.com/taco/FlexKV.git
+        name: Fetch the master baseline
+        with:
+          pullType: BRANCH
+          refName: master
+          localPath: .ci-target
+          fetchDepth: 0
+          enableSubmodule: false
+
+      - name: Compare Python diagnostics and compile CPU targets
+        run: |
+          set -euo pipefail
+
+          git fetch --no-tags ./.ci-target HEAD
+          base=$(git merge-base HEAD FETCH_HEAD)
+          printf 'Target baseline: %s\n' "$base"
+          printf 'MR merge result: %s\n' "$(git rev-parse HEAD)"
+
+          python3 -m pip install --disable-pip-version-check --user ty==0.0.107
+          export PATH="$(python3 -m site --user-base)/bin:$PATH"
+          bash scripts/ci/check-python.sh "$base" HEAD
+
+          native_changes=$(git diff --name-only --no-renames "$base" HEAD -- \
+            .ci/cpu-check.yml .gitmodules CMakeLists.txt build.sh setup.py \
+            csrc/ third_party/xxHash third_party/spdlog)
+          if [[ -n "$native_changes" ]]; then
+            printf 'CPU compile triggered by:\n%s\n' "$native_changes"
+            git submodule update --init --depth 1 -- third_party/xxHash third_party/spdlog
+            cmake -S . -B build-cpu-ci -DFLEXKV_ENABLE_MONITORING=OFF
+            cmake --build build-cpu-ci --target xxhash flexkv_logging --parallel 2
+          fi
