@@ -21,27 +21,43 @@ jobs:
           enableSubmodule: false
           enableVirtualMergeBranch: true
 
-      - checkout: https://git.woa.com/taco/FlexKV.git
-        name: Fetch the master baseline
-        with:
-          pullType: BRANCH
-          refName: master
-          localPath: .ci-target
-          fetchDepth: 0
-          enableSubmodule: false
-
       - name: Compare Python diagnostics and compile CPU targets
         run: |
           set -euo pipefail
 
-          git fetch --no-tags ./.ci-target HEAD
-          base=$(git merge-base HEAD FETCH_HEAD)
+          base=$(git rev-parse --verify --end-of-options \
+            "${BK_CI_GIT_REPO_MR_TARGET_HEAD_COMMIT_ID:?Expected Stream MR target commit}^{commit}")
+          source=$(git rev-parse --verify --end-of-options \
+            "${BK_CI_GIT_REPO_MR_SOURCE_HEAD_COMMIT_ID:?Expected Stream MR source commit}^{commit}")
+          candidate=$(git rev-parse HEAD)
+          if [[ "$base" == "$candidate" ]] ||
+             ! git merge-base --is-ancestor "$base" "$candidate" ||
+             ! git merge-base --is-ancestor "$source" "$candidate"; then
+            printf 'Stream checkout does not contain both MR revisions.\n' >&2
+            exit 1
+          fi
           printf 'Target baseline: %s\n' "$base"
-          printf 'MR merge result: %s\n' "$(git rev-parse HEAD)"
+          printf 'MR merge result: %s\n' "$candidate"
 
-          python3 -m pip install --disable-pip-version-check --user ty==0.0.107
-          export PATH="$(python3 -m site --user-base)/bin:$PATH"
-          bash scripts/ci/check-python.sh "$base" HEAD
+          ty_version=0.0.107
+          arch=$(uname -m)
+          case "$arch" in
+            x86_64) ty_sha256=f93e1f3e45ec81b3ce21473d541eb94470546928499415fc263f2858d65f28af ;;
+            aarch64) ty_sha256=952097983ff6b6b3235b4b5ec8077c1b8bf5c485679fd794ee70ca2007a3cf7f ;;
+            *) printf 'Unsupported Linux architecture: %s\n' "$arch" >&2; exit 1 ;;
+          esac
+          ty_dir=$(mktemp -d)
+          trap 'rm -rf -- "$ty_dir"' EXIT
+          ty_package="ty-${arch}-unknown-linux-gnu"
+          archive="$ty_dir/$ty_package.tar.gz"
+          curl --fail --silent --show-error --location --retry 2 --max-time 90 \
+            "https://github.com/astral-sh/ty/releases/download/$ty_version/$ty_package.tar.gz" \
+            --output "$archive"
+          printf '%s  %s\n' "$ty_sha256" "$archive" | sha256sum --check -
+          tar -xzf "$archive" -C "$ty_dir"
+          export PATH="$ty_dir/$ty_package:$PATH"
+
+          bash scripts/ci/check-python.sh "$base" "$candidate"
 
           native_changes=$(git diff --name-only --no-renames "$base" HEAD -- \
             .ci/cpu-check.yml .gitmodules CMakeLists.txt build.sh setup.py \
