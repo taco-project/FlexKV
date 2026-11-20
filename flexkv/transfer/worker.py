@@ -448,14 +448,16 @@ class TransferWorkerBase(ABC):
             cls._worker_id_counter += 1
             return worker_id
 
-    def _get_layer_ptrs(self, layer_blocks: Union[List[torch.Tensor], torch.Tensor]) -> torch.Tensor:
+    def _get_layer_ptrs(
+        self, layer_blocks: Union[List[torch.Tensor], torch.Tensor], *, pinned: bool = True
+    ) -> torch.Tensor:
         if isinstance(layer_blocks, torch.Tensor):
             layer_blocks = [layer_blocks]
         layer_ptrs = torch.zeros(
             len(layer_blocks),
             dtype=torch.int64,
             device="cpu",
-            pin_memory=True,
+            pin_memory=pinned,
         )
         for lay_id in range(len(layer_blocks)):
             layer_ptrs[lay_id] = layer_blocks[lay_id][0].data_ptr()
@@ -2070,11 +2072,9 @@ class CPURemoteTransferWorker(TransferWorkerBase):
         if transfer_kv_blocks_remote is None:
             raise RuntimeError("transfer_kv_blocks_remote not available, please build with FLEXKV_ENABLE_CFS=1")
         super().__init__(worker_id, transfer_conn, finished_ops_queue, op_buffer_tensor)
-        self._pin_op_buffer()
 
         cpu_blocks = materialize_worker_tensor(cpu_blocks)
 
-        self.cpu_layer_ptrs = self._get_layer_ptrs(cpu_blocks)
         self.remote_files = remote_file
         self.num_remote_files = len(remote_file)
 
@@ -2116,7 +2116,8 @@ class CPURemoteTransferWorker(TransferWorkerBase):
 
         self.cpu_blocks = cpu_blocks
 
-        self.cpu_layer_ptrs = self._get_layer_ptrs(cpu_blocks)
+        # PCFS consumes host pointers. Pinning this table can initialize the GPU runtime.
+        self.cpu_layer_ptrs = self._get_layer_ptrs(cpu_blocks, pinned=False)
 
         self.cpu_layer_stride_in_bytes = (
             self.num_cpu_blocks * self.block_size * self.dtype.itemsize * self.kv_dim
@@ -2268,7 +2269,7 @@ class CPURemoteTransferWorker(TransferWorkerBase):
             )
 
     def launch_transfer(self, transfer_op: WorkerTransferOp) -> bool:
-        src_block_ids, dst_block_ids = self.get_transfer_block_ids(transfer_op)
+        src_block_ids, dst_block_ids = self.get_transfer_block_ids(transfer_op, pinned=False)
 
         start_time = time.time()
         self._transfer_impl(
@@ -4257,7 +4258,6 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
             "[MooncakeStoreTransferWorker] skip HIP host registration for "
             "the CPU KV pool; Mooncake owns the external MR"
         )
-        self.cpu_layer_ptrs = self._get_layer_ptrs(cpu_blocks)
         self.num_layers: int = cpu_kv_layout.num_layer
         self.num_cpu_blocks: int = cpu_kv_layout.num_block
         self.dtype = dtype
