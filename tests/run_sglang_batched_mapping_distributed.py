@@ -1,6 +1,7 @@
 """Real CP4 Gloo + Linux eventfd contracts. Fake manager, no GPU DMA."""
 
 from pathlib import Path
+from types import SimpleNamespace
 import json
 import tempfile
 import uuid
@@ -46,6 +47,8 @@ def worker(rank, init, path):
         "stale_generation",
         "empty_rank",
         "mapping_failure",
+        "different_full_page",
+        "different_swa_page",
         "none_mapping",
         "bad_pid",
         "registration_failure",
@@ -86,6 +89,13 @@ def worker(rank, init, path):
                         c._prepared_layerwise_loads.pop("b")
                     if kind == "empty_rank" and rank == 2:
                         c._prepared_layerwise_loads.clear()
+                    if kind in ("different_full_page", "different_swa_page"):
+                        c.cache_config = SimpleNamespace(tokens_per_block=2, swa=SimpleNamespace(tokens_per_block=2))
+                        member = c._prepared_layerwise_loads["b"]
+                        member.swa_slot_mapping = torch.arange(4) + 8
+                        if rank == 2:
+                            slots = member.slot_mapping if kind == "different_full_page" else member.swa_slot_mapping
+                            slots[2:] += 4
                     if kind == "mapping_failure" and rank == 2:
                         c._prepared_layerwise_loads["b"].slot_mapping = torch.ones(2, 2)
                     if kind == "none_mapping" and rank == 2:

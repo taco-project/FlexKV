@@ -3,9 +3,10 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import numpy as np
+import pytest
 import torch
 
-from flexkv.integration.sglang.comm import FlexKVScatterChannel
+from flexkv.integration.sglang.comm import FlexKVComm, FlexKVScatterChannel
 from flexkv.integration.sglang.connector import FlexKVConnector
 from flexkv.common.request import KVResponseStatus
 
@@ -25,6 +26,67 @@ def test_device_prefix_agreement_requires_identical_swa_boundary():
     assert connector.agree_device_prefix_length(97280, rid="r") == 0
     assert connector.agree_device_prefix_length(0, rid="r") == 0
     assert connector._device_prefix_mismatch_count == 2
+
+
+def test_store_checkpoint_one_vote_preserves_lengths_and_unanimous_reuse():
+    connector = FlexKVConnector.__new__(FlexKVConnector)
+    reduce = MagicMock()
+    connector._sync_ctx = SimpleNamespace(needs_sync=False, all_reduce_minmax=reduce)
+    assert connector.agree_store_checkpoint(256, True, rid="r") == (256, True)
+    assert connector.agree_store_checkpoint(0, True, rid="r") == (0, False)
+    reduce.assert_not_called()
+    connector._sync_ctx.needs_sync = True
+    # The low bit tracks duplicate agreement for an identical page boundary.
+    for local, duplicate, result, expected in (
+        (256, True, (513, 513), (256, True)),
+        (256, True, (512, 513), (256, False)),
+        (256, False, (512, 512), (256, False)),
+        (512, False, (513, 1024), (0, False)),
+        (0, False, (0, 513), (0, False)),
+        (0, False, (0, 0), (0, False)),
+    ):
+        reduce.reset_mock()
+        reduce.return_value = result
+        assert connector.agree_store_checkpoint(local, duplicate, rid="r") == expected
+        reduce.assert_called_once_with(2 * local + int(duplicate))
+    assert connector._device_prefix_mismatch_count == 2
+
+
+def _compare_store_votes(rank, rendezvous):
+    dist = torch.distributed
+    dist.init_process_group("gloo", init_method=rendezvous, world_size=4, rank=rank)
+    try:
+        comm = FlexKVComm.__new__(FlexKVComm)
+        comm.needs_sync = True
+        comm.attn_cp_cpu_group = comm.attn_tp_cpu_group = dist.group.WORLD
+        comm.pp_size = 1
+        connector = FlexKVConnector.__new__(FlexKVConnector)
+        connector._sync_ctx = comm
+        cases = (
+            ([0] * 4, [False] * 4, (0, False)),
+            ([256] * 4, [True] * 4, (256, True)),
+            ([256] * 4, [False, True, True, True], (256, False)),
+            ([256, 256, 512, 512], [True, True, False, False], (0, False)),
+            ([0, 98304, 98304, 98304], [False] * 4, (0, False)),
+            ([147456] * 4, [False] * 4, (147456, False)),
+        )
+        for comm.attn_tp_size, comm.attn_cp_size in ((1, 4), (4, 1)):
+            for lengths, duplicates, expected in cases:
+                local = lengths[rank]
+                duplicate = duplicates[rank]
+                combined = connector.agree_store_checkpoint(local, duplicate, rid="vote")
+                length = connector.agree_device_prefix_length(local, rid="vote")
+                separate = (length, bool(length and connector.sync_load_ready(duplicate)))
+                assert combined == separate == expected
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="requires Gloo")
+def test_store_vote_matches_two_collectives_on_tp4_and_cp4(tmp_path):
+    torch.multiprocessing.spawn(
+        _compare_store_votes, args=((tmp_path / "store-checkpoint").as_uri(),), nprocs=4, join=True
+    )
 
 
 def _follower_connector(payload):

@@ -6,7 +6,7 @@ import unittest
 from types import MethodType, SimpleNamespace as NS
 import numpy as np
 from flexkv.integration.sglang.connector import FlexKVConnector
-from flexkv.integration.sglang.comm import FlexKVComm
+from flexkv.integration.sglang.comm import FlexKVComm, FlexKVScatterChannel
 
 
 class Manager:
@@ -121,3 +121,39 @@ class TestMetadataOwnershipAndTP(unittest.TestCase):
         c = connector(None, NS(is_sync_leader=False, needs_sync=False))
         self.assertEqual(FlexKVConnector.pending_probe_plan(c, [0])["indices"], [0])
         self.assertIsNone(FlexKVConnector.peek_cpu_prefix_tokens(c, range(64), np.ones(64)))
+
+
+def test_ready_prefetch_observation_keeps_holds_and_demand_unchanged():
+    from unittest.mock import Mock
+
+    parts = {"active": 12, "waiting": 13, "expired": 14}
+    ready = {
+        101: NS(terminal=True, lease_valid=True, reusable_prefix_end_token=512),
+        12: NS(terminal=True, lease_valid=True, reusable_prefix_end_token=256),
+        13: NS(terminal=False, lease_valid=True, reusable_prefix_end_token=128),
+        14: NS(terminal=True, lease_valid=False, reusable_prefix_end_token=768),
+    }
+    manager = Mock()
+    manager.progress_prefetch.return_value = ready
+    c = NS(
+        _chunked_prefetch=True,
+        _chunked_prefetch_options=NS(policy="timeout"),
+        _prefetch_sessions=parts.copy(),
+        _prefetch_result_sessions={"held": 101},
+        _sync_ctx=NS(is_sync_leader=True, needs_sync=False),
+        kv_manager=manager,
+    )
+    result = FlexKVConnector.observe_ready_prefetch_prefixes(c, [*parts, "held", "missing"])
+    assert result == {"active": 256, "held": 512}
+    manager.progress_prefetch.assert_called_once_with([12, 13, 14, 101])
+    manager.release_prefetch.assert_not_called()
+    assert c._prefetch_sessions == parts and c._prefetch_result_sessions == {"held": 101}
+    manager.progress_prefetch.side_effect = KeyError(101)
+    assert FlexKVConnector.observe_ready_prefetch_prefixes(c, ["held"]) == {}
+    manager.progress_prefetch.side_effect = RuntimeError("unavailable")
+    assert FlexKVConnector.observe_ready_prefetch_prefixes(c, ["held"]) == {}
+    c._sync_ctx = NS(is_sync_leader=False, needs_sync=True, scatter=Mock(return_value={"held": 512}))
+    assert FlexKVConnector.observe_ready_prefetch_prefixes(c, ["held"]) == {"held": 512}
+    c._sync_ctx.scatter.assert_called_once_with({}, channel=FlexKVScatterChannel.PREFETCH_PROGRESS)
+    c._chunked_prefetch_options.policy = "best_effort"
+    assert FlexKVConnector.observe_ready_prefetch_prefixes(c, ["held"]) == {}
