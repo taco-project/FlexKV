@@ -7,6 +7,7 @@ records; a failed launch acknowledgement additionally prevents cancellation.
 
 from __future__ import annotations
 
+import hashlib
 from typing import TYPE_CHECKING, List
 
 import torch
@@ -97,6 +98,29 @@ def snapshot_mappings(connector: FlexKVConnector, members: list) -> None:
     _snapshot_mapping_group(connector, gpu)
 
 
+def _destination_digest(connector: FlexKVConnector, members: list) -> bytes:
+    """Fingerprint the ordered CPU block IDs that the leader supplies for every rank."""
+    config = getattr(connector, "cache_config", None)
+    # Without cache geometry, comparing every slot is conservative.
+    full_stride = getattr(config, "tokens_per_block", 1)
+    swa_stride = getattr(getattr(config, "swa", None), "tokens_per_block", None) or full_stride
+    digest = hashlib.sha256()
+    for member in members:
+        for slots, stride in (
+            (member.slot_mapping, full_stride),
+            (member.swa_slot_mapping, swa_stride),
+        ):
+            if slots is None:
+                digest.update(b"\x00")
+                continue
+            # KVTaskEngine._set_slot_mapping_impl consumes one ID per physical block.
+            block_ids = slots.numpy()[::stride] // stride
+            digest.update(b"\x01")
+            digest.update(len(block_ids).to_bytes(8, "little"))
+            digest.update(block_ids)
+    return digest.digest()
+
+
 def flush_batched_mappings(connector: FlexKVConnector, request_ids: List[str]) -> None:
     if connector._layerwise_batch_launch_error:
         raise RuntimeError("Previous layerwise batch has unknown launch status")
@@ -106,6 +130,7 @@ def flush_batched_mappings(connector: FlexKVConnector, request_ids: List[str]) -
     counter = connector.layer_done_counter
     generation = getattr(connector, "_layerwise_generation", 0)
     local_error = None
+    destinations = None
     try:
         if len(set(request_ids)) != len(request_ids):
             raise RuntimeError("Duplicate request in admitted layerwise batch")
@@ -114,6 +139,8 @@ def flush_batched_mappings(connector: FlexKVConnector, request_ids: List[str]) -
         if any(member.producer_id != -1 for member in prepared.values()):
             raise RuntimeError("Cannot mix registered and deferred mappings")
         snapshot_mappings(connector, members)
+        if members and sync.needs_sync:
+            destinations = _destination_digest(connector, members)
     except Exception as exc:
         local_error = str(exc)
     try:
@@ -145,6 +172,7 @@ def flush_batched_mappings(connector: FlexKVConnector, request_ids: List[str]) -
             selection_error = str(exc)
     manifest = dict(
         entries=entries,
+        destinations=destinations,
         generation=generation,
         producer_id=producer_id,
         error=selection_error,
@@ -160,6 +188,8 @@ def flush_batched_mappings(connector: FlexKVConnector, request_ids: List[str]) -
             raise RuntimeError(local_error or manifest["error"])
         if manifest["entries"] != entries or manifest["generation"] != generation:
             raise RuntimeError("Layerwise batch members or generation differ across ranks")
+        if manifest["destinations"] != destinations:
+            raise RuntimeError("Layerwise restore destination blocks differ across ranks")
         if any(tid < 0 for tid in task_ids) or len(set(task_ids)) != len(task_ids):
             raise RuntimeError("Invalid or duplicate held layerwise GET task")
         if any(entry[2] <= 0 for entry in entries):

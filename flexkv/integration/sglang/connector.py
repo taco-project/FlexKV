@@ -894,6 +894,10 @@ class FlexKVConnector:
             waited,
         )
 
+    # The shared PP1 manifest verifies FULL and SWA physical destinations
+    # before the leader can submit any rank's layerwise copy.
+    validates_batched_restore_destinations = True
+
     def agree_device_prefix_length(self, local_length: int, *, rid: str) -> int:
         """Use L1 only when every cache rank can reuse the same SWA boundary.
 
@@ -905,6 +909,19 @@ class FlexKVConnector:
         if not self._sync_ctx.needs_sync:
             return local_length
         low, high = self._sync_ctx.all_reduce_minmax(local_length)
+        return self._common_device_prefix_length(local_length, low, high, rid)
+
+    def agree_store_checkpoint(self, local_length: int, duplicate: bool, *, rid: str) -> tuple[int, bool]:
+        """Agree on the exact SWA boundary and unanimous checkpoint reuse."""
+        if not self._sync_ctx.needs_sync:
+            return local_length, bool(local_length and duplicate)
+        # Lengths are model token counts. When all lengths agree, the minimum
+        # low bit is one only if every rank already owns this exact checkpoint.
+        low, high = self._sync_ctx.all_reduce_minmax((local_length << 1) | int(duplicate))
+        length = self._common_device_prefix_length(local_length, low >> 1, high >> 1, rid)
+        return length, bool(length and (low & 1))
+
+    def _common_device_prefix_length(self, local_length: int, low: int, high: int, rid: str) -> int:
         if low == high:
             return local_length
         self._device_prefix_mismatch_count = getattr(self, "_device_prefix_mismatch_count", 0) + 1
@@ -2221,6 +2238,42 @@ class FlexKVConnector:
         handle = payload["handle"]
         self._prefetch_sessions[rid] = handle
         return handle.session_id
+
+    def observe_ready_prefetch_prefixes(self, request_ids: Sequence[str]) -> dict[str, int]:
+        """Return ordering hints without demanding, consuming or releasing prefetches."""
+        if not self._chunked_prefetch or self._chunked_prefetch_options.policy != "timeout":
+            return {}
+
+        ready = {}
+        if self._sync_ctx.is_sync_leader:
+            handles = {}
+            for rid in request_ids:
+                handle = self._prefetch_sessions.get(rid)
+                if handle is None:
+                    handle = self._prefetch_result_sessions.get(rid)
+                if handle is not None:
+                    handles[rid] = handle
+            if handles:
+                try:
+                    snapshots = self.kv_manager.progress_prefetch(list(handles.values()))
+                except KeyError:
+                    # A retained result can expire between observation and polling.
+                    snapshots = {}
+                except Exception as exc:
+                    logger.warning("Skipping FlexKV prefetch ordering hints: %s", exc)
+                    snapshots = {}
+                for rid, handle in handles.items():
+                    result = snapshots.get(handle)
+                    if (
+                        result is not None
+                        and result.terminal
+                        and result.lease_valid
+                        and result.reusable_prefix_end_token > 0
+                    ):
+                        ready[rid] = result.reusable_prefix_end_token
+        if self._sync_ctx.needs_sync:
+            ready = self._sync_ctx.scatter(ready, channel=FlexKVScatterChannel.PREFETCH_PROGRESS)
+        return ready
 
     def _check_chunked_prefetch(self, rid):
         handle = self._prefetch_sessions.get(rid)
