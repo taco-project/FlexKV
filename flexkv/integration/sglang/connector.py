@@ -35,7 +35,7 @@ import struct
 import time
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, replace
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -185,6 +185,26 @@ class FlexKVHostReleaseShim:
             f"[FLEXKV] HostReleaseShim.destroy done {self._connector._label}",
             flush=True,
         )
+
+
+@dataclass
+class StoreKVRequest:
+    """One producer-ready writeback; ownership and completion stay per rid."""
+
+    rid: str
+    token_ids: Sequence[int]
+    kv_indices: torch.Tensor
+    sglang_req_id: Any = _SGLANG_REQ_ID_UNSET
+    namespace: Optional[List[str]] = None
+    swa_indices: Optional[torch.Tensor] = None
+
+
+@dataclass
+class _StoreLaunch:
+    start: dict
+    context: _CacheOpContext
+    slots: torch.Tensor
+    swa_slots: Optional[torch.Tensor]
 
 
 class FlexKVConnector:
@@ -521,6 +541,7 @@ class FlexKVConnector:
         self._launched_load_contexts: Dict[int, _CacheOpContext] = {}
         # Stores
         self._inflight_stores: Dict[str, int] = {}  # rid -> fkv_task_id
+        self._store_batch_error: Optional[str] = None
         self._inflight_store_contexts: Dict[str, _CacheOpContext] = {}
         # GPU ownership ends at the PUT task-end (all D2H lanes). Storage
         # tails retain their engine-owned host buffers until the graph drains.
@@ -1709,6 +1730,106 @@ class FlexKVConnector:
         Returns the FlexKV task id of the in-flight store, or -1 if
         nothing needed to be written.
         """
+        if getattr(self, "_store_batch_error", None):
+            raise RuntimeError(self._store_batch_error)
+        member = StoreKVRequest(rid, token_ids, kv_indices, sglang_req_id, namespace, swa_indices)
+        launches = []
+        context, indices, start = self._prepare_store_start(member, launches)
+        if start is None:
+            return -1
+        self._launch_store_tasks(launches)
+        if self._sync_ctx.needs_sync:
+            with self._store_profile_scope("flexkv.connector.store.scatter_start"):
+                start = self._sync_ctx.scatter(start, channel=FlexKVScatterChannel.STORE_START)
+        task_id = self._validate_store_start(rid, indices, start)
+        return self._accept_store_start(rid, indices, context, start, task_id)
+
+    def store_kv_many(self, members: Iterable[StoreKVRequest]) -> List[int]:
+        """Launch the ordered STORE_READY prefix and replicate a single start frame.
+
+        All participating ranks enter even on a local preparation error. No rank
+        releases source pages until the full frame passes the ownership vote.
+        """
+        if getattr(self, "_store_batch_error", None):
+            raise RuntimeError(self._store_batch_error)
+        entries = []
+        launches = []
+        starts = []
+        task_ids = []
+        seen = set()
+        error = ""
+        sync = self._sync_ctx
+        if getattr(sync, "is_cross_node_pp", False):
+            # A remote PP stage supplies its own physical mapping per launch.
+            return [
+                self.store_kv(
+                    member.rid,
+                    member.token_ids,
+                    member.kv_indices,
+                    sglang_req_id=member.sglang_req_id,
+                    namespace=member.namespace,
+                    swa_indices=member.swa_indices,
+                )
+                for member in members
+            ]
+        # A transport error or a partially submitted graph has unknown ownership.
+        # A retry/reset must not recycle the caller's source pages in that state.
+        self._store_batch_error = "FlexKV store batch ownership unresolved"
+        try:
+            for member in members:
+                if member.rid in seen:
+                    raise ValueError(f"duplicate store rid {member.rid!r}")
+                seen.add(member.rid)
+                context, indices, start = self._prepare_store_start(member, launches)
+                entries.append((member.rid, indices, context))
+                starts.append(
+                    start
+                    if start is not None
+                    else {
+                        "rid": member.rid,
+                        "slot_count": 0,
+                        "active": False,
+                        "task_id": -1,
+                    }
+                )
+            self._launch_store_tasks(launches)
+        except Exception as exc:
+            error = repr(exc)
+        frame = {"kind": "store_batch_v1", "starts": starts, "error": error}
+        if sync.needs_sync:
+            with self._store_profile_scope("flexkv.connector.store.scatter_start"):
+                frame = sync.scatter(frame, channel=FlexKVScatterChannel.STORE_START)
+        try:
+            if frame["kind"] != "store_batch_v1" or frame["error"]:
+                raise RuntimeError(frame.get("error") or "unrecognized store batch")
+            starts = frame["starts"]
+            if len(starts) != len(entries):
+                raise ValueError("store batch size mismatch")
+            for (rid, indices, _), start in zip(entries, starts):
+                if type(start.get("active")) is not bool:
+                    raise ValueError(f"invalid store batch status for {rid!r}")
+                if type(start.get("slot_count")) is not int or start["slot_count"] != len(indices):
+                    raise ValueError(f"store batch slot count mismatch for {rid!r}")
+                task_ids.append(self._validate_store_start(rid, indices, start))
+            active = [tid for tid in task_ids if tid >= 0]
+            if len(set(active)) != len(active):
+                raise ValueError("duplicate active store task id")
+        except Exception as exc:
+            error = error or repr(exc)
+        accepted = not error
+        if sync.needs_sync:
+            accepted = bool(sync.all_reduce_min(int(accepted)))
+        if not accepted:
+            self._store_batch_error += ": " + (error or "rejected on another rank")
+            raise RuntimeError(self._store_batch_error)
+        for (rid, indices, context), start, task_id in zip(entries, starts, task_ids):
+            self._accept_store_start(rid, indices, context, start, task_id)
+        self._store_batch_error = None
+        return task_ids
+
+    def _prepare_store_start(self, member: StoreKVRequest, launches: List[_StoreLaunch]):
+        rid, token_ids, kv_indices = member.rid, member.token_ids, member.kv_indices
+        swa_indices, namespace, sglang_req_id = member.swa_indices, member.namespace, member.sglang_req_id
         if rid in self._inflight_stores:
             raise RuntimeError(f"[FlexKV] store still owns source slots for rid={rid!r}")
         context = self._new_op_context("store", rid, sglang_req_id)
@@ -1737,7 +1858,7 @@ class FlexKVConnector:
                     reason="partial_block",
                     tokens=0,
                 )
-                return -1
+                return context, kv_indices[:0], None
             if aligned_len < n:
                 token_ids = token_ids[:aligned_len]
                 kv_indices = kv_indices[:aligned_len]
@@ -1815,45 +1936,7 @@ class FlexKVConnector:
                             if swa_indices is not None
                             else self._build_swa_slot_mapping(filtered)
                         )
-                    swa_slots = (
-                        0
-                        if swa_slot_mapping is None
-                        else int(swa_slot_mapping.numel())
-                    )
-                    try:
-                        with self._store_profile_scope(
-                            "flexkv.connector.store.kvmanager_launch"
-                        ):
-                            self.kv_manager.launch(
-                                task_ids=[fkv_task_id],
-                                slot_mappings=[slot_mapping_cpu],
-                                swa_slot_mappings=[swa_slot_mapping],
-                                as_batch=False,
-                                layerwise_transfer=False,
-                            )
-                    except Exception as exc:  # noqa: BLE001
-                        store_start["error"] = str(exc)
-                        self._log_cache_op(
-                            context,
-                            "complete",
-                            "failed",
-                            direction="D2H",
-                            transfer_mode="no-layerwise",
-                            stage="launch",
-                            error=str(exc),
-                        )
-                    else:
-                        store_start["active"] = True
-                        self._log_cache_op(
-                            context,
-                            "launch",
-                            "running",
-                            direction="D2H",
-                            transfer_mode="no-layerwise",
-                            tokens=unmatched_count,
-                            slots=int(slot_mapping_cpu.numel()),
-                            swa_slots=swa_slots,
-                        )
+                    launches.append(_StoreLaunch(store_start, context, slot_mapping_cpu, swa_slot_mapping))
                 else:
                     self._log_cache_op(
                         context,
@@ -1864,12 +1947,50 @@ class FlexKVConnector:
                         tokens=0,
                     )
 
-        if self._sync_ctx.needs_sync:
-            with self._store_profile_scope("flexkv.connector.store.scatter_start"):
-                store_start = self._sync_ctx.scatter(
-                    store_start,
-                    channel=FlexKVScatterChannel.STORE_START,
+        return context, kv_indices, store_start
+
+    def _launch_store_tasks(self, launches: List[_StoreLaunch]) -> None:
+        if not launches:
+            return
+        try:
+            with self._store_profile_scope("flexkv.connector.store.kvmanager_launch"):
+                # The SDK submits these graphs together. Keeping the child task IDs
+                # preserves individual D2H completion, tail polling and source locks.
+                self.kv_manager.launch(
+                    task_ids=[plan.start["task_id"] for plan in launches],
+                    slot_mappings=[plan.slots for plan in launches],
+                    swa_slot_mappings=[plan.swa_slots for plan in launches],
+                    as_batch=False,
+                    layerwise_transfer=False,
                 )
+        except Exception as exc:
+            for plan in launches:
+                plan.start["error"] = str(exc) or repr(exc)
+                self._log_cache_op(
+                    plan.context,
+                    "complete",
+                    "failed",
+                    direction="D2H",
+                    transfer_mode="no-layerwise",
+                    stage="launch",
+                    error=plan.start["error"],
+                )
+            return
+        for plan in launches:
+            plan.start["active"] = True
+            self._log_cache_op(
+                plan.context,
+                "launch",
+                "running",
+                direction="D2H",
+                transfer_mode="no-layerwise",
+                tokens=plan.start["unmatched_count"],
+                slots=int(plan.slots.numel()),
+                swa_slots=0 if plan.swa_slots is None else int(plan.swa_slots.numel()),
+            )
+
+    @staticmethod
+    def _validate_store_start(rid, kv_indices, store_start) -> int:
         if store_start.get("rid") != rid:
             raise RuntimeError(
                 "[FlexKV] store-start rid mismatch: "
@@ -1884,7 +2005,6 @@ class FlexKVConnector:
 
         fkv_task_id = int(store_start["task_id"])
         slot_count = int(store_start.get("slot_count", -1))
-        mask_list = store_start.get("unmatched_mask", [])
         if fkv_task_id < 0 or slot_count != len(kv_indices):
             raise RuntimeError(
                 "[FlexKV] invalid store-start payload: "
@@ -1892,6 +2012,12 @@ class FlexKVConnector:
                 f"slot_len={len(kv_indices)}"
             )
 
+        return fkv_task_id
+
+    def _accept_store_start(self, rid, kv_indices, context, store_start, fkv_task_id):
+        if fkv_task_id < 0:
+            return fkv_task_id
+        mask_list = store_start.get("unmatched_mask", [])
         # Cross-node PP needs the local PP stage's physical slot mapping.
         if self._sync_ctx.should_send_slot_mapping_to_remote:
             if len(mask_list) != len(kv_indices):
@@ -2567,6 +2693,8 @@ class FlexKVConnector:
     # ------------------------------------------------------------------
 
     def reset(self) -> None:
+        if getattr(self, "_store_batch_error", None):
+            raise RuntimeError(self._store_batch_error)
         ledger = getattr(self, "_async_store_ledger", None)
         if ledger is not None:
             ledger.fence()
