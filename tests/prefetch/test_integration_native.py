@@ -128,10 +128,8 @@ def test_connector_keeps_snapshot_budget_when_resolving_indexer_group(monkeypatc
         )
 
 
-@pytest.mark.parametrize("namespace", [None, ["sglang:radix:v1", '["tenant","salt"]']])
-def test_chunked_connector_keeps_namespace(namespace):
-    from flexkv.prefetch.types import PrefetchHandle
-
+@pytest.fixture
+def chunked_connector():
     connector = FlexKVConnector.__new__(FlexKVConnector)
     connector._prefetch_enabled = True
     connector._chunked_prefetch = True
@@ -141,6 +139,14 @@ def test_chunked_connector_keeps_namespace(namespace):
     connector._swa_kv_pool = None
     connector._sync_ctx = NS(is_sync_leader=True, needs_sync=False)
     connector.kv_manager = Mock()
+    return connector
+
+
+@pytest.mark.parametrize("namespace", [None, ["sglang:radix:v1", '["tenant","salt"]']])
+def test_chunked_connector_keeps_namespace(chunked_connector, namespace):
+    from flexkv.prefetch.types import PrefetchHandle
+
+    connector = chunked_connector
     connector.kv_manager.start_prefetch.return_value = PrefetchHandle("epoch", 7)
     assert connector.prefetch_async(
         "r", [1, 2, 3, 4], namespace=namespace, candidate_start_token=2
@@ -149,6 +155,44 @@ def test_chunked_connector_keeps_namespace(namespace):
     np.testing.assert_array_equal(args[0], [1, 2, 3, 4])
     assert args[1].candidate_start_token == 2
     assert kwargs == {"namespace": namespace}
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (RuntimeError("prefetch session capacity exhausted"), -2),
+        (RuntimeError("RuntimeError: prefetch session capacity exhausted"), -2),
+        (ValueError("prefetch session capacity exhausted"), -1),
+        (RuntimeError("prefetch admission is closed"), -1),
+    ],
+)
+def test_chunked_prefetch_reports_only_session_capacity(
+    chunked_connector, error, expected
+):
+    connector = chunked_connector
+    connector.kv_manager.start_prefetch.side_effect = error
+    connector._sync_ctx.needs_sync = True
+    scatter = Mock(side_effect=lambda payload, **kwargs: payload)
+    connector._sync_ctx.scatter = scatter
+
+    assert connector.PREFETCH_SESSION_CAPACITY_EXHAUSTED == -2
+    assert (
+        connector.prefetch_async("leader", [1, 2], report_session_capacity=True)
+        == expected
+    )
+    assert connector.prefetch_async("legacy", [1, 2]) == -1
+
+    # A follower gets the decision from the leader without submitting another request.
+    leader_payload = scatter.call_args.args[0]
+    connector._sync_ctx.is_sync_leader = False
+    connector._sync_ctx.scatter = Mock(return_value=leader_payload)
+    connector.kv_manager.start_prefetch.reset_mock()
+    assert (
+        connector.prefetch_async("follower", [1, 2], report_session_capacity=True)
+        == expected
+    )
+    connector.kv_manager.start_prefetch.assert_not_called()
+    assert not connector._prefetch_sessions
 
 
 @pytest.fixture
@@ -167,6 +211,23 @@ def engine():
     yield e
     e._runtime.stop()
     e._runtime = None  # __del__ has no owned transfer process
+
+
+def test_chunked_prefetch_retries_after_coordinator_releases_slot(
+    engine, chunked_connector
+):
+    engine._runtime.call(setattr, engine._prefetch, "max_sessions", 1)
+    engine._runtime.call(setattr, engine._prefetch.backend, "metadata_ready", False)
+    chunked_connector.kv_manager = engine
+    submit = chunked_connector.prefetch_async
+    first = submit("held", [1, 2])
+    assert first >= 0
+    assert submit("next", [3, 4], report_session_capacity=True) == -2
+    assert submit("next", [3, 4]) == -1
+    assert "next" not in chunked_connector._prefetch_sessions
+    engine.release_prefetch(chunked_connector._prefetch_sessions["held"])
+    engine._runtime.call(engine._prefetch.tick)
+    assert submit("next", [3, 4], report_session_capacity=True) > first
 
 
 def test_runtime_polls_running_store_tail_but_not_held_plan(engine):
