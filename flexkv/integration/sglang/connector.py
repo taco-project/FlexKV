@@ -207,6 +207,57 @@ class _StoreLaunch:
     swa_slots: Optional[torch.Tensor]
 
 
+class _AdmissionPrefixWindow:
+    """One scheduler scan; only the leader predicts read-only queries."""
+
+    def __init__(self, connector, candidates_after):
+        self.connector = connector
+        self.candidates_after = candidates_after
+        self.hints = {}
+
+    def peek(self, handle, query):
+        # All ranks consume one result for each actual lookup, including a hint hit.
+        return self.connector.peek_cpu_prefix_batch([query], admission_window=self, request_handle=handle)[0]
+
+    def observe_on_leader(self, handle, query):
+        if handle in self.hints:
+            saved = self.hints.pop(handle)
+            if saved is not None:
+                tokens, begin, end, namespace = query
+                previous, hit = saved
+                expected_namespace = None if namespace is None else tuple(namespace)
+                if previous[1:] == (begin, end, expected_namespace) and np.array_equal(previous[0], tokens):
+                    return hit
+            # A negative, unknown or changed hint must be read again at admission.
+            return self.connector._observe_cpu_prefix_batch([query])["hits"][0]
+
+        # The scan advanced beyond the last small window. Forget skipped entries
+        # to bound retained token snapshots even when many candidates conflict.
+        self.hints.clear()
+        try:
+            extras = list(self.candidates_after(handle))
+        except Exception:
+            # Invalid speculative input must not suppress a valid actual lookup.
+            extras = []
+        queries = [query, *(spec for _, spec in extras)]
+        hits = self.connector._observe_cpu_prefix_batch(queries)["hits"]
+        for (candidate, spec), hit in zip(extras, hits[1:]):
+            self.hints[candidate] = None
+            if hit is not None and hit > 0:
+                tokens, begin, end, namespace = spec
+                # A later mutation must invalidate the observation even when the handle is unchanged.
+                snapshot = (
+                    np.array(tokens, dtype=np.int64, copy=True),
+                    begin,
+                    end,
+                    None if namespace is None else tuple(namespace),
+                )
+                self.hints[candidate] = (snapshot, hit)
+        if extras and hits[0] is None:
+            return self.connector._observe_cpu_prefix_batch([query])["hits"][0]
+        return hits[0]
+
+
 class FlexKVConnector:
     """A FlexKV-side façade used by :class:`FlexKVRadixCache`.
 
@@ -3947,41 +3998,66 @@ class FlexKVConnector:
             f"after {max_send_retries} attempts: {last_error}"
         )
 
-    def peek_cpu_prefix_batch(self, queries):
+    def _observe_cpu_prefix_batch(self, queries):
+        """Read-only runtime RPC on the cache leader, without a rank collective."""
+        payload = {"hits": [None] * len(queries), "errors": [None] * len(queries)}
+        try:
+            from flexkv.common.block import SequenceMeta
+            from flexkv.server.request import CpuPrefixProbeSpec
+
+            specs = []
+            positions = []
+            for i, (tokens, begin, end, namespace) in enumerate(queries):
+                try:
+                    if not 0 <= begin <= end <= len(tokens) or begin % self.page_size or end % self.page_size:
+                        raise ValueError("observation range must be page-aligned")
+                    seq = SequenceMeta(np.asarray(tokens, dtype=np.int64), self.page_size, namespace)
+                    specs.append(
+                        CpuPrefixProbeSpec(
+                            np.asarray(seq.block_hashes, dtype=np.int64),
+                            begin // self.page_size,
+                            end // self.page_size,
+                            self.page_size,
+                            self._swa_kv_pool is not None,
+                        )
+                    )
+                    positions.append(i)
+                except Exception as exc:
+                    payload["errors"][i] = str(exc)
+            if specs:
+                hits, errors = self.kv_manager.peek_cpu_prefix_batch(specs)
+                for i, spec, hit, error in zip(positions, specs, hits, errors):
+                    if error is None and (
+                        isinstance(hit, bool)
+                        or not isinstance(hit, int)
+                        or not 0 <= hit <= (spec.block_end - spec.block_start) * self.page_size
+                        or hit % self.page_size
+                    ):
+                        raise RuntimeError("CPU probe hit outside requested range")
+                    payload["hits"][i] = hit if error is None else None
+                    payload["errors"][i] = error
+        except Exception as exc:
+            payload = {"hits": [None] * len(queries), "errors": [str(exc)] * len(queries)}
+        return payload
+
+    def new_admission_probe_window(self, candidates_after):
+        return _AdmissionPrefixWindow(self, candidates_after)
+
+    def peek_cpu_prefix_batch(self, queries, *, admission_window=None, request_handle=None):
         """Observe (tokens, begin_token, end_token, namespace) in one RPC/frame."""
         if not queries:
             return []
         payload = {"hits": [None] * len(queries), "errors": [None] * len(queries)}
         if self._sync_ctx.is_sync_leader:
-            try:
-                from flexkv.common.block import SequenceMeta
-                from flexkv.server.request import CpuPrefixProbeSpec
-                specs = []
-                positions = []
-                for i, (tokens, begin, end, namespace) in enumerate(queries):
-                    try:
-                        if not 0 <= begin <= end <= len(tokens) or begin % self.page_size or end % self.page_size:
-                            raise ValueError("observation range must be page-aligned")
-                        seq = SequenceMeta(np.asarray(tokens, dtype=np.int64), self.page_size, namespace)
-                        specs.append(CpuPrefixProbeSpec(
-                            np.asarray(seq.block_hashes, dtype=np.int64),
-                            begin // self.page_size, end // self.page_size,
-                            self.page_size, self._swa_kv_pool is not None,
-                        ))
-                        positions.append(i)
-                    except Exception as exc:
-                        payload["errors"][i] = str(exc)
-                if specs:
-                    hits, errors = self.kv_manager.peek_cpu_prefix_batch(specs)
-                    for i, spec, hit, error in zip(positions, specs, hits, errors):
-                        if error is None and (isinstance(hit, bool) or not isinstance(hit, int)
-                                or not 0 <= hit <= (spec.block_end - spec.block_start) * self.page_size
-                                or hit % self.page_size):
-                            raise RuntimeError("CPU probe hit outside requested range")
-                        payload["hits"][i] = hit if error is None else None
-                        payload["errors"][i] = error
-            except Exception as exc:
-                payload = {"hits": [None] * len(queries), "errors": [str(exc)] * len(queries)}
+            if admission_window is None:
+                payload = self._observe_cpu_prefix_batch(queries)
+            else:
+                try:
+                    hit = admission_window.observe_on_leader(request_handle, queries[0])
+                    payload = {"hits": [hit], "errors": [None]}
+                except Exception as exc:
+                    # Keep all ranks on the authoritative fallback if observation fails.
+                    payload = {"hits": [None], "errors": [str(exc)]}
         if self._sync_ctx.needs_sync:
             payload = self._sync_ctx.scatter(payload, channel=FlexKVScatterChannel.LOOKUP)
         if len(payload["hits"]) != len(queries):
