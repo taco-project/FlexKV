@@ -208,6 +208,7 @@ class FlexKVConnector:
 
     supports_native_l2_optimizations = True
     supports_draft_cache = True
+    PREFETCH_SESSION_CAPACITY_EXHAUSTED = -2
     _chunked_namespace_supported = True
 
     @property
@@ -2075,14 +2076,23 @@ class FlexKVConnector:
         token_ids: List[int],
         sglang_req_id: Any = _SGLANG_REQ_ID_UNSET,
         namespace: Optional[List[str]] = None,
-        *, candidate_start_token: int = 0,
+        *,
+        candidate_start_token: int = 0,
+        report_session_capacity: bool = False,
     ) -> int:
+        """Return a task ID, -1 for rejection, or the opt-in session-capacity code."""
         if not self._prefetch_enabled or not rid:
             return -1
         if getattr(self, "_chunked_prefetch", False):
-            return self._start_chunked_prefetch(
+            task_id = self._start_chunked_prefetch(
                 rid, token_ids, candidate_start_token, namespace
             )
+            if (
+                task_id == self.PREFETCH_SESSION_CAPACITY_EXHAUSTED
+                and not report_session_capacity
+            ):
+                return -1
+            return task_id
         context = self._new_op_context("prefetch", rid, sglang_req_id)
         task_id = -1
         planned_tokens = 0
@@ -2228,10 +2238,18 @@ class FlexKVConnector:
                 )
             except Exception as exc:
                 payload["error"] = str(exc)
+                # The local RPC server prefixes the coordinator error with its type.
+                if isinstance(exc, RuntimeError) and payload["error"] in (
+                    "prefetch session capacity exhausted",
+                    "RuntimeError: prefetch session capacity exhausted",
+                ):
+                    payload["session_capacity_exhausted"] = True
         if self._sync_ctx.needs_sync:
             payload = self._sync_ctx.scatter(
                 payload, channel=FlexKVScatterChannel.PREFETCH_START
             )
+        if payload.get("session_capacity_exhausted"):
+            return self.PREFETCH_SESSION_CAPACITY_EXHAUSTED
         if payload["error"]:
             logger.warning("[FlexKV] prefetch admission failed: %s", payload["error"])
             return -1
