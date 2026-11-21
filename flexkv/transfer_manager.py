@@ -1499,6 +1499,11 @@ class TransferManagerMultiNodeHandle(TransferManagerHandleBase):
 
 
 class TransferManagerHandle:
+    @property
+    def completion_reader(self):
+        """Local process result pipe, for readiness only. wait() owns reads."""
+        return getattr(self._handle, "result_parent_conn", None)
+
     def __init__(self,
                  model_config: ModelConfig,
                  cache_config: CacheConfig,

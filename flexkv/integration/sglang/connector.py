@@ -272,6 +272,7 @@ class FlexKVConnector:
         self._prefetch_sessions = {}
         self._prefetch_result_sessions = {}
         self._prefetch_loaded_spans = {}
+        self._queued_prefetch_enabled = False
         self._label = f"[model_config={self.model_config}, rank_info={self.rank_info}]"
 
         # 2. Cross-rank sync context.
@@ -503,7 +504,7 @@ class FlexKVConnector:
         self._prepared_layerwise_loads: Dict[str, _PreparedLayerwiseLoad] = {}
         from .l2_config import configuration
 
-        self._l2_features = configuration()
+        self._l2_features = configuration(self.cache_config)
         if self._sync_ctx.needs_sync:
             self._l2_features = {
                 name: bool(self._sync_ctx.all_reduce_min(int(enabled)))
@@ -2070,6 +2071,152 @@ class FlexKVConnector:
     # Public API — prefetch
     # ------------------------------------------------------------------
 
+    def enable_queued_prefetch(self):
+        """Enable the coordinated async control path for Flash P, PP=1."""
+        error = None
+        self._queued_prefetch = None
+        if self._sync_ctx.is_sync_leader:
+            try:
+                if (
+                    not self._chunked_prefetch
+                    or not self._prefetch_enabled
+                    or self._sync_ctx.pp_size != 1
+                    or self._chunked_prefetch_options.policy != "timeout"
+                ):
+                    raise ValueError(
+                        "queued prefetch requires chunked timeout prefetch and PP=1"
+                    )
+                self._queued_prefetch = self.kv_manager.enable_queued_prefetch()
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
+        self._queued_prefetch_enabled = True
+        self._queued_prefetch_future = None
+        self._queued_prefetch_releases = set()
+        self._queued_prefetch_epoch = None
+        self._queued_prefetch_pending = {}
+        self._queued_prefetch_ready = {}
+        self._next_queued_prefetch_job_id = 0
+        self.sync_queued_prefetch(error=error)
+
+    @property
+    def is_queued_prefetch_leader(self):
+        return self._sync_ctx.is_sync_leader
+
+    def make_queued_prefetch(self, rid, token_ids, candidate_start_token, namespace=None):
+        from flexkv.prefetch.queued import QueuedPrefetchRequest
+
+        tokens = np.array(token_ids, dtype=np.int64, copy=True)
+        tokens.setflags(write=False)
+        self._next_queued_prefetch_job_id += 1
+        return QueuedPrefetchRequest(
+            self._next_queued_prefetch_job_id,
+            rid,
+            tokens,
+            replace(
+                self._chunked_prefetch_options,
+                candidate_start_token=candidate_start_token,
+                swa_aware=self._swa_kv_pool is not None,
+            ),
+            tuple(namespace) if namespace else None,
+        )
+
+    def observe_queued_prefetch(self):
+        future = self._queued_prefetch_future
+        considered = None
+        if future is not None and future.done():
+            considered = future.result()
+            self._queued_prefetch_future = None
+        return (
+            self._queued_prefetch.state,
+            considered,
+            self._queued_prefetch_future is None,
+            self._queued_prefetch.batch_limit,
+        )
+
+    def submit_queued_prefetch(self, candidates, releases):
+        self._queued_prefetch_releases.update(releases)
+        if self._queued_prefetch_future is not None:
+            return False
+        if not candidates and not self._queued_prefetch_releases:
+            return False
+        self._queued_prefetch_future = self._queued_prefetch.submit(
+            candidates, self._queued_prefetch_releases
+        )
+        if self._queued_prefetch_future is None:
+            return False
+        self._queued_prefetch_releases.clear()
+        return True
+
+    @property
+    def has_queued_prefetch_commands(self):
+        return self._queued_prefetch_future is not None or bool(
+            self._queued_prefetch_releases
+        )
+
+    def queued_prefetch_delta(self, state, visible_jobs, submitted):
+        # Only publish attempts whose original request is still waiting.
+        pending = {
+            rid: job_id
+            for job_id, rid in visible_jobs
+            if job_id in state.pending or (job_id in submitted and job_id not in state.ready)
+        }
+        ready = {
+            rid: (job_id, state.ready[job_id])
+            for job_id, rid in visible_jobs
+            if job_id in state.ready
+        }
+        previous = self._queued_prefetch_ready
+        if state.epoch != self._queued_prefetch_epoch:
+            return dict(
+                epoch=state.epoch, pending=pending, ready=ready, retired=tuple(previous)
+            )
+        delta = {}
+        if pending != self._queued_prefetch_pending:
+            delta["pending"] = pending
+        changed = {
+            rid: record for rid, record in ready.items() if previous.get(rid) != record
+        }
+        if changed:
+            delta["ready"] = changed
+        retired = previous.keys() - ready.keys()
+        if retired:
+            delta["retired"] = retired
+        return delta
+
+    def sync_queued_prefetch(
+        self, state=None, visible_jobs=(), *, submitted=(), error=None
+    ):
+        payload = {"error": error}
+        if state is not None:
+            payload.update(self.queued_prefetch_delta(state, visible_jobs, submitted))
+        if self._sync_ctx.needs_sync:
+            payload = self._sync_ctx.scatter(
+                payload, channel=FlexKVScatterChannel.PREFETCH_BATCH
+            )
+        if payload["error"]:
+            raise RuntimeError("FlexKV queued prefetch failed: " + payload["error"])
+        if "epoch" in payload:
+            self._queued_prefetch_epoch = payload["epoch"]
+        if "pending" in payload:
+            self._queued_prefetch_pending = payload["pending"]
+        for rid in payload.get("retired", ()):
+            self._queued_prefetch_ready.pop(rid, None)
+            self._prefetch_loaded_tokens.pop(rid, None)
+            self._prefetch_loaded_spans.pop(rid, None)
+        for rid, record in payload.get("ready", {}).items():
+            self._queued_prefetch_ready[rid] = record
+            spans = record[1].l3_loaded_spans
+            self._prefetch_loaded_tokens[rid] = sum(end - start for start, end in spans)
+            self._prefetch_loaded_spans[rid] = spans
+
+    def queued_prefetch_prefix_end(self, rid: str, query_tokens: int) -> int:
+        """Return a replicated planning hint for a fully queried admission key."""
+        if getattr(self, "_queued_prefetch_enabled", False):
+            record = self._queued_prefetch_ready.get(rid)
+            if record is not None and record[1].queried_tokens == query_tokens:
+                return record[1].completed_prefix_end
+        return 0
+
     def prefetch_async(
         self,
         rid: str,
@@ -2148,6 +2295,8 @@ class FlexKVConnector:
         return task_id
 
     def check_prefetch_progress(self, rid: str) -> bool:
+        if getattr(self, "_queued_prefetch_enabled", False):
+            return rid not in self._queued_prefetch_pending
         if getattr(self, "_chunked_prefetch", False):
             return self._check_chunked_prefetch(rid)
         if not self._prefetch_enabled:
@@ -2322,6 +2471,10 @@ class FlexKVConnector:
         return True
 
     def _release_prefetch_result(self, rid):
+        if getattr(self, "_queued_prefetch_enabled", False):
+            if self._sync_ctx.is_sync_leader and rid in self._queued_prefetch_ready:
+                self._queued_prefetch_releases.add(self._queued_prefetch_ready[rid][0])
+            return
         handle = getattr(self, "_prefetch_result_sessions", {}).pop(rid, None)
         if handle is not None and self._sync_ctx.is_sync_leader:
             self.kv_manager.release_prefetch(handle)
@@ -2337,6 +2490,14 @@ class FlexKVConnector:
 
     def cancel_prefetch(self, rid: str) -> None:
         if getattr(self, "_chunked_prefetch", False):
+            if getattr(self, "_queued_prefetch_enabled", False):
+                if (
+                    self._sync_ctx.is_sync_leader
+                    and rid in self._queued_prefetch_pending
+                ):
+                    self._queued_prefetch_releases.add(
+                        self._queued_prefetch_pending[rid]
+                    )
             handle = self._prefetch_sessions.pop(rid, None)
             if handle is not None and self._sync_ctx.is_sync_leader:
                 # release seals the session, whose resource ledger survives
@@ -2429,6 +2590,15 @@ class FlexKVConnector:
         # that the worker has stopped writing layer completion eventfds.
         load_reset_status = {"ok": True, "error": ""}
         if self._sync_ctx.is_sync_leader and self.kv_manager is not None:
+            if getattr(self, "_queued_prefetch_enabled", False):
+                try:
+                    self._queued_prefetch.reset()
+                except Exception as exc:
+                    load_reset_status = {
+                        "ok": False, "error": f"{type(exc).__name__}: {exc}"
+                    }
+                self._queued_prefetch_future = None
+                self._queued_prefetch_releases.clear()
             launched = list(dict.fromkeys(self._launched_load_tids))
             if launched:
                 try:
@@ -2476,6 +2646,10 @@ class FlexKVConnector:
             )
         if not load_reset_status["ok"]:
             raise RuntimeError(f"[FlexKV] {load_reset_status['error']}")
+        if getattr(self, "_queued_prefetch_enabled", False):
+            self._queued_prefetch_pending.clear()
+            self._queued_prefetch_ready.clear()
+            self._queued_prefetch_epoch = None
 
         # Drop pending lookups (cancel their held tasks on the leader).
         if self._sync_ctx.is_sync_leader and self.kv_manager is not None:

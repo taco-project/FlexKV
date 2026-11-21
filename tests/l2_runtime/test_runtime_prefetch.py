@@ -86,6 +86,41 @@ def test_idle_runtime_sleeps_and_command_wakes_it():
         engine._runtime.stop()
 
 
+def test_result_pipe_wakes_owner_without_a_progress_command():
+    from multiprocessing import Pipe
+
+    reader, writer = Pipe(duplex=False)
+    waiting = threading.Event()
+    completed = threading.Event()
+    engine = Engine()
+    engine.transfer_handles = [NS(completion_reader=reader, error=None)]
+    runtime = TaskRuntime(engine, poll_s=10)
+
+    def drain(timeout):
+        if reader.poll(0):
+            assert runtime.is_owner
+            assert reader.recv() == 42
+            completed.set()
+
+    def next_wakeup(_):
+        waiting.set()
+        return 10
+
+    engine._update_tasks = drain
+    engine._next_runtime_wakeup = next_wakeup
+    runtime.start()
+    try:
+        runtime.call(runtime.watch_transfer_completions)
+        assert waiting.wait(2)
+        writer.send(42)
+        assert completed.wait(2)
+        assert runtime.submit(lambda: 43).result(timeout=2) == 43
+    finally:
+        runtime.stop()
+        reader.close()
+        writer.close()
+
+
 def test_idle_runtime_drains_more_than_one_command_batch():
     engine = Engine()
     engine.polling = False
