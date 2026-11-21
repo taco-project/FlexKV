@@ -116,6 +116,44 @@ def test_submit_and_completion_poll_do_not_wait_for_blocked_planning(fixture):
     assert f.ledger.jobs == {} and f.ledger.retired == 1
 
 
+def test_mooncake_lookup_can_wait_while_task_owner_runs_reads(fixture):
+    f = fixture
+    metadata = Future()
+    match = object()
+    observed = []
+    f.ledger.lookup = lambda tokens, namespace: metadata
+    store = f.ledger.store
+
+    def store_with_match(*args, prepared_remote_match, **kwargs):
+        observed.append(prepared_remote_match)
+        return store(*args, **kwargs)
+
+    f.ledger.store = store_with_match
+    assert f.ledger.enqueue(pending())
+    assert f.ledger.poll() == []
+    assert f.engine._runtime.submit(lambda: "read progressed").result(timeout=2) == "read progressed"
+    assert not f.entered.is_set()
+    metadata.set_result(match)
+    until(lambda: f.ledger.prepare_poll() or f.entered.is_set())
+    assert f.entered.wait(2)
+    assert f.ledger.poll() == [] and "a" in f.ledger.jobs
+    assert observed == [match]
+    f.drained.set()
+    until(lambda: f.ledger.poll() == ["a"])
+
+
+def test_failed_lookup_returns_source_in_completion_frame(fixture, caplog):
+    f = fixture
+    metadata = Future()
+    f.ledger.lookup = lambda tokens, namespace: metadata
+    assert f.ledger.enqueue(pending())
+    metadata.set_exception(RuntimeError("Mooncake query failed"))
+    until(lambda: f.ledger.poll() == ["a"])
+    assert not f.ledger.jobs and f.ledger.error is None
+    assert "Mooncake query failed" in caplog.text
+    assert not f.entered.is_set()
+
+
 def test_planned_task_is_not_a_completed_source_lease(fixture):
     f = fixture
     assert f.ledger.enqueue(pending())

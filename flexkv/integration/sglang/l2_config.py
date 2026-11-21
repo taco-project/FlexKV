@@ -29,6 +29,7 @@ FLASH_DEFAULTS = {
     "FLEXKV_L2_CPU_SLOT": "1",
     "FLEXKV_L2_STEADY_CPU_SLOT": "1",
     "FLEXKV_L2_ASYNC_STORE": "1",
+    "FLEXKV_MOONCAKE_ASYNC_STORE_LOOKUP": "0",
     "FLEXKV_L2_ASYNC_RUNTIME": "1",
     "FLEXKV_L2_ASYNC_HANDOFF": "1",
     "FLEXKV_L2_COMPACT_POLL": "1",
@@ -48,7 +49,8 @@ def configuration():
     if profile not in {"", "glm52", "dsv41"}:
         raise ValueError("FLEXKV_L2_PROFILE must be glm52 or dsv41")
     values = {name: Switch(name).exists() for name in FLASH_DEFAULTS}
-    # Explicitly disabling the owner keeps PUTs on the original caller path.
+    # CPU-only async stores require the L2 owner. Mooncake has its own opt-in.
     values["FLEXKV_L2_ASYNC_STORE"] &= values["FLEXKV_L2_ASYNC_RUNTIME"]
+    values["FLEXKV_L2_ASYNC_STORE"] |= values["FLEXKV_MOONCAKE_ASYNC_STORE_LOOKUP"]
     values["FLEXKV_L2_ASYNC_BATCH_ENQUEUE"] &= values["FLEXKV_L2_ASYNC_STORE"]
     return values

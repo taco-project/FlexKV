@@ -39,11 +39,8 @@ class Ledger:
         self.enqueued = 0
         self.frames = []
 
-    def _runtime(self):
-        return self.owner
-
-    def _execute(self, pending):
-        return 0
+    def submit(self, pending):
+        return self.owner.submit(None, pending)
 
     def _fanout(self, frame, channel):
         self.frames.append(frame.copy())

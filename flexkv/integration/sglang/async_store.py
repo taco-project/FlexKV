@@ -1,20 +1,32 @@
 """Native async PUT ownership and replicated source receipts."""
 
+import logging
 import queue
 import time
+from concurrent.futures import Future
+from dataclasses import dataclass
 from types import SimpleNamespace
+from typing import Any
 
 FRAME = "flexkv.async-store.probe.v1"
 CAPACITY = 128
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class _StoreLookup:
+    pending: Any
+    future: Future
 
 
 class StoreLedger:
     """Replicated scheduler receipt ledger, distinct from FlexKV task ids."""
 
-    def __init__(self, connector, store, completed, capacity=CAPACITY):
+    def __init__(self, connector, store, completed, capacity=CAPACITY, *, lookup=None):
         self.connector = connector
         self.store = store
         self.completed = completed
+        self.lookup = lookup
         self.capacity = capacity
         self.jobs = {}
         self.poll_future = None
@@ -48,7 +60,7 @@ class StoreLedger:
             self.shadow = value
         return self.shadow
 
-    def _execute(self, pending):
+    def _execute(self, pending, prepared_remote_match=None):
         full, swa = (pending.cpu_indices, pending.swa_indices)
         import torch
 
@@ -66,6 +78,7 @@ class StoreLedger:
                 or torch.unique(reps // page).numel() != reps.numel()
             ):
                 raise RuntimeError("Async store received invalid GPU page mapping")
+        lookup = {} if prepared_remote_match is None else {"prepared_remote_match": prepared_remote_match}
         return self.store(
             self._shadow(),
             pending.store_key,
@@ -74,7 +87,40 @@ class StoreLedger:
             sglang_req_id=pending.sglang_req_id,
             namespace=pending.namespace,
             swa_indices=swa,
+            **lookup,
         )
+
+    def submit(self, pending):
+        if self.lookup is not None:
+            page_size = self.connector.page_size
+            length = len(pending.token_ids)
+            aligned = length // page_size * page_size
+            token_ids = pending.token_ids if aligned == length else pending.token_ids[:aligned]
+            return _StoreLookup(pending, self.lookup(token_ids, pending.namespace))
+        return self._runtime().submit(self._execute, pending)
+
+    def _dispatch_completed_lookups(self, runtime):
+        if self.lookup is None:
+            return
+        for rid, job in self.jobs.items():
+            if not isinstance(job, _StoreLookup):
+                continue
+            if not job.future.done():
+                break
+            try:
+                match = job.future.result()
+            except Exception as exc:
+                # No PUT has been submitted. Retire as a skipped write through
+                # the normal replicated completion frame, as for a failed match.
+                logger.warning("FlexKV store lookup failed for %s: %s", rid, exc)
+                skipped = Future()
+                skipped.set_result(-1)
+                self.jobs[rid] = skipped
+                continue
+            try:
+                self.jobs[rid] = runtime.submit(self._execute, job.pending, match)
+            except queue.Full:
+                break
 
     def _fanout(self, value, channel):
         sync = self.connector._sync_ctx
@@ -95,7 +141,7 @@ class StoreLedger:
         if self.connector._sync_ctx.is_sync_leader:
             try:
                 if len(self.jobs) < self.capacity:
-                    future = self._runtime().submit(self._execute, pending)
+                    future = self.submit(pending)
                     frame["accepted"] = True
             except queue.Full:
                 pass
@@ -124,6 +170,8 @@ class StoreLedger:
     def _query(self, snapshot):
         skipped = []
         for rid, future in snapshot:
+            if isinstance(future, _StoreLookup):
+                continue
             if future.done() and future.result() < 0:
                 skipped.append(rid)
         done = self.completed(self._shadow())
@@ -139,6 +187,7 @@ class StoreLedger:
             owner = self._runtime()
             if owner.error or owner.stopping:
                 raise RuntimeError("Async owner failed; sources retained")
+            self._dispatch_completed_lookups(owner)
             if self.poll_future is not None and self.poll_future.done():
                 if self.poll_future.result():
                     return True
@@ -170,12 +219,14 @@ class StoreLedger:
                     raise TimeoutError(
                         "Async store fence timed out; source slots retained"
                     )
+                owner = self._runtime()
+                self._dispatch_completed_lookups(owner)
                 consumed = self.poll_future is not None and self.poll_future.done()
                 if consumed:
                     frame["done"] = self.poll_future.result()
                     self.poll_future = None
                 if self.poll_future is None and (not consumed):
-                    self.poll_future = self._runtime().submit(
+                    self.poll_future = owner.submit(
                         self._query, tuple(self.jobs.items())
                     )
             except Exception as exc:

@@ -56,6 +56,7 @@ from flexkv.common.config import (
 )
 from flexkv.common.request import KVResponseStatus
 from flexkv.common.storage import KVCacheLayout, KVCacheLayoutType
+from flexkv.common.type import MatchResultAccel
 from flexkv.integration.config import FlexKVConfig
 from flexkv.kvmanager import KVManager
 from flexkv.server.client import KVTPClient
@@ -1697,6 +1698,7 @@ class FlexKVConnector:
         namespace: Optional[List[str]] = None,
         *,
         swa_indices: Optional[torch.Tensor] = None,
+        prepared_remote_match: Optional[MatchResultAccel] = None,
     ) -> int:
         """Schedule a write back from GPU into FlexKV.
 
@@ -1759,8 +1761,12 @@ class FlexKVConnector:
             match_error: Optional[Exception] = None
             try:
                 with self._store_profile_scope("flexkv.connector.store.put_match"):
+                    lookup = (
+                        {} if prepared_remote_match is None
+                        else {"prepared_remote_match": prepared_remote_match}
+                    )
                     res = self.kv_manager.put_match(
-                        token_ids=token_ids_np, token_mask=None, namespace=namespace
+                        token_ids=token_ids_np, token_mask=None, namespace=namespace, **lookup
                     )
             except Exception as exc:  # noqa: BLE001
                 match_error = exc
@@ -1917,8 +1923,11 @@ class FlexKVConnector:
         from .async_store import StoreLedger
 
         if self._async_store_ledger is None:
+            lookup = None
+            if self._sync_ctx.is_sync_leader and self._l2_features["FLEXKV_MOONCAKE_ASYNC_STORE_LOOKUP"]:
+                lookup = self.kv_manager.kv_task_engine.submit_store_lookup
             self._async_store_ledger = StoreLedger(
-                self, type(self).store_kv, type(self)._check_completed_stores
+                self, type(self).store_kv, type(self)._check_completed_stores, lookup=lookup
             )
         return self._async_store_ledger
 

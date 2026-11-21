@@ -12,7 +12,7 @@ from flexkv.integration.sglang.l2_config import FLASH_DEFAULTS, Switch, configur
 @pytest.fixture(autouse=True)
 def clean_environment(monkeypatch):
     for name in list(os.environ):
-        if name.startswith("FLEXKV_L2_"):
+        if name.startswith("FLEXKV_L2_") or name == "FLEXKV_MOONCAKE_ASYNC_STORE_LOOKUP":
             monkeypatch.delenv(name)
 
 
@@ -50,6 +50,14 @@ def test_explicit_opt_out_is_honored(monkeypatch):
     assert not values["FLEXKV_L2_ASYNC_RUNTIME"]
     assert not values["FLEXKV_L2_ASYNC_STORE"]
     assert not values["FLEXKV_L2_ASYNC_BATCH_ENQUEUE"]
+
+
+def test_mooncake_lookup_explicitly_selects_store_receipts(monkeypatch):
+    monkeypatch.setenv("FLEXKV_MOONCAKE_ASYNC_STORE_LOOKUP", "1")
+    values = configuration()
+    assert values["FLEXKV_MOONCAKE_ASYNC_STORE_LOOKUP"]
+    assert values["FLEXKV_L2_ASYNC_STORE"]
+    assert not values["FLEXKV_L2_ASYNC_RUNTIME"]
 
 
 def engine_class():
