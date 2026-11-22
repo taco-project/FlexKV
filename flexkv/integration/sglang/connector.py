@@ -3987,15 +3987,21 @@ class FlexKVConnector:
                     send_fds(sock, fds, struct.pack("i", counter_id))
                 sock.settimeout(30.0)
                 try:
-                    ack = sock.recv(1)
+                    ack, fds, flags, _ = socket.recv_fds(sock, 1, 1, socket.MSG_CMSG_CLOEXEC)
                 except socket.timeout as exc:
                     raise RuntimeError(
                         "Timed out waiting for ACK from FlexKV layerwise worker"
                     ) from exc
-                if not ack or ack[0] != 1:
+                if ack != b"\x01" or flags & socket.MSG_CTRUNC or len(fds) > 1:
+                    for fd in fds:
+                        os.close(fd)
                     raise RuntimeError(
                         f"FlexKV layerwise worker NACK'd eventfd transfer (ack={ack!r})"
                     )
+                # Older workers ACK without passing a failure fd.
+                reader = os.fdopen(fds[0], "rb", buffering=0) if fds else None
+                for event in self.layer_done_counter.events:
+                    event.worker_failure_reader = reader
                 logger.info(
                     "[FlexKV] Eventfd handshake complete %s counters=%d layers=%d",
                     self._label,
