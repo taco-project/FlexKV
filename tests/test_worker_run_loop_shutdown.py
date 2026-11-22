@@ -8,6 +8,7 @@ shutdown before ``_worker_process`` performs its single cleanup in ``finally``.
 
 import types
 
+import numpy as np
 import pytest
 
 
@@ -109,3 +110,56 @@ def test_drained_sentinel_defers_shutdown_to_worker_process(monkeypatch):
     assert launched == [1, 2]
     assert [item[0] for item in worker.finished_ops_queue.items] == [1, 2]
     assert shutdowns == []
+
+
+def _d2h_op(src, dst):
+    from flexkv.common.transfer import TransferOp, TransferType
+    from flexkv.transfer.worker_op import WorkerTransferOp
+
+    return WorkerTransferOp(TransferOp(
+        7, TransferType.D2H, np.array(src), np.array(dst), valid_block_num=len(src),
+    ))
+
+
+@pytest.mark.parametrize("success", [False, True])
+def test_batched_classic_d2h_reports_each_original_operation(monkeypatch, success):
+    from flexkv.transfer import worker as worker_module
+
+    first = _d2h_op([9, 2], [3, 8])
+    second = _d2h_op([2], [7])
+    worker, _, _ = _worker(_SentinelPipe([first, second, None]), monkeypatch)
+    cls = worker_module.tpGPUCPUTransferWorker
+    worker._batch_classic_d2h = True
+    worker._merge_ready_d2h = types.MethodType(cls._merge_ready_d2h, worker)
+    worker._make_d2h_batch = types.MethodType(cls._make_d2h_batch, worker)
+    worker.get_transfer_block_ids = types.MethodType(cls.get_transfer_block_ids, worker)
+    launched = []
+    worker.launch_transfer = lambda op: launched.append(op) or success
+
+    worker.run()
+
+    merged, = launched
+    assert list(merged.src_block_ids) == [9, 2, 2]
+    assert list(merged.dst_block_ids) == [3, 8, 7]
+    assert [(op_id, ok) for op_id, ok, _ in worker.finished_ops_queue.items] == [
+        (first.transfer_op_id, success), (second.transfer_op_id, success),
+    ]
+
+
+def test_batched_classic_d2h_keeps_aliases_and_fifo_barriers(monkeypatch):
+    from flexkv.transfer import worker as worker_module
+
+    first, second = _d2h_op([8], [4]), _d2h_op([3], [4])
+    barrier = {"type": "control"}
+    third, fourth = _d2h_op([7], [4]), _d2h_op([0], [5])
+    worker, _, _ = _worker(_SentinelPipe([]), monkeypatch)
+    cls = worker_module.tpGPUCPUTransferWorker
+    worker._make_d2h_batch = types.MethodType(cls._make_d2h_batch, worker)
+    worker.get_transfer_block_ids = types.MethodType(cls.get_transfer_block_ids, worker)
+
+    left, right, control, merged = cls._merge_ready_d2h(
+        worker, [first, second, barrier, third, fourth],
+    )
+
+    assert left is first and right is second and control is barrier
+    assert merged._d2h_members == [third, fourth]
