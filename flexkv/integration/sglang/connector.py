@@ -35,7 +35,7 @@ import struct
 import time
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, replace
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -188,6 +188,77 @@ class FlexKVHostReleaseShim:
         )
 
 
+@dataclass
+class StoreKVRequest:
+    """One producer-ready writeback; ownership and completion stay per rid."""
+
+    rid: str
+    token_ids: Sequence[int]
+    kv_indices: torch.Tensor
+    sglang_req_id: Any = _SGLANG_REQ_ID_UNSET
+    namespace: Optional[List[str]] = None
+    swa_indices: Optional[torch.Tensor] = None
+
+
+@dataclass
+class _StoreLaunch:
+    start: dict
+    context: _CacheOpContext
+    slots: torch.Tensor
+    swa_slots: Optional[torch.Tensor]
+
+
+class _AdmissionPrefixWindow:
+    """One scheduler scan; only the leader predicts read-only queries."""
+
+    def __init__(self, connector, candidates_after):
+        self.connector = connector
+        self.candidates_after = candidates_after
+        self.hints = {}
+
+    def peek(self, handle, query):
+        # All ranks consume one result for each actual lookup, including a hint hit.
+        return self.connector.peek_cpu_prefix_batch([query], admission_window=self, request_handle=handle)[0]
+
+    def observe_on_leader(self, handle, query):
+        if handle in self.hints:
+            saved = self.hints.pop(handle)
+            if saved is not None:
+                tokens, begin, end, namespace = query
+                previous, hit = saved
+                expected_namespace = None if namespace is None else tuple(namespace)
+                if previous[1:] == (begin, end, expected_namespace) and np.array_equal(previous[0], tokens):
+                    return hit
+            # A negative, unknown or changed hint must be read again at admission.
+            return self.connector._observe_cpu_prefix_batch([query])["hits"][0]
+
+        # The scan advanced beyond the last small window. Forget skipped entries
+        # to bound retained token snapshots even when many candidates conflict.
+        self.hints.clear()
+        try:
+            extras = list(self.candidates_after(handle))
+        except Exception:
+            # Invalid speculative input must not suppress a valid actual lookup.
+            extras = []
+        queries = [query, *(spec for _, spec in extras)]
+        hits = self.connector._observe_cpu_prefix_batch(queries)["hits"]
+        for (candidate, spec), hit in zip(extras, hits[1:]):
+            self.hints[candidate] = None
+            if hit is not None and hit > 0:
+                tokens, begin, end, namespace = spec
+                # A later mutation must invalidate the observation even when the handle is unchanged.
+                snapshot = (
+                    np.array(tokens, dtype=np.int64, copy=True),
+                    begin,
+                    end,
+                    None if namespace is None else tuple(namespace),
+                )
+                self.hints[candidate] = (snapshot, hit)
+        if extras and hits[0] is None:
+            return self.connector._observe_cpu_prefix_batch([query])["hits"][0]
+        return hits[0]
+
+
 class FlexKVConnector:
     """A FlexKV-side façade used by :class:`FlexKVRadixCache`.
 
@@ -273,6 +344,7 @@ class FlexKVConnector:
         self._prefetch_sessions = {}
         self._prefetch_result_sessions = {}
         self._prefetch_loaded_spans = {}
+        self._queued_prefetch_enabled = False
         self._label = f"[model_config={self.model_config}, rank_info={self.rank_info}]"
 
         # 2. Cross-rank sync context.
@@ -504,7 +576,7 @@ class FlexKVConnector:
         self._prepared_layerwise_loads: Dict[str, _PreparedLayerwiseLoad] = {}
         from .l2_config import configuration
 
-        self._l2_features = configuration()
+        self._l2_features = configuration(self.cache_config)
         if self._sync_ctx.needs_sync:
             self._l2_features = {
                 name: bool(self._sync_ctx.all_reduce_min(int(enabled)))
@@ -521,6 +593,7 @@ class FlexKVConnector:
         self._launched_load_contexts: Dict[int, _CacheOpContext] = {}
         # Stores
         self._inflight_stores: Dict[str, int] = {}  # rid -> fkv_task_id
+        self._store_batch_error: Optional[str] = None
         self._inflight_store_contexts: Dict[str, _CacheOpContext] = {}
         # GPU ownership ends at the PUT task-end (all D2H lanes). Storage
         # tails retain their engine-owned host buffers until the graph drains.
@@ -1710,6 +1783,111 @@ class FlexKVConnector:
         Returns the FlexKV task id of the in-flight store, or -1 if
         nothing needed to be written.
         """
+        if getattr(self, "_store_batch_error", None):
+            raise RuntimeError(self._store_batch_error)
+        member = StoreKVRequest(rid, token_ids, kv_indices, sglang_req_id, namespace, swa_indices)
+        launches = []
+        context, indices, start = self._prepare_store_start(
+            member, launches, prepared_remote_match=prepared_remote_match
+        )
+        if start is None:
+            return -1
+        self._launch_store_tasks(launches)
+        if self._sync_ctx.needs_sync:
+            with self._store_profile_scope("flexkv.connector.store.scatter_start"):
+                start = self._sync_ctx.scatter(start, channel=FlexKVScatterChannel.STORE_START)
+        task_id = self._validate_store_start(rid, indices, start)
+        return self._accept_store_start(rid, indices, context, start, task_id)
+
+    def store_kv_many(self, members: Iterable[StoreKVRequest]) -> List[int]:
+        """Launch the ordered STORE_READY prefix and replicate a single start frame.
+
+        All participating ranks enter even on a local preparation error. No rank
+        releases source pages until the full frame passes the ownership vote.
+        """
+        if getattr(self, "_store_batch_error", None):
+            raise RuntimeError(self._store_batch_error)
+        entries = []
+        launches = []
+        starts = []
+        task_ids = []
+        seen = set()
+        error = ""
+        sync = self._sync_ctx
+        if getattr(sync, "is_cross_node_pp", False):
+            # A remote PP stage supplies its own physical mapping per launch.
+            return [
+                self.store_kv(
+                    member.rid,
+                    member.token_ids,
+                    member.kv_indices,
+                    sglang_req_id=member.sglang_req_id,
+                    namespace=member.namespace,
+                    swa_indices=member.swa_indices,
+                )
+                for member in members
+            ]
+        # A transport error or a partially submitted graph has unknown ownership.
+        # A retry/reset must not recycle the caller's source pages in that state.
+        self._store_batch_error = "FlexKV store batch ownership unresolved"
+        try:
+            for member in members:
+                if member.rid in seen:
+                    raise ValueError(f"duplicate store rid {member.rid!r}")
+                seen.add(member.rid)
+                context, indices, start = self._prepare_store_start(member, launches)
+                entries.append((member.rid, indices, context))
+                starts.append(
+                    start
+                    if start is not None
+                    else {
+                        "rid": member.rid,
+                        "slot_count": 0,
+                        "active": False,
+                        "task_id": -1,
+                    }
+                )
+            self._launch_store_tasks(launches)
+        except Exception as exc:
+            error = repr(exc)
+        frame = {"kind": "store_batch_v1", "starts": starts, "error": error}
+        if sync.needs_sync:
+            with self._store_profile_scope("flexkv.connector.store.scatter_start"):
+                frame = sync.scatter(frame, channel=FlexKVScatterChannel.STORE_START)
+        try:
+            if frame["kind"] != "store_batch_v1" or frame["error"]:
+                raise RuntimeError(frame.get("error") or "unrecognized store batch")
+            starts = frame["starts"]
+            if len(starts) != len(entries):
+                raise ValueError("store batch size mismatch")
+            for (rid, indices, _), start in zip(entries, starts):
+                if type(start.get("active")) is not bool:
+                    raise ValueError(f"invalid store batch status for {rid!r}")
+                if type(start.get("slot_count")) is not int or start["slot_count"] != len(indices):
+                    raise ValueError(f"store batch slot count mismatch for {rid!r}")
+                task_ids.append(self._validate_store_start(rid, indices, start))
+            active = [tid for tid in task_ids if tid >= 0]
+            if len(set(active)) != len(active):
+                raise ValueError("duplicate active store task id")
+        except Exception as exc:
+            error = error or repr(exc)
+        accepted = not error
+        if sync.needs_sync:
+            accepted = bool(sync.all_reduce_min(int(accepted)))
+        if not accepted:
+            self._store_batch_error += ": " + (error or "rejected on another rank")
+            raise RuntimeError(self._store_batch_error)
+        for (rid, indices, context), start, task_id in zip(entries, starts, task_ids):
+            self._accept_store_start(rid, indices, context, start, task_id)
+        self._store_batch_error = None
+        return task_ids
+
+    def _prepare_store_start(
+        self, member: StoreKVRequest, launches: List[_StoreLaunch], *,
+        prepared_remote_match: Optional[MatchResultAccel] = None,
+    ):
+        rid, token_ids, kv_indices = member.rid, member.token_ids, member.kv_indices
+        swa_indices, namespace, sglang_req_id = member.swa_indices, member.namespace, member.sglang_req_id
         if rid in self._inflight_stores:
             raise RuntimeError(f"[FlexKV] store still owns source slots for rid={rid!r}")
         context = self._new_op_context("store", rid, sglang_req_id)
@@ -1738,7 +1916,7 @@ class FlexKVConnector:
                     reason="partial_block",
                     tokens=0,
                 )
-                return -1
+                return context, kv_indices[:0], None
             if aligned_len < n:
                 token_ids = token_ids[:aligned_len]
                 kv_indices = kv_indices[:aligned_len]
@@ -1820,45 +1998,7 @@ class FlexKVConnector:
                             if swa_indices is not None
                             else self._build_swa_slot_mapping(filtered)
                         )
-                    swa_slots = (
-                        0
-                        if swa_slot_mapping is None
-                        else int(swa_slot_mapping.numel())
-                    )
-                    try:
-                        with self._store_profile_scope(
-                            "flexkv.connector.store.kvmanager_launch"
-                        ):
-                            self.kv_manager.launch(
-                                task_ids=[fkv_task_id],
-                                slot_mappings=[slot_mapping_cpu],
-                                swa_slot_mappings=[swa_slot_mapping],
-                                as_batch=False,
-                                layerwise_transfer=False,
-                            )
-                    except Exception as exc:  # noqa: BLE001
-                        store_start["error"] = str(exc)
-                        self._log_cache_op(
-                            context,
-                            "complete",
-                            "failed",
-                            direction="D2H",
-                            transfer_mode="no-layerwise",
-                            stage="launch",
-                            error=str(exc),
-                        )
-                    else:
-                        store_start["active"] = True
-                        self._log_cache_op(
-                            context,
-                            "launch",
-                            "running",
-                            direction="D2H",
-                            transfer_mode="no-layerwise",
-                            tokens=unmatched_count,
-                            slots=int(slot_mapping_cpu.numel()),
-                            swa_slots=swa_slots,
-                        )
+                    launches.append(_StoreLaunch(store_start, context, slot_mapping_cpu, swa_slot_mapping))
                 else:
                     self._log_cache_op(
                         context,
@@ -1869,12 +2009,50 @@ class FlexKVConnector:
                         tokens=0,
                     )
 
-        if self._sync_ctx.needs_sync:
-            with self._store_profile_scope("flexkv.connector.store.scatter_start"):
-                store_start = self._sync_ctx.scatter(
-                    store_start,
-                    channel=FlexKVScatterChannel.STORE_START,
+        return context, kv_indices, store_start
+
+    def _launch_store_tasks(self, launches: List[_StoreLaunch]) -> None:
+        if not launches:
+            return
+        try:
+            with self._store_profile_scope("flexkv.connector.store.kvmanager_launch"):
+                # The SDK submits these graphs together. Keeping the child task IDs
+                # preserves individual D2H completion, tail polling and source locks.
+                self.kv_manager.launch(
+                    task_ids=[plan.start["task_id"] for plan in launches],
+                    slot_mappings=[plan.slots for plan in launches],
+                    swa_slot_mappings=[plan.swa_slots for plan in launches],
+                    as_batch=False,
+                    layerwise_transfer=False,
                 )
+        except Exception as exc:
+            for plan in launches:
+                plan.start["error"] = str(exc) or repr(exc)
+                self._log_cache_op(
+                    plan.context,
+                    "complete",
+                    "failed",
+                    direction="D2H",
+                    transfer_mode="no-layerwise",
+                    stage="launch",
+                    error=plan.start["error"],
+                )
+            return
+        for plan in launches:
+            plan.start["active"] = True
+            self._log_cache_op(
+                plan.context,
+                "launch",
+                "running",
+                direction="D2H",
+                transfer_mode="no-layerwise",
+                tokens=plan.start["unmatched_count"],
+                slots=int(plan.slots.numel()),
+                swa_slots=0 if plan.swa_slots is None else int(plan.swa_slots.numel()),
+            )
+
+    @staticmethod
+    def _validate_store_start(rid, kv_indices, store_start) -> int:
         if store_start.get("rid") != rid:
             raise RuntimeError(
                 "[FlexKV] store-start rid mismatch: "
@@ -1889,7 +2067,6 @@ class FlexKVConnector:
 
         fkv_task_id = int(store_start["task_id"])
         slot_count = int(store_start.get("slot_count", -1))
-        mask_list = store_start.get("unmatched_mask", [])
         if fkv_task_id < 0 or slot_count != len(kv_indices):
             raise RuntimeError(
                 "[FlexKV] invalid store-start payload: "
@@ -1897,6 +2074,12 @@ class FlexKVConnector:
                 f"slot_len={len(kv_indices)}"
             )
 
+        return fkv_task_id
+
+    def _accept_store_start(self, rid, kv_indices, context, store_start, fkv_task_id):
+        if fkv_task_id < 0:
+            return fkv_task_id
+        mask_list = store_start.get("unmatched_mask", [])
         # Cross-node PP needs the local PP stage's physical slot mapping.
         if self._sync_ctx.should_send_slot_mapping_to_remote:
             if len(mask_list) != len(kv_indices):
@@ -2079,6 +2262,152 @@ class FlexKVConnector:
     # Public API — prefetch
     # ------------------------------------------------------------------
 
+    def enable_queued_prefetch(self):
+        """Enable the coordinated async control path for Flash P, PP=1."""
+        error = None
+        self._queued_prefetch = None
+        if self._sync_ctx.is_sync_leader:
+            try:
+                if (
+                    not self._chunked_prefetch
+                    or not self._prefetch_enabled
+                    or self._sync_ctx.pp_size != 1
+                    or self._chunked_prefetch_options.policy != "timeout"
+                ):
+                    raise ValueError(
+                        "queued prefetch requires chunked timeout prefetch and PP=1"
+                    )
+                self._queued_prefetch = self.kv_manager.enable_queued_prefetch()
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
+        self._queued_prefetch_enabled = True
+        self._queued_prefetch_future = None
+        self._queued_prefetch_releases = set()
+        self._queued_prefetch_epoch = None
+        self._queued_prefetch_pending = {}
+        self._queued_prefetch_ready = {}
+        self._next_queued_prefetch_job_id = 0
+        self.sync_queued_prefetch(error=error)
+
+    @property
+    def is_queued_prefetch_leader(self):
+        return self._sync_ctx.is_sync_leader
+
+    def make_queued_prefetch(self, rid, token_ids, candidate_start_token, namespace=None):
+        from flexkv.prefetch.queued import QueuedPrefetchRequest
+
+        tokens = np.array(token_ids, dtype=np.int64, copy=True)
+        tokens.setflags(write=False)
+        self._next_queued_prefetch_job_id += 1
+        return QueuedPrefetchRequest(
+            self._next_queued_prefetch_job_id,
+            rid,
+            tokens,
+            replace(
+                self._chunked_prefetch_options,
+                candidate_start_token=candidate_start_token,
+                swa_aware=self._swa_kv_pool is not None,
+            ),
+            tuple(namespace) if namespace else None,
+        )
+
+    def observe_queued_prefetch(self):
+        future = self._queued_prefetch_future
+        considered = None
+        if future is not None and future.done():
+            considered = future.result()
+            self._queued_prefetch_future = None
+        return (
+            self._queued_prefetch.state,
+            considered,
+            self._queued_prefetch_future is None,
+            self._queued_prefetch.batch_limit,
+        )
+
+    def submit_queued_prefetch(self, candidates, releases):
+        self._queued_prefetch_releases.update(releases)
+        if self._queued_prefetch_future is not None:
+            return False
+        if not candidates and not self._queued_prefetch_releases:
+            return False
+        self._queued_prefetch_future = self._queued_prefetch.submit(
+            candidates, self._queued_prefetch_releases
+        )
+        if self._queued_prefetch_future is None:
+            return False
+        self._queued_prefetch_releases.clear()
+        return True
+
+    @property
+    def has_queued_prefetch_commands(self):
+        return self._queued_prefetch_future is not None or bool(
+            self._queued_prefetch_releases
+        )
+
+    def queued_prefetch_delta(self, state, visible_jobs, submitted):
+        # Only publish attempts whose original request is still waiting.
+        pending = {
+            rid: job_id
+            for job_id, rid in visible_jobs
+            if job_id in state.pending or (job_id in submitted and job_id not in state.ready)
+        }
+        ready = {
+            rid: (job_id, state.ready[job_id])
+            for job_id, rid in visible_jobs
+            if job_id in state.ready
+        }
+        previous = self._queued_prefetch_ready
+        if state.epoch != self._queued_prefetch_epoch:
+            return dict(
+                epoch=state.epoch, pending=pending, ready=ready, retired=tuple(previous)
+            )
+        delta = {}
+        if pending != self._queued_prefetch_pending:
+            delta["pending"] = pending
+        changed = {
+            rid: record for rid, record in ready.items() if previous.get(rid) != record
+        }
+        if changed:
+            delta["ready"] = changed
+        retired = previous.keys() - ready.keys()
+        if retired:
+            delta["retired"] = retired
+        return delta
+
+    def sync_queued_prefetch(
+        self, state=None, visible_jobs=(), *, submitted=(), error=None
+    ):
+        payload = {"error": error}
+        if state is not None:
+            payload.update(self.queued_prefetch_delta(state, visible_jobs, submitted))
+        if self._sync_ctx.needs_sync:
+            payload = self._sync_ctx.scatter(
+                payload, channel=FlexKVScatterChannel.PREFETCH_BATCH
+            )
+        if payload["error"]:
+            raise RuntimeError("FlexKV queued prefetch failed: " + payload["error"])
+        if "epoch" in payload:
+            self._queued_prefetch_epoch = payload["epoch"]
+        if "pending" in payload:
+            self._queued_prefetch_pending = payload["pending"]
+        for rid in payload.get("retired", ()):
+            self._queued_prefetch_ready.pop(rid, None)
+            self._prefetch_loaded_tokens.pop(rid, None)
+            self._prefetch_loaded_spans.pop(rid, None)
+        for rid, record in payload.get("ready", {}).items():
+            self._queued_prefetch_ready[rid] = record
+            spans = record[1].l3_loaded_spans
+            self._prefetch_loaded_tokens[rid] = sum(end - start for start, end in spans)
+            self._prefetch_loaded_spans[rid] = spans
+
+    def queued_prefetch_prefix_end(self, rid: str, query_tokens: int) -> int:
+        """Return a replicated planning hint for a fully queried admission key."""
+        if getattr(self, "_queued_prefetch_enabled", False):
+            record = self._queued_prefetch_ready.get(rid)
+            if record is not None and record[1].queried_tokens == query_tokens:
+                return record[1].completed_prefix_end
+        return 0
+
     def prefetch_async(
         self,
         rid: str,
@@ -2157,6 +2486,8 @@ class FlexKVConnector:
         return task_id
 
     def check_prefetch_progress(self, rid: str) -> bool:
+        if getattr(self, "_queued_prefetch_enabled", False):
+            return rid not in self._queued_prefetch_pending
         if getattr(self, "_chunked_prefetch", False):
             return self._check_chunked_prefetch(rid)
         if not self._prefetch_enabled:
@@ -2331,6 +2662,10 @@ class FlexKVConnector:
         return True
 
     def _release_prefetch_result(self, rid):
+        if getattr(self, "_queued_prefetch_enabled", False):
+            if self._sync_ctx.is_sync_leader and rid in self._queued_prefetch_ready:
+                self._queued_prefetch_releases.add(self._queued_prefetch_ready[rid][0])
+            return
         handle = getattr(self, "_prefetch_result_sessions", {}).pop(rid, None)
         if handle is not None and self._sync_ctx.is_sync_leader:
             self.kv_manager.release_prefetch(handle)
@@ -2346,6 +2681,14 @@ class FlexKVConnector:
 
     def cancel_prefetch(self, rid: str) -> None:
         if getattr(self, "_chunked_prefetch", False):
+            if getattr(self, "_queued_prefetch_enabled", False):
+                if (
+                    self._sync_ctx.is_sync_leader
+                    and rid in self._queued_prefetch_pending
+                ):
+                    self._queued_prefetch_releases.add(
+                        self._queued_prefetch_pending[rid]
+                    )
             handle = self._prefetch_sessions.pop(rid, None)
             if handle is not None and self._sync_ctx.is_sync_leader:
                 # release seals the session, whose resource ledger survives
@@ -2415,6 +2758,8 @@ class FlexKVConnector:
     # ------------------------------------------------------------------
 
     def reset(self) -> None:
+        if getattr(self, "_store_batch_error", None):
+            raise RuntimeError(self._store_batch_error)
         ledger = getattr(self, "_async_store_ledger", None)
         if ledger is not None:
             ledger.fence()
@@ -2438,6 +2783,15 @@ class FlexKVConnector:
         # that the worker has stopped writing layer completion eventfds.
         load_reset_status = {"ok": True, "error": ""}
         if self._sync_ctx.is_sync_leader and self.kv_manager is not None:
+            if getattr(self, "_queued_prefetch_enabled", False):
+                try:
+                    self._queued_prefetch.reset()
+                except Exception as exc:
+                    load_reset_status = {
+                        "ok": False, "error": f"{type(exc).__name__}: {exc}"
+                    }
+                self._queued_prefetch_future = None
+                self._queued_prefetch_releases.clear()
             launched = list(dict.fromkeys(self._launched_load_tids))
             if launched:
                 try:
@@ -2485,6 +2839,10 @@ class FlexKVConnector:
             )
         if not load_reset_status["ok"]:
             raise RuntimeError(f"[FlexKV] {load_reset_status['error']}")
+        if getattr(self, "_queued_prefetch_enabled", False):
+            self._queued_prefetch_pending.clear()
+            self._queued_prefetch_ready.clear()
+            self._queued_prefetch_epoch = None
 
         # Drop pending lookups (cancel their held tasks on the leader).
         if self._sync_ctx.is_sync_leader and self.kv_manager is not None:
@@ -3654,41 +4012,66 @@ class FlexKVConnector:
             f"after {max_send_retries} attempts: {last_error}"
         )
 
-    def peek_cpu_prefix_batch(self, queries):
+    def _observe_cpu_prefix_batch(self, queries):
+        """Read-only runtime RPC on the cache leader, without a rank collective."""
+        payload = {"hits": [None] * len(queries), "errors": [None] * len(queries)}
+        try:
+            from flexkv.common.block import SequenceMeta
+            from flexkv.server.request import CpuPrefixProbeSpec
+
+            specs = []
+            positions = []
+            for i, (tokens, begin, end, namespace) in enumerate(queries):
+                try:
+                    if not 0 <= begin <= end <= len(tokens) or begin % self.page_size or end % self.page_size:
+                        raise ValueError("observation range must be page-aligned")
+                    seq = SequenceMeta(np.asarray(tokens, dtype=np.int64), self.page_size, namespace)
+                    specs.append(
+                        CpuPrefixProbeSpec(
+                            np.asarray(seq.block_hashes, dtype=np.int64),
+                            begin // self.page_size,
+                            end // self.page_size,
+                            self.page_size,
+                            self._swa_kv_pool is not None,
+                        )
+                    )
+                    positions.append(i)
+                except Exception as exc:
+                    payload["errors"][i] = str(exc)
+            if specs:
+                hits, errors = self.kv_manager.peek_cpu_prefix_batch(specs)
+                for i, spec, hit, error in zip(positions, specs, hits, errors):
+                    if error is None and (
+                        isinstance(hit, bool)
+                        or not isinstance(hit, int)
+                        or not 0 <= hit <= (spec.block_end - spec.block_start) * self.page_size
+                        or hit % self.page_size
+                    ):
+                        raise RuntimeError("CPU probe hit outside requested range")
+                    payload["hits"][i] = hit if error is None else None
+                    payload["errors"][i] = error
+        except Exception as exc:
+            payload = {"hits": [None] * len(queries), "errors": [str(exc)] * len(queries)}
+        return payload
+
+    def new_admission_probe_window(self, candidates_after):
+        return _AdmissionPrefixWindow(self, candidates_after)
+
+    def peek_cpu_prefix_batch(self, queries, *, admission_window=None, request_handle=None):
         """Observe (tokens, begin_token, end_token, namespace) in one RPC/frame."""
         if not queries:
             return []
         payload = {"hits": [None] * len(queries), "errors": [None] * len(queries)}
         if self._sync_ctx.is_sync_leader:
-            try:
-                from flexkv.common.block import SequenceMeta
-                from flexkv.server.request import CpuPrefixProbeSpec
-                specs = []
-                positions = []
-                for i, (tokens, begin, end, namespace) in enumerate(queries):
-                    try:
-                        if not 0 <= begin <= end <= len(tokens) or begin % self.page_size or end % self.page_size:
-                            raise ValueError("observation range must be page-aligned")
-                        seq = SequenceMeta(np.asarray(tokens, dtype=np.int64), self.page_size, namespace)
-                        specs.append(CpuPrefixProbeSpec(
-                            np.asarray(seq.block_hashes, dtype=np.int64),
-                            begin // self.page_size, end // self.page_size,
-                            self.page_size, self._swa_kv_pool is not None,
-                        ))
-                        positions.append(i)
-                    except Exception as exc:
-                        payload["errors"][i] = str(exc)
-                if specs:
-                    hits, errors = self.kv_manager.peek_cpu_prefix_batch(specs)
-                    for i, spec, hit, error in zip(positions, specs, hits, errors):
-                        if error is None and (isinstance(hit, bool) or not isinstance(hit, int)
-                                or not 0 <= hit <= (spec.block_end - spec.block_start) * self.page_size
-                                or hit % self.page_size):
-                            raise RuntimeError("CPU probe hit outside requested range")
-                        payload["hits"][i] = hit if error is None else None
-                        payload["errors"][i] = error
-            except Exception as exc:
-                payload = {"hits": [None] * len(queries), "errors": [str(exc)] * len(queries)}
+            if admission_window is None:
+                payload = self._observe_cpu_prefix_batch(queries)
+            else:
+                try:
+                    hit = admission_window.observe_on_leader(request_handle, queries[0])
+                    payload = {"hits": [hit], "errors": [None]}
+                except Exception as exc:
+                    # Keep all ranks on the authoritative fallback if observation fails.
+                    payload = {"hits": [None], "errors": [str(exc)]}
         if self._sync_ctx.needs_sync:
             payload = self._sync_ctx.scatter(payload, channel=FlexKVScatterChannel.LOOKUP)
         if len(payload["hits"]) != len(queries):

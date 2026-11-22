@@ -2,7 +2,9 @@
 
 from concurrent.futures import Future
 from functools import wraps
+from multiprocessing.connection import wait as wait_for_readers
 import queue
+import socket
 import threading
 
 
@@ -17,11 +19,45 @@ def on_runtime(method):
     return call
 
 
+class WakeupSocket:
+    """A selectable, coalescing notification. Only the owner drains it."""
+
+    def __init__(self, readers=()):
+        self._reader, self._writer = socket.socketpair()
+        self._reader.setblocking(False)
+        self._writer.setblocking(False)
+        self._readers = (self._reader, *readers)
+
+    def fileno(self):
+        return self._reader.fileno()
+
+    def set(self):
+        try:
+            self._writer.send(b"\0")
+        except BlockingIOError:
+            pass  # A full socket is already readable.
+
+    def clear(self):
+        try:
+            while self._reader.recv(65536):
+                pass
+        except BlockingIOError:
+            pass
+
+    def wait(self, timeout):
+        return bool(wait_for_readers(self._readers, timeout))
+
+    def close(self):
+        self._reader.close()
+        self._writer.close()
+
+
 class TaskRuntime:
     """Own engine state; callers wait on Futures without consuming result pipes.
 
-    Poll active work every 2ms because existing handles lack selectable
-    completion descriptors. When idle, sleep until a command or a retained
+    Watch local transfer result pipes together with submitted commands. The
+    poll timer also advances metadata, deadlines and nonselectable handles.
+    When idle, sleep until a command, a completion or a retained
     result expires, so a hot GPU cache does not pay for background polling.
     Each pass reserves at most one chunk/session to bound control work.
     """
@@ -45,6 +81,20 @@ class TaskRuntime:
 
     def start(self):
         self.thread.start()
+
+    def watch_transfer_completions(self):
+        """Enable readiness-driven I/O for the queued prefetch owner."""
+        assert self.is_owner
+        readers = [
+            reader for handle in self.engine.transfer_handles
+            if (reader := getattr(handle, "completion_reader", None)) is not None
+        ]
+        if readers and not isinstance(self.wake, WakeupSocket):
+            with self.state_lock:
+                wake = WakeupSocket(readers)
+                if self.wake.is_set():
+                    wake.set()
+                self.wake = wake
 
     def call(self, fn, *args, **kwargs):
         if self.is_owner:
@@ -93,6 +143,9 @@ class TaskRuntime:
                 self.engine._reap_completed_tasks()
                 coordinator = getattr(self.engine, "_prefetch", None)
                 submitted = coordinator.tick() if coordinator is not None else False
+                queued_prefetch = getattr(self.engine, "_queued_prefetch", None)
+                if queued_prefetch is not None:
+                    queued_prefetch.publish()
                 with self.changed:
                     self.changed.notify_all()
                 # Do not sleep while a second window slot can be filled. Once
@@ -129,11 +182,14 @@ class TaskRuntime:
                 future.set_exception(RuntimeError("FlexKV task runtime stopped"))
             with self.changed:
                 self.changed.notify_all()
+            if isinstance(self.wake, WakeupSocket):
+                self.wake.close()
 
     def stop(self):
         with self.state_lock:
-            self.stopping = True
-        self.wake.set()
+            if not self.stopping:
+                self.stopping = True
+                self.wake.set()
         if not self.is_owner:
             self.thread.join()
 

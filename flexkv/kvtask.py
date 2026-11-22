@@ -42,7 +42,7 @@ from flexkv.integration.dynamo.collector import KVEventCollector
 from flexkv.integration.sglang.lookup_metadata import (
     selected_placeholder as _l2_lookup_placeholder,
 )
-from flexkv.integration.sglang.l2_config import Switch
+from flexkv.integration.sglang.l2_config import Switch, uses_mooncake_prefetch
 from flexkv.metrics.collector import get_global_collector
 from flexkv.transfer_manager import TransferManagerMultiNodeHandle
 
@@ -1138,7 +1138,6 @@ class KVTaskEngine(KVTaskManager):
 
     def start(self) -> None:
         async_mooncake = Switch("FLEXKV_MOONCAKE_ASYNC_STORE_LOOKUP", False).exists()
-        async_l2 = Switch("FLEXKV_L2_ASYNC_RUNTIME").exists() and not async_mooncake
         if async_mooncake and not (
             self.cache_config.enable_remote
             and self.cache_config.use_mooncake_store_backend
@@ -1148,6 +1147,11 @@ class KVTaskEngine(KVTaskManager):
             raise ValueError(
                 "Async store lookup requires a local Mooncake index with remote storage enabled"
             )
+        async_l2 = (
+            Switch("FLEXKV_L2_ASYNC_RUNTIME").exists()
+            and not async_mooncake
+            and not uses_mooncake_prefetch(self.cache_config)
+        )
         if async_l2 and any(
             getattr(self.cache_config, name, False)
             for name in ("enable_remote", "enable_ssd", "use_mooncake_store_backend")
@@ -1235,6 +1239,18 @@ class KVTaskEngine(KVTaskManager):
         if self._runtime is None:
             raise RuntimeError("start the task engine before submitting prefetch")
         return self._prefetch.start(token_ids, options or self._prefetch_options, namespace, dp_client_id)
+
+    @on_runtime
+    def enable_queued_prefetch(self):
+        from flexkv.prefetch.queued import QueuedPrefetch
+
+        self.prefetch_capabilities()
+        queued = getattr(self, "_queued_prefetch", None)
+        if queued is None:
+            self._runtime.watch_transfer_completions()
+            queued = QueuedPrefetch(self._runtime, self._prefetch)
+            self._queued_prefetch = queued
+        return queued
 
     @on_runtime
     def progress_prefetch(

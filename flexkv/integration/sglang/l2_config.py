@@ -44,13 +44,23 @@ FLASH_DEFAULTS = {
 }
 
 
-def configuration():
+def uses_mooncake_prefetch(cache_config):
+    return (
+        getattr(cache_config, "use_mooncake_store_backend", False)
+        and getattr(cache_config, "enable_chunked_prefetch", False)
+    )
+
+
+def configuration(cache_config=None):
     profile = os.environ.get("FLEXKV_L2_PROFILE", "")
     if profile not in {"", "glm52", "dsv41"}:
         raise ValueError("FLEXKV_L2_PROFILE must be glm52 or dsv41")
     values = {name: Switch(name).exists() for name in FLASH_DEFAULTS}
-    # CPU-only async stores require the L2 owner. Mooncake has its own opt-in.
+    async_mooncake = values["FLEXKV_MOONCAKE_ASYNC_STORE_LOOKUP"]
+    # Mooncake uses TaskRuntime. The Flash async runtime is CPU-only.
+    if async_mooncake or uses_mooncake_prefetch(cache_config):
+        values["FLEXKV_L2_ASYNC_RUNTIME"] = False
     values["FLEXKV_L2_ASYNC_STORE"] &= values["FLEXKV_L2_ASYNC_RUNTIME"]
-    values["FLEXKV_L2_ASYNC_STORE"] |= values["FLEXKV_MOONCAKE_ASYNC_STORE_LOOKUP"]
+    values["FLEXKV_L2_ASYNC_STORE"] |= async_mooncake
     values["FLEXKV_L2_ASYNC_BATCH_ENQUEUE"] &= values["FLEXKV_L2_ASYNC_STORE"]
     return values

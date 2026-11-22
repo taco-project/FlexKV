@@ -72,7 +72,7 @@ def start(env, **options):
     return h
 
 
-def finish(env, graph, bitmap=None, failed=False, missing=False):
+def write_and_report(env, graph, bitmap=None, missing=False):
     op = next(iter(graph._op_map.values()))
     bitmap = bitmap if bitmap is not None else (True,) * len(op.dst_block_ids)
     # Remote values keyed by the full prefix hash; place in actual allocated slots.
@@ -87,6 +87,10 @@ def finish(env, graph, bitmap=None, failed=False, missing=False):
                 graph.graph_id, op.op_id, num_blocks=len(bitmap), block_results=bitmap
             )
         )
+
+
+def finish(env, graph, bitmap=None, failed=False, missing=False):
+    write_and_report(env, graph, bitmap, missing)
     env.c.on_completion(CompletedOp(graph.graph_id, -1, failed=failed))
 
 
@@ -132,7 +136,19 @@ def test_real_data_chunk_hash_offsets_and_invisible_staging(env):
     finish(env, env.sent[1])
     env.c.tick()
     assert env.cpu.match(seq).num_ready_matched_blocks == 0
-    finish(env, env.sent[0])
+    first = env.sent[0]
+    write_and_report(env, first)
+    env.c.tick()
+    assert env.cpu.match(seq).num_ready_matched_blocks == 0
+    env.c.on_completion(CompletedOp.completed_graph(first.graph_id))
+    env.c.tick()
+    assert not env.c.snapshot(h).terminal
+    prefix = env.cpu.match(seq)
+    assert prefix.num_ready_matched_blocks == 4
+    expected_prefix = np.repeat(
+        (seq.block_hashes[:4].astype(np.uint64) & 255)[:, None], 16, axis=1
+    )
+    np.testing.assert_array_equal(env.data[prefix.physical_blocks[:4]], expected_prefix)
     for _ in range(20):
         env.c.tick()
         for graph in list(env.sent):

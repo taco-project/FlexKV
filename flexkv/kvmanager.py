@@ -343,6 +343,11 @@ class KVManager:
     ) -> Dict[PrefetchHandle, PrefetchSnapshot]:
         return self.progress_prefetch(handles)
 
+    def enable_queued_prefetch(self):
+        if self.server_client_mode:
+            raise RuntimeError("queued prefetch requires the in-process FlexKV runtime")
+        return self.kv_task_engine.enable_queued_prefetch()
+
     def notify_prefetch_demand(
         self, handles: Sequence[PrefetchHandle]
     ) -> Dict[PrefetchHandle, PrefetchSnapshot]:
