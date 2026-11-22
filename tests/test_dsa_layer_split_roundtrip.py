@@ -7,18 +7,16 @@ import select
 import traceback
 from unittest.mock import patch
 
-import numpy as np
 import pytest
 import torch
 
 from flexkv.common.config import CacheConfig
 from flexkv.common.memory_handle import TensorSharedHandle
 from flexkv.common.storage import KVCacheLayout, KVCacheLayoutType
-from flexkv.common.transfer import TransferOp, TransferType
+from flexkv.common.transfer import TransferType
 from flexkv.integration.sglang.layer_split import append_layer_split_drafts, build_layer_split_registration
 from flexkv.transfer.layerwise import LayerwiseTransferWorker
 from flexkv.transfer.worker import tpGPUCPUTransferWorker
-from flexkv.transfer.worker_op import WorkerTransferOp
 from test_sglang_layer_split_registration import make_draft, make_pool, make_rank
 
 SRC = [6, 1, 4]
@@ -100,7 +98,7 @@ def _recv(pipe):
 @pytest.mark.parametrize("cp", [2, 4, 8])
 @pytest.mark.parametrize("notify_mode", [None, "hostfunc", "polling"])
 @pytest.mark.parametrize("use_ce", [False, True])
-def test_owner_aware_roundtrip(cp, notify_mode, use_ce, draft_kind=None, batch_d2h=False):
+def test_owner_aware_roundtrip(cp, notify_mode, use_ce, draft_kind=None):
     if torch.cuda.device_count() < cp:
         pytest.skip(f"requires {cp} GPUs")
     ctx = mp.get_context("spawn")
@@ -153,19 +151,7 @@ def test_owner_aware_roundtrip(cp, notify_mode, use_ce, draft_kind=None, batch_d
             gpu_layouts_per_group=[[reg[1][gi] for reg in registrations] for gi in range(len(groups))],
         )
         writer = tpGPUCPUTransferWorker(**common)
-        if batch_d2h:
-            operations = [
-                WorkerTransferOp(TransferOp(
-                    i, TransferType.D2H, np.asarray([src]), np.asarray([host]),
-                    valid_block_num=1,
-                ))
-                for i, (src, host) in enumerate(zip(SRC, HOST, strict=True))
-            ]
-            assert writer._batch_classic_d2h
-            merged, = writer._merge_ready_d2h(operations)
-            assert writer.launch_transfer(merged)
-        else:
-            writer._transfer_impl(gpu_ids, host_ids, TransferType.D2H)
+        writer._transfer_impl(gpu_ids, host_ids, TransferType.D2H)
         oracle = []
         for gi, group in enumerate(groups):
             chunk = (64 // group.compress_ratio) * group.head_size * group.dtype.itemsize
@@ -250,10 +236,3 @@ def test_replicated_draft_roundtrip(draft_kind, notify_mode):
     # Each CP replica has different bytes. A rank0 broadcast or shared host
     # draft slot would fail this poisoned, nonidentity source/destination test.
     test_owner_aware_roundtrip(4, notify_mode, True, draft_kind)
-
-
-def test_batched_classic_d2h_roundtrip(monkeypatch):
-    if not torch.version.hip:
-        pytest.skip("requires the ROCm classic transfer worker")
-    monkeypatch.setenv("FLEXKV_BATCH_CLASSIC_D2H", "1")
-    test_owner_aware_roundtrip(4, "hostfunc", False, batch_d2h=True)

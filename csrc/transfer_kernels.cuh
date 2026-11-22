@@ -21,10 +21,6 @@ namespace flexkv {
 
 constexpr int kClassicFloat4AlignBytes = 16;
 
-#if defined(FLEXKV_USE_ROCM)
-using ClassicCopyVec = uint32_t __attribute__((ext_vector_type(4)));
-#endif
-
 inline bool use_float4_kernel_path(int64_t chunk_size_in_bytes,
                                    int64_t gpu_startoff_inside_chunks,
                                    int64_t cpu_startoff_inside_chunks) {
@@ -212,21 +208,6 @@ __global__ void transfer_kv_blocks_kernel(
       int64_t *dst_chunk_ptr =
           is_host_to_device ? gpu_chunk_ptr : cpu_chunk_ptr;
 
-#if defined(FLEXKV_USE_ROCM)
-      // HIP host-pool views and GPU block strides can make a chunk unaligned,
-      // even when the supplied transfer size and offsets are multiples of 16.
-      const uintptr_t endpoints = reinterpret_cast<uintptr_t>(src_chunk_ptr) |
-                                  reinterpret_cast<uintptr_t>(dst_chunk_ptr);
-      if (endpoints % alignof(ClassicCopyVec) == 0) {
-        const auto *src = reinterpret_cast<const ClassicCopyVec *>(src_chunk_ptr);
-        auto *dst = reinterpret_cast<ClassicCopyVec *>(dst_chunk_ptr);
-        for (int64_t idx = lane_id; idx < copy_size_in_float4; idx += 32) {
-          const ClassicCopyVec value = __builtin_nontemporal_load(src + idx);
-          __builtin_nontemporal_store(value, dst + idx);
-        }
-        continue;
-      }
-#endif
       for (int64_t idx = lane_id; idx < copy_size_in_float4; idx += 32) {
         float4 element =
             classic_load_f4(&FLEXKV_FLOAT4_PTR(src_chunk_ptr)[idx]);
