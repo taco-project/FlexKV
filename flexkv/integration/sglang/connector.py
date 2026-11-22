@@ -2602,6 +2602,15 @@ class FlexKVConnector:
         if not self._chunked_prefetch or self._chunked_prefetch_options.policy != "timeout":
             return {}
 
+        if getattr(self, "_queued_prefetch_enabled", False):
+            # PREFETCH_BATCH already replicated additions and retirements on every rank.
+            ready = {}
+            for rid in request_ids:
+                record = self._queued_prefetch_ready.get(rid)
+                if record is not None and record[1].completed_prefix_end > 0:
+                    ready[rid] = record[1].completed_prefix_end
+            return ready
+
         ready = {}
         if self._sync_ctx.is_sync_leader:
             handles = {}
