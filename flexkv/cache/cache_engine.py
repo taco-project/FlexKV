@@ -2004,7 +2004,9 @@ class GlobalCacheEngine:
             slot_mapping: np.ndarray,
             dp_client_id: int,
             temp_cache_strategy: CacheStrategy = DEFAULT_CACHE_STRATEGY,
-            namespace: Optional[List[str]] = None) \
+            namespace: Optional[List[str]] = None,
+            *,
+            prepared_remote_match: Optional[MatchResultAccel] = None) \
                 -> Tuple[TransferOpGraph, np.ndarray, Callable, Dict, int]:
         self._check_input(token_ids, token_mask, slot_mapping)
         # ignore the last incomplete block
@@ -2043,6 +2045,7 @@ class GlobalCacheEngine:
                 gpu_block_ids,
                 temp_cache_strategy,
                 dp_client_id,
+                prepared_remote_match=prepared_remote_match,
             )
 
         transfer_graph, task_end_op_id = add_virtual_op_for_multiple_finished_ops(
@@ -2087,7 +2090,9 @@ class GlobalCacheEngine:
             block_mask_end: int,
             gpu_block_ids: np.ndarray,
             temp_cache_strategy: CacheStrategy,
-            dp_client_id: int) \
+            dp_client_id: int,
+            *,
+            prepared_remote_match: Optional[MatchResultAccel] = None) \
                 -> PutTransferPlan:
         """
         transfer pattern:
@@ -2116,7 +2121,8 @@ class GlobalCacheEngine:
         if self.index_accel:
             cpu_matched_result, ssd_matched_result, remote_matched_result = self.match_all_accel(sequence_meta,
                                                                                                temp_cache_strategy=temp_cache_strategy,
-                                                                                               is_get=False)
+                                                                                               is_get=False,
+                                                                                               prepared_remote_match=prepared_remote_match)
         else:
             cpu_matched_result, ssd_matched_result, remote_matched_result = self.match_all(sequence_meta,
                                                                                            temp_cache_strategy=temp_cache_strategy)
@@ -3283,7 +3289,9 @@ class GlobalCacheEngine:
     def match_all_accel(self,
                         sequence_meta: SequenceMeta,
                         temp_cache_strategy: CacheStrategy = DEFAULT_CACHE_STRATEGY,
-                        is_get: bool = True) \
+                        is_get: bool = True,
+                        *,
+                        prepared_remote_match: Optional[MatchResultAccel] = None) \
                             -> Tuple[MatchResultAccel, MatchResultAccel, MatchResultAccel]:
         cpu_matched_result = MatchResultAccel()
         ssd_matched_result = MatchResultAccel()
@@ -3293,7 +3301,9 @@ class GlobalCacheEngine:
         if self.ssd_cache_engine and not temp_cache_strategy.ignore_ssd:
             ssd_matched_result = self.ssd_cache_engine.match(sequence_meta)
         if self.remote_cache_engine and not temp_cache_strategy.ignore_remote:
-            if self.enable_kv_sharing:
+            if prepared_remote_match is not None:
+                remote_matched_result = prepared_remote_match
+            elif self.enable_kv_sharing:
                 if is_get:
                     remote_matched_result = self.remote_cache_engine.match_all(sequence_meta)
                 else:

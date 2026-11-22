@@ -281,6 +281,7 @@ from flexkv.transfer.compression.common.strategy import (
     NullCompressionStrategy,
 )
 from flexkv.transfer.worker_op import (
+    TransferWorkerError,
     WorkerLayerwiseTransferOp,
     WorkerTransferOp,
     WorkerTransferResult,
@@ -761,6 +762,15 @@ class TransferWorkerBase(ABC):
             }
         self.transfer_conn.send(reply)
 
+    def _stop_with_unknown_dma(self, reason: str) -> None:
+        # Wake the owner even if native cleanup blocks before the process exits.
+        try:
+            self.finished_ops_queue.put(
+                TransferWorkerError(f"worker {self.worker_id}: {reason}")
+            )
+        finally:
+            raise SystemExit(reason)
+
     def run(self) -> None:
         """Main loop for the worker process.
 
@@ -835,6 +845,11 @@ class TransferWorkerBase(ABC):
                             str(e),
                             exc_info=True,
                         )
+                        if is_layerwise:
+                            failure_writer = getattr(self, "_layer_failure_writer", None)
+                            if failure_writer is not None:
+                                failure_writer.close()
+                            self._stop_with_unknown_dma(f"layerwise transfer failed: {e}")
                     finally:
                         if nvtx_pushed:
                             nvtx.pop_range()

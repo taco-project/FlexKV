@@ -17,7 +17,7 @@ from flexkv.integration.sglang.l2_config import (
 @pytest.fixture(autouse=True)
 def clean_environment(monkeypatch):
     for name in list(os.environ):
-        if name.startswith("FLEXKV_L2_"):
+        if name.startswith("FLEXKV_L2_") or name == "FLEXKV_MOONCAKE_ASYNC_STORE_LOOKUP":
             monkeypatch.delenv(name)
 
 
@@ -55,6 +55,17 @@ def test_explicit_opt_out_is_honored(monkeypatch):
     assert not values["FLEXKV_L2_ASYNC_RUNTIME"]
     assert not values["FLEXKV_L2_ASYNC_STORE"]
     assert not values["FLEXKV_L2_ASYNC_BATCH_ENQUEUE"]
+
+
+def test_mooncake_lookup_explicitly_selects_store_receipts(monkeypatch):
+    monkeypatch.setenv("FLEXKV_L2_PROFILE", "dsv41")
+    monkeypatch.setenv("FLEXKV_MOONCAKE_ASYNC_STORE_LOOKUP", "1")
+    cache_config = NS(use_mooncake_store_backend=True, enable_chunked_prefetch=True)
+    values = configuration(cache_config)
+    assert values["FLEXKV_MOONCAKE_ASYNC_STORE_LOOKUP"]
+    assert values["FLEXKV_L2_ASYNC_STORE"]
+    assert values["FLEXKV_L2_ASYNC_BATCH_ENQUEUE"]
+    assert not values["FLEXKV_L2_ASYNC_RUNTIME"]
 
 
 @pytest.mark.parametrize("explicit_runtime_opt_in", [False, True])

@@ -29,6 +29,7 @@ FLASH_DEFAULTS = {
     "FLEXKV_L2_CPU_SLOT": "1",
     "FLEXKV_L2_STEADY_CPU_SLOT": "1",
     "FLEXKV_L2_ASYNC_STORE": "1",
+    "FLEXKV_MOONCAKE_ASYNC_STORE_LOOKUP": "0",
     "FLEXKV_L2_ASYNC_RUNTIME": "1",
     "FLEXKV_L2_ASYNC_HANDOFF": "1",
     "FLEXKV_L2_COMPACT_POLL": "1",
@@ -55,11 +56,11 @@ def configuration(cache_config=None):
     if profile not in {"", "glm52", "dsv41"}:
         raise ValueError("FLEXKV_L2_PROFILE must be glm52 or dsv41")
     values = {name: Switch(name).exists() for name in FLASH_DEFAULTS}
-    # Mooncake prefetch provides its own task owner. The Flash async Store
-    # path is only valid with the CPU-only L2 owner.
-    if uses_mooncake_prefetch(cache_config):
+    async_mooncake = values["FLEXKV_MOONCAKE_ASYNC_STORE_LOOKUP"]
+    # Mooncake uses TaskRuntime. The Flash async runtime is CPU-only.
+    if async_mooncake or uses_mooncake_prefetch(cache_config):
         values["FLEXKV_L2_ASYNC_RUNTIME"] = False
-    # Explicitly disabling the owner keeps PUTs on the original caller path.
     values["FLEXKV_L2_ASYNC_STORE"] &= values["FLEXKV_L2_ASYNC_RUNTIME"]
+    values["FLEXKV_L2_ASYNC_STORE"] |= async_mooncake
     values["FLEXKV_L2_ASYNC_BATCH_ENQUEUE"] &= values["FLEXKV_L2_ASYNC_STORE"]
     return values

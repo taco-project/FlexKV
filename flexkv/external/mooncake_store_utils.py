@@ -904,7 +904,9 @@ class MooncakeStoreCacheEngine:
                 break
         return matched
 
-    def _joint_match_length(self, block_hashes: List[str]) -> Tuple[int, int, int]:
+    def _joint_match_length(
+        self, block_hashes: List[str], *, query_client: Optional[MooncakeStoreClient] = None
+    ) -> Tuple[int, int, int]:
         """Return (joint_matched, kv_matched, swa_hit_blocks).
 
         Semantics
@@ -932,15 +934,16 @@ class MooncakeStoreCacheEngine:
         n_blocks = len(block_hashes)
         if n_blocks == 0:
             return 0, 0, 0
+        client = self.mooncake_store_client if query_client is None else query_client
         kv_keys = [self._build_pool_key(h, PoolKind.KV) for h in block_hashes]
         if not self._swa_enabled:
-            kv_matched = self.mooncake_store_client.batch_exists(kv_keys)
+            kv_matched = client.batch_exists(kv_keys)
             return kv_matched, kv_matched, 0
 
         swa_keys = [self._build_pool_key(h, PoolKind.SWA) for h in block_hashes]
         flexkv_logger.debug(f"[MooncakeStoreCacheEngine] _joint_match_length kv_keys: {kv_keys}")
         flexkv_logger.debug(f"[MooncakeStoreCacheEngine] _joint_match_length swa_keys: {swa_keys}")
-        raw = self.mooncake_store_client.batch_exists_impl(kv_keys + swa_keys)
+        raw = client.batch_exists_impl(kv_keys + swa_keys)
         flexkv_logger.debug(f"[MooncakeStoreCacheEngine] _joint_match_length raw: {raw}")
         kv_exists = raw[:n_blocks]
         swa_exists = raw[n_blocks:]
@@ -993,7 +996,9 @@ class MooncakeStoreCacheEngine:
     # Public interface (matches CacheEngineAccel)
     # ------------------------------------------------------------------
 
-    def match(self, sequence_meta: SequenceMeta) -> MatchResultAccel:
+    def match(
+        self, sequence_meta: SequenceMeta, *, query_client: Optional[MooncakeStoreClient] = None
+    ) -> MatchResultAccel:
         """KV longest prefix + optional SWA tail joint hit (single RPC)."""
         n_blocks = sequence_meta.num_blocks
         if n_blocks == 0:
@@ -1010,7 +1015,7 @@ class MooncakeStoreCacheEngine:
             )
 
         block_hashes = [str(sequence_meta.block_hashes[i]) for i in range(n_blocks)]
-        joint_matched, kv_matched, swa_hit = self._joint_match_length(block_hashes)
+        joint_matched, kv_matched, swa_hit = self._joint_match_length(block_hashes, query_client=query_client)
 
         return MatchResultAccel(
             num_ready_matched_blocks=joint_matched,

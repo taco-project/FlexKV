@@ -37,7 +37,7 @@ def enqueue_many(ledger, members):
             limit = max(0, min(len(members), ledger.capacity - len(ledger.jobs)))
             for index in range(limit):
                 try:
-                    future = ledger._runtime().submit(ledger._execute, members[index])
+                    future = ledger.submit(members[index])
                 except queue.Full:
                     break
                 owned[index]["future"] = future

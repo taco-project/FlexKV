@@ -7,6 +7,7 @@ shutdown before ``_worker_process`` performs its single cleanup in ``finally``.
 """
 
 import types
+from unittest.mock import Mock
 
 import pytest
 
@@ -109,3 +110,28 @@ def test_drained_sentinel_defers_shutdown_to_worker_process(monkeypatch):
     assert launched == [1, 2]
     assert [item[0] for item in worker.finished_ops_queue.items] == [1, 2]
     assert shutdowns == []
+
+
+@pytest.mark.parametrize("has_failure_pipe", [False, True])
+def test_layerwise_submit_failure_wakes_owner_without_completing_op(monkeypatch, has_failure_pipe):
+    from flexkv.common.transfer import TransferType
+    from flexkv.transfer.worker import TransferWorkerBase
+    from flexkv.transfer.worker_op import TransferWorkerError
+
+    op = _FakeOp(17)
+    op.transfer_type = TransferType.LAYERWISE
+    op.src_block_ids_h2d = [0]
+    worker, _, _ = _worker(_SentinelPipe([op, None]), monkeypatch)
+    worker.launch_transfer = Mock(side_effect=RuntimeError("callback submission failed"))
+    worker._stop_with_unknown_dma = types.MethodType(TransferWorkerBase._stop_with_unknown_dma, worker)
+    if has_failure_pipe:
+        worker._layer_failure_writer = Mock()
+
+    with pytest.raises(SystemExit, match="callback submission failed"):
+        worker.run()
+
+    if has_failure_pipe:
+        worker._layer_failure_writer.close.assert_called_once_with()
+    fatal, = worker.finished_ops_queue.items
+    assert isinstance(fatal, TransferWorkerError)
+    assert "callback submission failed" in str(fatal)

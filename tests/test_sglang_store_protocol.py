@@ -9,6 +9,7 @@ import torch
 from flexkv.integration.sglang.comm import FlexKVComm, FlexKVScatterChannel
 from flexkv.integration.sglang.connector import FlexKVConnector
 from flexkv.common.request import KVResponseStatus
+from flexkv.common.type import MatchResultAccel
 
 
 def test_device_prefix_agreement_avoids_collective_for_one_rank():
@@ -155,7 +156,8 @@ def test_store_start_tracks_task_on_nonleader_rank():
     )
 
 
-def test_store_leader_accepts_pinned_sideband_cpu_mapping():
+@pytest.mark.parametrize("match", [None, MatchResultAccel(num_matched_blocks=2)], ids=["ordinary", "prepared"])
+def test_store_leader_accepts_pinned_sideband_cpu_mapping(match):
     connector = FlexKVConnector.__new__(FlexKVConnector)
     connector.page_size = 1
     connector._swa_kv_pool = None
@@ -179,8 +181,15 @@ def test_store_leader_accepts_pinned_sideband_cpu_mapping():
     connector._log_cache_op = MagicMock()
     cpu_mapping = torch.tensor([4, 5, 8, 9], dtype=torch.int64)
 
-    assert connector.store_kv("request", [1, 2, 3, 4], cpu_mapping, namespace=["tenant"]) == 17
-    assert connector.kv_manager.put_match.call_args.kwargs["namespace"] == ["tenant"]
+    assert connector.store_kv(
+        "request", [1, 2, 3, 4], cpu_mapping, namespace=["tenant"], prepared_remote_match=match
+    ) == 17
+    match_args = connector.kv_manager.put_match.call_args.kwargs
+    assert match_args["namespace"] == ["tenant"]
+    if match is None:
+        assert "prepared_remote_match" not in match_args
+    else:
+        assert match_args["prepared_remote_match"] is match
     launch = connector.kv_manager.launch.call_args.kwargs
     assert launch["slot_mappings"][0].tolist() == [4, 8]
     assert launch["swa_slot_mappings"] == [None]

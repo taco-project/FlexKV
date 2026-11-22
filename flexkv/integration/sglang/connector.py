@@ -56,6 +56,7 @@ from flexkv.common.config import (
 )
 from flexkv.common.request import KVResponseStatus
 from flexkv.common.storage import KVCacheLayout, KVCacheLayoutType
+from flexkv.common.type import MatchResultAccel
 from flexkv.integration.config import FlexKVConfig
 from flexkv.kvmanager import KVManager
 from flexkv.server.client import KVTPClient
@@ -1770,6 +1771,7 @@ class FlexKVConnector:
         namespace: Optional[List[str]] = None,
         *,
         swa_indices: Optional[torch.Tensor] = None,
+        prepared_remote_match: Optional[MatchResultAccel] = None,
     ) -> int:
         """Schedule a write back from GPU into FlexKV.
 
@@ -1785,7 +1787,9 @@ class FlexKVConnector:
             raise RuntimeError(self._store_batch_error)
         member = StoreKVRequest(rid, token_ids, kv_indices, sglang_req_id, namespace, swa_indices)
         launches = []
-        context, indices, start = self._prepare_store_start(member, launches)
+        context, indices, start = self._prepare_store_start(
+            member, launches, prepared_remote_match=prepared_remote_match
+        )
         if start is None:
             return -1
         self._launch_store_tasks(launches)
@@ -1878,7 +1882,10 @@ class FlexKVConnector:
         self._store_batch_error = None
         return task_ids
 
-    def _prepare_store_start(self, member: StoreKVRequest, launches: List[_StoreLaunch]):
+    def _prepare_store_start(
+        self, member: StoreKVRequest, launches: List[_StoreLaunch], *,
+        prepared_remote_match: Optional[MatchResultAccel] = None,
+    ):
         rid, token_ids, kv_indices = member.rid, member.token_ids, member.kv_indices
         swa_indices, namespace, sglang_req_id = member.swa_indices, member.namespace, member.sglang_req_id
         if rid in self._inflight_stores:
@@ -1932,8 +1939,12 @@ class FlexKVConnector:
             match_error: Optional[Exception] = None
             try:
                 with self._store_profile_scope("flexkv.connector.store.put_match"):
+                    lookup = (
+                        {} if prepared_remote_match is None
+                        else {"prepared_remote_match": prepared_remote_match}
+                    )
                     res = self.kv_manager.put_match(
-                        token_ids=token_ids_np, token_mask=None, namespace=namespace
+                        token_ids=token_ids_np, token_mask=None, namespace=namespace, **lookup
                     )
             except Exception as exc:  # noqa: BLE001
                 match_error = exc
@@ -2095,8 +2106,11 @@ class FlexKVConnector:
         from .async_store import StoreLedger
 
         if self._async_store_ledger is None:
+            lookup = None
+            if self._sync_ctx.is_sync_leader and self._l2_features["FLEXKV_MOONCAKE_ASYNC_STORE_LOOKUP"]:
+                lookup = self.kv_manager.kv_task_engine.submit_store_lookup
             self._async_store_ledger = StoreLedger(
-                self, type(self).store_kv, type(self)._check_completed_stores
+                self, type(self).store_kv, type(self)._check_completed_stores, lookup=lookup
             )
         return self._async_store_ledger
 
@@ -2587,6 +2601,15 @@ class FlexKVConnector:
         """Return ordering hints without demanding, consuming or releasing prefetches."""
         if not self._chunked_prefetch or self._chunked_prefetch_options.policy != "timeout":
             return {}
+
+        if getattr(self, "_queued_prefetch_enabled", False):
+            # PREFETCH_BATCH already replicated additions and retirements on every rank.
+            ready = {}
+            for rid in request_ids:
+                record = self._queued_prefetch_ready.get(rid)
+                if record is not None and record[1].completed_prefix_end > 0:
+                    ready[rid] = record[1].completed_prefix_end
+            return ready
 
         ready = {}
         if self._sync_ctx.is_sync_leader:
@@ -3964,15 +3987,21 @@ class FlexKVConnector:
                     send_fds(sock, fds, struct.pack("i", counter_id))
                 sock.settimeout(30.0)
                 try:
-                    ack = sock.recv(1)
+                    ack, fds, flags, _ = socket.recv_fds(sock, 1, 1, socket.MSG_CMSG_CLOEXEC)
                 except socket.timeout as exc:
                     raise RuntimeError(
                         "Timed out waiting for ACK from FlexKV layerwise worker"
                     ) from exc
-                if not ack or ack[0] != 1:
+                if ack != b"\x01" or flags & socket.MSG_CTRUNC or len(fds) > 1:
+                    for fd in fds:
+                        os.close(fd)
                     raise RuntimeError(
                         f"FlexKV layerwise worker NACK'd eventfd transfer (ack={ack!r})"
                     )
+                # Older workers ACK without passing a failure fd.
+                reader = os.fdopen(fds[0], "rb", buffering=0) if fds else None
+                for event in self.layer_done_counter.events:
+                    event.worker_failure_reader = reader
                 logger.info(
                     "[FlexKV] Eventfd handshake complete %s counters=%d layers=%d",
                     self._label,
