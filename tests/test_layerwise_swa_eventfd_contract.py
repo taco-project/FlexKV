@@ -23,4 +23,7 @@ def test_dense_layer_waits_for_swa_before_notification() -> None:
         "        swa_slots_for_orig_(orig, swa_active) > 0) {\n"
         "      work_origs.push_back(orig);"
     ) in source
-    assert "int slots_per_gpu = members_this_layer + swa_slots;" in source
+    multi_group = source.split("void LayerwiseTransferGroup::layerwise_transfer_multi_group(", 1)[1]
+    swa_launch = multi_group.index("launch_swa_mg_h2d_for_gpu_(d, orig")
+    submitted = multi_group.index("drain_gpu_futures(futures, gpu_errors);", swa_launch)
+    assert submitted < multi_group.index("layer_done_callback(", submitted)

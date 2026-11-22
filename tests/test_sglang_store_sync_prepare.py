@@ -70,6 +70,7 @@ def test_duplicate_store_cannot_replace_an_inflight_owner():
 @pytest.mark.parametrize("first", ["timeout", "exception", "missing"])
 def test_wait_retains_owner_until_the_synchronized_completion_sweep(first):
     connector = leader()
+    connector.cache_config = SimpleNamespace(enable_ssd=False, enable_remote=True)
     connector._inflight_stores = {"request": 17}
     context = SimpleNamespace(task_id=17)
     connector._inflight_store_contexts = {"request": context}
@@ -77,15 +78,23 @@ def test_wait_retains_owner_until_the_synchronized_completion_sweep(first):
                {} if first == "missing" else
                {17: KVResponse(KVResponseStatus.TIMEOUT, 17, None)})
     success = {17: KVResponse(KVResponseStatus.SUCCESS, 17, None)}
-    connector.kv_manager.wait.side_effect = [initial, success, success]
+    tail_pending = {17: KVResponse(KVResponseStatus.TIMEOUT, 17, None)}
+    connector.kv_manager.wait.side_effect = [
+        initial, success, tail_pending, success, success
+    ]
     assert connector.wait_store("request", timeout=0) is False
     assert connector._inflight_stores == {"request": 17}
     assert connector._inflight_store_contexts["request"] is context
     assert connector.wait_store("request", timeout=0) is True
     assert connector._inflight_stores == {"request": 17}
-    connector.kv_manager.wait.assert_called_with([17], timeout=0, completely=True)
+    # The explicit wait fences the GPU source. L3 completion remains tracked
+    # by task ID even after the replicated sweep releases the request owner.
+    connector.kv_manager.wait.assert_called_with([17], timeout=0, completely=False)
     assert connector.check_completed_stores() == ["request"]
     assert connector._inflight_stores == {} and connector._inflight_store_contexts == {}
+    assert connector._store_tail_tasks == {17: context}
+    assert connector.check_completed_stores() == []
+    assert not connector._store_tail_tasks
 
 
 def test_follower_wait_never_retires_source_ownership_locally():

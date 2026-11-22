@@ -6,7 +6,12 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 
 import pytest
-from flexkv.integration.sglang.l2_config import FLASH_DEFAULTS, Switch, configuration
+from flexkv.integration.sglang.l2_config import (
+    FLASH_DEFAULTS,
+    Switch,
+    configuration,
+    uses_mooncake_prefetch,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -52,6 +57,23 @@ def test_explicit_opt_out_is_honored(monkeypatch):
     assert not values["FLEXKV_L2_ASYNC_BATCH_ENQUEUE"]
 
 
+@pytest.mark.parametrize("explicit_runtime_opt_in", [False, True])
+def test_mooncake_chunked_prefetch_uses_its_own_owner(monkeypatch, explicit_runtime_opt_in):
+    monkeypatch.setenv("FLEXKV_L2_PROFILE", "dsv41")
+    if explicit_runtime_opt_in:
+        monkeypatch.setenv("FLEXKV_L2_ASYNC_RUNTIME", "1")
+    before = dict(os.environ)
+    expected = configuration()
+    cache_config = NS(use_mooncake_store_backend=True, enable_chunked_prefetch=True)
+    expected.update(
+        FLEXKV_L2_ASYNC_RUNTIME=False,
+        FLEXKV_L2_ASYNC_STORE=False,
+        FLEXKV_L2_ASYNC_BATCH_ENQUEUE=False,
+    )
+    assert configuration(cache_config) == expected
+    assert dict(os.environ) == before
+
+
 def engine_class():
     path = Path(__file__).resolve().parents[2] / "flexkv/kvtask.py"
     root = ast.parse(path.read_text())
@@ -71,7 +93,7 @@ def engine_class():
         def start(self):
             self.started = True
 
-    scope = {"Base": Base, "Switch": Switch}
+    scope = {"Base": Base, "Switch": Switch, "uses_mooncake_prefetch": uses_mooncake_prefetch}
     exec(
         compile(
             ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[])),

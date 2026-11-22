@@ -22,7 +22,7 @@ from flexkv.transfer.scheduler import TransferScheduler
 from flexkv.transfer import trace
 from flexkv.transfer.transfer_engine import TransferEngine
 from flexkv.transfer.worker import WorkerHandle
-from flexkv.transfer.worker_op import WorkerTransferResult
+from flexkv.transfer.worker_op import TransferWorkerError, WorkerTransferResult
 
 pytestmark = pytest.mark.unit
 
@@ -50,6 +50,7 @@ class _Worker:
 
     def __init__(self, submissions):
         self.transfer_conn = SimpleNamespace(send=submissions.put)
+        self._remote_sender = None
 
 
 def _graph(kind, blocks, graph_id, *, swa=False):
@@ -74,7 +75,7 @@ def _graph(kind, blocks, graph_id, *, swa=False):
 
 
 @contextlib.contextmanager
-def _engine(pp_size=1):
+def _engine(pp_size=1, *, process=None, trace_enabled=True):
     """Run the actual selector loop with controlled worker completions."""
     engine = TransferEngine.__new__(TransferEngine)
     engine.scheduler = TransferScheduler()
@@ -96,6 +97,8 @@ def _engine(pp_size=1):
     engine._num_layers_for_local_pp_stage = 2
     submissions = queue.Queue()
     worker = _Worker(submissions)
+    if process is not None:
+        worker = WorkerHandle(0, worker.transfer_conn, process, None)
     siblings = {WorkerKey(pp_rank=i): worker for i in range(pp_size)}
     engine._worker_map = {
         TransferType.D2H: siblings, TransferType.H2D: siblings,
@@ -107,7 +110,7 @@ def _engine(pp_size=1):
     thread = threading.Thread(target=engine._scheduler_loop, daemon=True)
     with patch('flexkv.transfer.transfer_engine.nvtx.start_range', return_value=None), \
          patch('flexkv.transfer.transfer_engine.nvtx.end_range'), \
-         patch.object(trace, '_TRACE_ON', True):
+         patch.object(trace, '_TRACE_ON', trace_enabled):
         thread.start()
         try:
             yield engine, submissions
@@ -127,6 +130,39 @@ def _engine(pp_size=1):
 
 def _messages(engine, count):
     return [engine.completed_queue.get(timeout=5) for _ in range(count)]
+
+
+@pytest.mark.parametrize("hard_exit", [False, True])
+def test_worker_loss_wakes_owner_and_quarantines_inflight_slots(hard_exit):
+    ctx = mp.get_context("spawn")
+    stop = ctx.Event()
+    process = ctx.Process(target=stop.wait, args=(30,))
+    process.start()
+    try:
+        with _engine(process=process, trace_enabled=False) as (engine, submissions):
+            graph, _ = _graph(TransferType.D2H, 2, 19)
+            engine.submit_transfer_graph(graph)
+            op = submissions.get(timeout=5)
+            slots = {op.src_slot_id, op.dst_slot_id}
+            assert slots <= engine.pin_buffer.live
+            if hard_exit:
+                process.terminate()
+            else:
+                engine.finished_ops_queue.put(TransferWorkerError("undrained D2H"))
+            with pytest.raises(TransferWorkerError):
+                engine.get_completed_graphs_and_ops(timeout=5)
+            with pytest.raises(TransferWorkerError):
+                engine.submit_transfer_graph(graph)
+            with pytest.raises(TransferWorkerError):
+                engine.get_completed_graphs_and_ops(timeout=0)
+            assert slots <= engine.pin_buffer.live
+            assert graph.graph_id in {op.graph_id for op in engine.op_id_to_op.values()}
+    finally:
+        stop.set()
+        process.join(5)
+        if process.is_alive():
+            process.kill()
+            process.join()
 
 
 def _assert_success(engine, op):

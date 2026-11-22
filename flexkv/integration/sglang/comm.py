@@ -52,6 +52,7 @@ class FlexKVScatterChannel(str, Enum):
     STORE_COMPLETION = "store_completion"
     PREFETCH_START = "prefetch_start"
     PREFETCH_PROGRESS = "prefetch_progress"
+    PREFETCH_BATCH = "prefetch_batch"
     RESET = "reset"
     STORE_START = "store_start"
     STORE_RESET = "store_reset"
@@ -69,6 +70,7 @@ _SCATTER_CHANNEL_OFFSETS = {
     FlexKVScatterChannel.STORE_RESET: 8,
     FlexKVScatterChannel.STORE_READY: 9,
     FlexKVScatterChannel.LAYERWISE_BATCH: 10,
+    FlexKVScatterChannel.PREFETCH_BATCH: 11,
 }
 _SCATTER_CHANNEL_TYPES = {
     FlexKVScatterChannel.LOOKUP: dict,
@@ -76,6 +78,7 @@ _SCATTER_CHANNEL_TYPES = {
     FlexKVScatterChannel.STORE_COMPLETION: list,
     FlexKVScatterChannel.PREFETCH_START: dict,
     FlexKVScatterChannel.PREFETCH_PROGRESS: dict,
+    FlexKVScatterChannel.PREFETCH_BATCH: dict,
     FlexKVScatterChannel.RESET: dict,
     FlexKVScatterChannel.STORE_START: dict,
     FlexKVScatterChannel.STORE_RESET: dict,
@@ -648,6 +651,7 @@ class FlexKVLayerLoadingEvent:
 
     def __init__(self, num_layers: int):
         self._num_layers = num_layers
+        self.worker_failure_reader = None
         # Semaphore mode so each read consumes exactly one signal. NONBLOCK
         # lets ``reset_for_new_transfer`` drain leftover counter values
         # without blocking; ``wait`` re-arms the fd to blocking before
@@ -788,7 +792,7 @@ class FlexKVLayerLoadingEvent:
         """Block until the FlexKV worker signals layer ``layer_index``.
 
         The fd was created with EFD_NONBLOCK so reset can drain it. We
-        re-introduce the blocking semantics with ``select.select`` on a
+        re-introduce the blocking semantics with ``poll`` on a
         NONBLOCK fd: the read after select is guaranteed to consume one
         signal.
         """
@@ -799,13 +803,22 @@ class FlexKVLayerLoadingEvent:
         assert count > 0
         self._wait_started = True
         fd = self.load_event_fds[layer_index]
+        failure = self.worker_failure_reader
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+        if failure is not None:
+            poller.register(failure, select.POLLIN)
         deadline = time.monotonic() + timeout_s if timeout_s is not None else None
         for _ in range(count):
             while True:
                 timeout = None
                 if deadline is not None:
-                    timeout = max(0.0, deadline - time.monotonic())
-                readable, _, _ = select.select([fd], [], [], timeout)
+                    timeout = max(0.0, deadline - time.monotonic()) * 1000
+                readable = poller.poll(timeout)
+                if failure is not None and any(
+                    key == failure.fileno() for key, _ in readable
+                ):
+                    raise RuntimeError("FlexKV layerwise worker failed before KV was ready")
                 if not readable:
                     raise TimeoutError(
                         "Timed out waiting for a FlexKV layerwise eventfd signal"
@@ -821,6 +834,7 @@ class FlexKVLayerLoadingEvent:
             self._finished = True
 
     def close(self) -> None:
+        self.worker_failure_reader = None
         for fd in self.load_event_fds:
             with suppress(Exception):
                 os.close(fd)
@@ -1022,10 +1036,11 @@ class FlexKVLayerDoneCounter:
         if self.consumer_index < 0:
             return
         event = self.events[self.consumer_index]
+        if getattr(event, "_source_reuse_wait_failed", False):
+            raise RuntimeError("A previous FlexKV layerwise wait failed on this counter")
         wait_count = event.wait_remaining[threshold]
         if wait_count <= 0:
             return
-        event.wait_remaining[threshold] = 0
         tracking = hasattr(event, "_source_reuse_wait_active")
         if tracking:
             event._source_reuse_wait_active = True
@@ -1065,6 +1080,7 @@ class FlexKVLayerDoneCounter:
         finally:
             if tracking:
                 event._source_reuse_wait_active = False
+        event.wait_remaining[threshold] = 0
         if threshold == self.num_layers - 1:
             self.consumer_index = -1
             self._consumer_task_ids.clear()

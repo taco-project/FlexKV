@@ -10,6 +10,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from itertools import groupby
 from torch.multiprocessing import Queue as MPQueue, Pipe as MPPipe
 from multiprocessing.connection import Connection
 from threading import Thread
@@ -281,6 +282,7 @@ from flexkv.transfer.compression.common.strategy import (
     NullCompressionStrategy,
 )
 from flexkv.transfer.worker_op import (
+    TransferWorkerError,
     WorkerLayerwiseTransferOp,
     WorkerTransferOp,
     WorkerTransferResult,
@@ -761,6 +763,15 @@ class TransferWorkerBase(ABC):
             }
         self.transfer_conn.send(reply)
 
+    def _stop_with_unknown_dma(self, reason: str) -> None:
+        # Wake the owner even if native cleanup blocks before the process exits.
+        try:
+            self.finished_ops_queue.put(
+                TransferWorkerError(f"worker {self.worker_id}: {reason}")
+            )
+        finally:
+            raise SystemExit(reason)
+
     def run(self) -> None:
         """Main loop for the worker process.
 
@@ -800,6 +811,8 @@ class TransferWorkerBase(ABC):
                     if not isinstance(op, dict):
                         op._received_ns = time.perf_counter_ns()
                     batch_ops.append(op)
+                if getattr(self, "_batch_classic_d2h", False):
+                    batch_ops = self._merge_ready_d2h(batch_ops)
                 for op in batch_ops:
                     if isinstance(op, dict) and op.get("type") == "control":
                         self._reply_control(op)
@@ -835,41 +848,37 @@ class TransferWorkerBase(ABC):
                             str(e),
                             exc_info=True,
                         )
+                        failure_writer = getattr(self, "_layer_failure_writer", None)
+                        if is_layerwise and failure_writer is not None:
+                            failure_writer.close()
+                            self._stop_with_unknown_dma(f"layerwise transfer failed: {e}")
                     finally:
                         if nvtx_pushed:
                             nvtx.pop_range()
                     launched_ns = time.perf_counter_ns()
                     is_h2d = (op.transfer_type == TransferType.H2D
                               or op.transfer_type == TransferType.LAYERWISE)
-                    metrics = trace.build_worker_metrics(
-                        op,
-                        getattr(op, "prof_submitted_ns", 0),
-                        getattr(op, "_received_ns", launched_ns),
-                        transfer_start_ns,
-                        launched_ns,
-                        self.worker_id,
-                        getattr(self, "_bytes_per_block", 0),
-                        getattr(self, "kv_dim", 2),
-                        is_h2d,
-                    )
-                    if isinstance(transfer_status, WorkerTransferResult):
-                        # Partial-capable backends report completion even when
-                        # zero blocks succeeded, so the graph can clean up and
-                        # the caller can fall back instead of hanging forever.
-                        # Carry metrics so FLEXKV_TRANSFER_TRACE still works.
-                        self.finished_ops_queue.put(
-                            (transfer_status, True, metrics))
-                    elif transfer_status:
-                        self.finished_ops_queue.put(
-                            (op.transfer_op_id, True, metrics))
-                    else:
-                        # Report the failure instead of dropping it: a
-                        # dropped op leaves its graph incomplete forever
-                        # and leaks every resource its plan holds. A bare
-                        # int still means success, so the queue format
-                        # stays compatible.
-                        self.finished_ops_queue.put(
-                            (op.transfer_op_id, False, None))
+                    for member in getattr(op, "_d2h_members", (op,)):
+                        metrics = trace.build_worker_metrics(
+                            member,
+                            getattr(member, "prof_submitted_ns", 0),
+                            getattr(member, "_received_ns", launched_ns),
+                            transfer_start_ns,
+                            launched_ns,
+                            self.worker_id,
+                            getattr(self, "_bytes_per_block", 0),
+                            getattr(self, "kv_dim", 2),
+                            is_h2d,
+                        )
+                        if isinstance(transfer_status, WorkerTransferResult):
+                            self.finished_ops_queue.put(
+                                (transfer_status, True, metrics))
+                        elif transfer_status:
+                            self.finished_ops_queue.put(
+                                (member.transfer_op_id, True, metrics))
+                        else:
+                            self.finished_ops_queue.put(
+                                (member.transfer_op_id, False, None))
                 if stop_after_batch:
                     # _worker_process owns the single shutdown() call in its
                     # finally block. Calling subclass shutdown here can repeat
@@ -1576,6 +1585,18 @@ class tpGPUCPUTransferWorker(TransferWorkerBase):
         self._compressor = compressor or NullCompressionStrategy()
         self._compressor.attach(self)
 
+        self._batch_classic_d2h = (
+            os.environ.get("FLEXKV_BATCH_CLASSIC_D2H") == "1"
+            and self._stage_shared_block_ids
+            and not self.use_ce_transfer_d2h
+            and bool(self.tp_group_transfer_groups)
+            and all(
+                gp["layer_sharded"]
+                or self.kv_shared_across_ranks_mode in ("sharded", "rank0_only", "layer_parallel")
+                for gp in self.tp_group_transfer_groups
+            )
+        )
+
     def _init_tp_multi_group(
         self,
         gpu_blocks_per_group: List[List[List[TensorSharedHandle]]],
@@ -1842,29 +1863,81 @@ class tpGPUCPUTransferWorker(TransferWorkerBase):
             )
 
 
+    def _merge_ready_d2h(self, batch_ops):
+        """Combine short, already queued writes while preserving FIFO barriers."""
+        block_limit = 256
+        for eligible, adjacent in groupby(
+            batch_ops,
+            key=lambda op: isinstance(op, WorkerTransferOp)
+            and op.transfer_type == TransferType.D2H
+            and 0 < op.valid_block_num <= block_limit,
+        ):
+            if not eligible:
+                yield from adjacent
+                continue
+            members, blocks = [], 0
+            for op in adjacent:
+                if blocks + op.valid_block_num > block_limit:
+                    yield from self._make_d2h_batch(members)
+                    members, blocks = [], 0
+                members.append(op)
+                blocks += op.valid_block_num
+            yield from self._make_d2h_batch(members)
+
+    def _make_d2h_batch(self, members):
+        if len(members) <= 1:
+            return members
+        sources, destinations = [], []
+        try:
+            for op in members:
+                src, dst = self.get_transfer_block_ids(op, pinned=False)
+                if src.shape != (op.valid_block_num,) or dst.shape != src.shape:
+                    return members
+                sources.append(src.numpy())
+                destinations.append(dst.numpy())
+        except (IndexError, RuntimeError, TypeError, ValueError):
+            # Let the ordinary per-op launch report an invalid mapping.
+            return members
+        dest = np.concatenate(destinations)
+        if np.unique(dest).size != dest.size:
+            # Repeated destinations must preserve their sequential writes.
+            return members
+        merged = copy.copy(members[0])
+        merged.src_block_ids = np.concatenate(sources)
+        merged.dst_block_ids = dest
+        merged.src_slot_id = merged.dst_slot_id = -1
+        merged.valid_block_num = dest.size
+        merged._d2h_members = members
+        return [merged]
+
     def launch_transfer(self, transfer_op: WorkerTransferOp) -> bool:
         src_block_ids, dst_block_ids = self.get_transfer_block_ids(
             transfer_op, stage_ids=self._stage_shared_block_ids)
         if self.tp_group_transfer_groups is not None:
             # Multi-group (heterogeneous KV) path — compression not supported here.
+            members = getattr(transfer_op, "_d2h_members", None)
             start_time = time.time()
-            self._transfer_impl(
-                src_block_ids,
-                dst_block_ids,
-                transfer_op.transfer_type,
-            )
+            try:
+                self._transfer_impl(src_block_ids, dst_block_ids, transfer_op.transfer_type)
+            except Exception:
+                if members is not None and not self._drain_cuda_bounded(self.worker_id, timeout_s=30):
+                    # Never acknowledge a group whose DMA may still use its
+                    # original sources or the merged pinned mapping.
+                    self._stop_with_unknown_dma("Failed to drain a batched D2H copy")
+                raise
             end_time = time.time()
 
-            transfer_size = 0
-            for gp in self.tp_group_transfer_groups:
-                transfer_size += gp['chunk_size'] * gp['num_layers'] * transfer_op.valid_block_num * self.kv_dim
-
-            self._log_transfer_performance(
-                transfer_op,
-                transfer_size,
-                start_time,
-                end_time,
-            )
+            if members is None:
+                transfer_size = sum(
+                    gp["chunk_size"] * gp["num_layers"] for gp in self.tp_group_transfer_groups
+                ) * transfer_op.valid_block_num * self.kv_dim
+                self._log_transfer_performance(transfer_op, transfer_size, start_time, end_time)
+            else:
+                flexkv_logger.info(
+                    "[FlexKV-IO] operation=worker_batch status=success direction=D2H "
+                    "ops=%d blocks=%d transfer_time=%.4fs",
+                    len(members), transfer_op.valid_block_num, end_time - start_time,
+                )
         else:
             # Uniform path — supports (optional) nvcomp compression.
             self._compressor.run(
