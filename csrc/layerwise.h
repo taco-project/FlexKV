@@ -302,16 +302,11 @@ private:
   std::vector<std::vector<std::pair<int, int>>> layer_members_;
   int num_original_layers_;
 
-  // Single-group: ``expected_count = num_gpus_``.
-  // Multi-group: ``expected_count = slots_per_gpu * num_gpus_`` where
-  // ``slots_per_gpu = main_members + swa_slots`` (uniform SWA: 0/1;
-  // SWA multi-group: ``swa_layer_members_[orig].size()``).
+  // Notify after every GPU stream has completed the layer's copies.
   void layer_done_callback(int start_layer, int layers_this_batch,
-                           int expected_count,
                            nvtxRangeId_t *current_range_id_ptr,
                            bool is_last_batch, const char *next_range_name,
-                           nvtxRangeId_t *next_range_id_ptr,
-                           int callbacks_per_gpu = 1);
+                           nvtxRangeId_t *next_range_id_ptr);
 
   void init_swa_sidecar_(
       bool has_swa,

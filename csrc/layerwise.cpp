@@ -196,9 +196,7 @@ LayerwiseTransferGroup::enqueue_for_gpu(int gpu_idx, GpuTask task) {
 struct LayerCallbackData {
   int start_layer;
   int layers_this_batch;
-  // Total number of GPU/member callbacks that must complete before
-  // the eventfd for this layer fires. Single-group: num_gpus_.
-  // Multi-group: members_this_layer * num_gpus_.
+  // Number of GPU streams that must complete before the eventfd fires.
   int expected_count;
   std::atomic<int> *counter;
   // Eventfd info for notification
@@ -1024,10 +1022,9 @@ LayerwiseTransferGroup::~LayerwiseTransferGroup() {
 }
 
 void LayerwiseTransferGroup::layer_done_callback(
-    int start_layer, int layers_this_batch, int expected_count,
+    int start_layer, int layers_this_batch,
     nvtxRangeId_t *current_range_id_ptr, bool is_last_batch,
-    const char *next_range_name, nvtxRangeId_t *next_range_id_ptr,
-    int callbacks_per_gpu) {
+    const char *next_range_name, nvtxRangeId_t *next_range_id_ptr) {
   std::atomic<int> *counter = new std::atomic<int>(0);
 
   // Get eventfd pointer for current counter set
@@ -1037,26 +1034,24 @@ void LayerwiseTransferGroup::layer_done_callback(
     eventfds_ptr = layer_eventfds_.data() + offset;
   }
 
-  for (int rep = 0; rep < callbacks_per_gpu; ++rep) {
-    for (int i = 0; i < num_gpus_; ++i) {
-      LayerCallbackData *data = new LayerCallbackData{start_layer,
-                                                      layers_this_batch,
-                                                      expected_count,
-                                                      counter,
-                                                      enable_eventfd_,
-                                                      tp_size_,
-                                                      num_layers_,
-                                                      eventfds_ptr,
-                                                      current_range_id_ptr,
-                                                      is_last_batch,
-                                                      {0},
-                                                      next_range_id_ptr};
-      if (next_range_name != nullptr) {
-        snprintf(data->next_range_name, sizeof(data->next_range_name), "%s",
-                 next_range_name);
-      }
-      cudaLaunchHostFunc(streams_[i], layer_done_host_callback, data);
+  for (int i = 0; i < num_gpus_; ++i) {
+    auto *data = new LayerCallbackData{start_layer,
+                                      layers_this_batch,
+                                      num_gpus_,
+                                      counter,
+                                      enable_eventfd_,
+                                      tp_size_,
+                                      num_layers_,
+                                      eventfds_ptr,
+                                      current_range_id_ptr,
+                                      is_last_batch,
+                                      {0},
+                                      next_range_id_ptr};
+    if (next_range_name != nullptr) {
+      snprintf(data->next_range_name, sizeof(data->next_range_name), "%s",
+               next_range_name);
     }
+    cudaLaunchHostFunc(streams_[i], layer_done_host_callback, data);
   }
 }
 
@@ -1409,7 +1404,7 @@ void LayerwiseTransferGroup::layerwise_transfer(
       nvtxRangeId_t *next_id_ptr =
           is_last_batch ? nullptr : &h2d_range_ids[batch_idx + 1];
 
-      layer_done_callback(start_layer, layers_this_batch, num_gpus_,
+      layer_done_callback(start_layer, layers_this_batch,
                           &h2d_range_ids[batch_idx], is_last_batch, next_name,
                           next_id_ptr);
     }
@@ -1742,8 +1737,6 @@ void LayerwiseTransferGroup::layerwise_transfer_multi_group(
   for (size_t ai = 0; ai < work_origs.size(); ++ai) {
     int orig = work_origs[ai];
     const auto &members = layer_members_[orig];
-    int members_this_layer = static_cast<int>(members.size());
-
     // Per-GPU enqueue: each pinned worker (bound to GPU d) launches all
     // members' main-KV transfer + SWA + POLLING event on streams_[d]. This
     // collapses cudaSetDevice from O(members * num_gpus) per orig to zero on
@@ -1878,15 +1871,11 @@ void LayerwiseTransferGroup::layerwise_transfer_multi_group(
         is_last_active ? nullptr : &h2d_range_ids[next_orig];
 
     if (notify_mode_ == NotifyMode::HOSTFUNC) {
-      // cudaLaunchHostFunc is stream-based (no cudaSetDevice); enqueuing it
-      // after futures.get() guarantees it follows this orig's transfers.
-      int swa_slots = swa_slots_for_orig_(orig, swa_active);
-      int slots_per_gpu = members_this_layer + swa_slots;
+      // Each GPU's main KV and SWA copies were enqueued on the same stream.
+      // One callback per stream covers every copy for this layer.
       layer_done_callback(/*start_layer=*/orig, /*layers_this_batch=*/1,
-                          /*expected_count=*/slots_per_gpu * num_gpus_,
                           &h2d_range_ids[orig], is_last_active, next_name,
-                          next_id_ptr,
-                          /*callbacks_per_gpu=*/slots_per_gpu);
+                          next_id_ptr);
     }
   }
 
