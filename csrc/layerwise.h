@@ -289,7 +289,8 @@ private:
   int tp_size_;
   int num_counters_;
   int num_layers_; // single-group: model layers; multi-group: original layers
-  std::vector<int> layer_eventfds_; // Flat array
+  std::shared_ptr<std::vector<int>> layer_eventfds_ =
+      std::make_shared<std::vector<int>>();
   int current_counter_id_; // Current counter set index for this transfer
   CETransferConfig ce_config_;
   bool ssd_io_opt_ = true;
@@ -304,9 +305,8 @@ private:
 
   // Notify after every GPU stream has completed the layer's copies.
   void layer_done_callback(int start_layer, int layers_this_batch,
-                           nvtxRangeId_t *current_range_id_ptr,
-                           bool is_last_batch, const char *next_range_name,
-                           nvtxRangeId_t *next_range_id_ptr);
+                           const std::shared_ptr<std::vector<nvtxRangeId_t>> &ranges,
+                           int range_index, int next_index, const char *next_name);
 
   void init_swa_sidecar_(
       bool has_swa,

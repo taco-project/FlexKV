@@ -7,6 +7,7 @@ shutdown before ``_worker_process`` performs its single cleanup in ``finally``.
 """
 
 import types
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -163,3 +164,32 @@ def test_batched_classic_d2h_keeps_aliases_and_fifo_barriers(monkeypatch):
 
     assert left is first and right is second and control is barrier
     assert merged._d2h_members == [third, fourth]
+
+
+def test_undrained_batched_d2h_reports_fatal_without_completing_members(monkeypatch):
+    import torch
+    from flexkv.transfer.worker import tpGPUCPUTransferWorker
+    from flexkv.transfer.worker_op import TransferWorkerError
+
+    worker = tpGPUCPUTransferWorker.__new__(tpGPUCPUTransferWorker)
+    worker.worker_id = 0
+    worker.kv_dim = 1
+    worker.transfer_conn = _SentinelPipe([_d2h_op([0], [2]), _d2h_op([1], [3]), None])
+    worker.finished_ops_queue = _FakeQueue()
+    worker.tp_group_transfer_groups = [{}]
+    worker._batch_classic_d2h = worker._stage_shared_block_ids = True
+    worker._transfer_impl = Mock(side_effect=RuntimeError("copy failed"))
+    worker._drain_cuda_bounded = Mock(return_value=False)
+    allocate = torch.empty
+
+    def cpu_empty(*args, **kwargs):
+        kwargs.pop("pin_memory", None)
+        return allocate(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", cpu_empty)
+    with pytest.raises(SystemExit, match="drain"):
+        worker.run()
+    worker._transfer_impl.assert_called_once()
+    worker._drain_cuda_bounded.assert_called_once()
+    fatal, = worker.finished_ops_queue.items
+    assert isinstance(fatal, TransferWorkerError)

@@ -32,6 +32,7 @@ from flexkv.common.transfer import DeviceType
 from flexkv.common.storage import KVCacheLayout
 from flexkv.storage.storage_engine import StorageEngine
 from flexkv.transfer.transfer_engine import TransferEngine
+from flexkv.transfer.worker_op import TransferWorkerError
 from flexkv.server.utils import get_zmq_socket
 from flexkv.server.request import RegistrationKey, RegisterTPClientRequest, Response
 
@@ -702,6 +703,11 @@ class TransferManagerOnRemote(TransferManager):
                 except queue.Empty:
                     pass
 
+            except TransferWorkerError as exc:
+                self._is_ready = False
+                self.result_socket.send_pyobj(exc)
+                flexkv_logger.error(f"Stopping remote transfer manager: {exc}")
+                break
             except Exception as e:
                 if not self._shutdown_flag:
                     flexkv_logger.error(f"Error in polling worker: {e}")
@@ -965,6 +971,8 @@ class TransferManagerIntraProcessHandle(TransferManagerHandleBase):
         self._is_ready = True
 
     def is_ready(self) -> bool:
+        if self._is_ready:
+            self.transfer_manager.transfer_engine.check_health()
         return self._is_ready
 
     def submit(self, transfer_graph: TransferOpGraph, task_end_op_id: int = -1) -> None:
@@ -1137,21 +1145,16 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
                     if has_finished_ops and not should_exit:
                         inner_range = nvtx.start_range(message="TransferManagerInter.process_worker.results", color="red")
                         try:
-                            # Directly get from completed_queue without timeout to avoid poll
-                            finished_ops = []
-                            completed_queue = transfer_manager.transfer_engine.completed_queue
-                            while not completed_queue.empty():
-                                try:
-                                    finished_ops.append(completed_queue.get_nowait())
-                                except queue.Empty:
-                                    break
-
+                            finished_ops = transfer_manager.wait(timeout=0)
                             if finished_ops:
                                 result_conn.send(finished_ops)
-                        except Exception as e:
-                            flexkv_logger.error(f"Error collecting finished ops: {e}")
-                        nvtx.end_range(inner_range)
+                        finally:
+                            nvtx.end_range(inner_range)
 
+                except TransferWorkerError as exc:
+                    # Also wake the task runtime, which selects the result pipe.
+                    result_conn.send([exc])
+                    raise
                 except (EOFError, BrokenPipeError, ConnectionResetError) as e:
                     # Fallback: any IPC-broken exception bubbling up here also
                     # means the parent is gone — exit for graceful cleanup.
@@ -1210,8 +1213,11 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
             os.environ['MPI4PY_RC_INITIALIZE'] = 'true'
 
     def _check_worker_health(self) -> None:
-        if self.error_parent_conn.poll():
-            self._worker_error = self.error_parent_conn.recv()
+        if not self._worker_error and self.error_parent_conn.poll():
+            try:
+                self._worker_error = self.error_parent_conn.recv()
+            except EOFError:
+                self._worker_error = "closed its error pipe"
         if self._worker_error:
             raise RuntimeError("TransferManager subprocess failed:\n" + self._worker_error)
         if self.process is not None and self.process.exitcode is not None:
@@ -1222,6 +1228,7 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
         return self.ready_event.is_set()
 
     def submit(self, transfer_graph: TransferOpGraph, task_end_op_id: int = -1) -> None:
+        self._check_worker_health()
         nvtx_range = nvtx.start_range(message="TransferManagerInterProcessHandle.submit", color="green")
         self.command_parent_conn.send({
             'type': 'submit',
@@ -1231,6 +1238,7 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
 
     def submit_batch(self, transfer_graphs: List[TransferOpGraph]) -> None:
         # Batch submit to reduce IPC overhead
+        self._check_worker_health()
         nvtx_range = nvtx.start_range(
             message=f"TransferManagerInterProcessHandle.submit_batch count={len(transfer_graphs)}",
             color="green"
@@ -1252,8 +1260,12 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
                     received_ops = self.result_parent_conn.recv()
                     finished_ops += received_ops
         except EOFError:
-            pass
+            self._check_worker_health()
 
+        for result in finished_ops:
+            if isinstance(result, TransferWorkerError):
+                self._worker_error = str(result)
+                raise result
         return finished_ops
 
     def shutdown(self) -> None:
@@ -1308,6 +1320,12 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
 
 
 class TransferManagerMultiNodeHandle(TransferManagerHandleBase):
+    _worker_error: Optional[TransferWorkerError] = None
+
+    def _check_worker_health(self) -> None:
+        if self._worker_error is not None:
+            raise TransferWorkerError(str(self._worker_error))
+
     def __init__(self,
                  model_config: ModelConfig,
                  cache_config: CacheConfig,
@@ -1390,6 +1408,9 @@ class TransferManagerMultiNodeHandle(TransferManagerHandleBase):
         while not self._shutdown_flag:
             try:
                 result = self.result_socket.recv_pyobj(zmq.NOBLOCK)
+                if isinstance(result, TransferWorkerError):
+                    self._worker_error = result
+                    return
                 if isinstance(result, CompletedOp):
                     with self._result_buffer_lock:
                         self._result_buffer.append(result)
@@ -1408,6 +1429,7 @@ class TransferManagerMultiNodeHandle(TransferManagerHandleBase):
         self._polling_thread.start()
 
     def is_ready(self) -> bool:
+        self._check_worker_health()
         if not self._connected:
             flexkv_logger.warning("Master not ready: ports not bound yet")
             return False
@@ -1432,6 +1454,7 @@ class TransferManagerMultiNodeHandle(TransferManagerHandleBase):
             return False
 
     def submit(self, transfer_graph: TransferOpGraph, task_end_op_id: int = -1) -> None:
+        self._check_worker_health()
         if not self._connected:
             flexkv_logger.warning("Not connected to remote transfer manager")
             return
@@ -1448,6 +1471,7 @@ class TransferManagerMultiNodeHandle(TransferManagerHandleBase):
             flexkv_logger.error(f"Failed to submit graph to remote: {e}")
 
     def submit_batch(self, transfer_graphs: List[TransferOpGraph]) -> None:
+        self._check_worker_health()
         if not self._connected:
             flexkv_logger.warning("Not connected to remote transfer manager")
             return
@@ -1467,6 +1491,7 @@ class TransferManagerMultiNodeHandle(TransferManagerHandleBase):
         results = []
 
         while True:
+            self._check_worker_health()
             with self._result_buffer_lock:
                 if self._result_buffer:
                     results.extend(self._result_buffer)
