@@ -87,7 +87,26 @@ class PrefetchCoordinator:
         self.reserved_bytes = 0
         self._next_id = 0
         self.accepting = True
+        self._retained_results = None
+        self._active_sessions = 0
+        self.session_revision = 0
         freeze_policies()
+
+    def separate_result_budget(self):
+        """Enable distinct session and retained-result limits for an empty coordinator."""
+        if self.sessions or self._retained_results is not None:
+            raise RuntimeError("queued prefetch requires an unused coordinator")
+        self._retained_results = OrderedDict()
+
+    def available_sessions(self):
+        if not self.accepting:
+            return 0
+        occupied = (
+            len(self.sessions)
+            if self._retained_results is None
+            else self._active_sessions
+        )
+        return max(0, self.max_sessions - occupied)
 
     def start(self, tokens, options=None, namespace=None, client_id=0):
         options = options or PrefetchOptions()
@@ -95,8 +114,7 @@ class PrefetchCoordinator:
         if not self.accepting:
             raise RuntimeError("prefetch admission is closed")
         self.reap()
-        # Include retained result leases in the admission bound.
-        if len(self.sessions) >= self.max_sessions:
+        if not self.available_sessions():
             raise RuntimeError("prefetch session capacity exhausted")
         handle = PrefetchHandle(self.epoch, self._next_id)
         self._next_id += 1
@@ -105,6 +123,8 @@ class PrefetchCoordinator:
         n = max(0, len(tokens) - options.candidate_start_token)
         deadline = now + options.budget(n) if options.policy == "timeout" else None
         self.sessions[handle] = Session(handle, options, now, deadline, context)
+        self._active_sessions += 1
+        self.session_revision += 1
         return handle
 
     def _get(self, handle):
@@ -303,7 +323,10 @@ class PrefetchCoordinator:
         # No submitted graph remains here; releasing a data slot does not
         # release the separately retained CPU result/pin lease.
         self._data_sessions.discard(session.handle)
+        self._active_sessions -= 1
+        self.session_revision += 1
         session.version += 1
+        snapshot = self.snapshot(session.handle)
         logging.getLogger(__name__).info(
             "[FlexKV-Prefetch] epoch=%s session_id=%d policy=%s reason=%s "
             "submitted_chunks=%d sealed_submit_seq=%d loaded_tokens=%d "
@@ -314,7 +337,7 @@ class PrefetchCoordinator:
             session.reason,
             session.submitted,
             session.sealed_seq,
-            self.snapshot(session.handle).loaded_tokens,
+            snapshot.loaded_tokens,
             (session.terminal_at - session.created) * 1000,
             (
                 session.terminal_at
@@ -329,6 +352,15 @@ class PrefetchCoordinator:
         )
         if session.released or session.discard_result:
             self.backend.release(session.context)
+        elif self._retained_results is not None:
+            if snapshot.loaded_tokens <= 0:
+                self.release(session.handle)
+                return
+            self._retained_results[session.handle] = None
+            if len(self._retained_results) > self.max_sessions:
+                # Committed blocks remain in L2. Unpin the oldest unused
+                # result and require the consumer to obtain a fresh GET.
+                self.release(next(iter(self._retained_results)))
 
     def release(self, handle):
         if handle not in self.sessions:
@@ -337,6 +369,9 @@ class PrefetchCoordinator:
         if session.released:
             return
         session.released = True
+        self.session_revision += 1
+        if self._retained_results is not None:
+            self._retained_results.pop(handle, None)
         self.seal(session, "request_abort")
         if session.terminal_at is not None:
             self.backend.release(session.context)
@@ -415,6 +450,7 @@ class PrefetchCoordinator:
                     l3_loaded_spans=(),
                 )
                 del self.sessions[handle]
+                self.session_revision += 1
                 while len(self.expired) > self.max_sessions * 4:
                     self.expired.popitem(last=False)
 
