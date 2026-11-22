@@ -50,7 +50,7 @@ from flexkv.transfer.layerwise import (
     LayerwiseTransferWorker,
     build_layerwise_eventfd_socket_path,
 )
-from flexkv.transfer.worker_op import TransferWorkerError, WorkerTransferResult
+from flexkv.transfer.worker_op import WorkerTransferResult
 from flexkv.common.config import (
     CacheConfig, LayerGroupSpec, ModelConfig, GLOBAL_CONFIG_FROM_ENV,
 )
@@ -101,12 +101,6 @@ def _te_bounded_cuda_sync(device_ids: List[int], timeout_s: float) -> bool:
 
 
 class TransferEngine:
-    _fatal_error: Optional[TransferWorkerError] = None
-
-    def check_health(self) -> None:
-        if self._fatal_error is not None:
-            raise TransferWorkerError(str(self._fatal_error))
-
     def __init__(self,
         gpu_handles: Dict[WorkerKey, List[StorageHandle]],
         model_config: ModelConfig,
@@ -1115,10 +1109,6 @@ class TransferEngine:
 
         # Register shutdown pipe for zero-latency shutdown
         sel.register(self.shutdown_read_fd, selectors.EVENT_READ, data="shutdown")
-        for handle in self._collect_worker_handles():
-            process = getattr(handle, "process", None)
-            if process is not None:
-                sel.register(process.sentinel, selectors.EVENT_READ, data=handle)
 
         flexkv_logger.info("TransferEngine scheduler loop started with ZERO-LATENCY selector (timeout=None)")
 
@@ -1127,15 +1117,6 @@ class TransferEngine:
                 # Complete blocking with NO TIMEOUT for zero latency!
                 # Shutdown via pipe signal instead of timeout
                 events = sel.select(timeout=None)
-                if not self._running:
-                    break
-                for key, _ in events:
-                    if isinstance(key.data, WorkerHandle):
-                        handle = key.data
-                        raise TransferWorkerError(
-                            f"worker {handle.worker_id} exited unexpectedly "
-                            f"(pid={handle.process.pid}, code={handle.process.exitcode})"
-                        )
 
                 new_graphs_num = 0
                 finished_ops: List[TransferOp] = []
@@ -1172,8 +1153,6 @@ class TransferEngine:
                         while True:
                             try:
                                 payload = self.finished_ops_queue.get_nowait()
-                                if isinstance(payload, TransferWorkerError):
-                                    raise payload
                                 # Payload forms:
                                 #   WorkerTransferResult (partial block outcomes)
                                 #   int (legacy success)
@@ -1273,13 +1252,6 @@ class TransferEngine:
                 if self._failed_graph_ids:
                     self._emit_drained_graph_failures()
 
-            except TransferWorkerError as exc:
-                # No synthetic graph/operation ACK: DMA and sibling workers may
-                # still own the source and destination pages. Shutdown drains them.
-                self._fatal_error = exc
-                self.completed_queue.put(exc)
-                flexkv_logger.error(f"Stopping transfer scheduler: {exc}")
-                break
             except Exception as e:
                 flexkv_logger.error(
                     f"Error in scheduler loop: {type(e).__name__}: {e!r} "
@@ -1643,7 +1615,6 @@ class TransferEngine:
 
     def submit_transfer_graph(self, transfer_graph: Union[TransferOpGraph, List[TransferOpGraph]]) -> None:
         """Submit a transfer graph for execution"""
-        self.check_health()
         nvtx_range = nvtx.start_range(message="TransferEngine.submit_transfer_graph", color="green")
         if not isinstance(transfer_graph, List):
             transfer_graph = [transfer_graph]
@@ -1657,7 +1628,6 @@ class TransferEngine:
         result thread at 100% CPU, starving the scheduler loop under high QPS.
         """
         completed_ops: List[CompletedOp] = []
-        self.check_health()
 
         try:
             if timeout is None or timeout <= 0:
@@ -1678,7 +1648,6 @@ class TransferEngine:
             except queue.Empty:
                 break
 
-        self.check_health()
         return completed_ops
 
     def suspend_gpu_mappings(self) -> int:

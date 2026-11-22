@@ -6,10 +6,6 @@ import numpy as np
 from flexkv.common.transfer import TransferOp, TransferType, LayerwiseTransferOp
 
 
-class TransferWorkerError(RuntimeError):
-    """The engine lost a worker and cannot certify ownership of in-flight buffers."""
-
-
 @dataclass(frozen=True)
 class WorkerTransferResult:
     """Worker-to-scheduler completion with optional per-block outcomes."""

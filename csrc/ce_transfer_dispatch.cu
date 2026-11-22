@@ -57,20 +57,19 @@ void transfer_kv_blocks(
       gpu_startoff_inside_chunks / static_cast<int64_t>(sizeof(int64_t));
 
   if (!use_ce_transfer) {
-    if (ce_trace_enabled()) {
-      const CEAnalysis analysis = analyze_ce_transfer(
-          gpu_block_ids, cpu_block_ids, num_blocks, cpu_block_stride_in_bytes,
-          chunk_size_in_bytes, gpu_block_stride_in_bytes);
-      ce_trace_log(static_cast<int>(Type), is_host_to_device, num_blocks,
-                   start_layer_id, num_layers, kv_dim, chunk_size_in_bytes,
-                   gpu_tensor_handler.gpu_kv_stride * (int64_t)sizeof(int64_t),
-                   gpu_block_stride_in_bytes,
-                   gpu_tensor_handler.gpu_layer_stride * (int64_t)sizeof(int64_t),
-                   cpu_kv_stride_in_bytes, cpu_layer_stride_in_bytes,
-                   cpu_block_stride_in_bytes, gpu_startoff_inside_chunks,
-                   cpu_startoff_inside_chunks, ce_config, analysis,
-                   false, CEPath::PER_BLOCK, gpu_block_ids, cpu_block_ids);
-    }
+    CEAnalysis analysis = analyze_ce_transfer(
+        gpu_block_ids, cpu_block_ids, num_blocks, cpu_block_stride_in_bytes,
+        chunk_size_in_bytes, gpu_block_stride_in_bytes);
+    ce_trace_log(static_cast<int>(Type), is_host_to_device, num_blocks,
+                 start_layer_id, num_layers, kv_dim,
+                 chunk_size_in_bytes,
+                 gpu_tensor_handler.gpu_kv_stride * (int64_t)sizeof(int64_t),
+                 gpu_block_stride_in_bytes,
+                 gpu_tensor_handler.gpu_layer_stride * (int64_t)sizeof(int64_t),
+                 cpu_kv_stride_in_bytes, cpu_layer_stride_in_bytes,
+                 cpu_block_stride_in_bytes, gpu_startoff_inside_chunks,
+                 cpu_startoff_inside_chunks, ce_config, analysis,
+                 false, CEPath::PER_BLOCK, gpu_block_ids, cpu_block_ids);
 #if defined(FLEXKV_USE_ROCM)
     // Classic CTA kernels dereference host VAs from the CU. On MI3xx with
     // XNACK off, hipHostRegister'd pageable buffers are only GPU-visible via

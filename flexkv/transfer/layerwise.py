@@ -48,7 +48,7 @@ def build_layerwise_eventfd_socket_path(
 
 def _recv_fds(sock: socket.socket, num_fds: int) -> Tuple[List[int], bytes]:
     """Receive multiple fds + extra_data via Unix domain socket (SCM_RIGHTS)."""
-    data_buf = bytearray(struct.calcsize("i"))
+    data_buf = bytearray(256)
     anc_buf_size = socket.CMSG_SPACE(num_fds * struct.calcsize("i"))
 
     nbytes, ancdata, flags, addr = sock.recvmsg_into([data_buf], anc_buf_size, 0)
@@ -60,10 +60,8 @@ def _recv_fds(sock: socket.socket, num_fds: int) -> Tuple[List[int], bytes]:
             num_received = len(cdata) // struct.calcsize("i")
             fds = list(struct.unpack(f"{num_received}i", cdata[:num_received * struct.calcsize("i")]))
             break
-    if len(fds) != num_fds or flags & socket.MSG_CTRUNC or len(data) != len(data_buf):
-        for fd in fds:
-            os.close(fd)
-        raise RuntimeError("incomplete layer eventfd registration")
+    if not fds:
+        raise RuntimeError("did not receive fds via SCM_RIGHTS")
     return fds, data
 
 class LayerwiseTransferWorker(TransferWorkerBase):
@@ -858,7 +856,7 @@ class LayerwiseTransferWorker(TransferWorkerBase):
             flexkv_logger.error(
                 f"[LayerwiseWorker] Failed to bind/listen on {socket_path}: {e}")
             server_sock.close()
-            raise
+            return torch.empty(0, dtype=torch.int32)
 
         # Use a per-connection timeout instead of a global one so that
         # failed connections can be retried by the client without the server
@@ -869,9 +867,6 @@ class LayerwiseTransferWorker(TransferWorkerBase):
         all_rank_eventfds: Dict[int, Dict[int, List[int]]] = {}
         num_layers, num_counters = self.num_layers, 3
         conn_idx = 0
-        # All ranks observe EOF on the same pipe on failure or process death.
-        failure_read, failure_write = os.pipe()
-        self._layer_failure_writer = os.fdopen(failure_write, "wb", buffering=0)
 
         try:
             # Keep accepting until we have eventfds from all ranks or deadline.
@@ -898,13 +893,11 @@ class LayerwiseTransferWorker(TransferWorkerBase):
                         f"registered {len(all_rank_eventfds)}/{tp_group_size}, retrying...")
                     continue
 
-                rank_eventfds = {}
                 try:
                     with conn:
-                        conn.settimeout(min(per_conn_timeout, max(0.001, total_deadline - time.time())))
                         # Receive 16-byte metadata: effective_tp_rank, effective_tp_size_per_node,
                         # num_layers, num_counters
-                        metadata = conn.recv(16, socket.MSG_WAITALL)
+                        metadata = conn.recv(16)
                         if len(metadata) < 16:
                             flexkv_logger.error(
                                 f"[LayerwiseWorker] Incomplete metadata on {socket_path}: "
@@ -916,12 +909,6 @@ class LayerwiseTransferWorker(TransferWorkerBase):
 
                         if not all_rank_eventfds:
                             num_layers, num_counters = recv_num_layers, recv_num_counters
-                        if not (
-                            0 <= rank_key < tp_group_size
-                            and recv_num_layers == num_layers > 0
-                            and recv_num_counters == num_counters > 0
-                        ):
-                            raise RuntimeError("inconsistent layer eventfd metadata")
 
                         flexkv_logger.debug(
                             f"[LayerwiseWorker] Connection {conn_idx}: "
@@ -930,29 +917,23 @@ class LayerwiseTransferWorker(TransferWorkerBase):
                             f"num_layers={recv_num_layers}, "
                             f"num_counters={recv_num_counters}")
 
+                        rank_eventfds = {}
                         for _ in range(recv_num_counters):
                             fds, extra_data = _recv_fds(conn, recv_num_layers)
                             counter_id = struct.unpack("i", extra_data[:4])[0]
-                            if counter_id in rank_eventfds or not 0 <= counter_id < num_counters:
-                                for fd in fds:
-                                    os.close(fd)
-                                raise RuntimeError(f"invalid eventfd counter {counter_id}")
                             rank_eventfds[counter_id] = fds
                             flexkv_logger.debug(
                                 f"[LayerwiseWorker] Received counter_id={counter_id}, "
                                 f"num_fds={len(fds)} from tp_rank_per_node={rank_key}")
 
-                        # Legacy clients read only the ACK byte and discard the fd.
-                        socket.send_fds(conn, [b"\x01"], [failure_read])
-                        old = all_rank_eventfds.get(rank_key, {})
-                        for fds in old.values():
-                            for fd in fds:
-                                os.close(fd)
                         all_rank_eventfds[rank_key] = rank_eventfds
+                        # Send ACK to client so it knows the fds were received
+                        with suppress(Exception):
+                            conn.sendall(b"\x01")
+                        flexkv_logger.info(
+                            f"[LayerwiseWorker] Received all eventfds from effective_tp_rank={rank_key} "
+                            f"on {socket_path}")
                 except Exception as e:
-                    for fds in rank_eventfds.values():
-                        for fd in fds:
-                            os.close(fd)
                     # Send NACK so client knows to retry
                     with suppress(Exception):
                         conn.sendall(b"\x00")
@@ -965,26 +946,19 @@ class LayerwiseTransferWorker(TransferWorkerBase):
             flexkv_logger.error(
                 f"[LayerwiseWorker] Fatal error in accept loop on {socket_path}: {e}")
         finally:
-            os.close(failure_read)
             server_sock.close()
             cleanup_socket()
 
-        if len(all_rank_eventfds) != tp_group_size:
-            self._layer_failure_writer.close()
-            for counters in all_rank_eventfds.values():
-                for fds in counters.values():
-                    for fd in fds:
-                        os.close(fd)
-            raise RuntimeError(
-                f"Incomplete layer eventfd group on {socket_path}: "
-                f"{len(all_rank_eventfds)}/{tp_group_size} ranks"
-            )
+        if not all_rank_eventfds:
+            flexkv_logger.warning(
+                f"[LayerwiseWorker] No connections received on {socket_path}")
+            return torch.empty(0, dtype=torch.int32)
 
         # Build tensor: [num_counters, tp_size, num_layers]
         eventfds_list = []
         for counter_id in range(num_counters):
             for tp_rank in range(tp_group_size):
-                fds = all_rank_eventfds[tp_rank][counter_id]
+                fds = all_rank_eventfds.get(tp_rank, {}).get(counter_id, [-1] * num_layers)
                 eventfds_list.extend(fds)
 
         tensor = torch.tensor(eventfds_list, dtype=torch.int32)
@@ -1105,9 +1079,6 @@ class LayerwiseTransferWorker(TransferWorkerBase):
         )
 
     def shutdown(self) -> None:
-        writer = getattr(self, "_layer_failure_writer", None)
-        if writer is not None:
-            writer.close()
         # HIP stream synchronization does not cover direct HSA submissions.
         # Explicitly drain HSA before base shutdown unregisters the host pool.
         hsa = getattr(self, '_hsa_backend', None)
