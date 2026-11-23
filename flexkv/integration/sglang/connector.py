@@ -408,8 +408,8 @@ class FlexKVConnector:
             self._layer_split_registration = build_layer_split_registration(
                 kvcache, self.rank_info, self.cache_config, self.page_size
             )
-        kv_caches, indexer_group = self._resolve_kv_buffers(kvcache)
         self._resolve_dsv4_swa_geometry()
+        kv_caches, indexer_group = self._resolve_kv_buffers(kvcache)
 
         if self._draft_kv_pools:
             if self.model_config.pp_size != 1 or self.model_config.kv_dim != 1:
@@ -3110,13 +3110,12 @@ class FlexKVConnector:
         if not self._is_dsv4:
             return
         config = self.cache_config.swa
-        if self._swa_kv_pool is None:
+        if self._swa_kv_pool is None or config is None:
+            # Encoder replay has no paged SWA pool. Explicit FULL-only
+            # configurations also disable SWA before registering sidecars.
+            self._swa_kv_pool = None
             self.cache_config.swa = None
             self.cache_config.enable_swa_transfer = False
-            return
-        if config is None:
-            # Internal enum 0 intentionally disables the entire SWA plane.
-            self._swa_kv_pool = None
             return
         buffers = list(self._swa_kv_pool.kv_buffer)
         page = int(self._swa_kv_pool.page_size)
