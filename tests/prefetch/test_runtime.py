@@ -52,6 +52,28 @@ def test_single_owner_and_unpolled_completion_pump():
         engine._runtime.stop()
 
 
+def test_foreground_commands_pass_queued_puts_and_puts_keep_progress(monkeypatch):
+    monkeypatch.setenv("FLEXKV_ASYNC_STORE_DISPATCH_BACKGROUND", "1")
+    runtime = Engine()._runtime
+    observed = []
+    puts = [runtime.submit_background(observed.append, f"put-{i}") for i in range(3)]
+    reads = [runtime.submit(observed.append, f"read-{i}") for i in range(16)]
+    runtime.start()
+    try:
+        for future in reads + puts:
+            future.result(timeout=2)
+    finally:
+        runtime.stop()
+
+    assert observed[:8] == [*(f"read-{i}" for i in range(7)), "put-0"]
+    assert [item for item in observed if item.startswith("read")] == [
+        f"read-{i}" for i in range(16)
+    ]
+    assert [item for item in observed if item.startswith("put")] == [
+        "put-0", "put-1", "put-2"
+    ]
+
+
 def test_runtime_failure_wakes_callers_and_retains_failure():
     engine = Engine()
     engine._prefetch.tick = lambda: (_ for _ in ()).throw(RuntimeError("injected"))

@@ -42,6 +42,9 @@ class Ledger:
     def submit(self, pending):
         return self.owner.submit(None, pending)
 
+    def record_accepted(self, rid, future):
+        self.jobs[rid] = future
+
     def _fanout(self, frame, channel):
         self.frames.append(frame.copy())
         return frame
