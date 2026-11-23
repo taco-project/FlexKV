@@ -1,5 +1,6 @@
 import logging
 import os
+from queue import Full
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 import time
@@ -355,6 +356,7 @@ class KVTaskManager:
                         temp_cache_strategy: CacheStrategy = DEFAULT_CACHE_STRATEGY,
                         namespace: Optional[List[str]] = None,
                         swa_aware: bool = False,
+                        prepared_sequence: Optional[SequenceMeta] = None,
                         ) -> None:
         if task_id in self.tasks:
             raise ValueError(f"Task ID {task_id} already exists")
@@ -366,7 +368,9 @@ class KVTaskManager:
             dp_client_id=dp_client_id,
             temp_cache_strategy=temp_cache_strategy,
             namespace=namespace,
-            swa_aware=swa_aware)
+            swa_aware=swa_aware,
+            **({"prepared_sequence": prepared_sequence} if prepared_sequence is not None else {}),
+        )
         self.tasks[task_id] = KVTask(
             task_id=task_id,
             task_type=TaskType.GET,
@@ -1500,7 +1504,8 @@ class KVTaskEngine(KVTaskManager):
                   cpu_only: bool = False,
                   task_id: int = -1,
                   namespace: Optional[List[str]] = None,
-                  swa_aware: bool = False) -> Tuple[int, np.ndarray]:
+                  swa_aware: bool = False,
+                  prepared_prefix=None) -> Tuple[int, np.ndarray]:
         """Match a prefix and build the load graph; return (task_id, return_mask).
 
         With ``swa_aware=True`` the Full-KV transfer is clamped to the reusable
@@ -1529,7 +1534,8 @@ class KVTaskEngine(KVTaskManager):
                                                            cpu_only=cpu_only,
                                                            task_id=task_id,
                                                            namespace=namespace,
-                                                           swa_aware=swa_aware)
+                                                           swa_aware=swa_aware,
+                                                           prepared_prefix=prepared_prefix)
         # trace get match request
         self.tracer.trace_request(
             request_type="GET_MATCH",
@@ -1551,11 +1557,16 @@ class KVTaskEngine(KVTaskManager):
                   cpu_only: bool = False,
                   task_id: int = -1,
                   namespace: Optional[List[str]] = None,
-                  swa_aware: bool = False) -> Tuple[int, np.ndarray]:
+                  swa_aware: bool = False,
+                  prepared_prefix=None) -> Tuple[int, np.ndarray]:
         if token_mask is None:
             token_mask = np.ones_like(token_ids)
         if task_id == -1:
             task_id = self._gen_task_id()
+        prepared_sequence = (
+            prepared_prefix.match(token_ids, self.cache_config.tokens_per_block, namespace)
+            if prepared_prefix is not None else None
+        )
         temp_cache_strategy = DEFAULT_CACHE_STRATEGY
         if cpu_only:
             temp_cache_strategy = CPUONLY_CACHE_STRATEGY
@@ -1568,7 +1579,8 @@ class KVTaskEngine(KVTaskManager):
                              is_fake_slot_mapping=is_fake_slot_mapping,
                              temp_cache_strategy=temp_cache_strategy,
                              namespace=namespace,
-                             swa_aware=swa_aware)
+                             swa_aware=swa_aware,
+                             **({"prepared_sequence": prepared_sequence} if prepared_sequence is not None else {}))
         self._process_empty_graph(task_id)
         nvtx.pop_range()
         return task_id, self.tasks[task_id].return_mask
@@ -1870,6 +1882,33 @@ class KVTaskEngine(KVTaskManager):
         # and the pure-Python RadixTreeIndex both expose reset(); GlobalCacheEngine
         # fans out to whichever tier engines are enabled.
         self.cache_engine.reset()  # GlobalCacheEngine.reset()
+
+    @property
+    def supports_queued_cpu_prefix_probe(self):
+        return bool(self._runtime is not None and self.cache_engine.index_accel
+                    and not self.cache_config.enable_p2p_cpu)
+
+    def submit_cpu_prefix_probe(self, prefixes, *, swa_aware):
+        runtime = self._runtime
+        if not self.supports_queued_cpu_prefix_probe:
+            return None
+        submit = getattr(runtime, "submit_background", runtime.submit)
+        try:
+            return submit(self._probe_prepared_cpu_prefixes, tuple(prefixes), swa_aware)
+        except Full:
+            return None
+
+    def _probe_prepared_cpu_prefixes(self, prefixes, swa_aware):
+        from flexkv.server.request import CpuPrefixProbeSpec
+
+        specs = []
+        for prefix in prefixes:
+            sequence = prefix.sequence()
+            specs.append(CpuPrefixProbeSpec(
+                sequence.block_hashes.view(np.int64), 0, sequence.num_blocks,
+                prefix.tokens_per_block, swa_aware,
+            ))
+        return self.peek_cpu_prefix_batch(specs)
 
     @on_runtime
     def peek_cpu_prefix_batch(self, specs):

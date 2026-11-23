@@ -23,6 +23,7 @@ class QueuedPrefetchRequest:
     options: PrefetchOptions
     namespace: Optional[Tuple[str, ...]] = None
     created_at: float = field(default_factory=time.monotonic)
+    prepared_prefix: object = None
 
     @property
     def deadline(self):
@@ -43,6 +44,8 @@ class QueuedPrefetchState:
     available_sessions: int
     pending: frozenset[int]
     ready: Mapping[int, QueuedPrefetchResult]
+    reading: Mapping[int, Tuple[float, int]] = field(default_factory=dict)
+    query_p90_s: Optional[float] = None
 
 
 class QueuedPrefetch:
@@ -104,6 +107,8 @@ class QueuedPrefetch:
                     req.token_ids,
                     replace(req.options, timeout_budget_s=remaining),
                     req.namespace,
+                    **({"prepared_prefix": req.prepared_prefix}
+                       if req.prepared_prefix is not None else {}),
                 )
             except Exception as exc:
                 logger.warning("[FlexKV] queued prefetch admission failed: %s", exc)
@@ -112,6 +117,13 @@ class QueuedPrefetch:
         self.publish()
         return frozenset(considered)
 
+    @staticmethod
+    def _p90(samples):
+        if len(samples) < 4:
+            return None
+        ordered = sorted(samples)
+        return ordered[(9 * len(ordered) - 1) // 10]
+
     def publish(self):
         """Publish an immutable view when the owner changes session state."""
         coordinator = self._coordinator
@@ -119,13 +131,24 @@ class QueuedPrefetch:
         revision = (epoch, coordinator.session_revision)
         if revision == self._published_revision:
             return
-        pending, ready = set(), {}
+        pending, ready, reading = set(), {}, {}
+        read_p90 = self._p90(coordinator.read_latency)
         for job_id, (handle, queried_tokens) in tuple(self._handles.items()):
             session = coordinator.sessions.get(handle)
             if session is None or session.released or session.discard_result:
                 del self._handles[job_id]
             elif session.terminal_at is None:
                 pending.add(job_id)
+                if (
+                    read_p90 is not None
+                    and session.read_started_at is not None
+                    and session.reason == "complete"
+                    and session.committed < session.target
+                ):
+                    reading[job_id] = (
+                        session.read_started_at + read_p90,
+                        session.target - session.start,
+                    )
             else:
                 snapshot = coordinator.snapshot(handle)
                 if snapshot.lease_valid and snapshot.l3_loaded_spans:
@@ -140,5 +163,7 @@ class QueuedPrefetch:
             coordinator.available_sessions(),
             frozenset(pending),
             MappingProxyType(ready),
+            MappingProxyType(reading),
+            self._p90(coordinator.query_latency),
         )
         self._published_revision = revision
