@@ -198,6 +198,30 @@ def test_accepted_lookup_launches_before_scheduler_poll(fixture, monkeypatch):
     until(lambda: f.ledger.poll() == ["a"])
 
 
+def test_full_owner_queue_retries_completion_poll_without_latching(monkeypatch):
+    ledger = StoreLedger(NS(), None, None)
+    job = Future()
+    ledger.jobs["receipt"] = job
+    poll = Future()
+    attempts = iter([queue.Full(), poll])
+
+    def submit(fn, snapshot):
+        assert snapshot == (("receipt", job),)
+        result = next(attempts)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    runtime = NS(error=None, stopping=False, submit=submit)
+    monkeypatch.setattr(ledger, "_runtime", lambda: runtime)
+    assert ledger.prepare_poll() is False
+    assert ledger.error is None and ledger.poll_future is None
+    assert ledger.jobs == {"receipt": job}
+
+    assert ledger.prepare_poll() is False
+    assert ledger.poll_future is poll
+
+
 def test_failed_lookup_returns_source_in_completion_frame(fixture, caplog):
     f = fixture
     metadata = Future()

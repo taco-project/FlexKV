@@ -251,7 +251,12 @@ class StoreLedger:
                     return True
                 self.poll_future = None
             if self.poll_future is None:
-                self.poll_future = owner.submit(self._query, tuple(self.jobs.items()))
+                try:
+                    self.poll_future = owner.submit(self._query, tuple(self.jobs.items()))
+                except queue.Full:
+                    # A saturated command queue is retryable. Keep the source
+                    # receipts and try polling again when the owner drains.
+                    return False
         except Exception as exc:
             self.error = repr(exc)
             return True
