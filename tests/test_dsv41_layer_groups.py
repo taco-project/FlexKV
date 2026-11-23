@@ -191,11 +191,15 @@ def test_resolve_keeps_legacy_c4_c128_attributes():
     assert connector._dsv4_layer_groups[1]["layer_ids"] == [2]
 
 
-def test_resolve_registers_paged_c4_states_for_classic_dsv4():
+@pytest.mark.parametrize("swa_multi_group", [None, 2, 0])
+def test_resolve_registers_dsv4_states_by_runtime_swa_mode(swa_multi_group):
     connector = _connector_for_resolve(
-        swa_multi_group=None,
-        swa_kv_pool=object(),
+        swa_multi_group=swa_multi_group,
+        swa_kv_pool=_FakePool(3, 4, 256, 528),
     )
+    connector.cache_config.enable_swa_transfer = True
+    if swa_multi_group == 0:
+        connector.cache_config.swa = None
     attn = _FakeState(ring_size=64, rows=4, cols=32)
     indexer = _FakeState(ring_size=64, rows=4, cols=16)
     kvcache = SimpleNamespace(
@@ -215,10 +219,20 @@ def test_resolve_registers_paged_c4_states_for_classic_dsv4():
         index_k_with_scale_buffer=None,
     )
     connector._kvcache = kvcache
+    connector._resolve_dsv4_swa_geometry()
     FlexKVConnector._resolve_kv_buffers(connector, kvcache)
+    assert [g["name"] for g in connector._dsv4_layer_groups] == [
+        "c4", "c128", "c4_indexer",
+    ]
     names = [g["name"] for g in connector._dsv4_state_groups]
-    assert names == ["c4_attention_state", "c4_indexer_state"]
-    assert connector._dsv4_state_groups[0]["layer_ids"] == [0, 1]
+    if swa_multi_group == 0:
+        assert not names
+        assert connector._swa_kv_pool is None
+        assert connector.cache_config.enable_swa_transfer is False
+    else:
+        assert names == ["c4_attention_state", "c4_indexer_state"]
+        assert connector._dsv4_state_groups[0]["layer_ids"] == [0, 1]
+        assert connector.cache_config.enable_swa_transfer is True
 
 
 def test_resolve_skips_request_scoped_flash_pair_state():
