@@ -1,12 +1,15 @@
 """Native async PUT ownership and replicated source receipts."""
 
 import logging
+import os
 import queue
 import time
+from collections import deque
 from concurrent.futures import Future
 from dataclasses import dataclass
+from threading import Lock
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Optional
 
 FRAME = "flexkv.async-store.probe.v1"
 CAPACITY = 128
@@ -17,6 +20,7 @@ logger = logging.getLogger(__name__)
 class _StoreLookup:
     pending: Any
     future: Future
+    submitted: Optional[Future] = None
 
 
 class StoreLedger:
@@ -34,6 +38,17 @@ class StoreLedger:
         self.error = None
         self.shadow = None
         self.enqueued = self.retired = self.polls = 0
+        self.dispatch_on_lookup = (
+            lookup is not None and os.getenv("FLEXKV_ASYNC_STORE_DISPATCH_ON_LOOKUP", "0") == "1"
+        )
+        self.lookup_callback_dispatches = 0
+        self.dispatch_background = (
+            self.dispatch_on_lookup
+            and os.getenv("FLEXKV_ASYNC_STORE_DISPATCH_BACKGROUND", "0") == "1"
+        )
+        self.lookup_background_dispatches = 0
+        self._ready_lookups = deque()
+        self._ready_lookup_lock = Lock()
 
     def _runtime(self):
         manager = self.connector.kv_manager
@@ -102,25 +117,68 @@ class StoreLedger:
     def _dispatch_completed_lookups(self, runtime):
         if self.lookup is None:
             return
+        if self.dispatch_on_lookup:
+            self._progress_ready_lookups(runtime)
+            for rid, job in self.jobs.items():
+                if isinstance(job, _StoreLookup) and job.submitted is not None:
+                    self.jobs[rid] = job.submitted
+            return
         for rid, job in self.jobs.items():
             if not isinstance(job, _StoreLookup):
                 continue
             if not job.future.done():
                 break
-            try:
-                match = job.future.result()
-            except Exception as exc:
-                # No PUT has been submitted. Retire as a skipped write through
-                # the normal replicated completion frame, as for a failed match.
-                logger.warning("FlexKV store lookup failed for %s: %s", rid, exc)
-                skipped = Future()
-                skipped.set_result(-1)
-                self.jobs[rid] = skipped
-                continue
-            try:
-                self.jobs[rid] = runtime.submit(self._execute, job.pending, match)
-            except queue.Full:
+            submitted = self._submit_resolved_lookup(rid, job, runtime)
+            if submitted is None:
                 break
+            self.jobs[rid] = submitted
+
+    def _submit_resolved_lookup(self, rid, job, runtime):
+        try:
+            match = job.future.result()
+        except Exception as exc:
+            # No PUT has been submitted. The existing completion frame retires
+            # the source receipt for a skipped write.
+            logger.warning("FlexKV store lookup failed for %s: %s", rid, exc)
+            skipped = Future()
+            skipped.set_result(-1)
+            return skipped
+        try:
+            if self.dispatch_background:
+                submit = getattr(runtime, "submit_background", None)
+                if submit is not None:
+                    submitted = submit(self._execute, job.pending, match)
+                    self.lookup_background_dispatches += 1
+                    return submitted
+            return runtime.submit(self._execute, job.pending, match)
+        except queue.Full:
+            return None
+
+    def _progress_ready_lookups(self, runtime, *, from_callback=False):
+        with self._ready_lookup_lock:
+            while self._ready_lookups:
+                rid, job = self._ready_lookups[0]
+                if not job.future.done():
+                    return
+                submitted = self._submit_resolved_lookup(rid, job, runtime)
+                if submitted is None:
+                    return
+                job.submitted = submitted
+                self._ready_lookups.popleft()
+                if from_callback:
+                    self.lookup_callback_dispatches += 1
+
+    def record_accepted(self, rid, job):
+        self.jobs[rid] = job
+        if self.dispatch_on_lookup and isinstance(job, _StoreLookup):
+            runtime = self._runtime()
+            with self._ready_lookup_lock:
+                self._ready_lookups.append((rid, job))
+            # Only the accepted leader submits PUT work. The callback never
+            # changes receipts or participates in the replicated commit wire.
+            job.future.add_done_callback(
+                lambda _: self._progress_ready_lookups(runtime, from_callback=True)
+            )
 
     def _fanout(self, value, channel):
         sync = self.connector._sync_ctx
@@ -160,7 +218,7 @@ class StoreLedger:
                 raise RuntimeError(frame["error"])
             if not frame["accepted"]:
                 return False
-            self.jobs[rid] = future
+            self.record_accepted(rid, future)
             self.enqueued += 1
             return True
         except Exception as exc:
@@ -193,7 +251,12 @@ class StoreLedger:
                     return True
                 self.poll_future = None
             if self.poll_future is None:
-                self.poll_future = owner.submit(self._query, tuple(self.jobs.items()))
+                try:
+                    self.poll_future = owner.submit(self._query, tuple(self.jobs.items()))
+                except queue.Full:
+                    # A saturated command queue is retryable. Keep the source
+                    # receipts and try polling again when the owner drains.
+                    return False
         except Exception as exc:
             self.error = repr(exc)
             return True

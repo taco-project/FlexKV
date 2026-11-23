@@ -7,7 +7,7 @@ from types import SimpleNamespace as NS
 import pytest
 import torch
 from flexkv.prefetch.handoff import HandoffRuntime as TaskRuntime
-from flexkv.integration.sglang.async_store import StoreLedger
+from flexkv.integration.sglang.async_store import StoreLedger, _StoreLookup
 
 
 class Connector:
@@ -140,6 +140,86 @@ def test_mooncake_lookup_can_wait_while_task_owner_runs_reads(fixture):
     assert observed == [match]
     f.drained.set()
     until(lambda: f.ledger.poll() == ["a"])
+
+
+def test_accepted_lookup_dispatch_respects_receipt_order_and_retries_full_queue(monkeypatch):
+    monkeypatch.setenv("FLEXKV_ASYNC_STORE_DISPATCH_ON_LOOKUP", "1")
+    ledger = StoreLedger(NS(), None, None, lookup=object())
+    submitted = []
+    full = True
+
+    def submit(operation, pending, match):
+        if full:
+            raise queue.Full
+        submitted.append((pending, match))
+        return Future()
+
+    runtime = NS(submit=submit)
+    monkeypatch.setattr(ledger, "_runtime", lambda: runtime)
+    first = _StoreLookup("first", Future())
+    second = _StoreLookup("second", Future())
+    failed = _StoreLookup("failed", Future())
+    for job in (first, second, failed):
+        ledger.record_accepted(job.pending, job)
+
+    second.future.set_result("b")
+    failed.future.set_exception(RuntimeError("lookup failed"))
+    assert not submitted
+    first.future.set_result("a")
+    assert first.submitted is second.submitted is failed.submitted is None
+
+    full = False
+    ledger._dispatch_completed_lookups(runtime)
+    assert submitted == [("first", "a"), ("second", "b")]
+    assert ledger.jobs["first"] is first.submitted
+    assert ledger.jobs["second"] is second.submitted
+    assert ledger.jobs["failed"].result() == -1
+    ledger._dispatch_completed_lookups(runtime)
+    assert len(submitted) == 2
+
+
+def test_accepted_lookup_launches_before_scheduler_poll(fixture, monkeypatch):
+    f = fixture
+    lookup = Future()
+    monkeypatch.setenv("FLEXKV_ASYNC_STORE_DISPATCH_ON_LOOKUP", "1")
+    store = f.ledger.store
+    f.ledger = StoreLedger(
+        f.connector,
+        lambda *args, prepared_remote_match, **kwargs: store(*args, **kwargs),
+        f.ledger.completed,
+        lookup=lambda tokens, namespace: lookup,
+    )
+    assert f.ledger.enqueue(pending())
+    assert not f.entered.is_set()
+    lookup.set_result(object())
+    assert f.entered.wait(2)
+    assert "a" in f.ledger.jobs and f.ledger.lookup_callback_dispatches == 1
+    f.drained.set()
+    until(lambda: f.ledger.poll() == ["a"])
+
+
+def test_full_owner_queue_retries_completion_poll_without_latching(monkeypatch):
+    ledger = StoreLedger(NS(), None, None)
+    job = Future()
+    ledger.jobs["receipt"] = job
+    poll = Future()
+    attempts = iter([queue.Full(), poll])
+
+    def submit(fn, snapshot):
+        assert snapshot == (("receipt", job),)
+        result = next(attempts)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    runtime = NS(error=None, stopping=False, submit=submit)
+    monkeypatch.setattr(ledger, "_runtime", lambda: runtime)
+    assert ledger.prepare_poll() is False
+    assert ledger.error is None and ledger.poll_future is None
+    assert ledger.jobs == {"receipt": job}
+
+    assert ledger.prepare_poll() is False
+    assert ledger.poll_future is poll
 
 
 def test_failed_lookup_returns_source_in_completion_frame(fixture, caplog):

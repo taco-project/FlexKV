@@ -3,6 +3,7 @@
 from concurrent.futures import Future
 from functools import wraps
 from multiprocessing.connection import wait as wait_for_readers
+import os
 import queue
 import socket
 import threading
@@ -66,6 +67,11 @@ class TaskRuntime:
         self.engine = engine
         self.poll_s = poll_s
         self.commands = queue.Queue(maxsize=1024)
+        self.background_commands = (
+            queue.Queue(maxsize=self.commands.maxsize)
+            if os.getenv("FLEXKV_ASYNC_STORE_DISPATCH_BACKGROUND", "0") == "1"
+            else None
+        )
         self.wake = threading.Event()
         self.changed = threading.Condition()
         self.stopping = False
@@ -103,6 +109,15 @@ class TaskRuntime:
 
     def submit(self, fn, *args, **kwargs):
         """Return an owned Future; background jobs never perform rank I/O."""
+        return self._submit(self.commands, fn, args, kwargs)
+
+    def submit_background(self, fn, *args, **kwargs):
+        """Submit independent work after foreground RPCs, with bounded progress."""
+        if self.background_commands is None:
+            return self.submit(fn, *args, **kwargs)
+        return self._submit(self.background_commands, fn, args, kwargs)
+
+    def _submit(self, commands, fn, args, kwargs):
         future = Future()
         if self.is_owner:
             try:
@@ -117,17 +132,38 @@ class TaskRuntime:
                 ) from self.error
             if self.stopping:
                 raise RuntimeError("FlexKV task runtime is stopped")
-            self.commands.put_nowait((future, fn, args, kwargs))
+            if (
+                self.background_commands is not None
+                and self.commands.qsize() + self.background_commands.qsize()
+                >= self.commands.maxsize
+            ):
+                raise queue.Full
+            commands.put_nowait((future, fn, args, kwargs))
             self.wake.set()
         return future
+
+    def _next_command(self, *, background_first=False):
+        first, second = self.commands, self.background_commands
+        if second is None:
+            return first.get_nowait()
+        if background_first:
+            first, second = second, first
+        try:
+            return first.get_nowait()
+        except queue.Empty:
+            return second.get_nowait()
 
     def _run(self):
         try:
             while not self.stopping:
                 self.wake.clear()
-                for _ in range(64):
+                for index in range(64):
                     try:
-                        future, fn, args, kwargs = self.commands.get_nowait()
+                        # Foreground RPCs may pass accepted PUT jobs. Give an
+                        # independent background job each eighth opportunity.
+                        future, fn, args, kwargs = self._next_command(
+                            background_first=index % 8 == 7
+                        )
                     except queue.Empty:
                         break
                     try:
@@ -164,7 +200,14 @@ class TaskRuntime:
                     break
                 # A command batch is bounded above; pending commands must not
                 # sleep after their wake event was consumed at loop entry.
-                if (runnable and submitted) or not self.commands.empty():
+                if (
+                    (runnable and submitted)
+                    or not self.commands.empty()
+                    or (
+                        self.background_commands is not None
+                        and not self.background_commands.empty()
+                    )
+                ):
                     timeout = 0
                 else:
                     timeout = self.engine._next_runtime_wakeup(self.poll_s)
@@ -176,7 +219,7 @@ class TaskRuntime:
                 self.stopping = True
             while True:
                 try:
-                    future, _, _, _ = self.commands.get_nowait()
+                    future, _, _, _ = self._next_command()
                 except queue.Empty:
                     break
                 future.set_exception(RuntimeError("FlexKV task runtime stopped"))

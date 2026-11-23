@@ -72,7 +72,7 @@ def enqueue_many(ledger, members):
         if not ready:
             raise RuntimeError(error or "Another rank rejected async enqueue commit")
         for value in owned[:count]:
-            ledger.jobs[value["rid"]] = value["future"]
+            ledger.record_accepted(value["rid"], value["future"])
         ledger.enqueued += count
         ledger.batch_enqueue_frames = getattr(ledger, "batch_enqueue_frames", 0) + 1
         ledger.batch_enqueue_receipts = (
