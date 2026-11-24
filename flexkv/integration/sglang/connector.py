@@ -3574,7 +3574,16 @@ class FlexKVConnector:
             self.rank_info = replace(self.rank_info, model_config=model_config)
 
         old_cpu_blocks = self.cache_config.num_cpu_blocks
-        if not recompute_cache_block_counts(self.model_config, self.cache_config):
+        swa = self.cache_config.swa
+        reserve_cpu_swa = (
+            self._is_dsv4 and self.cache_config.enable_cpu
+            and self.cache_config.enable_swa_transfer
+            and swa is not None and swa.enabled
+        )
+        changed = recompute_cache_block_counts(
+            self.model_config, self.cache_config, reserve_cpu_swa=reserve_cpu_swa
+        )
+        if not changed and not reserve_cpu_swa:
             return
         logger.info(
             "[FlexKV] recomputed cache capacity for %d groups: %s -> %s CPU blocks",
@@ -3590,6 +3599,9 @@ class FlexKVConnector:
                     attr,
                     self._sync_ctx.all_reduce_min(int(value)),
                 )
+        if reserve_cpu_swa:
+            assert swa is not None
+            swa.num_slots = self._sync_ctx.all_reduce_min(swa.num_slots)
 
     def _build_swa_slot_mapping(
         self, full_indices: torch.Tensor
