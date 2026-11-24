@@ -799,66 +799,10 @@ class TransferWorkerBase(ABC):
             self.finished_ops_queue.put((op.transfer_op_id, False, None))
 
     def _run_merged_mooncake_kv(self, ops) -> None:
-        """One batch_get for several KV ops so their RDMA is not serialized."""
-        transfer_start_ns = time.perf_counter_ns()
-        prepared = []
-        pointers: List[int] = []
-        sizes: List[int] = []
-        keys: List[str] = []
-        results: List[bool] = []
-        try:
-            for op in ops:
-                cpu_ptrs, block_sizes, op_keys = self._preprocess_kv(op)
-                if len(op_keys) != len(op.src_block_ids):
-                    raise ValueError(
-                        "Mooncake key count does not match transfer block count: "
-                        f"keys={len(op_keys)}, blocks={len(op.src_block_ids)}")
-                prepared.append((op, len(op_keys)))
-                pointers.extend(cpu_ptrs)
-                sizes.extend(block_sizes)
-                keys.extend(op_keys)
-            raw = self._transfer_impl(pointers, sizes, keys, ops[0].transfer_type)
-            if len(raw) != len(keys):
-                raise ValueError(
-                    "Mooncake result count does not match transfer block count: "
-                    f"results={len(raw)}, blocks={len(keys)}")
-            results = [bool(item) for item in raw]
-        except Exception:
-            flexkv_logger.error(
-                "Merged Mooncake transfer failed; reporting all blocks unsuccessful "
-                f"for op_ids={[op.transfer_op_id for op in ops]}",
-                exc_info=True,
-            )
-            results = []
-        reported = set()
-        offset = 0
-        for op, count in prepared:
-            if offset + count <= len(results):
-                block_results = tuple(results[offset:offset + count])
-            else:
-                block_results = (False,) * count
-            offset += count
-            self._emit_transfer_result(
-                op,
-                WorkerTransferResult(
-                    transfer_op_id=op.transfer_op_id,
-                    block_results=block_results,
-                ),
-                transfer_start_ns,
-            )
-            reported.add(id(op))
-        for op in ops:
-            if id(op) in reported:
-                continue
-            block_count = len(getattr(op, "src_block_ids", ()) or ())
-            self._emit_transfer_result(
-                op,
-                WorkerTransferResult(
-                    transfer_op_id=op.transfer_op_id,
-                    block_results=(False,) * block_count,
-                ),
-                transfer_start_ns,
-            )
+        """Mooncake KV workers override this to share one batch_get."""
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot merge Mooncake KV transfers"
+        )
 
     def run(self) -> None:
         """Main loop for the worker process.
@@ -4381,6 +4325,68 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
         return iter_mooncake_transfer_items(
             batch_ops, merge_kv=self.pool_kind == PoolKind.KV
         )
+
+    def _run_merged_mooncake_kv(self, ops) -> None:
+        """One batch_get for several KV ops so their RDMA is not serialized."""
+        transfer_start_ns = time.perf_counter_ns()
+        prepared = []
+        pointers: List[int] = []
+        sizes: List[int] = []
+        keys: List[str] = []
+        results: List[bool] = []
+        try:
+            for op in ops:
+                cpu_ptrs, block_sizes, op_keys = self._preprocess_kv(op)
+                if len(op_keys) != len(op.src_block_ids):
+                    raise ValueError(
+                        "Mooncake key count does not match transfer block count: "
+                        f"keys={len(op_keys)}, blocks={len(op.src_block_ids)}")
+                prepared.append((op, len(op_keys)))
+                pointers.extend(cpu_ptrs)
+                sizes.extend(block_sizes)
+                keys.extend(op_keys)
+            raw = self._transfer_impl(pointers, sizes, keys, ops[0].transfer_type)
+            if len(raw) != len(keys):
+                raise ValueError(
+                    "Mooncake result count does not match transfer block count: "
+                    f"results={len(raw)}, blocks={len(keys)}")
+            results = [bool(item) for item in raw]
+        except Exception:
+            flexkv_logger.error(
+                "Merged Mooncake transfer failed; reporting all blocks unsuccessful "
+                f"for op_ids={[op.transfer_op_id for op in ops]}",
+                exc_info=True,
+            )
+            results = []
+        reported = set()
+        offset = 0
+        for op, count in prepared:
+            if offset + count <= len(results):
+                block_results = tuple(results[offset:offset + count])
+            else:
+                block_results = (False,) * count
+            offset += count
+            self._emit_transfer_result(
+                op,
+                WorkerTransferResult(
+                    transfer_op_id=op.transfer_op_id,
+                    block_results=block_results,
+                ),
+                transfer_start_ns,
+            )
+            reported.add(id(op))
+        for op in ops:
+            if id(op) in reported:
+                continue
+            block_count = len(getattr(op, "src_block_ids", ()) or ())
+            self._emit_transfer_result(
+                op,
+                WorkerTransferResult(
+                    transfer_op_id=op.transfer_op_id,
+                    block_results=(False,) * block_count,
+                ),
+                transfer_start_ns,
+            )
 
     def __init__(
         self,

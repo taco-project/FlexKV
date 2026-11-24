@@ -31,7 +31,7 @@ def test_consecutive_remote_reads_merge_and_writes_stay_separate():
 
 
 def test_preprocess_failure_reports_every_dequeued_op():
-    from flexkv.transfer.worker import TransferWorkerBase
+    from flexkv.transfer.worker import MooncakeStoreTransferWorker
 
     ops = [
         NS(transfer_op_id=i, src_block_ids=[i], transfer_type=TransferType.REMOTE2H)
@@ -51,7 +51,7 @@ def test_preprocess_failure_reports_every_dequeued_op():
             (op.transfer_op_id, status.block_results)
         ),
     )
-    TransferWorkerBase._run_merged_mooncake_kv(worker, ops)
+    MooncakeStoreTransferWorker._run_merged_mooncake_kv(worker, ops)
     assert [item[0] for item in emitted] == [0, 1, 2]
     assert [item[1] for item in emitted] == [(False,), (False,), (False,)]
 
