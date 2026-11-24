@@ -166,8 +166,9 @@ def config_type(name):
     cls = next(n for n in ast.parse(path.read_text()).body
                if isinstance(n, ast.ClassDef) and n.name == name)
     cls.body = [n for n in cls.body if isinstance(n, ast.AnnAssign)
-                and n.target.id in ("enable_chunked_prefetch", "prefetch_max_pinned_bytes")]
+                and n.target.id in ("enable_chunked_prefetch", "prefetch_max_pinned_bytes", "cpu_swa_cache_ratio")]
     return execute([cls], path, dict(dataclass=dataclass,
+        DEFAULT_CPU_SWA_CACHE_RATIO=0.2,
         DEFAULT_PREFETCH_MAX_PINNED_BYTES=DEFAULT_PREFETCH_MAX_PINNED_BYTES))[name]
 
 
@@ -182,7 +183,8 @@ def test_file_limit_defaults_to_128_gib_and_honors_explicit_values(tmp_path, set
     if setting is not None:
         config["prefetch_max_pinned_bytes"] = setting
     load = function("flexkv/common/config.py", "load_user_config_from_file",
-                    UserConfig=config_type("UserConfig"), fields=fields, json=json)
+                    UserConfig=config_type("UserConfig"), fields=fields, json=json,
+                    _cpu_swa_cache_ratio_from_env=lambda: 0.2)
     path = tmp_path / "budget.json"
     path.write_text(json.dumps(config))
     cfg = load(str(path))
@@ -200,6 +202,7 @@ def test_environment_limit_defaults_to_128_gib_and_honors_explicit_values(monkey
     load = function("flexkv/common/config.py", "load_user_config_from_env", UserConfig=NS,
                     os=os, json=json, parse_path_list=lambda value: [value],
                     _is_rocm_runtime=lambda: False, _parse_swa_multi_group_env=lambda value: None,
+                    _cpu_swa_cache_ratio_from_env=lambda: 0.2,
                     DEFAULT_PREFETCH_MAX_PINNED_BYTES=DEFAULT_PREFETCH_MAX_PINNED_BYTES)
     cfg = load()
     assert cfg.prefetch_max_pinned_bytes == (128 * GIB if setting is None else setting)

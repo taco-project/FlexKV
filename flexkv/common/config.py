@@ -15,6 +15,9 @@ from flexkv.common.debug import flexkv_logger
 from flexkv.prefetch.budget import DEFAULT_PREFETCH_MAX_PINNED_BYTES
 
 
+DEFAULT_CPU_SWA_CACHE_RATIO = 0.2
+
+
 def _is_rocm_runtime() -> bool:
     return bool(getattr(torch.version, "hip", None))
 
@@ -746,6 +749,7 @@ class CacheConfig:
     prefetch_max_reserved_bytes: int = 512 * 1024 * 1024
     prefetch_max_pinned_bytes: int = DEFAULT_PREFETCH_MAX_PINNED_BYTES
     prefetch_result_ttl_s: float = 60.0
+    cpu_swa_cache_ratio: float = DEFAULT_CPU_SWA_CACHE_RATIO
 
     def __post_init__(self):
         self.enable_kv_sharing = self.enable_p2p_cpu or \
@@ -950,10 +954,14 @@ class UserConfig:
     prefetch_max_reserved_bytes: int = 512 * 1024 * 1024
     prefetch_max_pinned_bytes: int = DEFAULT_PREFETCH_MAX_PINNED_BYTES
     prefetch_result_ttl_s: float = 60.0
+    cpu_swa_cache_ratio: float = DEFAULT_CPU_SWA_CACHE_RATIO
 
     def __post_init__(self):
         if self.cpu_cache_gb <= 0:
             raise ValueError(f"Invalid cpu_cache_gb: {self.cpu_cache_gb}")
+        ratio = self.cpu_swa_cache_ratio
+        if isinstance(ratio, bool) or not isinstance(ratio, (int, float)) or not 0 < ratio < 1:
+            raise ValueError(f"cpu_swa_cache_ratio must be a number between 0 and 1 (exclusive), got {ratio!r}")
         if self.ssd_cache_gb < 0:
             raise ValueError(f"Invalid ssd_cache_gb: {self.ssd_cache_gb}")
         if self.ssd_cache_gb > 0 and self.ssd_cache_gb <= self.cpu_cache_gb:
@@ -1012,6 +1020,16 @@ def parse_path_list(path_str: str) -> List[str]:
     paths = [p.strip() for p in path_str.split(';') if p.strip()]
     return paths
 
+def _cpu_swa_cache_ratio_from_env() -> float:
+    value = os.getenv('FLEXKV_CPU_SWA_CACHE_RATIO')
+    if value is None:
+        return DEFAULT_CPU_SWA_CACHE_RATIO
+    try:
+        return float(value)
+    except ValueError as exc:
+        raise ValueError(f"FLEXKV_CPU_SWA_CACHE_RATIO must be a number, got {value!r}") from exc
+
+
 def load_user_config_from_file(config_file: str) -> UserConfig:
     # read json config file or yaml config file
     if config_file.endswith('.json'):
@@ -1029,6 +1047,8 @@ def load_user_config_from_file(config_file: str) -> UserConfig:
     defined_fields = {f.name for f in fields(UserConfig)}
     known_config = {k: v for k, v in config.items() if k in defined_fields}
     extra_config = {k: v for k, v in config.items() if k not in defined_fields}
+    if 'cpu_swa_cache_ratio' not in known_config:
+        known_config['cpu_swa_cache_ratio'] = _cpu_swa_cache_ratio_from_env()
 
     user_config = UserConfig(**known_config)
 
@@ -1069,6 +1089,7 @@ def load_user_config_from_env() -> UserConfig:
             'FLEXKV_PREFETCH_MAX_PINNED_BYTES', DEFAULT_PREFETCH_MAX_PINNED_BYTES)),
         prefetch_result_ttl_s=float(os.getenv('FLEXKV_PREFETCH_RESULT_TTL_S', 60)),
         cpu_cache_gb=int(os.getenv('FLEXKV_CPU_CACHE_GB', 16)),
+        cpu_swa_cache_ratio=_cpu_swa_cache_ratio_from_env(),
         ssd_cache_gb=int(os.getenv('FLEXKV_SSD_CACHE_GB', 0)),
         ssd_cache_dir=parse_path_list(os.getenv('FLEXKV_SSD_CACHE_DIR', "./flexkv_ssd")),
         enable_gds=(bool(int(os.getenv('FLEXKV_ENABLE_GDS', 0)))
@@ -1139,7 +1160,7 @@ def recompute_cache_block_counts(
 ) -> bool:
     """Recompute ``num_cpu_blocks`` / ``num_ssd_blocks`` from stored GB budgets.
 
-    When requested, reserve 20% of the CPU byte budget for complete SWA snapshots.
+    When requested, reserve the configured share of the CPU budget for complete SWA snapshots.
     No-op when ``layer_groups`` is unset (initial uniform estimate is final).
     Returns True if any block or SWA slot count changed.
     """
@@ -1164,16 +1185,19 @@ def recompute_cache_block_counts(
                 raise ValueError("CPU SWA sizing requires registered snapshot geometry")
             cpu_budget_bytes = int(cache_config._user_cpu_cache_gb * 1024**3)
             slot_bytes = swa.snapshot_bytes * capacity_divisor
-            num_swa_slots = cpu_budget_bytes // 5 // slot_bytes
+            swa_budget_bytes = int(cpu_budget_bytes * cache_config.cpu_swa_cache_ratio)
+            num_swa_slots = swa_budget_bytes // slot_bytes
             swa_bytes = num_swa_slots * slot_bytes
             new_cpu = (cpu_budget_bytes - swa_bytes) // (block_size_in_bytes * capacity_divisor)
             if num_swa_slots == 0 or new_cpu == 0:
-                raise ValueError("cpu_cache_gb is too small for the FULL/SWA cache split")
+                raise ValueError(
+                    "cpu_cache_gb and cpu_swa_cache_ratio must leave room for "
+                    "at least one SWA snapshot and one FULL KV block")
             changed = num_swa_slots != swa.num_slots
             swa.num_slots = num_swa_slots
             flexkv_logger.info(
                 f"CPU SWA budget: {swa_bytes} / {cpu_budget_bytes} B "
-                f"({num_swa_slots} slots, {slot_bytes} B/slot)")
+                f"(ratio={cache_config.cpu_swa_cache_ratio:g}, {num_swa_slots} slots, {slot_bytes} B/slot)")
         else:
             new_cpu = (
                 convert_to_block_num(
@@ -1250,6 +1274,7 @@ def update_default_config_from_user_config(rank_info: RankInfo,
     # Store original GB values for deferred recomputation (when layer_groups become known)
     cache_config._user_cpu_cache_gb = user_config.cpu_cache_gb
     cache_config._user_ssd_cache_gb = user_config.ssd_cache_gb
+    cache_config.cpu_swa_cache_ratio = user_config.cpu_swa_cache_ratio
 
     cache_config.num_cpu_blocks = (
         convert_to_block_num(user_config.cpu_cache_gb, block_size_in_bytes)
