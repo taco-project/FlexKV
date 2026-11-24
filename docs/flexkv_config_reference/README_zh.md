@@ -29,6 +29,7 @@ enable_gds: false
 }
 ```
 - `cpu_cache_gb`：CPU 缓存层容量，单位为 GB，不能超过物理内存。
+- `cpu_swa_cache_ratio` 控制 SGLang DeepSeek-V4 启用 SWA 传输时，分配给 CPU SWA 池的总预算比例。取值范围为 `0 < ratio < 1`，默认 `0.2`。余量分配给 FULL KV。该比例在启动时读取。
 - `ssd_cache_gb`：SSD 缓存层容量，单位为 GB。建议大于 `cpu_cache_gb`并为`FLEXKV_MAX_FILE_SIZE_GB`的整数倍，若仅用CPU缓存则设为 0（此时不启用 SSD 缓存）。
 - `ssd_cache_dir`：SSD 缓存数据的存放目录。若有多块 SSD，可通过分号 `;` 分隔多个挂载路径。例如 `ssd_cache_dir: /data0/flexkv_ssd/;/data1/flexkv_ssd/`，以提升带宽。
 - `enable_gds`：是否启用 GPU Direct Storage（GDS）。如硬件和驱动支持，开启后可提升 SSD 到 GPU 的数据吞吐能力。默认关闭。
@@ -46,11 +47,12 @@ swa_multi_group: 0
 
 如果未设置 `FLEXKV_CONFIG_PATH`环境变量，则可通过以下环境变量进行配置。
 
-> 注：如果设置了`FLEXKV_CONFIG_PATH`，将优先使用`FLEXKV_CONFIG_PATH`指定的配置文件，以下环境变量将被忽略。
+> 设置了 `FLEXKV_CONFIG_PATH` 时，优先使用配置文件。文件未指定 `cpu_swa_cache_ratio` 时，仍可用 `FLEXKV_CPU_SWA_CACHE_RATIO` 设置该比例。
 
 | 环境变量             | 类型  | 默认值        | 说明                                                                                                            |
 |----------------------|-------|-------------|----------------------------------------------------------------------------------------------------------------|
 | `FLEXKV_CPU_CACHE_GB`    | int   | 16          | CPU 缓存层容量，单位为 GB，不能超过物理内存
+| `FLEXKV_CPU_SWA_CACHE_RATIO` | float | 0.2 | DeepSeek-V4 CPU SWA 预算比例，例如 `0.35` 表示 35% |
 | `FLEXKV_SSD_CACHE_GB`    | int   | 0           | SSD 缓存层容量，单位为 GB。建议设置大于 `FLEXKV_CPU_CACHE_GB`并为`FLEXKV_MAX_FILE_SIZE_GB`的整数倍，若仅用CPU缓存则设为 0（此时不启用 SSD 缓存）               |
 | `FLEXKV_SSD_CACHE_DIR`   | str   | "./flexkv_ssd" | SSD 缓存数据的存放目录。若有多块 SSD，可通过分号 `;` 分隔多个挂载路径。例如 `"/data0/flexkv_ssd/;/data1/flexkv_ssd/"`，以提升带宽                  |
 | `FLEXKV_ENABLE_GDS`      | bool  | 0           | 是否启用 GPU Direct Storage（GDS）。如硬件和驱动支持，开启后可提升 SSD 到 GPU 的数据吞吐能力。默认关闭，开启请设为 1                    |
