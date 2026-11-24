@@ -224,9 +224,14 @@ class PrefetchCoordinator:
             if early is not None:
                 # A streaming exists query can still grow past the local prefix or
                 # the minimum-load threshold. Resolve it again before claiming pages.
-                if bounds[0] == bounds[1] and not final_metadata:
-                    return None
-                if bounds[1] > bounds[0] and session.options.policy == "timeout":
+                if bounds[0] == bounds[1]:
+                    if not final_metadata:
+                        return None
+                    # Seal a final miss or a sub-threshold gap before a streaming
+                    # planner can grow the target. Normal bookkeeping retires it.
+                    early.no_load_needed = True
+                    self.seal(session, "complete")
+                elif session.options.policy == "timeout":
                     session.deadline = self.clock() + early.read_budget_s
             elif bounds[0] == bounds[1]:
                 # A streaming planner can publish its next window between
@@ -244,13 +249,6 @@ class PrefetchCoordinator:
             session.start, session.target = bounds
             session.cursor = session.committed = session.start
             session.version += 1
-            if early is not None and session.start == session.target:
-                # A final miss, a live L2 hit, or a gap below min_load_tokens.
-                # Record it before the owner retires an empty result.
-                early.no_load_needed = True
-                self.seal(session, "complete")
-                self._finalize(session)
-                return None
         if session.cursor >= session.target:
             self.seal(session, "complete")
             self._finalize(session)
