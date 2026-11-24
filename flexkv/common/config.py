@@ -1134,11 +1134,14 @@ def block_size_in_bytes_for_cache(
 def recompute_cache_block_counts(
     model_config: ModelConfig,
     cache_config: CacheConfig,
+    *,
+    reserve_cpu_swa: bool = False,
 ) -> bool:
     """Recompute ``num_cpu_blocks`` / ``num_ssd_blocks`` from stored GB budgets.
 
+    When requested, reserve 20% of the CPU byte budget for complete SWA snapshots.
     No-op when ``layer_groups`` is unset (initial uniform estimate is final).
-    Returns True if any block count changed.
+    Returns True if any block or SWA slot count changed.
     """
     if model_config.layer_groups is None:
         return False
@@ -1155,11 +1158,28 @@ def recompute_cache_block_counts(
 
     if cache_config._user_cpu_cache_gb > 0:
         old_cpu = cache_config.num_cpu_blocks
-        new_cpu = (
-            convert_to_block_num(
-                cache_config._user_cpu_cache_gb, block_size_in_bytes)
-            // capacity_divisor
-        )
+        swa = cache_config.swa
+        if reserve_cpu_swa and swa is not None and swa.enabled:
+            if not swa.snapshot_bytes:
+                raise ValueError("CPU SWA sizing requires registered snapshot geometry")
+            cpu_budget_bytes = int(cache_config._user_cpu_cache_gb * 1024**3)
+            slot_bytes = swa.snapshot_bytes * capacity_divisor
+            num_swa_slots = cpu_budget_bytes // 5 // slot_bytes
+            swa_bytes = num_swa_slots * slot_bytes
+            new_cpu = (cpu_budget_bytes - swa_bytes) // (block_size_in_bytes * capacity_divisor)
+            if num_swa_slots == 0 or new_cpu == 0:
+                raise ValueError("cpu_cache_gb is too small for the FULL/SWA cache split")
+            changed = num_swa_slots != swa.num_slots
+            swa.num_slots = num_swa_slots
+            flexkv_logger.info(
+                f"CPU SWA budget: {swa_bytes} / {cpu_budget_bytes} B "
+                f"({num_swa_slots} slots, {slot_bytes} B/slot)")
+        else:
+            new_cpu = (
+                convert_to_block_num(
+                    cache_config._user_cpu_cache_gb, block_size_in_bytes)
+                // capacity_divisor
+            )
         if new_cpu != old_cpu:
             flexkv_logger.info(
                 f"Recomputed num_cpu_blocks with layer_groups: "

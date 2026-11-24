@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import pytest
 import torch
 
 from flexkv.common.config import (
+    GLOBAL_CONFIG_FROM_ENV,
     CacheConfig,
     LayerGroupSpec,
     ModelConfig,
     RankInfo,
+    SWAPoolConfig,
     UserConfig,
+    block_size_in_bytes_for_cache,
     convert_to_block_num,
     recompute_cache_block_counts,
     update_default_config_from_user_config,
@@ -118,3 +122,42 @@ def test_hy4_compact_indexer_reclaims_capacity_at_fixed_bytes() -> None:
 
     assert recompute_cache_block_counts(model_config, cache_config) is True
     assert cache_config.num_cpu_blocks == 20_829
+
+
+@pytest.mark.parametrize("mode,replicas", [("sharded", 1), ("all_write", 4)])
+def test_reserve_cpu_swa_from_total_budget(monkeypatch, mode, replicas) -> None:
+    monkeypatch.setattr(GLOBAL_CONFIG_FROM_ENV, "kv_shared_across_ranks_mode", mode)
+    model_config = ModelConfig(num_layers=43, num_kv_heads=1, tp_size=4, kv_dim=1)
+    model_config.layer_groups = [
+        LayerGroupSpec(
+            num_layers=43,
+            num_kv_heads=1,
+            head_size=585,
+            layer_indices=list(range(43)),
+            compress_ratio=4,
+            dtype=torch.uint8,
+        )
+    ]
+    # Include a state sidecar in the registered SWA snapshot.
+    snapshot_bytes = 43 * 256 * 585 + 16_384
+    cache_config = CacheConfig(
+        tokens_per_block=256, swa=SWAPoolConfig(enabled=True, snapshot_bytes=snapshot_bytes),
+    )
+    update_default_config_from_user_config(
+        RankInfo(model_config), cache_config,
+        UserConfig(cpu_cache_gb=464, ssd_cache_gb=1024, ssd_cache_dir=["./ssd_cache"]),
+    )
+    assert not recompute_cache_block_counts(model_config, cache_config)
+    original_ssd_blocks = cache_config.num_ssd_blocks
+    assert cache_config.swa.num_slots == 1024
+
+    assert recompute_cache_block_counts(model_config, cache_config, reserve_cpu_swa=True)
+    budget_bytes = 464 * 1024**3
+    slot_bytes = snapshot_bytes * replicas
+    block_bytes = block_size_in_bytes_for_cache(model_config, cache_config) * replicas
+    swa_bytes = cache_config.swa.num_slots * slot_bytes
+    total_bytes = swa_bytes + cache_config.num_cpu_blocks * block_bytes
+    assert 0 <= budget_bytes // 5 - swa_bytes < slot_bytes
+    assert 0 <= budget_bytes - total_bytes < block_bytes
+    assert cache_config.num_ssd_blocks == original_ssd_blocks
+    assert not recompute_cache_block_counts(model_config, cache_config, reserve_cpu_swa=True)
