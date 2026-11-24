@@ -1114,7 +1114,8 @@ class GlobalCacheEngine:
             dp_client_id: int,
             temp_cache_strategy: CacheStrategy = DEFAULT_CACHE_STRATEGY,
             namespace: Optional[List[str]] = None,
-            swa_aware: bool = False) \
+            swa_aware: bool = False,
+            prepared_sequence: Optional[SequenceMeta] = None) \
                  -> Tuple[TransferOpGraph, np.ndarray, Callable, Dict, int]:
         self._check_input(token_ids, token_mask, slot_mapping)
 
@@ -1141,9 +1142,13 @@ class GlobalCacheEngine:
         gpu_block_ids = self.slot_mapping_to_block_ids(slot_mapping,
                                                        self.tokens_per_block)[:block_end_idx-block_start_idx]
 
-        sequence_meta = SequenceMeta(token_ids=aligned_token_ids,
-                                     tokens_per_block=self.cache_config.tokens_per_block,
-                                     namespace=namespace)
+        sequence_meta = prepared_sequence
+        if sequence_meta is None:
+            sequence_meta = SequenceMeta(
+                token_ids=aligned_token_ids,
+                tokens_per_block=self.cache_config.tokens_per_block,
+                namespace=namespace,
+            )
 
         temp_cache_strategy = resolve_get_cache_strategy(
             self.use_mooncake_store_backend, temp_cache_strategy)

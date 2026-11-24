@@ -32,6 +32,7 @@ class PrefetchContext:
     node: Any = None
     swa_node: Any = None
     swa_aware: bool = False
+    min_load_tokens: int = 0
     checkpoints: Tuple[int, ...] = ()
     reusable_end: int = 0
     pinned_bytes: int = 0
@@ -75,7 +76,7 @@ class MooncakeChunkPlanner:
         )
         self._query_client = None
 
-    def begin(self, tokens, namespace, client_id, options):
+    def begin(self, tokens, namespace, client_id, options, *, prepared_prefix=None):
         minimum = self.block_bytes + (self.swa_slot_bytes if options.swa_aware else 0)
         if self.max_pinned_bytes < minimum:
             raise PrefetchCapacityExhausted("L2 pool cannot fit a speculative block")
@@ -91,7 +92,10 @@ class MooncakeChunkPlanner:
             list(namespace) if namespace else None,
             client_id,
             swa_aware=options.swa_aware,
+            min_load_tokens=options.min_load_tokens,
         )
+        if prepared_prefix is not None:
+            context.sequence = prepared_prefix.match(tokens, self.block_size, namespace)
         context.future = self.executor.submit(self._query, context)
         return context
 
@@ -106,7 +110,9 @@ class MooncakeChunkPlanner:
 
         if context.cancel_query.is_set():
             return None, 0
-        sequence = SequenceMeta(context.tokens, self.block_size, context.namespace)
+        sequence = context.sequence
+        if sequence is None:
+            sequence = SequenceMeta(context.tokens, self.block_size, context.namespace)
         if self._query_client is None:
             config = MooncakeStoreConfig.from_file(
                 self.engine.cache_config, override_global_segment_size=0
@@ -161,9 +167,12 @@ class MooncakeChunkPlanner:
                 min(ready, int(local.swa_hit_blocks)) if context.swa_aware else ready
             )
             start *= self.block_size
+            target = max(start, matched * self.block_size)
+            if target - start < context.min_load_tokens:
+                return start, start
             if not self._pin_prefix(context, start, initial=True):
                 return None
-        return start, max(start, matched * self.block_size)
+        return start, target
 
     def _pin_prefix(
         self, context: PrefetchContext, end: int, reserved_to_release: int = 0,
