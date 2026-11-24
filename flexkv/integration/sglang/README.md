@@ -176,7 +176,21 @@ in a configured FlexKV environment to exercise ownership and TP-message rules.
 The internal connector registers Flash c1/c2 KV pools, independent FP4 indexer
 payload/scale groups, and paged SWA/state sidecars. Physical indexer blocks are
 normalized to the full-KV page size. Per-request Flash states are not persistent
-prefix data. Keep the internal tri-state `FLEXKV_SWA_MULTI_GROUP` policy.
+prefix data. A single ROCm wheel serves the two serving modes. The connector
+reads `FLEXKV_SWA_MULTI_GROUP` when building the runtime configuration.
+
+| SGLang KV layout | Runtime configuration | SDK registration |
+| --- | --- | --- |
+| Native paged SWA | `FLEXKV_SWA_MULTI_GROUP=2` | FULL and indexer groups plus paged SWA and eligible state sidecars |
+| Encoder Replay RequestWindow | `FLEXKV_SWA_MULTI_GROUP=0` | FULL and indexer groups, with the SWA plane and its transfer disabled |
+
+When the model has a request-private window and exposes no paged SWA pool, the
+connector disables the SWA plane before registering any cache groups. SGLang
+owns request-window replay, the final-only FULL publishing policy, and the
+Mooncake Prefill-to-Decode tail handoff. The G16 integration keeps the early
+CPU prefix probe and prepared-prefix reuse from FlexKV !17. The historical
+`FLEXKV_SWA_MULTI_GROUP=1` value still selects
+paged SWA without compressor sidecars.
 
 The hybrid SGLang adapter may supply `store_kv(..., swa_indices=...)`: this is a
 CPU int64 checkpoint-time translation with one entry per FULL token, including

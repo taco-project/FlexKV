@@ -66,5 +66,7 @@ def test_missing_swa_disables_host_plane():
 def test_internal_enum_zero_preserved():
     c = _connector_for_resolve(swa_multi_group=0, swa_kv_pool=_FakePool(1, 2, 256, 288))
     c.cache_config.swa = None
+    c.cache_config.enable_swa_transfer = True
     c._resolve_dsv4_swa_geometry()
     assert c._swa_kv_pool is None
+    assert c.cache_config.enable_swa_transfer is False
