@@ -30,7 +30,7 @@ from flexkv.prefetch.types import PrefetchCapabilities, PrefetchHandle, Prefetch
 from flexkv.common.config import ModelConfig, CacheConfig, GLOBAL_CONFIG_FROM_ENV, MooncakeTransferEngineConfig
 from flexkv.integration.dynamo.collector import KVEventCollector
 from flexkv.common.debug import eviction_log_aggregator, flexkv_logger
-from flexkv.common.type import MatchResultAccel
+from flexkv.common.type import MatchResultAccel, PutTokenRange, StoreMatch
 from flexkv.cache.redis_meta import RedisMeta
 
 
@@ -267,13 +267,16 @@ class KVManager:
                   token_mask: Optional[Union[torch.Tensor, np.ndarray]] = None,
                   namespace: Optional[List[str]] = None,
                   *,
-                  prepared_remote_match: Optional[MatchResultAccel] = None,
-                  ) -> Tuple[int, np.ndarray]:
+                  compact_result: bool = False,
+                  prepared_remote_match: Optional[StoreMatch] = None,
+                  ) -> Tuple[int, Union[np.ndarray, PutTokenRange]]:
         if isinstance(token_ids, torch.Tensor):
             token_ids = token_ids.numpy()
         if isinstance(token_mask, torch.Tensor):
             token_mask = token_mask.numpy()
         if self.server_client_mode:
+            if compact_result:
+                raise ValueError("Compact PUT results require an in-process manager")
             if prepared_remote_match is not None:
                 raise ValueError("Prepared store lookup requires an in-process manager")
             task_id, mask = self.dp_client.put_match(token_ids, token_mask,
@@ -283,6 +286,7 @@ class KVManager:
                 token_ids=token_ids,
                 token_mask=token_mask,
                 namespace=namespace,
+                compact_result=compact_result,
                 prepared_remote_match=prepared_remote_match,
             )
         return task_id, mask

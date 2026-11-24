@@ -1,6 +1,23 @@
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Optional, TYPE_CHECKING, Union
 import numpy as np
+
+if TYPE_CHECKING:
+    from flexkv.common.block import SequenceMeta
+
+
+@dataclass(frozen=True)
+class PutTokenRange:
+    """Contiguous FULL token positions selected by a PUT plan."""
+
+    start: int
+    stop: int
+    size: int
+
+    def to_mask(self) -> np.ndarray:
+        mask = np.zeros(self.size, dtype=np.bool_)
+        mask[self.start:self.stop] = True
+        return mask
 
 
 @dataclass
@@ -30,3 +47,12 @@ class MatchResultAccel:
         assert self.physical_blocks.ndim == 1
 
 
+@dataclass(frozen=True)
+class PreparedStoreMatch:
+    """Remote match and its page-aligned sequence from the same background PUT."""
+
+    sequence: "SequenceMeta"
+    remote_match: MatchResultAccel
+
+
+StoreMatch = Union[MatchResultAccel, PreparedStoreMatch]

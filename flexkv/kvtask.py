@@ -19,7 +19,7 @@ from flexkv.common.config import CacheConfig, ModelConfig, GLOBAL_CONFIG_FROM_EN
 from flexkv.prefetch.runtime import on_runtime
 from flexkv.common.debug import flexkv_logger
 from flexkv.common.block import SequenceMeta, hash_token
-from flexkv.common.type import MatchResultAccel
+from flexkv.common.type import MatchResultAccel, PutTokenRange, PreparedStoreMatch, StoreMatch
 from flexkv.common.transfer import (
     CompletedOp,
     DeviceType,
@@ -87,7 +87,7 @@ class KVTask:
 
     # cache engine return
     graph: TransferOpGraph
-    return_mask: Union[np.ndarray, list[np.ndarray]]
+    return_mask: Union[np.ndarray, list[np.ndarray], PutTokenRange]
     callback: Optional[Union[Callable, List[Callable]]]
     op_callback_dict: Dict[int, Callable]
     transfer_failed: bool = False
@@ -115,6 +115,11 @@ class KVTask:
     prefetch_queued: bool = False
     prefetch_dp_client_id: int = 0
     prefetch_key: Optional[int] = None
+
+    def response_mask(self) -> Union[np.ndarray, list[np.ndarray]]:
+        if isinstance(self.return_mask, PutTokenRange):
+            self.return_mask = self.return_mask.to_mask()
+        return self.return_mask
 
     def is_completed(self) -> bool:
         return self.status in [TaskStatus.COMPLETED, TaskStatus.CANCELLED, TaskStatus.FAILED]
@@ -396,10 +401,17 @@ class KVTaskManager:
                         token_mask: Optional[np.ndarray] = None,
                         is_fake_slot_mapping: bool = False,
                         namespace: Optional[List[str]] = None,
-                        prepared_remote_match: Optional[MatchResultAccel] = None,
+                        prepared_remote_match: Optional[StoreMatch] = None,
+                        compact_result: bool = False,
                         ) -> None:
         if task_id in self.tasks:
             raise ValueError(f"Task ID {task_id} already exists")
+        task_mask = token_mask
+        if task_mask is None:
+            # Preserve the stored mask while allowing put() to use the known full range.
+            task_mask = np.ones_like(token_ids)
+            page_size = self.cache_engine.tokens_per_block
+            task_mask[token_ids.size // page_size * page_size:] = False
         graph, return_mask, callback, op_callback_dict, task_end_op_id = self.cache_engine.put(
             request_id=task_id,
             token_ids=token_ids,
@@ -407,7 +419,8 @@ class KVTaskManager:
             slot_mapping=slot_mapping,
             dp_client_id=dp_client_id,
             namespace=namespace,
-            prepared_remote_match=prepared_remote_match)
+            prepared_remote_match=prepared_remote_match,
+            compact_result=compact_result)
         self.tasks[task_id] = KVTask(
             task_id=task_id,
             task_type=TaskType.PUT,
@@ -416,7 +429,7 @@ class KVTaskManager:
             status=TaskStatus.UNREADY if is_fake_slot_mapping else TaskStatus.READY,
             token_ids=token_ids,
             slot_mapping=slot_mapping,
-            token_mask=token_mask,
+            token_mask=task_mask,
             graph=graph,
             return_mask=return_mask,
             callback=callback,
@@ -1185,17 +1198,19 @@ class KVTaskEngine(KVTaskManager):
             )
 
     def submit_store_lookup(
-        self, token_ids: Sequence[int], namespace: Optional[List[str]]
+        self, token_ids: Sequence[int], namespace: Optional[List[str]],
+        *, validate_slots: Optional[Callable[[], None]] = None,
     ) -> Future:
         """Query remote metadata without waiting on the scheduler or task owner."""
         executor = self._store_lookup_executor
         if executor is None:
             raise RuntimeError("Async Mooncake store lookup is disabled")
-        return executor.submit(self._lookup_store_prefix, token_ids, namespace)
+        return executor.submit(self._lookup_store_prefix, token_ids, namespace, validate_slots=validate_slots)
 
     def _lookup_store_prefix(
-        self, token_ids: Sequence[int], namespace: Optional[List[str]]
-    ) -> MatchResultAccel:
+        self, token_ids: Sequence[int], namespace: Optional[List[str]],
+        *, validate_slots: Optional[Callable[[], None]] = None,
+    ) -> StoreMatch:
         from flexkv.external.mooncake_store_utils import (
             MooncakeStoreCacheEngine, MooncakeStoreClient, MooncakeStoreConfig,
         )
@@ -1205,13 +1220,18 @@ class KVTaskEngine(KVTaskManager):
             raise RuntimeError("Expected a Mooncake store for the background PUT lookup")
         block_size = self.cache_config.tokens_per_block
         length = (len(token_ids) // block_size) * block_size
-        sequence = SequenceMeta(np.asarray(token_ids[:length], dtype=np.int64), block_size, namespace)
+        aligned = token_ids if length == len(token_ids) else token_ids[:length]
+        sequence = SequenceMeta(np.asarray(aligned, dtype=np.int64), block_size, namespace)
         if self._store_lookup_client is None:
             config = MooncakeStoreConfig.from_file(self.cache_config, override_global_segment_size=0)
             if config is None:
                 raise ValueError("Missing Mooncake Store configuration")
             self._store_lookup_client = MooncakeStoreClient(config, query_only=True)
-        return remote.match(sequence, query_client=self._store_lookup_client)
+        match = remote.match(sequence, query_client=self._store_lookup_client)
+        if validate_slots is None:
+            return match
+        validate_slots()
+        return PreparedStoreMatch(sequence, match)
 
     def _next_runtime_wakeup(self, poll_s):
         # Held GET plans have no submitted I/O. Only RUNNING graphs require
@@ -1429,7 +1449,7 @@ class KVTaskEngine(KVTaskManager):
                     return_responses[task_id] = KVResponse(
                         status=convert_to_response_status(task.status),
                         task_id=task_id,
-                        return_mask=task.return_mask
+                        return_mask=task.response_mask()
                     )
                     task.request_returned = True
                     if task.is_completed():
@@ -1593,7 +1613,8 @@ class KVTaskEngine(KVTaskManager):
                   task_id: int = -1,
                   namespace: Optional[List[str]] = None,
                   *,
-                  prepared_remote_match: Optional[MatchResultAccel] = None) -> Tuple[int, np.ndarray]:
+                  compact_result: bool = False,
+                  prepared_remote_match: Optional[StoreMatch] = None) -> Tuple[int, Union[np.ndarray, PutTokenRange]]:
         self._update_tasks(timeout=0)
         fake_slot_mapping = np.zeros_like(token_ids)
         result_task_id, return_mask = self._put_match_impl(token_ids,
@@ -1603,6 +1624,7 @@ class KVTaskEngine(KVTaskManager):
                                                            dp_client_id=dp_client_id,
                                                            task_id=task_id,
                                                            namespace=namespace,
+                                                           compact_result=compact_result,
                                                            prepared_remote_match=prepared_remote_match)
         # trace put match request
         self.tracer.trace_request(
@@ -1624,9 +1646,8 @@ class KVTaskEngine(KVTaskManager):
                         task_id: int = -1,
                         namespace: Optional[List[str]] = None,
                         *,
-                        prepared_remote_match: Optional[MatchResultAccel] = None) -> Tuple[int, np.ndarray]:
-        if token_mask is None:
-            token_mask = np.ones_like(token_ids)
+                        compact_result: bool = False,
+                        prepared_remote_match: Optional[StoreMatch] = None) -> Tuple[int, Union[np.ndarray, PutTokenRange]]:
         if task_id == -1:
             task_id = self._gen_task_id()
         nvtx.push_range(f"put match: task_id={task_id}", color=get_nvtx_default_color())
@@ -1637,6 +1658,7 @@ class KVTaskEngine(KVTaskManager):
                              token_mask=token_mask,
                              is_fake_slot_mapping=is_fake_slot_mapping,
                              namespace=namespace,
+                             compact_result=compact_result,
                              prepared_remote_match=prepared_remote_match)
         self._process_empty_graph(task_id)
         nvtx.pop_range()
@@ -1718,7 +1740,7 @@ class KVTaskEngine(KVTaskManager):
                 op_callback_dict.update(self.tasks[task_id].op_callback_dict)
                 task_end_op_ids.append(self.tasks[task_id].task_end_op_id)
                 callbacks.append(self.tasks[task_id].callback)
-                return_masks.append(self.tasks[task_id].return_mask)
+                return_masks.append(self.tasks[task_id].response_mask())
         # When layerwise is on, SWA (+ optional C4 state sidecars) always folds
         # into the fused LAYERWISE op via launch_swa_h2d_layer_ /
         # launch_swa_mg_h2d_layer_.

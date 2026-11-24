@@ -18,7 +18,7 @@ import threading
 import time
 from functools import partial, wraps
 from queue import Queue
-from typing import List, Tuple, Optional, Dict, Callable
+from typing import List, Tuple, Optional, Dict, Callable, Union
 from dataclasses import dataclass, field, replace
 
 import numpy as np
@@ -47,7 +47,7 @@ from flexkv.common.debug import (
     flexkv_logger,
     summarize_id_tensor,
 )
-from flexkv.common.type import MatchResultAccel
+from flexkv.common.type import MatchResultAccel, PutTokenRange, PreparedStoreMatch, StoreMatch
 from flexkv.integration.dynamo.collector import KVEventCollector
 from flexkv.metrics import FlexKVMetricsCollector, init_global_collector, get_global_collector
 
@@ -2005,30 +2005,40 @@ class GlobalCacheEngine:
     def put(self,
             request_id: int,
             token_ids: np.ndarray,
-            token_mask: np.ndarray,
+            token_mask: Optional[np.ndarray],
             slot_mapping: np.ndarray,
             dp_client_id: int,
             temp_cache_strategy: CacheStrategy = DEFAULT_CACHE_STRATEGY,
             namespace: Optional[List[str]] = None,
             *,
-            prepared_remote_match: Optional[MatchResultAccel] = None) \
-                -> Tuple[TransferOpGraph, np.ndarray, Callable, Dict, int]:
+            compact_result: bool = False,
+            prepared_remote_match: Optional[StoreMatch] = None) \
+                -> Tuple[TransferOpGraph, Union[np.ndarray, PutTokenRange], Callable, Dict, int]:
         self._check_input(token_ids, token_mask, slot_mapping)
         # ignore the last incomplete block
         aligned_length = (token_ids.shape[0] // self.tokens_per_block) * self.tokens_per_block
         aligned_token_ids = token_ids[:aligned_length]
-        token_mask[aligned_length:] = False
-        block_start_idx, block_end_idx = self._get_block_range(token_mask)
-
-        # the mask should has a prefix of True
-        assert block_start_idx == 0
+        if token_mask is None:
+            block_start_idx, block_end_idx = 0, aligned_length // self.tokens_per_block
+        else:
+            token_mask[aligned_length:] = False
+            block_start_idx, block_end_idx = self._get_block_range(token_mask)
+            assert block_start_idx == 0
 
         gpu_block_ids = self.slot_mapping_to_block_ids(slot_mapping,
                                                        self.tokens_per_block)[:block_end_idx-block_start_idx]
 
-        sequence_meta = SequenceMeta(token_ids=aligned_token_ids,
-                                     tokens_per_block=self.cache_config.tokens_per_block,
-                                     namespace=namespace)
+        if isinstance(prepared_remote_match, PreparedStoreMatch):
+            sequence_meta = prepared_remote_match.sequence
+            if (sequence_meta.token_ids is not token_ids or sequence_meta.length != aligned_length
+                    or sequence_meta.tokens_per_block != self.cache_config.tokens_per_block
+                    or sequence_meta._namespace != namespace):
+                raise ValueError("Prepared PUT sequence does not match the requested inputs")
+            prepared_remote_match = prepared_remote_match.remote_match
+        else:
+            sequence_meta = SequenceMeta(token_ids=aligned_token_ids,
+                                         tokens_per_block=self.cache_config.tokens_per_block,
+                                         namespace=namespace)
 
         assert not temp_cache_strategy.ignore_gpu
         if not self.cache_config.enable_remote or temp_cache_strategy.ignore_remote:
@@ -2058,11 +2068,15 @@ class GlobalCacheEngine:
             plan.finished_ops_ids,
             dp_client_id,
         )
-        return_mask = np.zeros_like(token_mask, dtype=np.bool_)
         mask_lo = (block_start_idx + plan.skipped_gpu_blocks) * self.tokens_per_block
         mask_hi = (block_start_idx + plan.skipped_gpu_blocks
                    + plan.num_gpu_blocks_to_transfer) * self.tokens_per_block
-        return_mask[mask_lo:mask_hi] = True
+        if compact_result:
+            start, stop, _ = slice(mask_lo, mask_hi).indices(token_ids.size)
+            return_mask = PutTokenRange(start, max(start, stop), token_ids.size)
+        else:
+            return_mask = np.zeros_like(token_ids, dtype=np.bool_)
+            return_mask[mask_lo:mask_hi] = True
 
         for device_type in plan.node_to_unlock:
             self.cache_engines[device_type].lock_node(plan.node_to_unlock[device_type][0])
@@ -3337,14 +3351,17 @@ class GlobalCacheEngine:
 
     def _check_input(self,
                       token_ids: np.ndarray,
-                      token_mask: np.ndarray,
+                      token_mask: Optional[np.ndarray],
                       slot_mapping: np.ndarray) -> None:
         assert token_ids.dtype == np.int64
         # assert token_mask.dtype == np.bool_, f"token_mask.dtype={token_mask.dtype}"
         assert slot_mapping.dtype == np.int64
         assert token_ids.ndim == 1
-        assert token_mask.ndim == 1
         assert slot_mapping.ndim == 1
+        if token_mask is None:
+            assert slot_mapping.size == token_ids.size
+            return
+        assert token_mask.ndim == 1
         assert token_ids.size == token_mask.size, f"token_ids.size={token_ids.size}, token_mask.size={token_mask.size}"
         assert slot_mapping.size == token_mask.sum(), \
             f"slot_mapping.size={slot_mapping.size}, token_mask.sum()={token_mask.sum()}"
