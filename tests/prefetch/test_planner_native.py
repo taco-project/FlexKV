@@ -14,11 +14,12 @@ import pytest
 
 pytest.importorskip("flexkv.c_ext")
 from flexkv.cache.cache_engine import CacheEngine, CacheEngineAccel, GlobalCacheEngine
-from flexkv.common.block import SequenceMeta
+from flexkv.common.block import PreparedPrefix, SequenceMeta
 from flexkv.common.config import CacheConfig, ModelConfig, LayerGroupSpec
 from flexkv.common.transfer import CompletedOp, DeviceType
 from flexkv.prefetch.coordinator import PrefetchCoordinator
 from flexkv.prefetch.planner import MooncakeChunkPlanner
+from flexkv.prefetch.queued import BootstrapQuery, QueuedPrefetch, QueuedPrefetchRequest
 from flexkv.prefetch.types import PrefetchOptions
 
 
@@ -92,6 +93,242 @@ def write_and_report(env, graph, bitmap=None, missing=False):
 def finish(env, graph, bitmap=None, failed=False, missing=False):
     write_and_report(env, graph, bitmap, missing)
     env.c.on_completion(CompletedOp(graph.graph_id, -1, failed=failed))
+
+
+def test_bootstrap_receipt_and_automatic_get_with_busy_data_slot(env):
+    # The ordinary request owns the only data slot until its DMA completes.
+    env.c.max_data_sessions = 1
+    holder = env.c.start(
+        env.tokens, PrefetchOptions(chunk_max_blocks=10), namespace=["holder"]
+    )
+    env.c.sessions[holder].context.future.result(timeout=2)
+    env.c.tick()
+    first = env.sent[0]
+    calls = []
+    env.planner._bootstrap_query_client = NS(
+        batch_exists=lambda keys: calls.append(len(keys)) or len(keys)
+    )
+    receipt = BootstrapQuery(read_budget_s=2)
+    options = PrefetchOptions(policy="timeout", chunk_max_blocks=10)
+    handle = env.c.start(env.tokens, options, bootstrap_query=receipt)
+    env.c.sessions[handle].context.future.result(timeout=2)
+    assert receipt.matched_tokens == len(env.tokens)
+    env.c.tick()
+    assert env.sent == [first] and not env.c.snapshot(handle).terminal
+    finish(env, first)
+    env.c.tick()
+    assert len(env.sent) == 2
+    finish(env, env.sent[1])
+    env.c.tick()
+    assert env.c.snapshot(handle).reusable_prefix_end_token == len(env.tokens)
+    assert calls == [10]
+
+
+def test_bootstrap_query_does_not_hold_foreground_worker_or_spend_read_timeout(env):
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_exists(keys):
+        entered.set()
+        assert release.wait(3)
+        return len(keys)
+
+    env.planner._bootstrap_query_client = NS(batch_exists=slow_exists)
+    now = [100.0]
+    env.c.clock = lambda: now[0]
+    receipt = BootstrapQuery(read_budget_s=5.0)
+    opt = PrefetchOptions(policy="timeout", timeout_budget_s=2.0, chunk_max_blocks=2)
+    early = env.c.start(env.tokens, opt, bootstrap_query=receipt)
+    try:
+        assert entered.wait(2) and receipt.matched_tokens is None
+        formal = env.c.start(env.tokens, opt, namespace=["other"])
+        env.c.sessions[formal].context.future.result(timeout=1)
+        env.c.release(formal)
+        now[0] = 101.9
+    finally:
+        release.set()
+    env.c.sessions[early].context.future.result(timeout=2)
+    env.c.tick()
+    assert env.c.sessions[early].deadline == pytest.approx(106.9)
+    assert receipt.matched_tokens == len(env.tokens)
+
+
+def test_bootstrap_small_remote_match_retires_without_pin_or_retry(env):
+    env.planner._bootstrap_query_client = NS(batch_exists=lambda keys: 2)
+    queued = QueuedPrefetch(NS(stopping=False, error=None), env.c)
+    receipt = BootstrapQuery(read_budget_s=5)
+    job = QueuedPrefetchRequest(
+        1, "attempt", env.tokens, PrefetchOptions(policy="timeout", min_load_tokens=16),
+        bootstrap_query=receipt,
+    )
+    queued._apply([job], ())
+    env.c.sessions[queued._handles[1][0]].context.future.result(timeout=2)
+    env.c.tick()
+    queued.publish()
+    assert receipt.matched_tokens == 8 and receipt.no_load_needed
+    assert not env.sent and env.planner.pinned_bytes == 0
+    assert 1 not in queued.state.ready and 1 not in queued.state.pending
+
+
+def test_bootstrap_full_inbox_and_cancel_do_not_publish_a_false_miss(env):
+    from queue import Queue
+    from flexkv.prefetch.runtime import TaskRuntime
+
+    runtime = TaskRuntime(env.engine)
+    runtime.commands = Queue(maxsize=1)
+    queued = QueuedPrefetch(runtime, env.c)
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def exists(keys):
+        calls.append(len(keys))
+        entered.set()
+        assert release.wait(3)
+        return 0
+
+    env.planner._bootstrap_query_client = NS(batch_exists=exists)
+    receipt = BootstrapQuery(read_budget_s=5)
+    job = QueuedPrefetchRequest(1, "r", env.tokens, PrefetchOptions(), bootstrap_query=receipt)
+    runtime.submit(lambda: None)
+    assert queued.submit([job], ()) is None
+    env.planner._bootstrap_executor.submit(lambda: None).result(timeout=2)
+    assert not calls
+    ctx = env.c.start(env.tokens, job.options, bootstrap_query=receipt)
+    try:
+        assert entered.wait(2)
+        env.c.release(ctx)
+    finally:
+        release.set()
+    env.planner._bootstrap_executor.submit(lambda: None).result(timeout=2)
+    assert calls == [10] and receipt.matched_tokens is None and not env.sent
+
+
+def test_bootstrap_swa_receipt_can_precede_durable_result(swa_env):
+    env = swa_env
+    env.planner._bootstrap_query_client = env.planner._query_client
+    queued = QueuedPrefetch(NS(stopping=False, error=None), env.c)
+    receipt = BootstrapQuery(read_budget_s=5)
+    job = QueuedPrefetchRequest(
+        1, "attempt", env.tokens,
+        PrefetchOptions(policy="timeout", swa_aware=True, chunk_max_blocks=10),
+        bootstrap_query=receipt,
+    )
+    assert queued._apply([job], ()) == {1}
+    handle = queued._handles[1][0]
+    env.c.sessions[handle].context.future.result(timeout=2)
+    # Only eight of the ten FULL blocks have a usable SWA boundary.
+    assert receipt.matched_tokens == 32
+    assert 1 in queued.state.pending and 1 not in queued.state.ready
+    env.c.tick()
+    finish_swa(env, env.sent[0])
+    env.c.tick()
+    queued.publish()
+    assert queued.state.ready[1].completed_prefix_end == 32
+
+
+def test_bootstrap_receipt_precedes_owner_and_get_continues_without_scheduler_poll(env):
+    from flexkv.prefetch.runtime import TaskRuntime
+
+    engine = env.engine
+    runtime = TaskRuntime(engine)
+    queued = engine._queued_prefetch = QueuedPrefetch(runtime, env.c)
+    engine._update_tasks = lambda timeout: None
+    engine._reap_completed_tasks = lambda: None
+    engine._next_runtime_wakeup = lambda poll_s: poll_s
+    engine.transfer_handles[0].error = None
+    entered, unblock, submitted = threading.Event(), threading.Event(), threading.Event()
+    calls = []
+
+    def busy_owner():
+        entered.set()
+        assert unblock.wait(3)
+
+    def submit(graphs):
+        env.sent.extend(graphs)
+        submitted.set()
+
+    engine.transfer_handles[0].submit_batch = submit
+    env.planner._bootstrap_query_client = NS(
+        batch_exists=lambda keys: calls.append(len(keys)) or len(keys)
+    )
+    receipt = BootstrapQuery(read_budget_s=5)
+    job = QueuedPrefetchRequest(
+        1, "attempt", env.tokens, PrefetchOptions(policy="timeout", chunk_max_blocks=10),
+        prepared_prefix=PreparedPrefix(env.tokens, 4, None), bootstrap_query=receipt,
+    )
+    runtime.start()
+    try:
+        busy = runtime.submit(busy_owner)
+        assert entered.wait(2)
+        ack = queued.submit([job], ())
+        retry = queued.submit([job], ())
+        # Drain only the independent metadata executor. The owner cannot adopt
+        # a session, lock L2 or issue GET until the artificial L2 work returns.
+        env.planner._bootstrap_executor.submit(lambda: None).result(timeout=2)
+        assert receipt.matched_tokens == len(env.tokens)
+        assert not ack.done() and not env.c.sessions and not env.sent
+        unblock.set()
+        busy.result(timeout=2)
+        assert ack.result(timeout=2) == {1}
+        assert retry.result(timeout=2) == {1}
+        assert submitted.wait(2)
+        runtime.call(finish, env, env.sent[0])
+        with runtime.changed:
+            assert runtime.changed.wait_for(lambda: 1 in queued.state.ready, timeout=2)
+        assert queued.state.ready[1].completed_prefix_end == len(env.tokens)
+        assert calls == [10] and len(env.sent) == 1
+    finally:
+        unblock.set()
+        runtime.stop()
+
+
+def test_bootstrap_multiwindow_swa_waits_for_final_exists_before_ready(swa_env):
+    env = swa_env
+    tokens = np.arange(258 * 4, dtype=np.int64)
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def exists(keys):
+        full = len(keys) // 2
+        calls.append(full)
+        if len(calls) == 2:
+            entered.set()
+            assert release.wait(3)
+        # Only the first window has an SWA checkpoint, at token 16.
+        return [1] * full + [int(len(calls) == 1 and i == 3) for i in range(full)]
+
+    env.planner._bootstrap_query_client = NS(batch_exists_impl=exists)
+    queued = QueuedPrefetch(NS(stopping=False, error=None), env.c)
+    receipt = BootstrapQuery(read_budget_s=5)
+    job = QueuedPrefetchRequest(
+        1, "attempt", tokens, PrefetchOptions(policy="timeout", swa_aware=True),
+        prepared_prefix=PreparedPrefix(tokens, 4, None), bootstrap_query=receipt,
+    )
+    queued._apply([job], ())
+    ctx = env.c.sessions[queued._handles[1][0]].context
+    try:
+        assert entered.wait(2)
+        env.c.tick()
+        if hasattr(env.planner, "remote_match_tokens"):
+            # With progressive exists, commit the entire first checkpoint
+            # while the next RPC is deliberately held.
+            assert len(env.sent) == 1
+            finish_swa(env, env.sent[0])
+            env.c.tick()
+        else:
+            assert not env.sent
+        queued.publish()
+        assert receipt.matched_tokens is None
+        assert 1 in queued.state.pending and 1 not in queued.state.ready
+    finally:
+        release.set()
+    ctx.future.result(timeout=2)
+    env.c.tick()
+    if env.sent[0].graph_id in env.c.graphs:
+        finish_swa(env, env.sent[0])
+        env.c.tick()
+    queued.publish()
+    assert receipt.matched_tokens == queued.state.ready[1].completed_prefix_end == 16
+    assert calls == [256, 2] and len(env.sent) == 1
 
 
 @pytest.mark.parametrize("block_bytes", [64, 8 * 1024 * 1024])

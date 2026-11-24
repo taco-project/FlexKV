@@ -36,6 +36,7 @@ import time
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, replace
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from weakref import WeakValueDictionary
 
 import numpy as np
 import torch
@@ -863,7 +864,7 @@ class FlexKVConnector:
             try:
                 # A DSv4 prefix is reusable only when the same host node also
                 # owns its SWA window and compress-state sidecars.
-                prepared = getattr(self, "_prepared_cpu_prefixes", {}).get(rid)
+                prepared = self._prepared_prefix_for(rid)
                 res = self.kv_manager.get_match(
                     token_ids=tids_np,
                     token_mask=mask_np,
@@ -2317,8 +2318,30 @@ class FlexKVConnector:
                 min_load_tokens=min_load_tokens,
             ),
             tuple(namespace) if namespace else None,
-            prepared_prefix=getattr(self, "_prepared_cpu_prefixes", {}).get(rid),
+            prepared_prefix=self._prepared_prefix_for(rid),
         )
+
+    def prepare_bootstrap_prefetch(self, job, prefix_tokens):
+        """Attach a nonblocking metadata receipt to an already budgeted L3 job."""
+        from flexkv.common.block import PreparedPrefix
+        from flexkv.prefetch.queued import BootstrapQuery
+
+        prefix = job.prepared_prefix
+        if prefix is None:
+            # L2 can be busy with a previous batch. Hold the canonical full key
+            # for its later lookup only as long as this request owns a reference.
+            prefix = PreparedPrefix(prefix_tokens, self.page_size, job.namespace)
+            if not hasattr(self, "_bootstrap_prefixes"):
+                self._bootstrap_prefixes = WeakValueDictionary()
+            self._bootstrap_prefixes[job.rid] = prefix
+        budget = job.options.budget(len(job.token_ids) - job.options.candidate_start_token)
+        return replace(job, prepared_prefix=prefix, bootstrap_query=BootstrapQuery(budget))
+
+    def _prepared_prefix_for(self, rid):
+        prefix = getattr(self, "_prepared_cpu_prefixes", {}).get(rid)
+        if prefix is None:
+            prefix = getattr(self, "_bootstrap_prefixes", {}).get(rid)
+        return prefix
 
     def observe_queued_prefetch(self):
         future = self._queued_prefetch_future
@@ -4086,10 +4109,10 @@ class FlexKVConnector:
         tracked = self.__dict__.setdefault("_prepared_cpu_prefixes", {})
         prepared = []
         for rid, tokens, namespace in queries:
-            prefix = tracked.get(rid)
+            prefix = self._prepared_prefix_for(rid)
             if prefix is None:
                 prefix = PreparedPrefix(tokens, self.page_size, namespace)
-                tracked[rid] = prefix
+            tracked[rid] = prefix
             prepared.append(prefix)
         future = self.kv_manager.submit_cpu_prefix_probe(
             prepared, swa_aware=self._swa_kv_pool is not None
@@ -4110,6 +4133,9 @@ class FlexKVConnector:
         tracked = getattr(self, "_prepared_cpu_prefixes", None)
         if tracked is not None:
             tracked.pop(rid, None)
+        bootstrap = getattr(self, "_bootstrap_prefixes", None)
+        if bootstrap is not None:
+            bootstrap.pop(rid, None)
 
     def _observe_cpu_prefix_batch(self, queries):
         """Read-only runtime RPC on the cache leader, without a rank collective."""

@@ -33,6 +33,8 @@ class PrefetchContext:
     swa_node: Any = None
     swa_aware: bool = False
     min_load_tokens: int = 0
+    bootstrap: bool = False
+    bootstrap_prefix: Any = None
     checkpoints: Tuple[int, ...] = ()
     reusable_end: int = 0
     pinned_bytes: int = 0
@@ -75,8 +77,13 @@ class MooncakeChunkPlanner:
             max_workers=1, thread_name_prefix="flexkv-prefetch-query"
         )
         self._query_client = None
+        self._bootstrap_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="flexkv-bootstrap-query"
+        )
+        self._bootstrap_query_client = None
 
-    def begin(self, tokens, namespace, client_id, options, *, prepared_prefix=None):
+    def begin(self, tokens, namespace, client_id, options, *, prepared_prefix=None,
+              bootstrap_query=None):
         minimum = self.block_bytes + (self.swa_slot_bytes if options.swa_aware else 0)
         if self.max_pinned_bytes < minimum:
             raise PrefetchCapacityExhausted("L2 pool cannot fit a speculative block")
@@ -93,10 +100,21 @@ class MooncakeChunkPlanner:
             client_id,
             swa_aware=options.swa_aware,
             min_load_tokens=options.min_load_tokens,
+            bootstrap=bootstrap_query is not None,
+            bootstrap_prefix=prepared_prefix if bootstrap_query is not None else None,
         )
-        if prepared_prefix is not None:
-            context.sequence = prepared_prefix.match(tokens, self.block_size, namespace)
-        context.future = self.executor.submit(self._query, context)
+        if bootstrap_query is None:
+            if prepared_prefix is not None:
+                context.sequence = prepared_prefix.match(tokens, self.block_size, namespace)
+            context.future = self.executor.submit(self._query, context)
+        else:
+            def query_and_publish():
+                sequence, blocks = self._query(context)
+                if sequence is not None and not context.cancel_query.is_set():
+                    bootstrap_query.matched_tokens = blocks * self.block_size
+                return sequence, blocks
+
+            context.future = self._bootstrap_executor.submit(query_and_publish)
         return context
 
     def _query(self, context: PrefetchContext) -> Tuple[Optional[SequenceMeta], int]:
@@ -111,13 +129,23 @@ class MooncakeChunkPlanner:
         if context.cancel_query.is_set():
             return None, 0
         sequence = context.sequence
+        if context.bootstrap_prefix is not None:
+            # Build the lazy hash on the worker, outside both the scheduler and owner.
+            sequence = context.bootstrap_prefix.match(
+                context.tokens, self.block_size, context.namespace
+            )
         if sequence is None:
             sequence = SequenceMeta(context.tokens, self.block_size, context.namespace)
-        if self._query_client is None:
+        client = self._bootstrap_query_client if context.bootstrap else self._query_client
+        if client is None:
             config = MooncakeStoreConfig.from_file(
                 self.engine.cache_config, override_global_segment_size=0
             )
-            self._query_client = MooncakeStoreClient(config, query_only=True)
+            client = MooncakeStoreClient(config, query_only=True)
+            if context.bootstrap:
+                self._bootstrap_query_client = client
+            else:
+                self._query_client = client
         remote = self.cache.remote_cache_engine
         matched = 0
         checkpoints = []
@@ -130,7 +158,7 @@ class MooncakeChunkPlanner:
                 swa_keys = [
                     remote._build_pool_key(str(h), PoolKind.SWA) for h in hashes
                 ]
-                exists = self._query_client.batch_exists_impl(keys + swa_keys)
+                exists = client.batch_exists_impl(keys + swa_keys)
                 if len(exists) != 2 * len(keys):
                     raise RuntimeError("invalid Mooncake checkpoint metadata result")
                 count = next(
@@ -143,7 +171,7 @@ class MooncakeChunkPlanner:
                     if found == 1
                 )
             else:
-                count = int(self._query_client.batch_exists(keys))
+                count = int(client.batch_exists(keys))
             if not 0 <= count <= len(keys):
                 raise RuntimeError("invalid Mooncake metadata result")
             matched += count
@@ -169,6 +197,8 @@ class MooncakeChunkPlanner:
             start *= self.block_size
             target = max(start, matched * self.block_size)
             if target - start < context.min_load_tokens:
+                return start, start
+            if context.bootstrap and target == start:
                 return start, start
             if not self._pin_prefix(context, start, initial=True):
                 return None
@@ -405,4 +435,5 @@ class MooncakeChunkPlanner:
         context.future.cancel()
 
     def shutdown(self) -> None:
+        self._bootstrap_executor.shutdown(wait=True, cancel_futures=True)
         self.executor.shutdown(wait=True, cancel_futures=True)

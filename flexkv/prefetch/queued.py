@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field, replace
 import logging
 from queue import Full
+from threading import Lock
 import time
 from types import MappingProxyType
 from typing import Mapping, NamedTuple, Optional, Tuple
@@ -15,6 +16,15 @@ from .types import PrefetchOptions
 logger = logging.getLogger(__name__)
 
 
+@dataclass
+class BootstrapQuery:
+    """In-process receipt. Only the query worker publishes the final remote match."""
+
+    read_budget_s: float
+    matched_tokens: Optional[int] = None
+    no_load_needed: bool = False
+
+
 @dataclass(frozen=True)
 class QueuedPrefetchRequest:
     job_id: int
@@ -24,6 +34,7 @@ class QueuedPrefetchRequest:
     namespace: Optional[Tuple[str, ...]] = None
     created_at: float = field(default_factory=time.monotonic)
     prepared_prefix: object = None
+    bootstrap_query: Optional[BootstrapQuery] = None
 
     @property
     def deadline(self):
@@ -46,6 +57,7 @@ class QueuedPrefetchState:
     ready: Mapping[int, QueuedPrefetchResult]
     reading: Mapping[int, Tuple[float, int]] = field(default_factory=dict)
     query_p90_s: Optional[float] = None
+    formal_query_backlog: bool = False
 
 
 class QueuedPrefetch:
@@ -53,6 +65,8 @@ class QueuedPrefetch:
         self._runtime = runtime
         self._coordinator = coordinator
         self._handles = {}
+        self._dispatch_lock = Lock()
+        self._dispatching = set()
         self._generation = 0
         self._published_revision = None
         self._state = None
@@ -70,10 +84,57 @@ class QueuedPrefetch:
 
     def submit(self, requests, releases):
         """Enqueue one batch, or return None when the task inbox is full."""
+        requests, releases = tuple(requests), tuple(releases)
         try:
-            return self._runtime.submit(self._apply, tuple(requests), tuple(releases))
+            if any(req.bootstrap_query is not None for req in requests):
+                return self._submit_bootstrap(requests, releases)
+            return self._runtime.submit(self._apply, requests, releases)
         except Full:
             return None
+
+    def _submit_bootstrap(self, requests, releases):
+        # Start exists from the submitting thread. An earlier L2 command may
+        # still own the runtime; the result is visible even before _apply runs.
+        backend = self._coordinator.backend
+        contexts = {}
+        claimed_ids = set()
+
+        def dispatch():
+            for req in requests:
+                if req.bootstrap_query is None or req.deadline <= time.monotonic():
+                    continue
+                with self._dispatch_lock:
+                    state = self._state
+                    if (
+                        req.job_id in self._dispatching or req.job_id in state.pending
+                        or req.job_id in state.ready
+                    ):
+                        continue
+                    self._dispatching.add(req.job_id)
+                    claimed_ids.add(req.job_id)
+                try:
+                    req.options.validate()
+                    contexts[req.job_id] = backend.begin(
+                        req.token_ids, req.namespace, 0, req.options,
+                        prepared_prefix=req.prepared_prefix,
+                        bootstrap_query=req.bootstrap_query,
+                    )
+                except Exception as exc:
+                    contexts[req.job_id] = exc
+
+        def discard_unclaimed(_):
+            # Capacity, expiry, reset or runtime shutdown can prevent adoption.
+            for ctx in contexts.values():
+                if not isinstance(ctx, Exception):
+                    backend.cancel_query(ctx)
+            with self._dispatch_lock:
+                self._dispatching.difference_update(claimed_ids)
+
+        future = self._runtime.submit_with_setup(
+            dispatch, self._apply, requests, releases, contexts
+        )
+        future.add_done_callback(discard_unclaimed)
+        return future
 
     def reset(self):
         self._runtime.call(self._reset)
@@ -82,7 +143,7 @@ class QueuedPrefetch:
         self._generation += 1
         self._apply((), tuple(self._handles))
 
-    def _apply(self, requests, releases):
+    def _apply(self, requests, releases, contexts=None):
         # Runs only on the TaskRuntime owner, like tick and the DMA callbacks.
         coordinator = self._coordinator
         for job_id in releases:
@@ -103,13 +164,22 @@ class QueuedPrefetch:
                 break
             considered.append(req.job_id)
             try:
+                ctx = contexts.get(req.job_id) if contexts is not None else None
+                if isinstance(ctx, Exception):
+                    raise ctx
                 handle = coordinator.start(
                     req.token_ids,
                     replace(req.options, timeout_budget_s=remaining),
                     req.namespace,
                     **({"prepared_prefix": req.prepared_prefix}
                        if req.prepared_prefix is not None else {}),
+                    **({"bootstrap_query": req.bootstrap_query}
+                       if req.bootstrap_query is not None else {}),
+                    **({"query_context": ctx} if ctx is not None else {}),
                 )
+                if ctx is not None:
+                    contexts.pop(req.job_id)
+                    ctx.future.add_done_callback(lambda _: self._runtime.notify())
             except Exception as exc:
                 logger.warning("[FlexKV] queued prefetch admission failed: %s", exc)
                 continue
@@ -132,6 +202,7 @@ class QueuedPrefetch:
         if revision == self._published_revision:
             return
         pending, ready, reading = set(), {}, {}
+        formal_queries = 0
         read_p90 = self._p90(coordinator.read_latency)
         for job_id, (handle, queried_tokens) in tuple(self._handles.items()):
             session = coordinator.sessions.get(handle)
@@ -139,6 +210,10 @@ class QueuedPrefetch:
                 del self._handles[job_id]
             elif session.terminal_at is None:
                 pending.add(job_id)
+                if session.bootstrap_query is None:
+                    future = getattr(session.context, "future", None)
+                    if future is not None and not future.done():
+                        formal_queries += 1
                 if (
                     read_p90 is not None
                     and session.read_started_at is not None
@@ -165,5 +240,6 @@ class QueuedPrefetch:
             MappingProxyType(ready),
             MappingProxyType(reading),
             self._p90(coordinator.query_latency),
+            formal_queries > 1,
         )
         self._published_revision = revision
