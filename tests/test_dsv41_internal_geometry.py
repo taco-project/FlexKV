@@ -1,10 +1,27 @@
+import pickle
 from types import SimpleNamespace as NS
+from unittest.mock import Mock
 
 import pytest
 import torch
 
+from flexkv.common.config import (
+    GLOBAL_CONFIG_FROM_ENV,
+    CacheConfig,
+    LayerGroupSpec,
+    ModelConfig,
+    RankInfo,
+    SWAPoolConfig,
+    UserConfig,
+    update_default_config_from_user_config,
+)
+from flexkv.common.storage import KVCacheLayoutType
+from flexkv.common.transfer import DeviceType
 from flexkv.integration.config import _is_sglang_dsv4
 from flexkv.integration.sglang.connector import FlexKVConnector
+from flexkv.kvtask import KVTaskEngine
+from flexkv.storage.storage_engine import StorageEngine
+from flexkv.transfer_manager import TransferManager
 from test_dsv41_layer_groups import _connector_for_resolve, _FakePool
 
 
@@ -70,3 +87,70 @@ def test_internal_enum_zero_preserved():
     c._resolve_dsv4_swa_geometry()
     assert c._swa_kv_pool is None
     assert c.cache_config.enable_swa_transfer is False
+
+
+@pytest.mark.parametrize("size_before_registration", [True, False])
+def test_transfer_storage_uses_finalized_counts_or_sizes_late_groups(monkeypatch, size_before_registration):
+    monkeypatch.setattr(GLOBAL_CONFIG_FROM_ENV, "cpu_layout_type", KVCacheLayoutType.BLOCKFIRST)
+    monkeypatch.setattr(GLOBAL_CONFIG_FROM_ENV, "kv_shared_across_ranks_mode", "sharded")
+    monkeypatch.delenv("FLEXKV_USE_MOONCAKE_STORE_BACKEND", raising=False)
+    layer_groups = [LayerGroupSpec(2, 1, 16, [0, 1], compress_ratio=4, dtype=torch.uint8)]
+    model = ModelConfig(
+        num_layers=2, num_kv_heads=1, head_size=16, kv_dim=1, dtype=torch.uint8,
+        layer_groups=layer_groups if size_before_registration else None,
+    )
+    budget_bytes = 1024**2
+    cache = CacheConfig(tokens_per_block=256)
+    update_default_config_from_user_config(RankInfo(model), cache, UserConfig(cpu_cache_gb=1 / 1024))
+    if size_before_registration:
+        cache.swa = SWAPoolConfig(
+            enabled=True, num_swa_layers=2, bytes_per_token_per_layer=16, snapshot_bytes=2 * 256 * 16,
+        )
+        cache.enable_swa_transfer = True
+        connector = FlexKVConnector.__new__(FlexKVConnector)
+        connector.model_config = model
+        connector.cache_config = cache
+        connector._is_dsv4 = True
+        connector._sync_ctx = NS(all_reduce_min=lambda value: value - 1)
+        connector._apply_layer_groups_for_cache_sizing([], None)
+
+    handle = Mock()
+    monkeypatch.setattr("flexkv.kvtask.TransferManagerHandle", handle)
+    task_engine = KVTaskEngine(model, cache)
+    index = task_engine.cache_engine.cpu_cache_engine
+    # The process-mode handle serializes these arguments to the storage worker.
+    worker_model, worker_cache = pickle.loads(pickle.dumps(handle.call_args.args))
+    transfer_manager = TransferManager.__new__(TransferManager)
+    transfer_manager.model_config = worker_model
+    transfer_manager.cache_config = worker_cache
+    transfer_manager.expected_gpus = 1
+    transfer_manager.all_gpu_layouts = {0: NS(num_layer=2)}
+    transfer_manager.all_gpu_blocks = {0: []}
+    transfer_manager.gpu_device_id_mapping = {0: 0}
+    transfer_manager.swa_layer_groups = None
+
+    def finish_registration():
+        if worker_model.layer_groups is None:
+            worker_model.layer_groups = layer_groups
+
+    transfer_manager._register_gpu_blocks_via_socket = finish_registration
+
+    class CPUStorageReady(Exception):
+        pass
+
+    def stop_before_gpu_import(*args, **kwargs):
+        raise CPUStorageReady
+
+    monkeypatch.setattr(StorageEngine, "register_gpu_blocks", stop_before_gpu_import)
+    with pytest.raises(CPUStorageReady):
+        transfer_manager.initialize_transfer_engine()
+    storage = transfer_manager.storage_engine
+    full = storage.get_storage_handle(DeviceType.CPU)
+    if size_before_registration:
+        swa = storage.get_storage_handle(DeviceType.CPU, is_swa=True)
+        assert full.kv_layout.num_block == index.mempool.num_total_blocks
+        assert swa.kv_layout.num_block == index.swa_pool.num_slots
+        assert full.data.nbytes + swa.data.nbytes <= budget_bytes
+    else:
+        assert full.kv_layout.num_block == budget_bytes // (2 * (256 // 4) * 16)
+        assert full.data.nbytes == budget_bytes
