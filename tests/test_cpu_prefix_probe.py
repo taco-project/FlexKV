@@ -207,3 +207,18 @@ def test_tokenizer_key_reaches_real_held_get_without_rehash(monkeypatch):
     finally:
         e.cancel_tasks([task])
     assert node.get_lock_cnt() == initial_pins
+
+
+def test_connector_probe_tokenizer_prefixes_batches_submission():
+    from unittest.mock import Mock
+    from flexkv.integration.sglang.connector import FlexKVConnector
+
+    connector = FlexKVConnector.__new__(FlexKVConnector)
+    connector.page_size = PAGE
+    connector._swa_kv_pool = Mock()
+    manager = Mock(submit_cpu_prefix_probe=Mock(return_value="fut"))
+    connector.kv_manager = manager
+    p1 = connector.prepare_tokenizer_prefix(tokens(0), NAMESPACE)
+    p2 = connector.prepare_tokenizer_prefix(tokens(1), NAMESPACE)
+    assert connector.probe_tokenizer_prefixes([p1, p2]) == "fut"
+    manager.submit_cpu_prefix_probe.assert_called_once_with([p1, p2], swa_aware=True)

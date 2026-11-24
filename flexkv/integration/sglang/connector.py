@@ -2332,9 +2332,16 @@ class FlexKVConnector:
             self._bootstrap_prefixes = WeakValueDictionary()
         self._bootstrap_prefixes[rid] = prefix
 
+    def probe_tokenizer_prefixes(self, prefixes):
+        """Batched read-only owner submission, sharing early L3 hash chains."""
+        assert self.kv_manager is not None
+        return self.kv_manager.submit_cpu_prefix_probe(
+            prefixes, swa_aware=self._swa_kv_pool is not None
+        )
+
     def probe_tokenizer_prefix(self, prefix):
         """One read-only owner submission, sharing the early L3 hash chain."""
-        return self.kv_manager.submit_cpu_prefix_probe([prefix], swa_aware=self._swa_kv_pool is not None)
+        return self.probe_tokenizer_prefixes([prefix])
 
     @property
     def tokenizer_prefetch_state(self):
