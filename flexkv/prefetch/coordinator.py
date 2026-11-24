@@ -6,7 +6,7 @@ An admitted chunk retains credit through commit/discard, including out-of-order
 completion. Transport-accepted work is never cancelled or forgotten.
 """
 
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field, replace
 import logging
 import time
@@ -44,6 +44,7 @@ class Session:
     error: Optional[str] = None
     discard_result: bool = False
     sealed_at: Optional[float] = None
+    read_started_at: Optional[float] = None
 
 
 class PrefetchCoordinator:
@@ -90,6 +91,8 @@ class PrefetchCoordinator:
         self._retained_results = None
         self._active_sessions = 0
         self.session_revision = 0
+        self.query_latency = deque(maxlen=64)
+        self.read_latency = deque(maxlen=64)
         freeze_policies()
 
     def separate_result_budget(self):
@@ -108,7 +111,7 @@ class PrefetchCoordinator:
         )
         return max(0, self.max_sessions - occupied)
 
-    def start(self, tokens, options=None, namespace=None, client_id=0):
+    def start(self, tokens, options=None, namespace=None, client_id=0, *, prepared_prefix=None):
         options = options or PrefetchOptions()
         options.validate()
         if not self.accepting:
@@ -119,7 +122,10 @@ class PrefetchCoordinator:
         handle = PrefetchHandle(self.epoch, self._next_id)
         self._next_id += 1
         now = self.clock()
-        context = self.backend.begin(tokens, namespace, client_id, options)
+        context = self.backend.begin(
+            tokens, namespace, client_id, options,
+            **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
+        )
         n = max(0, len(tokens) - options.candidate_start_token)
         deadline = now + options.budget(n) if options.policy == "timeout" else None
         self.sessions[handle] = Session(handle, options, now, deadline, context)
@@ -205,6 +211,8 @@ class PrefetchCoordinator:
             bounds = self.backend.resolve(session.context)
             if bounds is None:
                 return None
+            self.query_latency.append(self.clock() - session.created)
+            self.session_revision += 1
             session.start, session.target = bounds
             session.cursor = session.committed = session.start
             session.version += 1
@@ -259,6 +267,8 @@ class PrefetchCoordinator:
             self.backend.discard(session.context, chunk)
             raise RuntimeError("prefetch backend exceeded reservation budget")
         self._data_sessions.add(session.handle)
+        if session.read_started_at is None:
+            session.read_started_at = self.clock()
         session.chunks[chunk.graph.graph_id] = chunk
         self.graphs[chunk.graph.graph_id] = session
         self.reserved_bytes += chunk.nbytes
@@ -267,6 +277,7 @@ class PrefetchCoordinator:
         session.version += 1
         if session.cursor == session.target:
             self.seal(session, "complete")
+            self.session_revision += 1
         return chunk
 
     def on_completion(self, completion):
@@ -320,6 +331,8 @@ class PrefetchCoordinator:
         if session.reason is None or session.chunks or session.terminal_at is not None:
             return
         session.terminal_at = self.clock()
+        if session.read_started_at is not None and session.reason == "complete":
+            self.read_latency.append(session.terminal_at - session.read_started_at)
         # No submitted graph remains here; releasing a data slot does not
         # release the separately retained CPU result/pin lease.
         self._data_sessions.discard(session.handle)

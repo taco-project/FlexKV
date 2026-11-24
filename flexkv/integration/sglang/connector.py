@@ -863,12 +863,14 @@ class FlexKVConnector:
             try:
                 # A DSv4 prefix is reusable only when the same host node also
                 # owns its SWA window and compress-state sidecars.
+                prepared = getattr(self, "_prepared_cpu_prefixes", {}).get(rid)
                 res = self.kv_manager.get_match(
                     token_ids=tids_np,
                     token_mask=mask_np,
                     cpu_only=cpu_only or getattr(self, "_chunked_prefetch", False),
                     swa_aware=self._swa_kv_pool is not None,
                     namespace=namespace,
+                    **({"prepared_prefix": prepared} if prepared is not None else {}),
                 )
             except Exception as exc:  # noqa: BLE001
                 lookup_error = exc
@@ -2286,6 +2288,9 @@ class FlexKVConnector:
         self._queued_prefetch_epoch = None
         self._queued_prefetch_pending = {}
         self._queued_prefetch_ready = {}
+        self._queued_prefetch_wait_ms = 0
+        self._queued_prefetch_waiting = frozenset()
+        self._queued_prefetch_wait_deadlines = {}
         self._next_queued_prefetch_job_id = 0
         self.sync_queued_prefetch(error=error)
 
@@ -2293,7 +2298,9 @@ class FlexKVConnector:
     def is_queued_prefetch_leader(self):
         return self._sync_ctx.is_sync_leader
 
-    def make_queued_prefetch(self, rid, token_ids, candidate_start_token, namespace=None):
+    def make_queued_prefetch(
+        self, rid, token_ids, candidate_start_token, namespace=None, *, min_load_tokens=0
+    ):
         from flexkv.prefetch.queued import QueuedPrefetchRequest
 
         tokens = np.array(token_ids, dtype=np.int64, copy=True)
@@ -2307,8 +2314,10 @@ class FlexKVConnector:
                 self._chunked_prefetch_options,
                 candidate_start_token=candidate_start_token,
                 swa_aware=self._swa_kv_pool is not None,
+                min_load_tokens=min_load_tokens,
             ),
             tuple(namespace) if namespace else None,
+            prepared_prefix=getattr(self, "_prepared_cpu_prefixes", {}).get(rid),
         )
 
     def observe_queued_prefetch(self):
@@ -2344,6 +2353,18 @@ class FlexKVConnector:
             self._queued_prefetch_releases
         )
 
+    def configure_queued_prefetch_wait(self, wait_ms, throughput):
+        if wait_ms < 0 or throughput <= 0:
+            raise ValueError("Invalid FlexKV prefetch admission wait budget")
+        self._queued_prefetch_wait_ms = wait_ms
+        self._queued_prefetch_throughput = throughput
+
+    def should_wait_for_queued_prefetch(self, rid):
+        return rid in self._queued_prefetch_waiting
+
+    def queued_prefetch_query_p90(self):
+        return self._queued_prefetch.state.query_p90_s
+
     def queued_prefetch_delta(self, state, visible_jobs, submitted):
         # Only publish attempts whose original request is still waiting.
         pending = {
@@ -2357,11 +2378,33 @@ class FlexKVConnector:
             if job_id in state.ready
         }
         previous = self._queued_prefetch_ready
+        delta = {}
+        if getattr(self, "_queued_prefetch_wait_ms", 0):
+            now = time.monotonic()
+            deadlines = self._queued_prefetch_wait_deadlines
+            for rid in deadlines.keys() - pending.keys():
+                del deadlines[rid]
+            waiting = set()
+            for rid, job_id in pending.items():
+                reading = state.reading.get(job_id)
+                if reading is None:
+                    continue
+                ready_at, benefit_tokens = reading
+                budget = min(
+                    self._queued_prefetch_wait_ms / 1000,
+                    benefit_tokens / self._queued_prefetch_throughput,
+                )
+                deadline = deadlines.setdefault(rid, now + budget)
+                if now <= ready_at <= deadline:
+                    waiting.add(rid)
+            waiting = frozenset(waiting)
+            if waiting != self._queued_prefetch_waiting:
+                delta["waiting"] = waiting
         if state.epoch != self._queued_prefetch_epoch:
-            return dict(
+            delta.update(
                 epoch=state.epoch, pending=pending, ready=ready, retired=tuple(previous)
             )
-        delta = {}
+            return delta
         if pending != self._queued_prefetch_pending:
             delta["pending"] = pending
         changed = {
@@ -2390,6 +2433,8 @@ class FlexKVConnector:
             self._queued_prefetch_epoch = payload["epoch"]
         if "pending" in payload:
             self._queued_prefetch_pending = payload["pending"]
+        if "waiting" in payload:
+            self._queued_prefetch_waiting = payload["waiting"]
         for rid in payload.get("retired", ()):
             self._queued_prefetch_ready.pop(rid, None)
             self._prefetch_loaded_tokens.pop(rid, None)
@@ -4025,6 +4070,46 @@ class FlexKVConnector:
             f"[FlexKV] Failed to send eventfds to {self._layerwise_socket} "
             f"after {max_send_retries} attempts: {last_error}"
         )
+
+    @property
+    def supports_queued_cpu_prefix_probe(self):
+        if not self._sync_ctx.is_sync_leader:
+            return True
+        return self.kv_manager.supports_queued_cpu_prefix_probe
+
+    def submit_cpu_prefix_probe(self, queries):
+        """Queue one leader-local probe. Results are ordered like the input batch."""
+        from flexkv.common.block import PreparedPrefix
+
+        if not self._sync_ctx.is_sync_leader or not self.supports_queued_cpu_prefix_probe:
+            return None
+        tracked = self.__dict__.setdefault("_prepared_cpu_prefixes", {})
+        prepared = []
+        for rid, tokens, namespace in queries:
+            prefix = tracked.get(rid)
+            if prefix is None:
+                prefix = PreparedPrefix(tokens, self.page_size, namespace)
+                tracked[rid] = prefix
+            prepared.append(prefix)
+        future = self.kv_manager.submit_cpu_prefix_probe(
+            prepared, swa_aware=self._swa_kv_pool is not None
+        )
+        if future is None:
+            for rid, _, _ in queries:
+                tracked.pop(rid, None)
+        return future
+
+    def sync_cpu_prefix_probe(self, delta):
+        if self._sync_ctx.needs_sync:
+            return self._sync_ctx.scatter(
+                delta, channel=FlexKVScatterChannel.CPU_PREFIX_PROBE
+            )
+        return delta
+
+    def release_prepared_cpu_prefix(self, rid):
+        tracked = getattr(self, "_prepared_cpu_prefixes", None)
+        if tracked is not None:
+            tracked.pop(rid, None)
 
     def _observe_cpu_prefix_batch(self, queries):
         """Read-only runtime RPC on the cache leader, without a rank collective."""

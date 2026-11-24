@@ -132,3 +132,10 @@ def test_cancelled_peer_keeps_credit_until_drain_then_prefix_admission_resumes()
     assert coordinator.snapshot(waiting).terminal
     coordinator.release(waiting)
     assert planner.pinned_bytes == 0 and coordinator.reserved_bytes == 0
+
+
+def test_small_l3_increment_finishes_before_pinning():
+    planner, context, cpu = planner_with_prefix()
+    context.min_load_tokens = 2
+    assert planner.resolve(context) == (224, 224)
+    cpu.lock_node.assert_not_called()

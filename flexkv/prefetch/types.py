@@ -26,6 +26,7 @@ class PrefetchOptions:
     timeout_budget_s: Optional[float] = None
     candidate_start_token: int = 0
     swa_aware: bool = False
+    min_load_tokens: int = 0
 
     def validate(self) -> None:
         from .policy import get_policy
@@ -41,6 +42,10 @@ class PrefetchOptions:
             or self.candidate_start_token < 0
         ):
             raise ValueError("candidate_start_token must be a nonnegative integer")
+        if (isinstance(self.min_load_tokens, bool)
+                or not isinstance(self.min_load_tokens, int)
+                or self.min_load_tokens < 0):
+            raise ValueError("min_load_tokens must be a nonnegative integer")
         for name in (
             "timeout_base_s",
             "timeout_per_ki_token_s",

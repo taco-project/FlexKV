@@ -238,3 +238,26 @@ def test_one_group_exchange_shares_only_eligible_jobs_and_result_deltas():
     for conn in (leader, follower):
         assert conn.queued_prefetch_prefix_end("request", 24) == 0
     assert not wire
+
+
+def test_wait_vote_starts_only_for_a_near_complete_read_and_expires(monkeypatch):
+    connector = FlexKVConnector.__new__(FlexKVConnector)
+    connector._queued_prefetch_ready = {}
+    connector._queued_prefetch_pending = {"rid": 1}
+    connector._queued_prefetch_epoch = ("epoch", 0)
+    connector._queued_prefetch_wait_deadlines = {}
+    connector._queued_prefetch_waiting = frozenset()
+    connector.configure_queued_prefetch_wait(10, 80000)
+
+    now = [1.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    state = QueuedPrefetchState(("epoch", 0), 0, frozenset({1}), {})
+    assert connector.queued_prefetch_delta(state, [(1, "rid")], set()) == {}
+
+    active = replace(state, reading={1: (1.007, 4096)})
+    vote = connector.queued_prefetch_delta(active, [(1, "rid")], set())
+    assert vote["waiting"] == {"rid"}
+    connector._queued_prefetch_waiting = vote["waiting"]
+    now[0] = 1.012
+    slow = replace(state, reading={1: (1.016, 4096)})
+    assert connector.queued_prefetch_delta(slow, [(1, "rid")], set())["waiting"] == set()

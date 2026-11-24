@@ -208,6 +208,7 @@ class KVManager:
                   cpu_only: bool = False,
                   namespace: Optional[List[str]] = None,
                   swa_aware: bool = False,
+                  prepared_prefix=None,
                   ) -> Tuple[int, np.ndarray]:
         """Match a prefix and build the load graph; return (task_id, mask).
 
@@ -233,6 +234,7 @@ class KVManager:
                 cpu_only=cpu_only,
                 namespace=namespace,
                 swa_aware=swa_aware,
+                **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
             )
         return task_id, mask
 
@@ -463,6 +465,15 @@ class KVManager:
             self.dp_client.reset()
         else:
             self.kv_task_engine.reset_cache()
+
+    @property
+    def supports_queued_cpu_prefix_probe(self):
+        return not self.server_client_mode and self.kv_task_engine.supports_queued_cpu_prefix_probe
+
+    def submit_cpu_prefix_probe(self, prefixes, *, swa_aware):
+        if not self.supports_queued_cpu_prefix_probe:
+            return None
+        return self.kv_task_engine.submit_cpu_prefix_probe(prefixes, swa_aware=swa_aware)
 
     def peek_cpu_prefix_batch(self, specs):
         """Observation-only local prefix lengths; no restore ownership."""

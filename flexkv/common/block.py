@@ -1,3 +1,4 @@
+from copy import copy
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import List, NewType, Optional
@@ -108,3 +109,37 @@ class SequenceMeta:
         assert self.block_hashes.size == self.num_blocks
         assert self.block_hashes.itemsize == get_hash_size()
         self._has_hashes = True
+
+
+class PreparedPrefix:
+    """One owned token key and its lazily prepared hashes, shared by the engine owner."""
+
+    def __init__(self, token_ids, tokens_per_block, namespace):
+        self.tokens = np.array(token_ids, dtype=np.int64, copy=True)
+        self.tokens_per_block = tokens_per_block
+        self.namespace = tuple(namespace or ())
+        self._sequence = None
+
+    def sequence(self):
+        if self._sequence is None:
+            self._sequence = SequenceMeta(
+                self.tokens, self.tokens_per_block, self.namespace
+            )
+        return self._sequence
+
+    def match(self, token_ids, tokens_per_block, namespace):
+        end = len(token_ids) // tokens_per_block * tokens_per_block
+        if (
+            tokens_per_block != self.tokens_per_block
+            or tuple(namespace or ()) != self.namespace
+            or end > len(self.tokens)
+            or not np.array_equal(self.tokens[:end], token_ids[:end])
+        ):
+            return None
+        sequence = self.sequence()
+        if end == len(self.tokens):
+            return sequence
+        prefix = copy(sequence)
+        prefix.token_ids = sequence.token_ids[:end]
+        prefix.block_hashes = sequence.block_hashes[: end // tokens_per_block]
+        return prefix
