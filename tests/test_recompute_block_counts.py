@@ -147,7 +147,7 @@ def test_reserve_cpu_swa_from_total_budget(monkeypatch, mode, replicas) -> None:
         RankInfo(model_config), cache_config,
         UserConfig(cpu_cache_gb=464, ssd_cache_gb=1024, ssd_cache_dir=["./ssd_cache"]),
     )
-    assert recompute_cache_block_counts(model_config, cache_config)
+    assert not recompute_cache_block_counts(model_config, cache_config)
     original_ssd_blocks = cache_config.num_ssd_blocks
     assert cache_config.swa.num_slots == 1024
 
