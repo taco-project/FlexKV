@@ -207,6 +207,7 @@ class PrefetchCoordinator:
 
     def _plan_and_claim(self, session):
         """Reserve one chunk and record ownership before handing it to IPC."""
+        self._extend_remote_target(session)
         if session.target is None:
             bounds = self.backend.resolve(session.context)
             if bounds is None:
@@ -217,8 +218,11 @@ class PrefetchCoordinator:
             session.cursor = session.committed = session.start
             session.version += 1
         if session.cursor >= session.target:
-            self.seal(session, "complete")
-            self._finalize(session)
+            # A still-running exists scan can extend target after the first
+            # confirmed window. Seal only once that scan has finished.
+            if self._remote_query_settled(session):
+                self.seal(session, "complete")
+                self._finalize(session)
             return None
         # Finish a bounded wave of real reads before opening more sessions.
         # Every request keeps its metadata future, deadline and result lease;
@@ -275,10 +279,27 @@ class PrefetchCoordinator:
         session.cursor = chunk.end
         session.submitted += 1
         session.version += 1
-        if session.cursor == session.target:
+        if session.cursor == session.target and self._remote_query_settled(session):
             self.seal(session, "complete")
             self.session_revision += 1
         return chunk
+
+    def _extend_remote_target(self, session) -> None:
+        """Grow the readable prefix as later exists windows confirm."""
+        if session.target is None or session.reason is not None:
+            return
+        grow = getattr(self.backend, "remote_match_tokens", None)
+        if grow is None:
+            return
+        tokens = grow(session.context)
+        if tokens is not None and tokens > session.target:
+            session.target = tokens
+            session.version += 1
+
+    @staticmethod
+    def _remote_query_settled(session) -> bool:
+        future = getattr(session.context, "future", None)
+        return future is None or future.done()
 
     def on_completion(self, completion):
         session = self.graphs.get(completion.graph_id)

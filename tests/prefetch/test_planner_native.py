@@ -285,6 +285,37 @@ def test_namespace_changes_full_chain(env):
     assert not np.any(a.block_hashes == b.block_hashes)
 
 
+def test_confirmed_exists_window_starts_read_before_later_windows(env):
+    """The first full exists window starts RDMA while the next window is still in flight."""
+    first_done = threading.Event()
+    release_second = threading.Event()
+    calls = []
+
+    def query(keys):
+        calls.append(len(keys))
+        if len(calls) == 1:
+            first_done.set()
+            return len(keys)
+        assert release_second.wait(2)
+        return 0
+
+    env.planner._query_client = NS(batch_exists=query)
+    handle = env.c.start(
+        np.arange(3000, dtype=np.int64),
+        PrefetchOptions(policy="wait_complete", chunk_max_blocks=4),
+    )
+    assert first_done.wait(2)
+    deadline = time.time() + 2
+    while not env.sent and time.time() < deadline:
+        env.c.tick()
+        time.sleep(0.01)
+    assert env.sent
+    assert not env.c.snapshot(handle).terminal
+    release_second.set()
+    env.c.sessions[handle].context.future.result(timeout=2)
+    assert calls[0] == 256
+
+
 def test_metadata_query_is_outside_cache_lock_and_stops_between_batches(env):
     entered, proceed = threading.Event(), threading.Event()
     calls = []
