@@ -186,8 +186,10 @@ reads `FLEXKV_SWA_MULTI_GROUP` when building the runtime configuration.
 
 When the model has a request-private window and exposes no paged SWA pool, the
 connector disables the SWA plane before registering any cache groups. SGLang
-owns request-window replay and the policy for publishing intermediate or final
-FULL prefixes. The historical `FLEXKV_SWA_MULTI_GROUP=1` value still selects
+owns request-window replay, the final-only FULL publishing policy, and the
+Mooncake Prefill-to-Decode tail handoff. The G16 integration keeps the early
+CPU prefix probe and prepared-prefix reuse from FlexKV !17. The historical
+`FLEXKV_SWA_MULTI_GROUP=1` value still selects
 paged SWA without compressor sidecars.
 
 The hybrid SGLang adapter may supply `store_kv(..., swa_indices=...)`: this is a
