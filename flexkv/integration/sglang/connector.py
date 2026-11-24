@@ -2321,19 +2321,37 @@ class FlexKVConnector:
             prepared_prefix=self._prepared_prefix_for(rid),
         )
 
-    def prepare_bootstrap_prefetch(self, job, prefix_tokens):
+    def prepare_tokenizer_prefix(self, tokens, namespace):
+        """Create an unregistered key. An orphan hint cannot replace a live RID."""
+        from flexkv.common.block import PreparedPrefix
+
+        return PreparedPrefix(tokens, self.page_size, namespace, cache_remote=True)
+
+    def bind_tokenizer_prefix(self, rid, prefix):
+        if not hasattr(self, "_bootstrap_prefixes"):
+            self._bootstrap_prefixes = WeakValueDictionary()
+        self._bootstrap_prefixes[rid] = prefix
+
+    def probe_tokenizer_prefix(self, prefix):
+        """One read-only owner submission, sharing the early L3 hash chain."""
+        return self.kv_manager.submit_cpu_prefix_probe([prefix], swa_aware=self._swa_kv_pool is not None)
+
+    @property
+    def tokenizer_prefetch_state(self):
+        # Reading the immutable snapshot must not consume the scheduler's ack.
+        return self._queued_prefetch.state
+
+    def prepare_bootstrap_prefetch(self, job, prefix_tokens, *, prepared_prefix=None):
         """Attach a nonblocking metadata receipt to an already budgeted L3 job."""
         from flexkv.common.block import PreparedPrefix
         from flexkv.prefetch.queued import BootstrapQuery
 
-        prefix = job.prepared_prefix
+        prefix = prepared_prefix if prepared_prefix is not None else job.prepared_prefix
         if prefix is None:
             # L2 can be busy with a previous batch. Hold the canonical full key
             # for its later lookup only as long as this request owns a reference.
             prefix = PreparedPrefix(prefix_tokens, self.page_size, job.namespace)
-            if not hasattr(self, "_bootstrap_prefixes"):
-                self._bootstrap_prefixes = WeakValueDictionary()
-            self._bootstrap_prefixes[job.rid] = prefix
+            self.bind_tokenizer_prefix(job.rid, prefix)
         budget = job.options.budget(len(job.token_ids) - job.options.candidate_start_token)
         return replace(job, prepared_prefix=prefix, bootstrap_query=BootstrapQuery(budget))
 
@@ -2362,12 +2380,13 @@ class FlexKVConnector:
             return False
         if not candidates and not self._queued_prefetch_releases:
             return False
-        self._queued_prefetch_future = self._queued_prefetch.submit(
-            candidates, self._queued_prefetch_releases
-        )
+        # Foreground admission can release another job while the tokenizer
+        # thread submits this command. Ack only the IDs sent to the owner.
+        released = frozenset(self._queued_prefetch_releases)
+        self._queued_prefetch_future = self._queued_prefetch.submit(candidates, released)
         if self._queued_prefetch_future is None:
             return False
-        self._queued_prefetch_releases.clear()
+        self._queued_prefetch_releases.difference_update(released)
         return True
 
     @property
@@ -4110,7 +4129,11 @@ class FlexKVConnector:
         prepared = []
         for rid, tokens, namespace in queries:
             prefix = self._prepared_prefix_for(rid)
-            if prefix is None:
+            if (
+                prefix is None
+                or len(prefix.tokens) != len(tokens)
+                or not prefix.covers(tokens, self.page_size, namespace)
+            ):
                 prefix = PreparedPrefix(tokens, self.page_size, namespace)
             tracked[rid] = prefix
             prepared.append(prefix)

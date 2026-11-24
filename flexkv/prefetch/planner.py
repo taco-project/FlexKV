@@ -103,6 +103,28 @@ class MooncakeChunkPlanner:
             bootstrap=bootstrap_query is not None,
             bootstrap_prefix=prepared_prefix if bootstrap_query is not None else None,
         )
+        # A retry of the data transfer (including a shorter byte reservation)
+        # can reuse the original remote observation. The owner still validates
+        # current L2 readiness, pins, GET status and checkpoint publication.
+        observation = getattr(prepared_prefix, "remote_observation", None)
+        if observation is not None:
+            covered, swa_aware, remote_blocks, checkpoints = observation
+            if (
+                len(tokens) <= covered
+                and swa_aware == options.swa_aware
+                and prepared_prefix.covers(tokens, self.block_size, namespace)
+            ):
+                sequence = prepared_prefix.match(tokens, self.block_size, namespace)
+                blocks = min(sequence.num_blocks, remote_blocks)
+                context.checkpoints = tuple(end for end in checkpoints if end <= len(tokens))
+                if swa_aware:
+                    blocks = context.checkpoints[-1] // self.block_size if context.checkpoints else 0
+                context.sequence = sequence
+                context.future = Future()
+                if bootstrap_query is not None:
+                    bootstrap_query.matched_tokens = blocks * self.block_size
+                context.future.set_result((sequence, blocks))
+                return context
         if bootstrap_query is None:
             if prepared_prefix is not None:
                 context.sequence = prepared_prefix.match(tokens, self.block_size, namespace)
@@ -111,6 +133,15 @@ class MooncakeChunkPlanner:
             def query_and_publish():
                 sequence, blocks = self._query(context)
                 if sequence is not None and not context.cancel_query.is_set():
+                    if getattr(prepared_prefix, "cache_remote", False) and prepared_prefix.covers(
+                        tokens, self.block_size, namespace
+                    ):
+                        prepared_prefix.remote_observation = (
+                            len(tokens),
+                            options.swa_aware,
+                            blocks,
+                            tuple(context.checkpoints),
+                        )
                     bootstrap_query.matched_tokens = blocks * self.block_size
                 return sequence, blocks
 

@@ -115,12 +115,15 @@ class SequenceMeta:
 class PreparedPrefix:
     """One owned token key shared by the L2 owner and the L3 query worker."""
 
-    def __init__(self, token_ids, tokens_per_block, namespace):
+    def __init__(self, token_ids, tokens_per_block, namespace, *, cache_remote=False):
         self.tokens = np.array(token_ids, dtype=np.int64, copy=True)
         self.tokens_per_block = tokens_per_block
         self.namespace = tuple(namespace or ())
         self._sequence = None
         self._hash_lock = Lock()
+        # Immutable successful metadata from a complete speculative pass.
+        self.cache_remote = cache_remote
+        self.remote_observation = None
 
     def sequence(self):
         if self._sequence is None:
@@ -131,15 +134,19 @@ class PreparedPrefix:
                     )
         return self._sequence
 
-    def match(self, token_ids, tokens_per_block, namespace):
+    def covers(self, token_ids, tokens_per_block, namespace):
         end = len(token_ids) // tokens_per_block * tokens_per_block
-        if (
-            tokens_per_block != self.tokens_per_block
-            or tuple(namespace or ()) != self.namespace
-            or end > len(self.tokens)
-            or not np.array_equal(self.tokens[:end], token_ids[:end])
-        ):
+        return (
+            tokens_per_block == self.tokens_per_block
+            and tuple(namespace or ()) == self.namespace
+            and end <= len(self.tokens)
+            and np.array_equal(self.tokens[:end], token_ids[:end])
+        )
+
+    def match(self, token_ids, tokens_per_block, namespace):
+        if not self.covers(token_ids, tokens_per_block, namespace):
             return None
+        end = len(token_ids) // tokens_per_block * tokens_per_block
         sequence = self.sequence()
         if end == len(self.tokens):
             return sequence

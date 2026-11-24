@@ -851,3 +851,51 @@ def test_swa_malformed_completion_cannot_publish_checkpoint(swa_env, bitmap):
     assert env.c.snapshot(h).terminal
     assert env.c.snapshot(h).loaded_tokens == 0
     assert env.cpu.swa_pool.num_free == 8
+
+
+@pytest.mark.parametrize("remote_blocks", [0, 7, 260])
+def test_tokenizer_remote_observation_survives_shorter_data_retry(env, monkeypatch, remote_blocks):
+    from flexkv.common import block
+
+    hashes, windows = [], []
+    original = block.gen_hashes
+
+    def counted(tokens, *args):
+        hashes.append(len(tokens))
+        return original(tokens, *args)
+
+    def exists(keys):
+        offset = sum(windows)
+        windows.append(len(keys))
+        return min(len(keys), max(0, remote_blocks - offset))
+
+    monkeypatch.setattr(block, "gen_hashes", counted)
+    env.planner._bootstrap_query_client = NS(batch_exists=exists)
+    env.planner._query_client = NS(batch_exists=lambda _: pytest.fail("duplicate L3 lookup"))
+    tokens = np.arange(260 * 4, dtype=np.int64)
+    prefix = PreparedPrefix(tokens, 4, ["salt"], cache_remote=True)
+    options = PrefetchOptions(policy="timeout")
+    receipt = BootstrapQuery(2)
+    early = env.planner.begin(tokens, ["salt"], 0, options, prepared_prefix=prefix, bootstrap_query=receipt)
+    assert early.future.result(timeout=2)[1] == remote_blocks
+    assert receipt.matched_tokens == remote_blocks * 4
+    prefix.sequence()  # L2 peek uses the same native block hashes
+    for size in (16, len(tokens)):
+        later = env.planner.begin(tokens[:size], ["salt"], 0, options, prepared_prefix=prefix)
+        assert later.future.result(timeout=2)[1] == min(remote_blocks, size // 4)
+    assert hashes == [len(tokens)]
+    assert windows == ([256, 4] if remote_blocks == 260 else [256])
+
+
+def test_tokenizer_shorter_swa_retry_uses_last_covered_checkpoint(swa_env):
+    env = swa_env
+    env.planner._bootstrap_query_client = env.planner._query_client
+    prefix = PreparedPrefix(env.tokens, 4, None, cache_remote=True)
+    options = PrefetchOptions(policy="timeout", swa_aware=True)
+    early = env.planner.begin(env.tokens, None, 0, options, prepared_prefix=prefix, bootstrap_query=BootstrapQuery(2))
+    assert early.future.result(timeout=2)[1] == 8
+    env.planner._query_client = NS(batch_exists_impl=lambda _: pytest.fail("duplicate SWA lookup"))
+    for size, expected in ((12, 0), (24, 4), (40, 8)):
+        retry = env.planner.begin(env.tokens[:size], None, 0, options, prepared_prefix=prefix)
+        assert retry.future.result(timeout=2)[1] == expected
+        assert all(end <= size for end in retry.checkpoints)
