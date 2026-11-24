@@ -40,7 +40,11 @@ class PrefetchContext:
     cancel_query: threading.Event = field(default_factory=threading.Event)
     # Blocks whose existence is already known. The query thread publishes this
     # after every 256-block window so RDMA can start before later windows return.
+    # query_published distinguishes that publication from a prepared hash that
+    # begin() stored before any exists window returned.
     confirmed_blocks: int = 0
+    query_published: bool = False
+    prefix_pinned: bool = False
     query_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
@@ -114,6 +118,7 @@ class MooncakeChunkPlanner:
             context.sequence = sequence
             context.confirmed_blocks = int(confirmed_blocks)
             context.checkpoints = tuple(checkpoints)
+            context.query_published = True
 
     def remote_match_tokens(self, context: PrefetchContext) -> Optional[int]:
         """Remote prefix length in tokens, or None while the first window is in flight.
@@ -130,7 +135,9 @@ class MooncakeChunkPlanner:
             context.sequence = sequence
             return int(matched) * self.block_size
         with context.query_lock:
-            if context.sequence is None:
+            # A prepared hash fills sequence before the first exists window.
+            # That is not a zero-block hit.
+            if context.sequence is None or not context.query_published:
                 return None
             blocks = context.confirmed_blocks
             sequence = context.sequence
@@ -268,7 +275,22 @@ class MooncakeChunkPlanner:
         )
         self.pinned_bytes += delta
         context.pinned_bytes = amount
+        context.prefix_pinned = True
         return True
+
+    def ensure_prefix_pinned(self, context: PrefetchContext, start: int) -> bool:
+        """Pin the local prefix before the first GET after the target grows.
+
+        resolve() skips the pin when the confirmed gap is below min_load_tokens.
+        A later exists window can raise the target; that first read still needs
+        the prefix locked.
+        """
+        if context.prefix_pinned:
+            return True
+        if start <= 0:
+            context.prefix_pinned = True
+            return True
+        return self._pin_prefix(context, start, initial=True)
 
     def reserve(self, context, begin, target, options, available_bytes):
         block_bytes = self.block_bytes

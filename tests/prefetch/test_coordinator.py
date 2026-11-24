@@ -509,3 +509,89 @@ def test_expired_result_is_safe_empty_terminal_and_tombstones_are_bounded():
     assert len(c.expired) == 8 and not c.sessions
     with pytest.raises(KeyError):
         c.snapshot(handles[0])
+
+
+def test_extended_target_pins_local_prefix_before_first_get():
+    pins = []
+
+    class Growing(Backend):
+        def __init__(self):
+            super().__init__(start=128, target=128)
+            self._future_done = False
+            self._reads = 0
+
+        def begin(self, tokens, namespace, client_id, options):
+            backend = self
+
+            class Future:
+                def done(self_future):
+                    return backend._future_done
+
+            return NS(future=Future())
+
+        def resolve(self, context):
+            return (128, 128)
+
+        def remote_match_tokens(self, context):
+            self._reads += 1
+            if self._reads == 1:
+                self._future_done = True
+                return 256
+            return 256
+
+        def ensure_prefix_pinned(self, context, start):
+            pins.append(start)
+            return True
+
+    backend = Growing()
+    coordinator = PrefetchCoordinator(backend, max_reserved_bytes=10_000)
+    handle = coordinator.start(
+        list(range(256)),
+        PrefetchOptions(chunk_max_blocks=128, max_inflight_chunks=1, min_load_tokens=1),
+    )
+    coordinator.tick()
+    assert pins == [128]
+    assert coordinator.sessions[handle].target == 256
+    assert backend.sent
+
+
+def test_query_completion_between_checks_keeps_the_final_target():
+    class Growing(Backend):
+        def __init__(self):
+            super().__init__(start=0, target=256)
+            self._future_done = False
+            self._reads = 0
+
+        def begin(self, tokens, namespace, client_id, options):
+            backend = self
+
+            class Future:
+                def done(self_future):
+                    return backend._future_done
+
+            return NS(future=Future())
+
+        def resolve(self, context):
+            return (0, 256)
+
+        def remote_match_tokens(self, context):
+            self._reads += 1
+            if self._reads == 1:
+                self._future_done = True
+                return 256
+            return 512
+
+    backend = Growing()
+    coordinator = PrefetchCoordinator(backend, max_reserved_bytes=10_000)
+    handle = coordinator.start(
+        list(range(512)),
+        PrefetchOptions(chunk_max_blocks=256, max_inflight_chunks=1),
+    )
+    coordinator.tick()
+    session = coordinator.sessions[handle]
+    assert session.cursor == 256 and session.target == 256
+    assert not coordinator.snapshot(handle).terminal
+    coordinator.tick()
+    session = coordinator.sessions[handle]
+    assert session.target == 512
+    assert not coordinator.snapshot(handle).terminal

@@ -829,9 +829,8 @@ class TransferWorkerBase(ABC):
                 f"for op_ids={[op.transfer_op_id for op in ops]}",
                 exc_info=True,
             )
-            if not prepared:
-                prepared = [(op, len(op.src_block_ids)) for op in ops]
             results = []
+        reported = set()
         offset = 0
         for op, count in prepared:
             if offset + count <= len(results):
@@ -844,6 +843,19 @@ class TransferWorkerBase(ABC):
                 WorkerTransferResult(
                     transfer_op_id=op.transfer_op_id,
                     block_results=block_results,
+                ),
+                transfer_start_ns,
+            )
+            reported.add(id(op))
+        for op in ops:
+            if id(op) in reported:
+                continue
+            block_count = len(getattr(op, "src_block_ids", ()) or ())
+            self._emit_transfer_result(
+                op,
+                WorkerTransferResult(
+                    transfer_op_id=op.transfer_op_id,
+                    block_results=(False,) * block_count,
                 ),
                 transfer_start_ns,
             )

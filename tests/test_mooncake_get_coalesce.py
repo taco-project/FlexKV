@@ -30,6 +30,32 @@ def test_consecutive_remote_reads_merge_and_writes_stay_separate():
     assert items[4] is read_a
 
 
+def test_preprocess_failure_reports_every_dequeued_op():
+    from flexkv.transfer.worker import TransferWorkerBase
+
+    ops = [
+        NS(transfer_op_id=i, src_block_ids=[i], transfer_type=TransferType.REMOTE2H)
+        for i in range(3)
+    ]
+    emitted = []
+
+    def preprocess(op):
+        if op.transfer_op_id == 1:
+            raise RuntimeError("preprocess failed")
+        return [1], [4], ["k"]
+
+    worker = NS(
+        _preprocess_kv=preprocess,
+        _transfer_impl=lambda *args: (_ for _ in ()).throw(AssertionError("no transfer")),
+        _emit_transfer_result=lambda op, status, start: emitted.append(
+            (op.transfer_op_id, status.block_results)
+        ),
+    )
+    TransferWorkerBase._run_merged_mooncake_kv(worker, ops)
+    assert [item[0] for item in emitted] == [0, 1, 2]
+    assert [item[1] for item in emitted] == [(False,), (False,), (False,)]
+
+
 def test_swa_worker_does_not_merge_kv_ops():
     read_a = _op(TransferType.REMOTE2H, ["a"])
     read_b = _op(TransferType.REMOTE2H, ["b"])

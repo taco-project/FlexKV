@@ -219,11 +219,15 @@ class PrefetchCoordinator:
             session.version += 1
         if session.cursor >= session.target:
             # A still-running exists scan can extend target after the first
-            # confirmed window. Seal only once that scan has finished.
-            if self._remote_query_settled(session):
+            # confirmed window. When the future finishes between the earlier
+            # extend and this check, read the final length before sealing.
+            if not self._remote_query_settled(session):
+                return None
+            self._extend_remote_target(session)
+            if session.cursor >= session.target:
                 self.seal(session, "complete")
                 self._finalize(session)
-            return None
+                return None
         # Finish a bounded wave of real reads before opening more sessions.
         # Every request keeps its metadata future, deadline and result lease;
         # waiting for this slot is not a capacity miss.
@@ -234,6 +238,9 @@ class PrefetchCoordinator:
         ):
             return None
         if len(session.chunks) >= session.options.max_inflight_chunks:
+            return None
+        ensure_pin = getattr(self.backend, "ensure_prefix_pinned", None)
+        if ensure_pin is not None and not ensure_pin(session.context, session.start):
             return None
         chunk = self.backend.reserve(
             session.context,
@@ -279,9 +286,11 @@ class PrefetchCoordinator:
         session.cursor = chunk.end
         session.submitted += 1
         session.version += 1
-        if session.cursor == session.target and self._remote_query_settled(session):
-            self.seal(session, "complete")
-            self.session_revision += 1
+        if self._remote_query_settled(session):
+            self._extend_remote_target(session)
+            if session.cursor >= session.target:
+                self.seal(session, "complete")
+                self.session_revision += 1
         return chunk
 
     def _extend_remote_target(self, session) -> None:
