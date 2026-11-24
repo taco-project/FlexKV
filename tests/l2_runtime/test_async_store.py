@@ -121,7 +121,7 @@ def test_mooncake_lookup_can_wait_while_task_owner_runs_reads(fixture):
     metadata = Future()
     match = object()
     observed = []
-    f.ledger.lookup = lambda tokens, namespace: metadata
+    f.ledger.lookup = lambda tokens, namespace, *, validate_slots: metadata
     store = f.ledger.store
 
     def store_with_match(*args, prepared_remote_match, **kwargs):
@@ -187,7 +187,7 @@ def test_accepted_lookup_launches_before_scheduler_poll(fixture, monkeypatch):
         f.connector,
         lambda *args, prepared_remote_match, **kwargs: store(*args, **kwargs),
         f.ledger.completed,
-        lookup=lambda tokens, namespace: lookup,
+        lookup=lambda tokens, namespace, *, validate_slots: lookup,
     )
     assert f.ledger.enqueue(pending())
     assert not f.entered.is_set()
@@ -225,7 +225,7 @@ def test_full_owner_queue_retries_completion_poll_without_latching(monkeypatch):
 def test_failed_lookup_returns_source_in_completion_frame(fixture, caplog):
     f = fixture
     metadata = Future()
-    f.ledger.lookup = lambda tokens, namespace: metadata
+    f.ledger.lookup = lambda tokens, namespace, *, validate_slots: metadata
     assert f.ledger.enqueue(pending())
     metadata.set_exception(RuntimeError("Mooncake query failed"))
     until(lambda: f.ledger.poll() == ["a"])

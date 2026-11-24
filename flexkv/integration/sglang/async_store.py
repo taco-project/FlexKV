@@ -7,9 +7,17 @@ import time
 from collections import deque
 from concurrent.futures import Future
 from dataclasses import dataclass
+from functools import partial
 from threading import Lock
 from types import SimpleNamespace
 from typing import Any, Optional
+
+from flexkv.common.type import PreparedStoreMatch
+
+
+class _InvalidStoreMapping(RuntimeError):
+    """Propagate validation failures through the source receipt."""
+
 
 FRAME = "flexkv.async-store.probe.v1"
 CAPACITY = 128
@@ -75,7 +83,7 @@ class StoreLedger:
             self.shadow = value
         return self.shadow
 
-    def _execute(self, pending, prepared_remote_match=None):
+    def _validate_mapping(self, pending):
         full, swa = (pending.cpu_indices, pending.swa_indices)
         import torch
 
@@ -93,15 +101,26 @@ class StoreLedger:
                 or torch.unique(reps // page).numel() != reps.numel()
             ):
                 raise RuntimeError("Async store received invalid GPU page mapping")
+
+    def _validate_background_mapping(self, pending):
+        try:
+            self._validate_mapping(pending)
+        except Exception as exc:
+            raise _InvalidStoreMapping(str(exc)) from exc
+
+    def _execute(self, pending, prepared_remote_match=None):
+        if not isinstance(prepared_remote_match, PreparedStoreMatch):
+            self._validate_mapping(pending)
         lookup = {} if prepared_remote_match is None else {"prepared_remote_match": prepared_remote_match}
         return self.store(
             self._shadow(),
             pending.store_key,
             pending.token_ids,
-            full,
+            pending.cpu_indices,
             sglang_req_id=pending.sglang_req_id,
             namespace=pending.namespace,
-            swa_indices=swa,
+            swa_indices=pending.swa_indices,
+            owned_cpu_snapshot=True,
             **lookup,
         )
 
@@ -111,7 +130,11 @@ class StoreLedger:
             length = len(pending.token_ids)
             aligned = length // page_size * page_size
             token_ids = pending.token_ids if aligned == length else pending.token_ids[:aligned]
-            return _StoreLookup(pending, self.lookup(token_ids, pending.namespace))
+            future = self.lookup(
+                token_ids, pending.namespace,
+                validate_slots=partial(self._validate_background_mapping, pending),
+            )
+            return _StoreLookup(pending, future)
         return self._runtime().submit(self._execute, pending)
 
     def _dispatch_completed_lookups(self, runtime):
@@ -136,6 +159,9 @@ class StoreLedger:
     def _submit_resolved_lookup(self, rid, job, runtime):
         try:
             match = job.future.result()
+        except _InvalidStoreMapping:
+            # Preserve the failed receipt semantics of validation in _execute.
+            return job.future
         except Exception as exc:
             # No PUT has been submitted. The existing completion frame retires
             # the source receipt for a skipped write.

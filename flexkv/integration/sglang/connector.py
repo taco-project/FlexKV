@@ -56,7 +56,7 @@ from flexkv.common.config import (
 )
 from flexkv.common.request import KVResponseStatus
 from flexkv.common.storage import KVCacheLayout, KVCacheLayoutType
-from flexkv.common.type import MatchResultAccel
+from flexkv.common.type import MatchResultAccel, PutTokenRange, PreparedStoreMatch, StoreMatch
 from flexkv.integration.config import FlexKVConfig
 from flexkv.kvmanager import KVManager
 from flexkv.server.client import KVTPClient
@@ -1772,8 +1772,9 @@ class FlexKVConnector:
         sglang_req_id: Any = _SGLANG_REQ_ID_UNSET,
         namespace: Optional[List[str]] = None,
         *,
+        owned_cpu_snapshot: bool = False,
         swa_indices: Optional[torch.Tensor] = None,
-        prepared_remote_match: Optional[MatchResultAccel] = None,
+        prepared_remote_match: Optional[StoreMatch] = None,
     ) -> int:
         """Schedule a write back from GPU into FlexKV.
 
@@ -1790,7 +1791,8 @@ class FlexKVConnector:
         member = StoreKVRequest(rid, token_ids, kv_indices, sglang_req_id, namespace, swa_indices)
         launches = []
         context, indices, start = self._prepare_store_start(
-            member, launches, prepared_remote_match=prepared_remote_match
+            member, launches, prepared_remote_match=prepared_remote_match,
+            owned_cpu_snapshot=owned_cpu_snapshot,
         )
         if start is None:
             return -1
@@ -1886,7 +1888,8 @@ class FlexKVConnector:
 
     def _prepare_store_start(
         self, member: StoreKVRequest, launches: List[_StoreLaunch], *,
-        prepared_remote_match: Optional[MatchResultAccel] = None,
+        owned_cpu_snapshot: bool = False,
+        prepared_remote_match: Optional[StoreMatch] = None,
     ):
         rid, token_ids, kv_indices = member.rid, member.token_ids, member.kv_indices
         swa_indices, namespace, sglang_req_id = member.swa_indices, member.namespace, member.sglang_req_id
@@ -1937,7 +1940,12 @@ class FlexKVConnector:
         }
         if self._sync_ctx.is_sync_leader and self.kv_manager is not None:
             with self._store_profile_scope("flexkv.connector.store.tokens_to_numpy"):
-                token_ids_np = np.asarray(token_ids, dtype=np.int64)
+                if isinstance(prepared_remote_match, PreparedStoreMatch):
+                    token_ids_np = prepared_remote_match.sequence.token_ids
+                    if len(token_ids_np) != n:
+                        raise ValueError("Prepared PUT token count differs from the aligned slot count")
+                else:
+                    token_ids_np = np.asarray(token_ids, dtype=np.int64)
             match_error: Optional[Exception] = None
             try:
                 with self._store_profile_scope("flexkv.connector.store.put_match"):
@@ -1945,6 +1953,10 @@ class FlexKVConnector:
                         {} if prepared_remote_match is None
                         else {"prepared_remote_match": prepared_remote_match}
                     )
+                    # A slice aliases its input. Only the asynchronous ledger
+                    # owns CPU snapshots for the entire transfer lifetime.
+                    if owned_cpu_snapshot and not self._sync_ctx.is_cross_node_pp:
+                        lookup["compact_result"] = True
                     res = self.kv_manager.put_match(
                         token_ids=token_ids_np, token_mask=None, namespace=namespace, **lookup
                     )
@@ -1972,7 +1984,12 @@ class FlexKVConnector:
                 needs_remote_mask = bool(
                     getattr(self._sync_ctx, "is_cross_node_pp", False)
                 )
-                unmatched_count = int(np.count_nonzero(unmatched_mask))
+                if isinstance(unmatched_mask, PutTokenRange):
+                    slot_selection = slice(unmatched_mask.start, unmatched_mask.stop)
+                    unmatched_count = unmatched_mask.stop - unmatched_mask.start
+                else:
+                    slot_selection = unmatched_mask
+                    unmatched_count = int(np.count_nonzero(unmatched_mask))
                 mask_list = (
                     unmatched_mask.tolist()
                     if needs_remote_mask and hasattr(unmatched_mask, "tolist")
@@ -1990,13 +2007,13 @@ class FlexKVConnector:
                     with self._store_profile_scope(
                         "flexkv.connector.store.filter_slot_mapping"
                     ):
-                        filtered = kv_indices[unmatched_mask]
+                        filtered = kv_indices[slot_selection].contiguous()
                     with self._store_profile_scope(
                         "flexkv.connector.store.slot_mapping_to_cpu"
                     ):
                         slot_mapping_cpu = self._to_cpu_int64(filtered)
                         swa_slot_mapping = (
-                            self._mapped_swa_tail(swa_indices[unmatched_mask])
+                            self._mapped_swa_tail(swa_indices[slot_selection].contiguous())
                             if swa_indices is not None
                             else self._build_swa_slot_mapping(filtered)
                         )
