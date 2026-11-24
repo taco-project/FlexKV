@@ -144,7 +144,8 @@ def test_reserve_cpu_swa_from_total_budget(monkeypatch, mode, replicas) -> None:
         tokens_per_block=256, swa=SWAPoolConfig(enabled=True, snapshot_bytes=snapshot_bytes),
     )
     update_default_config_from_user_config(
-        RankInfo(model_config), cache_config, UserConfig(cpu_cache_gb=464, ssd_cache_gb=1024)
+        RankInfo(model_config), cache_config,
+        UserConfig(cpu_cache_gb=464, ssd_cache_gb=1024, ssd_cache_dir=["./ssd_cache"]),
     )
     assert recompute_cache_block_counts(model_config, cache_config)
     original_ssd_blocks = cache_config.num_ssd_blocks
