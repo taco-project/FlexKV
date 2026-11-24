@@ -217,6 +217,11 @@ class PrefetchCoordinator:
             session.start, session.target = bounds
             session.cursor = session.committed = session.start
             session.version += 1
+            # resolve() can publish an empty window while a later exists
+            # window is already confirmed. Sample that length before waiting,
+            # so the local prefix is pinned on the same tick as the first GET.
+            if session.cursor >= session.target:
+                self._extend_remote_target(session)
         if session.cursor >= session.target:
             # A still-running exists scan can extend target after the first
             # confirmed window. When the future finishes between the earlier
