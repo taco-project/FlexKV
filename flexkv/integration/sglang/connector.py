@@ -36,6 +36,7 @@ import time
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, replace
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from weakref import WeakValueDictionary
 
 import numpy as np
 import torch
@@ -863,7 +864,7 @@ class FlexKVConnector:
             try:
                 # A DSv4 prefix is reusable only when the same host node also
                 # owns its SWA window and compress-state sidecars.
-                prepared = getattr(self, "_prepared_cpu_prefixes", {}).get(rid)
+                prepared = self._prepared_prefix_for(rid)
                 res = self.kv_manager.get_match(
                     token_ids=tids_np,
                     token_mask=mask_np,
@@ -2317,8 +2318,55 @@ class FlexKVConnector:
                 min_load_tokens=min_load_tokens,
             ),
             tuple(namespace) if namespace else None,
-            prepared_prefix=getattr(self, "_prepared_cpu_prefixes", {}).get(rid),
+            prepared_prefix=self._prepared_prefix_for(rid),
         )
+
+    def prepare_tokenizer_prefix(self, tokens, namespace):
+        """Create an unregistered key. An orphan hint cannot replace a live RID."""
+        from flexkv.common.block import PreparedPrefix
+
+        return PreparedPrefix(tokens, self.page_size, namespace, cache_remote=True)
+
+    def bind_tokenizer_prefix(self, rid, prefix):
+        if not hasattr(self, "_bootstrap_prefixes"):
+            self._bootstrap_prefixes = WeakValueDictionary()
+        self._bootstrap_prefixes[rid] = prefix
+
+    def probe_tokenizer_prefixes(self, prefixes):
+        """Batched read-only owner submission, sharing early L3 hash chains."""
+        assert self.kv_manager is not None
+        return self.kv_manager.submit_cpu_prefix_probe(
+            prefixes, swa_aware=self._swa_kv_pool is not None
+        )
+
+    def probe_tokenizer_prefix(self, prefix):
+        """One read-only owner submission, sharing the early L3 hash chain."""
+        return self.probe_tokenizer_prefixes([prefix])
+
+    @property
+    def tokenizer_prefetch_state(self):
+        # Reading the immutable snapshot must not consume the scheduler's ack.
+        return self._queued_prefetch.state
+
+    def prepare_bootstrap_prefetch(self, job, prefix_tokens, *, prepared_prefix=None):
+        """Attach a nonblocking metadata receipt to an already budgeted L3 job."""
+        from flexkv.common.block import PreparedPrefix
+        from flexkv.prefetch.queued import BootstrapQuery
+
+        prefix = prepared_prefix if prepared_prefix is not None else job.prepared_prefix
+        if prefix is None:
+            # L2 can be busy with a previous batch. Hold the canonical full key
+            # for its later lookup only as long as this request owns a reference.
+            prefix = PreparedPrefix(prefix_tokens, self.page_size, job.namespace)
+            self.bind_tokenizer_prefix(job.rid, prefix)
+        budget = job.options.budget(len(job.token_ids) - job.options.candidate_start_token)
+        return replace(job, prepared_prefix=prefix, bootstrap_query=BootstrapQuery(budget))
+
+    def _prepared_prefix_for(self, rid):
+        prefix = getattr(self, "_prepared_cpu_prefixes", {}).get(rid)
+        if prefix is None:
+            prefix = getattr(self, "_bootstrap_prefixes", {}).get(rid)
+        return prefix
 
     def observe_queued_prefetch(self):
         future = self._queued_prefetch_future
@@ -2339,12 +2387,13 @@ class FlexKVConnector:
             return False
         if not candidates and not self._queued_prefetch_releases:
             return False
-        self._queued_prefetch_future = self._queued_prefetch.submit(
-            candidates, self._queued_prefetch_releases
-        )
+        # Foreground admission can release another job while the tokenizer
+        # thread submits this command. Ack only the IDs sent to the owner.
+        released = frozenset(self._queued_prefetch_releases)
+        self._queued_prefetch_future = self._queued_prefetch.submit(candidates, released)
         if self._queued_prefetch_future is None:
             return False
-        self._queued_prefetch_releases.clear()
+        self._queued_prefetch_releases.difference_update(released)
         return True
 
     @property
@@ -4099,10 +4148,14 @@ class FlexKVConnector:
         tracked = self.__dict__.setdefault("_prepared_cpu_prefixes", {})
         prepared = []
         for rid, tokens, namespace in queries:
-            prefix = tracked.get(rid)
-            if prefix is None:
+            prefix = self._prepared_prefix_for(rid)
+            if (
+                prefix is None
+                or len(prefix.tokens) != len(tokens)
+                or not prefix.covers(tokens, self.page_size, namespace)
+            ):
                 prefix = PreparedPrefix(tokens, self.page_size, namespace)
-                tracked[rid] = prefix
+            tracked[rid] = prefix
             prepared.append(prefix)
         future = self.kv_manager.submit_cpu_prefix_probe(
             prepared, swa_aware=self._swa_kv_pool is not None
@@ -4123,6 +4176,9 @@ class FlexKVConnector:
         tracked = getattr(self, "_prepared_cpu_prefixes", None)
         if tracked is not None:
             tracked.pop(rid, None)
+        bootstrap = getattr(self, "_bootstrap_prefixes", None)
+        if bootstrap is not None:
+            bootstrap.pop(rid, None)
 
     def _observe_cpu_prefix_batch(self, queries):
         """Read-only runtime RPC on the cache leader, without a rank collective."""

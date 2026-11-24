@@ -102,6 +102,12 @@ class TaskRuntime:
                     wake.set()
                 self.wake = wake
 
+    def notify(self):
+        """Wake the owner after a metadata reply, including during transfer backpressure."""
+        with self.state_lock:
+            if not self.stopping:
+                self.wake.set()
+
     def call(self, fn, *args, **kwargs):
         if self.is_owner:
             return fn(*args, **kwargs)
@@ -111,16 +117,22 @@ class TaskRuntime:
         """Return an owned Future; background jobs never perform rank I/O."""
         return self._submit(self.commands, fn, args, kwargs)
 
+    def submit_with_setup(self, setup, fn, *args):
+        """Dispatch independent work once its owner command has inbox capacity."""
+        return self._submit(self.commands, fn, args, {}, setup=setup)
+
     def submit_background(self, fn, *args, **kwargs):
         """Submit independent work after foreground RPCs, with bounded progress."""
         if self.background_commands is None:
             return self.submit(fn, *args, **kwargs)
         return self._submit(self.background_commands, fn, args, kwargs)
 
-    def _submit(self, commands, fn, args, kwargs):
+    def _submit(self, commands, fn, args, kwargs, *, setup=None):
         future = Future()
         if self.is_owner:
             try:
+                if setup is not None:
+                    setup()
                 future.set_result(fn(*args, **kwargs))
             except Exception as exc:
                 future.set_exception(exc)
@@ -138,6 +150,11 @@ class TaskRuntime:
                 >= self.commands.maxsize
             ):
                 raise queue.Full
+            if setup is not None:
+                if commands.full():
+                    raise queue.Full
+                # Producers hold state_lock. The owner can only free capacity.
+                setup()
             commands.put_nowait((future, fn, args, kwargs))
             self.wake.set()
         return future

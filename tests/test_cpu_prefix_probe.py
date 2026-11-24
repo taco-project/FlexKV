@@ -173,3 +173,52 @@ def test_one_completion_sweep_per_batch():
     e._update_tasks = update
     assert e.peek_cpu_prefix_batch([spec(ids)] * 8)[0] == [1024] * 8
     assert calls == [0]
+
+
+def test_tokenizer_key_reaches_real_held_get_without_rehash(monkeypatch):
+    from flexkv.common import block
+    from flexkv.integration.sglang.connector import FlexKVConnector
+
+    e, ids = engine(), tokens()
+    node, _ = insert(e, ids[:3072])
+    initial_pins = node.get_lock_cnt()
+    counts = []
+    gen = block.gen_hashes
+
+    def count(token_ids, *args):
+        counts.append(len(token_ids))
+        return gen(token_ids, *args)
+
+    monkeypatch.setattr(block, "gen_hashes", count)
+    connector = FlexKVConnector.__new__(FlexKVConnector)
+    connector.page_size = PAGE
+    prepared = connector.prepare_tokenizer_prefix(ids, NAMESPACE)
+    connector.bind_tokenizer_prefix("r", prepared)
+    assert e._probe_prepared_cpu_prefixes([prepared], False) == ([3072], [None])
+    assert initial_pins == node.get_lock_cnt() and not e.tasks
+    # A shorter reservation is valid for the same held GET admission path.
+    task, matched = e.get_match(
+        ids[:3072], cpu_only=True, namespace=NAMESPACE,
+        prepared_prefix=connector._prepared_prefix_for("r"),
+    )
+    try:
+        assert int(matched.sum()) == 3072 and node.get_lock_cnt() > initial_pins
+        assert counts == [4096]
+    finally:
+        e.cancel_tasks([task])
+    assert node.get_lock_cnt() == initial_pins
+
+
+def test_connector_probe_tokenizer_prefixes_batches_submission():
+    from unittest.mock import Mock
+    from flexkv.integration.sglang.connector import FlexKVConnector
+
+    connector = FlexKVConnector.__new__(FlexKVConnector)
+    connector.page_size = PAGE
+    connector._swa_kv_pool = Mock()
+    manager = Mock(submit_cpu_prefix_probe=Mock(return_value="fut"))
+    connector.kv_manager = manager
+    p1 = connector.prepare_tokenizer_prefix(tokens(0), NAMESPACE)
+    p2 = connector.prepare_tokenizer_prefix(tokens(1), NAMESPACE)
+    assert connector.probe_tokenizer_prefixes([p1, p2]) == "fut"
+    manager.submit_cpu_prefix_probe.assert_called_once_with([p1, p2], swa_aware=True)

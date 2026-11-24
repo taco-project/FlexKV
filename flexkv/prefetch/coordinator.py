@@ -45,6 +45,7 @@ class Session:
     discard_result: bool = False
     sealed_at: Optional[float] = None
     read_started_at: Optional[float] = None
+    bootstrap_query: Any = None
 
 
 class PrefetchCoordinator:
@@ -111,7 +112,8 @@ class PrefetchCoordinator:
         )
         return max(0, self.max_sessions - occupied)
 
-    def start(self, tokens, options=None, namespace=None, client_id=0, *, prepared_prefix=None):
+    def start(self, tokens, options=None, namespace=None, client_id=0, *,
+              prepared_prefix=None, bootstrap_query=None, query_context=None):
         options = options or PrefetchOptions()
         options.validate()
         if not self.accepting:
@@ -122,13 +124,19 @@ class PrefetchCoordinator:
         handle = PrefetchHandle(self.epoch, self._next_id)
         self._next_id += 1
         now = self.clock()
-        context = self.backend.begin(
-            tokens, namespace, client_id, options,
-            **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
-        )
+        context = query_context
+        if context is None:
+            context = self.backend.begin(
+                tokens, namespace, client_id, options,
+                **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
+                **({"bootstrap_query": bootstrap_query} if bootstrap_query is not None else {}),
+            )
         n = max(0, len(tokens) - options.candidate_start_token)
         deadline = now + options.budget(n) if options.policy == "timeout" else None
-        self.sessions[handle] = Session(handle, options, now, deadline, context)
+        self.sessions[handle] = Session(
+            handle, options, now, deadline, context,
+            bootstrap_query=bootstrap_query,
+        )
         self._active_sessions += 1
         self.session_revision += 1
         return handle
@@ -208,9 +216,34 @@ class PrefetchCoordinator:
     def _plan_and_claim(self, session):
         """Reserve one chunk and record ownership before handing it to IPC."""
         if session.target is None:
+            early = session.bootstrap_query
+            final_metadata = early is not None and session.context.future.done()
             bounds = self.backend.resolve(session.context)
             if bounds is None:
                 return None
+            if early is not None:
+                # A streaming exists query can still grow past the local prefix or
+                # the minimum-load threshold. Resolve it again before claiming pages.
+                if bounds[0] == bounds[1]:
+                    if not final_metadata:
+                        return None
+                    # Seal a final miss or a sub-threshold gap before a streaming
+                    # planner can grow the target. Normal bookkeeping retires it.
+                    early.no_load_needed = True
+                    self.seal(session, "complete")
+                elif session.options.policy == "timeout":
+                    session.deadline = self.clock() + early.read_budget_s
+            elif bounds[0] == bounds[1]:
+                # A streaming planner can publish its next window between
+                # resolve() and the first claim. Read its cached length before
+                # treating the local prefix as the end of an ordinary session.
+                progress = getattr(self.backend, "remote_match_tokens", None)
+                if progress is not None:
+                    end = progress(session.context)
+                    if end is not None and end - bounds[0] >= max(
+                        1, session.options.min_load_tokens
+                    ):
+                        bounds = bounds[0], end
             self.query_latency.append(self.clock() - session.created)
             self.session_revision += 1
             session.start, session.target = bounds
