@@ -386,11 +386,11 @@ class TransferManager:
             f"Expected {self.expected_gpus} GPU blocks, got {len(self.all_gpu_blocks)}"
         num_layers_per_pp_stage = next(iter(self.all_gpu_layouts.values())).num_layer
 
-        # Recompute block counts once layer_groups are known (heterogeneous /
-        # multi-pool models).  Must match CacheEngine mempool sizing in the
-        # main process — sglang DSv4 applies the same recompute before
-        # KVManager; this path covers late discovery at GPU registration.
-        recompute_cache_block_counts(self.model_config, self.cache_config)
+        # GPU registration can supply layer groups for frameworks that have
+        # yet to size their pools. SGLang can supply finalized counts, which
+        # already include the SWA split and the cross-rank minimum.
+        if not self.cache_config._block_counts_finalized:
+            recompute_cache_block_counts(self.model_config, self.cache_config)
 
         self.storage_engine = StorageEngine(
             self.model_config,

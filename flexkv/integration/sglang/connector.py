@@ -3602,6 +3602,7 @@ class FlexKVConnector:
         if reserve_cpu_swa:
             assert swa is not None
             swa.num_slots = self._sync_ctx.all_reduce_min(swa.num_slots)
+        self.cache_config._block_counts_finalized = True
 
     def _build_swa_slot_mapping(
         self, full_indices: torch.Tensor

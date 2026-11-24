@@ -731,6 +731,8 @@ class CacheConfig:
     # Stored for deferred recomputation when layer_groups become known
     _user_cpu_cache_gb: float = 0
     _user_ssd_cache_gb: float = 0
+    # The framework has sized and aligned the pools before KVTaskEngine starts.
+    _block_counts_finalized: bool = field(default=False, init=False)
 
     # SWA pool config (DeepSeek V4)
     swa: Optional['SWAPoolConfig'] = None
@@ -1274,6 +1276,7 @@ def update_default_config_from_user_config(rank_info: RankInfo,
     # Store original GB values for deferred recomputation (when layer_groups become known)
     cache_config._user_cpu_cache_gb = user_config.cpu_cache_gb
     cache_config._user_ssd_cache_gb = user_config.ssd_cache_gb
+    cache_config._block_counts_finalized = False
     cache_config.cpu_swa_cache_ratio = user_config.cpu_swa_cache_ratio
 
     cache_config.num_cpu_blocks = (
