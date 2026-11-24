@@ -215,6 +215,7 @@ class PrefetchCoordinator:
 
     def _plan_and_claim(self, session):
         """Reserve one chunk and record ownership before handing it to IPC."""
+        self._extend_remote_target(session)
         if session.target is None:
             early = session.bootstrap_query
             final_metadata = early is not None and session.context.future.done()
@@ -249,10 +250,22 @@ class PrefetchCoordinator:
             session.start, session.target = bounds
             session.cursor = session.committed = session.start
             session.version += 1
+            # resolve() can publish an empty window while a later exists
+            # window is already confirmed. Sample that length before waiting,
+            # so the local prefix is pinned on the same tick as the first GET.
+            if session.cursor >= session.target:
+                self._extend_remote_target(session)
         if session.cursor >= session.target:
-            self.seal(session, "complete")
-            self._finalize(session)
-            return None
+            # A still-running exists scan can extend target after the first
+            # confirmed window. When the future finishes between the earlier
+            # extend and this check, read the final length before sealing.
+            if not self._remote_query_settled(session):
+                return None
+            self._extend_remote_target(session)
+            if session.cursor >= session.target:
+                self.seal(session, "complete")
+                self._finalize(session)
+                return None
         # Finish a bounded wave of real reads before opening more sessions.
         # Every request keeps its metadata future, deadline and result lease;
         # waiting for this slot is not a capacity miss.
@@ -263,6 +276,9 @@ class PrefetchCoordinator:
         ):
             return None
         if len(session.chunks) >= session.options.max_inflight_chunks:
+            return None
+        ensure_pin = getattr(self.backend, "ensure_prefix_pinned", None)
+        if ensure_pin is not None and not ensure_pin(session.context, session.start):
             return None
         chunk = self.backend.reserve(
             session.context,
@@ -308,10 +324,33 @@ class PrefetchCoordinator:
         session.cursor = chunk.end
         session.submitted += 1
         session.version += 1
-        if session.cursor == session.target:
-            self.seal(session, "complete")
-            self.session_revision += 1
+        if self._remote_query_settled(session):
+            self._extend_remote_target(session)
+            if session.cursor >= session.target:
+                self.seal(session, "complete")
+                self.session_revision += 1
         return chunk
+
+    def _extend_remote_target(self, session) -> None:
+        """Grow the readable prefix as later exists windows confirm."""
+        if session.target is None or session.reason is not None:
+            return
+        grow = getattr(self.backend, "remote_match_tokens", None)
+        if grow is None:
+            return
+        tokens = grow(session.context)
+        if (
+            tokens is not None
+            and tokens > session.target
+            and tokens - session.start >= session.options.min_load_tokens
+        ):
+            session.target = tokens
+            session.version += 1
+
+    @staticmethod
+    def _remote_query_settled(session) -> bool:
+        future = getattr(session.context, "future", None)
+        return future is None or future.done()
 
     def on_completion(self, completion):
         session = self.graphs.get(completion.graph_id)

@@ -40,6 +40,14 @@ class PrefetchContext:
     pinned_bytes: int = 0
     released: bool = False
     cancel_query: threading.Event = field(default_factory=threading.Event)
+    # Blocks whose existence is already known. The query thread publishes this
+    # after every 256-block window so RDMA can start before later windows return.
+    # query_published distinguishes that publication from a prepared hash that
+    # begin() stored before any exists window returned.
+    confirmed_blocks: int = 0
+    query_published: bool = False
+    prefix_pinned: bool = False
+    query_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 @dataclass
@@ -148,6 +156,43 @@ class MooncakeChunkPlanner:
             context.future = self._bootstrap_executor.submit(query_and_publish)
         return context
 
+    def _publish_query(
+        self,
+        context: PrefetchContext,
+        sequence: SequenceMeta,
+        confirmed_blocks: int,
+        checkpoints: list,
+    ) -> None:
+        with context.query_lock:
+            context.sequence = sequence
+            context.confirmed_blocks = int(confirmed_blocks)
+            context.checkpoints = tuple(checkpoints)
+            context.query_published = True
+
+    def remote_match_tokens(self, context: PrefetchContext) -> Optional[int]:
+        """Remote prefix length in tokens, or None while the first window is in flight.
+
+        A finished query reports its final length. A query still walking later
+        windows reports the prefix already confirmed, so the owner can read
+        that prefix while the next exists batch runs.
+        """
+        future = context.future
+        if future is not None and future.done():
+            sequence, matched = future.result()
+            if sequence is None:
+                return 0
+            context.sequence = sequence
+            return int(matched) * self.block_size
+        with context.query_lock:
+            # A prepared hash fills sequence before the first exists window.
+            # That is not a zero-block hit.
+            if context.sequence is None or not context.query_published:
+                return None
+            blocks = context.confirmed_blocks
+            sequence = context.sequence
+        context.sequence = sequence
+        return int(blocks) * self.block_size
+
     def _query(self, context: PrefetchContext) -> Tuple[Optional[SequenceMeta], int]:
         # Hashing and network queries occur without the radix lock. The query
         # client belongs exclusively to this executor, not foreground GET/PUT.
@@ -206,6 +251,14 @@ class MooncakeChunkPlanner:
             if not 0 <= count <= len(keys):
                 raise RuntimeError("invalid Mooncake metadata result")
             matched += count
+            usable = matched
+            if context.swa_aware:
+                usable = (
+                    checkpoints[len(checkpoints) - 1] // self.block_size
+                    if checkpoints else 0
+                )
+            # Publish before the next window's RPC so its exists overlaps RDMA.
+            self._publish_query(context, sequence, usable, checkpoints)
             if count != len(keys):
                 break
         context.checkpoints = tuple(checkpoints)
@@ -214,9 +267,9 @@ class MooncakeChunkPlanner:
         return sequence, matched
 
     def resolve(self, context: PrefetchContext) -> Optional[Tuple[int, int]]:
-        if not context.future.done():
+        remote_tokens = self.remote_match_tokens(context)
+        if remote_tokens is None:
             return None
-        context.sequence, matched = context.future.result()
         if context.sequence is None:
             return 0, 0
         with self.cache._cache_tree_lock:
@@ -226,7 +279,7 @@ class MooncakeChunkPlanner:
                 min(ready, int(local.swa_hit_blocks)) if context.swa_aware else ready
             )
             start *= self.block_size
-            target = max(start, matched * self.block_size)
+            target = max(start, remote_tokens)
             if target - start < context.min_load_tokens:
                 return start, start
             if context.bootstrap and target == start:
@@ -283,7 +336,22 @@ class MooncakeChunkPlanner:
         )
         self.pinned_bytes += delta
         context.pinned_bytes = amount
+        context.prefix_pinned = True
         return True
+
+    def ensure_prefix_pinned(self, context: PrefetchContext, start: int) -> bool:
+        """Pin the local prefix before the first GET after the target grows.
+
+        resolve() skips the pin when the confirmed gap is below min_load_tokens.
+        A later exists window can raise the target; that first read still needs
+        the prefix locked.
+        """
+        if context.prefix_pinned:
+            return True
+        if start <= 0:
+            context.prefix_pinned = True
+            return True
+        return self._pin_prefix(context, start, initial=True)
 
     def reserve(self, context, begin, target, options, available_bytes):
         block_bytes = self.block_bytes

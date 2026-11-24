@@ -139,3 +139,24 @@ def test_small_l3_increment_finishes_before_pinning():
     context.min_load_tokens = 2
     assert planner.resolve(context) == (224, 224)
     cpu.lock_node.assert_not_called()
+
+
+def test_prepared_hash_is_not_a_zero_block_hit_before_first_window():
+    cpu = Mock()
+    planner = MooncakeChunkPlanner.__new__(MooncakeChunkPlanner)
+    planner.cache = NS(cpu_cache_engine=cpu, _cache_tree_lock=RLock())
+    planner.block_size = 1
+    future = Future()
+    sequence = NS(token_ids=list(range(256)), block_hashes=list(range(256)))
+    context = PrefetchContext(
+        tokens=list(range(256)),
+        namespace=None,
+        client_id=0,
+        future=future,
+        sequence=sequence,
+        min_load_tokens=1,
+    )
+    assert planner.remote_match_tokens(context) is None
+    assert planner.resolve(context) is None
+    cpu.match.assert_not_called()
+    cpu.lock_node.assert_not_called()
