@@ -48,14 +48,16 @@ used the same runtime patch. The companion
 contains the Prefill startup profile, CPU/NUMA settings and exact replay
 configuration.
 
-The profile sets `SGLANG_FLEXKV_EARLY_CPU_PEEK=1`,
+The companion profile sets `SGLANG_FLEXKV_EARLY_CPU_PEEK=1`,
 `FLEXKV_L2_ADMISSION_PEEK=0`, `FLEXKV_PENDING_PROBE_BATCH=0`,
-`FLEXKV_PREFILL_CAPACITY_PREFILTER=1` and
-`FLEXKV_PREFILL_BATCH_STORE_VOTES=1`. The real prefetch data session
-cap is `FLEXKV_PREFETCH_DATA_CONCURRENCY=0`. The Mooncake GET
+`FLEXKV_PREFILL_CAPACITY_PREFILTER=0` and
+`FLEXKV_PREFILL_BATCH_STORE_VOTES=1`. SGLang disables its dependent batch
+device-miss check when the capacity prefilter is disabled. The prefetch data
+session cap is `FLEXKV_PREFETCH_DATA_CONCURRENCY=0`. The Mooncake GET
 concurrency is 2. These two settings constrain different stages.
 
-The G16 4× score window completed 16.88 requests/s with 230,532 new
+The measured G16 used `FLEXKV_PREFILL_CAPACITY_PREFILTER=1`. Its 4× score
+window completed 16.88 requests/s with 230,532 new
 Prefill tokens/s. The independent trace measured four-device idle
 P95 at 228 ms for P0 and 293 ms for P1. The 180-second 2.75× score
 after drain completed 15.65 requests/s with 241,591 new Prefill
