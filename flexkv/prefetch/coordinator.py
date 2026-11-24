@@ -306,7 +306,11 @@ class PrefetchCoordinator:
         if grow is None:
             return
         tokens = grow(session.context)
-        if tokens is not None and tokens > session.target:
+        if (
+            tokens is not None
+            and tokens > session.target
+            and tokens - session.start >= session.options.min_load_tokens
+        ):
             session.target = tokens
             session.version += 1
 

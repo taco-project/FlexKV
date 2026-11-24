@@ -581,6 +581,16 @@ def test_swa_failed_snapshot_keeps_previous_checkpoint(swa_env, snapshot, omit, 
     assert env.cpu.swa_pool.num_free == 7
 
 
+def test_ordinary_prefetch_does_not_load_below_minimum(env):
+    env.planner._query_client = NS(batch_exists=lambda keys: 2)
+
+    handle = start(env, min_load_tokens=16)
+
+    snapshot = env.c.snapshot(handle)
+    assert snapshot.terminal and snapshot.loaded_tokens == 0
+    assert not env.sent
+
+
 def test_swa_stop_between_checkpoints_drains_full_but_reports_zero(swa_env):
     env = swa_env
     h = env.c.start(
