@@ -2303,6 +2303,7 @@ class FlexKVConnector:
                 error = f"{type(exc).__name__}: {exc}"
         self._queued_prefetch_enabled = True
         self._queued_prefetch_futures = []
+        self._inflight_queued_prefetch_job_ids = frozenset()
         self._queued_prefetch_cmd_lock = Lock()
         self._queued_prefetch_releases = set()
         self._queued_prefetch_epoch = None
@@ -2389,14 +2390,33 @@ class FlexKVConnector:
 
     _MAX_INFLIGHT_QUEUED_PREFETCH_CMDS = 4
 
+    @staticmethod
+    def _unpack_queued_prefetch_cmd(item):
+        if isinstance(item, tuple):
+            return item
+        return item, frozenset()
+
     @property
     def _queued_prefetch_future(self):
         futures = getattr(self, "_queued_prefetch_futures", ())
-        return futures[0] if futures else None
+        if not futures:
+            return None
+        return self._unpack_queued_prefetch_cmd(futures[0])[0]
 
     @_queued_prefetch_future.setter
     def _queued_prefetch_future(self, value):
-        self._queued_prefetch_futures = [] if value is None else [value]
+        self._queued_prefetch_futures = (
+            [] if value is None else [(value, frozenset())]
+        )
+        self._inflight_queued_prefetch_job_ids = frozenset()
+
+    @property
+    def inflight_queued_prefetch_job_ids(self) -> frozenset[int]:
+        lock = getattr(self, "_queued_prefetch_cmd_lock", None)
+        if lock is not None:
+            with lock:
+                return getattr(self, "_inflight_queued_prefetch_job_ids", frozenset())
+        return getattr(self, "_inflight_queued_prefetch_job_ids", frozenset())
 
     def observe_queued_prefetch(self):
         lock = getattr(self, "_queued_prefetch_cmd_lock", None)
@@ -2404,24 +2424,32 @@ class FlexKVConnector:
         if lock is not None:
             with lock:
                 remaining = []
-                for fut in self._queued_prefetch_futures:
+                inflight_ids: set[int] = set()
+                for item in self._queued_prefetch_futures:
+                    fut, job_ids = self._unpack_queued_prefetch_cmd(item)
                     if fut.done():
                         completed_sets.append(fut.result())
                     else:
-                        remaining.append(fut)
+                        remaining.append((fut, job_ids))
+                        inflight_ids.update(job_ids)
                 self._queued_prefetch_futures = remaining
+                self._inflight_queued_prefetch_job_ids = frozenset(inflight_ids)
                 can_submit = (
                     len(self._queued_prefetch_futures)
                     < self._MAX_INFLIGHT_QUEUED_PREFETCH_CMDS
                 )
         else:
             remaining = []
-            for fut in getattr(self, "_queued_prefetch_futures", ()):
+            inflight_ids = set()
+            for item in getattr(self, "_queued_prefetch_futures", ()):
+                fut, job_ids = self._unpack_queued_prefetch_cmd(item)
                 if fut.done():
                     completed_sets.append(fut.result())
                 else:
-                    remaining.append(fut)
+                    remaining.append((fut, job_ids))
+                    inflight_ids.update(job_ids)
             self._queued_prefetch_futures = remaining
+            self._inflight_queued_prefetch_job_ids = frozenset(inflight_ids)
             can_submit = (
                 len(self._queued_prefetch_futures)
                 < self._MAX_INFLIGHT_QUEUED_PREFETCH_CMDS
@@ -2437,6 +2465,11 @@ class FlexKVConnector:
         )
 
     def submit_queued_prefetch(self, candidates, releases):
+        sent_job_ids = frozenset(
+            job_id
+            for c in candidates
+            if isinstance((job_id := getattr(c, "job_id", None)), int)
+        )
         lock = getattr(self, "_queued_prefetch_cmd_lock", None)
         if lock is not None:
             with lock:
@@ -2454,7 +2487,12 @@ class FlexKVConnector:
                 future = self._queued_prefetch.submit(candidates, released)
                 if future is None:
                     return False
-                self._queued_prefetch_futures.append(future)
+                self._queued_prefetch_futures.append((future, sent_job_ids))
+                if sent_job_ids:
+                    self._inflight_queued_prefetch_job_ids = (
+                        getattr(self, "_inflight_queued_prefetch_job_ids", frozenset())
+                        | sent_job_ids
+                    )
                 self._queued_prefetch_releases.difference_update(released)
                 return True
         self._queued_prefetch_releases.update(releases)
@@ -2470,7 +2508,12 @@ class FlexKVConnector:
         future = self._queued_prefetch.submit(candidates, released)
         if future is None:
             return False
-        futures.append(future)
+        futures.append((future, sent_job_ids))
+        if sent_job_ids:
+            self._inflight_queued_prefetch_job_ids = (
+                getattr(self, "_inflight_queued_prefetch_job_ids", frozenset())
+                | sent_job_ids
+            )
         self._queued_prefetch_releases.difference_update(released)
         return True
 
