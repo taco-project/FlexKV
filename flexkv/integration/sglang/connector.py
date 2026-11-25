@@ -872,8 +872,6 @@ class FlexKVConnector:
                     swa_aware=self._swa_kv_pool is not None,
                     namespace=namespace,
                     **({"prepared_prefix": prepared} if prepared is not None else {}),
-                    **({"retry_hash_key": rid}
-                       if rid is not None and getattr(self, "_chunked_prefetch", False) else {}),
                 )
             except Exception as exc:  # noqa: BLE001
                 lookup_error = exc
