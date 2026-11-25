@@ -227,8 +227,8 @@ class KVServer:
                        cache_config: CacheConfig,
                        gpu_register_port: str,
                        server_recv_port: str) -> None:
-        from flexkv.common.cpu_affinity import apply_configured_cpu_affinity
-        apply_configured_cpu_affinity("KVServer")
+        from flexkv.common.numa import reset_inherited_numa_binding
+        reset_inherited_numa_binding("KVServer")
         server = KVServer(model_config, cache_config, gpu_register_port, server_recv_port)
         server.run()
 
@@ -266,8 +266,12 @@ class KVServer:
                     if key.startswith("FLEXKV_") and key not in env:
                         env[key] = val
             
-            # Remove CUDA_VISIBLE_DEVICES so server can see all GPUs
-            env.pop('CUDA_VISIBLE_DEVICES', None)
+            # Keep the client's ordinal map for NUMA planning while allowing
+            # the server's CUDA runtime to see all GPUs.
+            from flexkv.common.numa import _ENV_CLIENT_CUDA_VISIBLE_DEVICES
+            visible_devices = env.pop("CUDA_VISIBLE_DEVICES", os.getenv("CUDA_VISIBLE_DEVICES"))
+            if visible_devices is not None:
+                env[_ENV_CLIENT_CUDA_VISIBLE_DEVICES] = visible_devices
 
             # Serialize arguments
             args_data = pickle.dumps((model_config, cache_config, gpu_register_port, server_recv_port))
@@ -279,9 +283,9 @@ class KVServer:
                 import sys
                 sys.path.insert(0, "{flexkv_root}")
                 from flexkv.server.server import KVServer
-                from flexkv.common.cpu_affinity import apply_configured_cpu_affinity
+                from flexkv.common.numa import reset_inherited_numa_binding
 
-                apply_configured_cpu_affinity("KVServer")
+                reset_inherited_numa_binding("KVServer")
                 args_data = {args_data!r}
                 model_config, cache_config, gpu_register_port, server_recv_port = pickle.loads(args_data)
                 server = KVServer(model_config, cache_config, gpu_register_port, server_recv_port)

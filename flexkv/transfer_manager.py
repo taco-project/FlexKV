@@ -27,10 +27,10 @@ from flexkv.common.config import (
     recompute_cache_block_counts, GLOBAL_CONFIG_FROM_ENV,
 )
 from flexkv.common.debug import flexkv_logger
-from flexkv.common.cpu_affinity import apply_configured_cpu_affinity
+from flexkv.common.numa import numa_spread_enabled, reset_inherited_numa_binding
 from flexkv.common.memory_handle import TensorSharedHandle
 from flexkv.common.transfer import DeviceType
-from flexkv.common.storage import KVCacheLayout
+from flexkv.common.storage import KVCacheLayout, KVCacheLayoutType
 from flexkv.storage.storage_engine import StorageEngine
 from flexkv.transfer.transfer_engine import TransferEngine
 from flexkv.transfer.worker_op import TransferWorkerError
@@ -1010,6 +1010,13 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
         self.error_parent_conn, self.error_child_conn = self.mp_ctx.Pipe(duplex=False)
         self._worker_error = None
 
+        self._numa_ranges_reader = self._numa_ranges_writer = None
+        self._numa_ranges_lock = None
+        self.cpu_numa_block_ranges: Optional[Tuple[Tuple[int, int, int], ...]] = None
+        if numa_spread_enabled() and cache_config.enable_cpu:
+            self._numa_ranges_reader, self._numa_ranges_writer = self.mp_ctx.Pipe(duplex=False)
+            self._numa_ranges_lock = self.mp_ctx.Lock()
+
         self._completed_results: List[CompletedOp] = []
 
     def _start_process(self) -> None:
@@ -1029,10 +1036,13 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
                   self.gpu_register_port,
                   self.ready_event,
                   self.start_event,
-                  self.error_child_conn),
+                  self.error_child_conn,
+                  self._numa_ranges_writer),
             daemon=False
         )
         self.process.start()
+        if self._numa_ranges_writer is not None:
+            self._numa_ranges_writer.close()
         flexkv_logger.debug(f"TransferManager subprocess spawned, pid={self.process.pid}")
 
     def _process_worker(self,
@@ -1043,8 +1053,9 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
                         gpu_register_port: str,
                         ready_event,
                         start_event,
-                        error_conn) -> None:
-        apply_configured_cpu_affinity("TransferManager")
+                        error_conn,
+                        numa_ranges_conn=None) -> None:
+        reset_inherited_numa_binding("TransferManager")
         # multiprocessing.Process owns the worker exit status. A generic
         # waitpid(-1) SIGCHLD handler steals it: join() then sees ECHILD and
         # is_alive() can incorrectly remain true even after the worker exits.
@@ -1076,6 +1087,20 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
             transfer_manager.initialize_transfer_engine()
             transfer_manager.start()
             flexkv_logger.debug("TransferEngine started successfully, setting ready_event")
+            if numa_ranges_conn is not None:
+                # Use the registered geometry and actual allocator, including
+                # regular shmem fallback when HugePage allocation fails.
+                cpu = transfer_manager.storage_engine.get_storage_handle(DeviceType.CPU)
+                ranges = ()
+                if cpu.numa_regions and cpu.kv_layout.type == KVCacheLayoutType.BLOCKFIRST:
+                    block_bytes = (cpu.data.numel() * cpu.data.element_size()
+                                   // cpu.kv_layout.num_block)
+                    ranges = tuple(
+                        (offset // block_bytes, (offset + length) // block_bytes, node)
+                        for offset, length, node in cpu.numa_regions
+                    )
+                numa_ranges_conn.send(ranges)
+                numa_ranges_conn.close()
             ready_event.set()
 
             # Setup selector for event-driven processing (complete zero polling!)
@@ -1227,7 +1252,14 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
 
     def is_ready(self) -> bool:
         self._check_worker_health()
-        return self.ready_event.is_set()
+        if self._numa_ranges_lock is not None:
+            with self._numa_ranges_lock:
+                reader = self._numa_ranges_reader
+                if reader is not None and reader.poll():
+                    self.cpu_numa_block_ranges = reader.recv()
+                    reader.close()
+                    self._numa_ranges_reader = None
+        return self.ready_event.is_set() and self._numa_ranges_reader is None
 
     def submit(self, transfer_graph: TransferOpGraph, task_end_op_id: int = -1) -> None:
         self._check_worker_health()
@@ -1271,6 +1303,10 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
         return finished_ops
 
     def shutdown(self) -> None:
+        for conn in (getattr(self, "_numa_ranges_reader", None),
+                     getattr(self, "_numa_ranges_writer", None)):
+            if conn is not None:
+                conn.close()
         if self.process is None:
             return
 
@@ -1566,6 +1602,10 @@ class TransferManagerHandle:
 
     def is_ready(self) -> bool:
         return self._handle.is_ready()
+
+    @property
+    def cpu_numa_block_ranges(self) -> Optional[Tuple[Tuple[int, int, int], ...]]:
+        return getattr(self._handle, "cpu_numa_block_ranges", None)
 
     def submit(self, transfer_graph: TransferOpGraph, task_end_op_id: int = -1) -> None:
         self._handle.submit(transfer_graph, task_end_op_id)
