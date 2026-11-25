@@ -1100,6 +1100,8 @@ PYBIND11_MODULE(c_ext, m) {
       .def(py::init<flexkv::CRadixTreeIndex *, bool, int>())
       .def(py::init<flexkv::CRadixTreeIndex *, bool, int, bool>())
       .def("size", &flexkv::CRadixNode::size)
+      .def("split", &flexkv::CRadixNode::split, py::arg("prefix_length"),
+           py::return_value_policy::reference)
       .def("has_block_node_ids", &flexkv::CRadixNode::has_block_node_ids)
       // Structural / lock accessors — needed to assert the node-mount SWA
       // invariants (I1/I2/I3) from Python against the production CRadixTreeIndex

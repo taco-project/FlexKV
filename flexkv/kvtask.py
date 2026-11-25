@@ -892,10 +892,9 @@ class KVTaskManager:
         # the SWA-specific stride: unified_kv_triton uses SWAPoolConfig.
         # tokens_per_block (= swa_ring_size), while standalone DSv4/gemma fall
         # back to the model-wide cache_config.tokens_per_block.
-        # A None swa_slot_mapping leaves the graph's SWA ops at their built ids.
         swa_sm = swa_slot_mapping if swa_slot_mapping is not None else task.swa_slot_mapping
         swa_graph_ids = None
-        if swa_sm is not None:
+        if swa_sm is not None and task.graph.has_swa_gpu_ops:
             swa_cfg = getattr(self.cache_config, "swa", None)
             swa_stride = self.cache_config.tokens_per_block
             if swa_cfg is not None and swa_cfg.tokens_per_block is not None:
@@ -1614,6 +1613,7 @@ class KVTaskEngine(KVTaskManager):
                   namespace: Optional[List[str]] = None,
                   *,
                   compact_result: bool = False,
+                  skip_empty: bool = False,
                   prepared_remote_match: Optional[StoreMatch] = None) -> Tuple[int, Union[np.ndarray, PutTokenRange]]:
         self._update_tasks(timeout=0)
         fake_slot_mapping = np.zeros_like(token_ids)
@@ -1635,6 +1635,9 @@ class KVTaskEngine(KVTaskManager):
             token_mask=token_mask,
             dp_client_id=dp_client_id
         )
+        if skip_empty and self.tasks[result_task_id].is_completed():
+            self._release_task(result_task_id)
+            return -1, return_mask
         return result_task_id, return_mask
 
     def _put_match_impl(self,
@@ -1803,7 +1806,16 @@ class KVTaskEngine(KVTaskManager):
         assert isinstance(slot_mappings[0], np.ndarray)
         # trace launch tasks
         self.tracer.trace_launch_tasks(task_ids, slot_mappings, as_batch)
-        self.set_slot_mappings(task_ids, slot_mappings, swa_slot_mappings)
+        try:
+            self.set_slot_mappings(task_ids, slot_mappings, swa_slot_mappings)
+        except ValueError:
+            # No graph has been dispatched. This also releases reservations
+            # for RPC launches, which have no separate launch reply.
+            for task_id in task_ids:
+                task = self.tasks.get(task_id)
+                if task is not None and task.status in (TaskStatus.UNREADY, TaskStatus.READY):
+                    self._cancel_task(task_id)
+            raise
 
         # Batch optimization: collect all transfer graphs first
         nvtx_range = nvtx.start_range(message=f"KVTaskEngine.launch_tasks batch={len(task_ids)}", color="blue")

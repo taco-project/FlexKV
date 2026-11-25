@@ -111,7 +111,7 @@ def test_transfer_storage_uses_finalized_counts_or_sizes_late_groups(monkeypatch
         connector.model_config = model
         connector.cache_config = cache
         connector._is_dsv4 = True
-        connector._sync_ctx = NS(all_reduce_min=lambda value: value - 1)
+        connector._sync_ctx = NS(needs_sync=True, all_reduce_min=lambda value: value - 1)
         connector._apply_layer_groups_for_cache_sizing([], None)
 
     handle = Mock()

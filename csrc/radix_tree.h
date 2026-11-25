@@ -23,6 +23,7 @@ private:
   bool on_leaf;
   bool ready;
   int lock_cnt;
+  int path_lock_cnt = 0;
   uint64_t grace_time;
   uint64_t last_access_time;
   uint64_t creation_time;
@@ -230,20 +231,35 @@ public:
 
   // A node is in use (not full-evictable) if its Full KV is locked, its SWA is
   // locked (I3: swa_lock_ref>0 implies it must stay), or it is not ready.
-  bool in_use() { return lock_cnt > 0 || swa_lock_ref > 0 || !ready; }
+  bool in_use() {
+    assert(0 <= path_lock_cnt && path_lock_cnt <= lock_cnt);
+    return lock_cnt > 0 || swa_lock_ref > 0 || !ready;
+  }
 
   bool evictable();
 
   int get_lock_cnt() const { return lock_cnt; }
+  int get_path_lock_cnt() const { return path_lock_cnt; }
 
   void lock() {
-    assert(lock_cnt >= 0);
+    assert(0 <= path_lock_cnt && path_lock_cnt <= lock_cnt);
     lock_cnt++;
   }
 
   void unlock() {
-    assert(lock_cnt > 0);
+    assert(0 <= path_lock_cnt && path_lock_cnt < lock_cnt);
     lock_cnt--;
+  }
+
+  void lock_path_ref() {
+    lock();
+    path_lock_cnt++;
+  }
+
+  void unlock_path_ref() {
+    assert(0 < path_lock_cnt && path_lock_cnt <= lock_cnt);
+    path_lock_cnt--;
+    unlock();
   }
 
   void set_ready(bool ready) { this->ready = ready; }

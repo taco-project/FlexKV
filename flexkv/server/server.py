@@ -437,6 +437,7 @@ class KVServer:
             dp_client_id=req.dp_client_id,
             task_id=req.task_id,
             namespace=req.namespace,
+            skip_empty=req.skip_empty,
         )
         response = Response(dp_client_id=req.dp_client_id,
                             task_id=req_id, mask=mask)
@@ -666,5 +667,10 @@ if __name__ == "__main__":
                                 tokens_per_block=tokens_per_block,
                                 num_cpu_blocks=num_cpu_blocks,)
 
-    kv_server = KVServer(model_config, cache_config, "ipc:///tmp/tmp6isie_et")
+    kv_server = KVServer(
+        model_config,
+        cache_config,
+        gpu_register_port="ipc:///tmp/tmp6isie_et_gpu_register",
+        server_recv_port="ipc:///tmp/tmp6isie_et",
+    )
     kv_server.run()

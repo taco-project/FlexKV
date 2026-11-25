@@ -297,28 +297,11 @@ class TransferOpGraph:
     def add_transfer_op(self, op: TransferOp) -> None:
         op.graph_id = self.graph_id
         self._op_map[op.op_id] = op
-        # Unified GPU-transfer list (colleague's PR#191 model): every op that
-        # touches a GPU pool — full-KV OR SWA — is tracked in _gpu_transfer_op_id,
-        # and set_gpu_blocks(gpu_blocks, swa_gpu_blocks) sorts them by op.is_swa at
-        # bind time (full-KV <- gpu_blocks; SWA <- swa_gpu_blocks, or preserved when
-        # swa_gpu_blocks is None). This is what test_set_gpu_blocks_swa exercises.
-        if op.transfer_type == TransferType.H2D or \
-            op.transfer_type == TransferType.D2H or \
-            op.transfer_type == TransferType.D2DISK or \
-            op.transfer_type == TransferType.DISK2D:
+        if op.transfer_type in (TransferType.H2D, TransferType.D2H,
+                                TransferType.D2DISK, TransferType.DISK2D):
             self._gpu_transfer_op_id.append(op.op_id)
-        # SWA GPU-transfer ops are ALSO tracked separately so the node-mount
-        # late-bind entry point set_swa_gpu_blocks() (used by kvtask + the
-        # control-plane unit tests) keeps working. Only H2D (GPU dst) / D2H
-        # (GPU src) touch the GPU SWA pool; CPU<->SSD/REMOTE staging has no GPU slot.
-        # Membership in BOTH lists is safe: set_gpu_blocks() leaves is_swa ops
-        # untouched when swa_gpu_blocks is None (the kvtask two-call path), so only
-        # set_swa_gpu_blocks() binds them there; set_gpu_blocks(gpu, swa_gpu) binds
-        # them directly when a caller supplies the second arg.
-        if op.is_swa and (
-            op.transfer_type == TransferType.H2D or
-            op.transfer_type == TransferType.D2H):
-            self._swa_gpu_transfer_op_id.append(op.op_id)
+            if op.is_swa:
+                self._swa_gpu_transfer_op_id.append(op.op_id)
         self._ready_ops.add(op.op_id)
 
     def add_dependency(self, successor_op_id: int, predecessor_op_id: int) -> None:
@@ -369,37 +352,32 @@ class TransferOpGraph:
     def set_gpu_blocks(self,
                        gpu_blocks: np.ndarray,
                        swa_gpu_blocks: Optional[np.ndarray] = None) -> None:
-        swa_offset = 0
+        """Bind Full KV and, when supplied, the independent SWA mapping."""
+        if swa_gpu_blocks is not None:
+            self.set_swa_gpu_blocks(swa_gpu_blocks)
+        self.set_full_gpu_blocks(gpu_blocks)
+
+    @property
+    def has_swa_gpu_ops(self) -> bool:
+        return bool(self._swa_gpu_transfer_op_id)
+
+    def set_full_gpu_blocks(self, gpu_blocks: np.ndarray) -> None:
+        """Rebind Full KV on a remote PP stage with SWA IDs already bound."""
         for op_id in self._gpu_transfer_op_id:
             op = self._op_map[op_id]
-            target_gpu_blocks = gpu_blocks
-            # Optional SWA launch-time binding path: if caller passes
-            # swa_gpu_blocks, fill SWA ops from that array; otherwise preserve
-            # graph-built SWA ids.
-            if getattr(op, "is_swa", False) and swa_gpu_blocks is None:
+            if op.is_swa:
                 continue
             transfer_type = op.transfer_type
-            if getattr(op, "is_swa", False):
-                count = op.dst_block_ids.size if transfer_type.name.endswith("2D") \
-                    else op.src_block_ids.size
-                next_swa_offset = swa_offset + count
-                if next_swa_offset > swa_gpu_blocks.size:
-                    raise ValueError(
-                        f"not enough SWA GPU blocks to bind op {op_id}: "
-                        f"need {next_swa_offset}, got {swa_gpu_blocks.size}"
-                    )
-                target_gpu_blocks = swa_gpu_blocks[swa_offset:next_swa_offset]
-                swa_offset = next_swa_offset
             if transfer_type.name.endswith("2D"):
                 if transfer_type == TransferType.DISK2D:
-                    op.dst_block_ids = target_gpu_blocks[-op.dst_block_ids.size:]
+                    op.dst_block_ids = gpu_blocks[-op.dst_block_ids.size:]
                 else:
-                    op.dst_block_ids = target_gpu_blocks[:op.dst_block_ids.size]
+                    op.dst_block_ids = gpu_blocks[:op.dst_block_ids.size]
             else:
                 if transfer_type == TransferType.D2DISK:
-                    op.src_block_ids = target_gpu_blocks[-op.src_block_ids.size:]
+                    op.src_block_ids = gpu_blocks[-op.src_block_ids.size:]
                 else:
-                    op.src_block_ids = target_gpu_blocks[:op.src_block_ids.size]
+                    op.src_block_ids = gpu_blocks[:op.src_block_ids.size]
             assert op.src_block_ids.size == op.dst_block_ids.size, \
                 f"src_block_ids.size={op.src_block_ids.size}, dst_block_ids.size={op.dst_block_ids.size}"
 
@@ -416,7 +394,7 @@ class TransferOpGraph:
             if op.dst_block_ids.size > 0:
                 op.dst_block_ids = np.array([], dtype=op.dst_block_ids.dtype)
 
-    def set_swa_gpu_blocks(self, swa_gpu_blocks: np.ndarray) -> None:
+    def set_swa_gpu_blocks(self, swa_gpu_blocks: Optional[np.ndarray]) -> None:
         """Bind the GPU-side SWA-pool slot ids for every SWA GPU-transfer op.
 
         Mirror of :meth:`set_gpu_blocks` for the SWA channel: for an SWA ``H2D``
@@ -424,25 +402,27 @@ class TransferOpGraph:
         ``swa_gpu_blocks`` are SWA-pool slot ids (already converted from the
         connector's swa_slot_mapping). The CPU/SSD/REMOTE side of each SWA op was
         set at build time (node-mounted radix slot) and is left untouched."""
+        if swa_gpu_blocks is None:
+            raise ValueError("SWA GPU blocks are required for this graph")
+        if not self.has_swa_gpu_ops:
+            return
+        bindings = []
         offset = 0
         for op_id in self._swa_gpu_transfer_op_id:
             op = self._op_map[op_id]
-            count = op.dst_block_ids.size if op.transfer_type.name.endswith("2D") \
-                else op.src_block_ids.size
-            next_offset = offset + count
-            if next_offset > swa_gpu_blocks.size:
-                raise ValueError(
-                    f"not enough SWA GPU blocks to bind op {op_id}: "
-                    f"need {next_offset}, got {swa_gpu_blocks.size}"
-                )
-            gpu_slice = swa_gpu_blocks[offset:next_offset]
-            if op.transfer_type.name.endswith("2D"):   # H2D: GPU is dst
-                op.dst_block_ids = gpu_slice
-            else:                                       # D2H: GPU is src
-                op.src_block_ids = gpu_slice
-            offset = next_offset
-            assert op.src_block_ids.size == op.dst_block_ids.size, \
-                f"swa src.size={op.src_block_ids.size}, dst.size={op.dst_block_ids.size}"
+            gpu_is_dst = op.transfer_type.name.endswith("2D")
+            count = op.src_block_ids.size if gpu_is_dst else op.dst_block_ids.size
+            bindings.append((op, gpu_is_dst, offset, offset + count))
+            offset += count
+        if offset != swa_gpu_blocks.size:
+            raise ValueError(
+                f"SWA GPU block count mismatch: expected {offset}, got {swa_gpu_blocks.size}"
+            )
+        for op, gpu_is_dst, start, end in bindings:
+            if gpu_is_dst:
+                op.dst_block_ids = swa_gpu_blocks[start:end]
+            else:
+                op.src_block_ids = swa_gpu_blocks[start:end]
 
     def clear_swa_gpu_blocks(self) -> None:
         """Clear the GPU-side SWA slot ids (mirror of clear_gpu_blocks for SWA)."""

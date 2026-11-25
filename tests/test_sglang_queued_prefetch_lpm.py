@@ -5,6 +5,11 @@ from types import SimpleNamespace
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from tests.flexkv_cpu_test_support import load_control_plane
+
+# Gloo rank processes use spawn and do not inherit the pytest plugin.
+load_control_plane()
+
 from flexkv.integration.sglang.comm import FlexKVComm
 from flexkv.integration.sglang.connector import FlexKVConnector
 from flexkv.prefetch.queued import QueuedPrefetchResult, QueuedPrefetchState

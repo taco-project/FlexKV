@@ -541,7 +541,7 @@ def test_extended_target_pins_local_prefix_before_first_get():
 
         def ensure_prefix_pinned(self, context, start):
             pins.append(start)
-            return True
+            return start
 
     backend = Growing()
     coordinator = PrefetchCoordinator(backend, max_reserved_bytes=10_000)

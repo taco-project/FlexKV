@@ -282,6 +282,7 @@ class FlexKVConnector:
 
     supports_native_l2_optimizations = True
     supports_draft_cache = True
+    supports_deferred_prefetch_release = True
     PREFETCH_SESSION_CAPACITY_EXHAUSTED = -2
     _chunked_namespace_supported = True
 
@@ -347,6 +348,7 @@ class FlexKVConnector:
         self._prefetch_result_sessions = {}
         self._prefetch_loaded_spans = {}
         self._queued_prefetch_enabled = False
+        self._prepared_prefix_lock = Lock()
         self._label = f"[model_config={self.model_config}, rank_info={self.rank_info}]"
 
         # 2. Cross-rank sync context.
@@ -832,6 +834,7 @@ class FlexKVConnector:
         namespace: Optional[List[str]] = None,
         *,
         cpu_only: bool = False,
+        release_prefetch_result: bool = True,
     ) -> Tuple[int, int]:
         """Page-aligned prefix lookup against FlexKV.
 
@@ -848,6 +851,8 @@ class FlexKVConnector:
           cpu_only: restrict this lookup to local CPU cache even when chunked
             prefetch is disabled. With ``rid=None``, the temporary lookup task
             is released before returning; no restore ownership is retained.
+          release_prefetch_result: release the speculative result lease after
+            lookup. Candidate admission can defer release until it accepts the GET.
 
         Returns:
           ``(fkv_task_id, hit_count)``. ``hit_count`` is page-aligned
@@ -955,13 +960,11 @@ class FlexKVConnector:
                 )
             self._pending_lookups[rid] = fkv_task_id
             self._pending_lookup_contexts[rid] = context
-            # The held GET has pinned its CPU prefix; transfer the result lease.
-            self._release_prefetch_result(rid)
         elif hit_length > 0 and fkv_task_id >= 0 and self._sync_ctx.is_sync_leader:
             assert self.kv_manager is not None
             self.kv_manager.cancel([fkv_task_id])
 
-        if rid is not None:
+        if rid is not None and release_prefetch_result:
             self._release_prefetch_result(rid)
         return fkv_task_id, hit_length
 
@@ -1065,19 +1068,19 @@ class FlexKVConnector:
         )
         load_start_ns = time.perf_counter_ns()
 
-        slot_mapping_cpu = self._to_cpu_int64(slot_mapping)
-        swa_slot_mapping = self._build_swa_slot_mapping(slot_mapping)
-        swa_slots = 0 if swa_slot_mapping is None else int(swa_slot_mapping.numel())
-
-        # Cross-node PP receivers must send their slot mapping back to
-        # the TransferManagerOnRemote so the remote side knows where to
-        # land the H2D copies on its own GPUs.
-        if self._sync_ctx.should_send_slot_mapping_to_remote:
-            self._send_slot_mapping_to_remote(fkv_task_id, slot_mapping_cpu)
-
-        n = slot_mapping_cpu.numel()
-        if self._sync_ctx.is_sync_leader and self.kv_manager is not None:
-            try:
+        n = 0
+        outcome = {"ok": False, "error": ""}
+        load_error: Optional[Exception] = None
+        stage = "launch"
+        try:
+            slot_mapping_cpu = self._to_cpu_int64(slot_mapping)
+            n = slot_mapping_cpu.numel()
+            if self._sync_ctx.should_send_slot_mapping_to_remote:
+                self._send_slot_mapping_to_remote(fkv_task_id, slot_mapping_cpu)
+            self._release_prefetch_result(rid)
+            if self._sync_ctx.is_sync_leader and self.kv_manager is not None:
+                swa_slot_mapping = self._build_swa_slot_mapping(slot_mapping)
+                swa_slots = 0 if swa_slot_mapping is None else swa_slot_mapping.numel()
                 self.kv_manager.launch(
                     task_ids=[fkv_task_id],
                     slot_mappings=[slot_mapping_cpu],
@@ -1085,57 +1088,40 @@ class FlexKVConnector:
                     as_batch=True,
                     layerwise_transfer=False,
                 )
-            except Exception as exc:  # noqa: BLE001
                 self._log_cache_op(
-                    context,
-                    "complete",
-                    "failed",
-                    start_ns=load_start_ns,
-                    direction="H2D",
-                    transfer_mode="no-layerwise",
-                    stage="launch",
-                    error=str(exc),
+                    context, "launch", "running", direction="H2D",
+                    transfer_mode="no-layerwise", slots=n, swa_slots=swa_slots,
                 )
-                raise
-            self._log_cache_op(
-                context,
-                "launch",
-                "running",
-                direction="H2D",
-                transfer_mode="no-layerwise",
-                slots=n,
-                swa_slots=swa_slots,
-            )
-            try:
-                resp = self.kv_manager.wait([fkv_task_id], timeout=30.0) or {}
-            except Exception as exc:  # noqa: BLE001
+                stage = "wait"
+                responses = self.kv_manager.wait([fkv_task_id], timeout=30.0) or {}
+                status = _status_value(responses.get(fkv_task_id))
+                outcome["ok"] = status == KVResponseStatus.SUCCESS.value
                 self._log_cache_op(
-                    context,
-                    "complete",
-                    "failed",
-                    start_ns=load_start_ns,
-                    direction="H2D",
-                    transfer_mode="no-layerwise",
-                    error=str(exc),
+                    context, "complete", status, start_ns=load_start_ns,
+                    direction="H2D", transfer_mode="no-layerwise",
+                    slots=n, swa_slots=swa_slots,
                 )
-                raise
-            status = _status_value(resp.get(fkv_task_id))
-            success = status == KVResponseStatus.SUCCESS.value
+        except Exception as exc:
+            if stage == "launch" and self._sync_ctx.is_sync_leader and self.kv_manager is not None:
+                with suppress(Exception):
+                    self.kv_manager.cancel([fkv_task_id])
+            load_error = exc
+            outcome["error"] = str(exc) or repr(exc)
             self._log_cache_op(
-                context,
-                "complete",
-                status,
-                start_ns=load_start_ns,
-                direction="H2D",
-                transfer_mode="no-layerwise",
-                slots=n,
-                swa_slots=swa_slots,
+                context, "complete", "failed", start_ns=load_start_ns,
+                direction="H2D", transfer_mode="no-layerwise",
+                stage=stage, error=outcome["error"],
             )
-            if not success:
-                n = 0
-        if self._sync_ctx.needs_sync:
-            self._sync_ctx.barrier()
-        return n
+        finally:
+            if self._sync_ctx.needs_sync:
+                outcome = self._sync_ctx.scatter(
+                    outcome, channel=FlexKVScatterChannel.LOAD_COMPLETION
+                )
+        if load_error is not None:
+            raise load_error
+        if outcome["error"]:
+            raise RuntimeError(f"[FlexKV] load failed: {outcome['error']}")
+        return n if outcome["ok"] else 0
 
     def start_load_kv_layerwise(
         self,
@@ -1960,7 +1946,8 @@ class FlexKVConnector:
                     if owned_cpu_snapshot and not self._sync_ctx.is_cross_node_pp:
                         lookup["compact_result"] = True
                     res = self.kv_manager.put_match(
-                        token_ids=token_ids_np, token_mask=None, namespace=namespace, **lookup
+                        token_ids=token_ids_np, token_mask=None, namespace=namespace,
+                        skip_empty=True, **lookup
                     )
             except Exception as exc:  # noqa: BLE001
                 match_error = exc
@@ -2005,21 +1992,29 @@ class FlexKVConnector:
                     unmatched_mask=mask_list,
                 )
                 context.task_id = int(fkv_task_id)
-                if unmatched_count > 0:
-                    with self._store_profile_scope(
-                        "flexkv.connector.store.filter_slot_mapping"
-                    ):
-                        filtered = kv_indices[slot_selection].contiguous()
-                    with self._store_profile_scope(
-                        "flexkv.connector.store.slot_mapping_to_cpu"
-                    ):
-                        slot_mapping_cpu = self._to_cpu_int64(filtered)
-                        swa_slot_mapping = (
-                            self._mapped_swa_tail(swa_indices[slot_selection].contiguous())
-                            if swa_indices is not None
-                            else self._build_swa_slot_mapping(filtered)
-                        )
-                    launches.append(_StoreLaunch(store_start, context, slot_mapping_cpu, swa_slot_mapping))
+                if fkv_task_id >= 0:
+                    try:
+                        with self._store_profile_scope(
+                            "flexkv.connector.store.filter_slot_mapping"
+                        ):
+                            filtered = (kv_indices[slot_selection].contiguous()
+                                        if unmatched_count else kv_indices[:0])
+                        with self._store_profile_scope(
+                            "flexkv.connector.store.slot_mapping_to_cpu"
+                        ):
+                            slot_mapping_cpu = self._to_cpu_int64(filtered)
+                            swa_slot_mapping = None
+                            if swa_indices is not None:
+                                swa_slot_mapping = self._mapped_swa_tail(swa_indices)
+                            elif getattr(getattr(self, "cache_config", None), "enable_swa_transfer", True) is not False:
+                                swa_slot_mapping = self._build_swa_slot_mapping(kv_indices[-self.page_size:])
+                    except Exception as exc:
+                        self.kv_manager.cancel([fkv_task_id])
+                        store_start["error"] = str(exc) or repr(exc)
+                    else:
+                        launches.append(_StoreLaunch(
+                            store_start, context, slot_mapping_cpu, swa_slot_mapping
+                        ))
                 else:
                     self._log_cache_op(
                         context,
@@ -2151,13 +2146,15 @@ class FlexKVConnector:
     def _retire_store_tails(self, responses: Dict[int, Any]) -> None:
         tails = getattr(self, "_store_tail_tasks", {})
         for task_id, response in responses.items():
-            if task_id not in tails or not _is_terminal_status(_status_value(response)):
+            status = _status_value(response)
+            if not _is_terminal_status(status):
                 continue
-            context = tails.pop(task_id)
+            context = tails.pop(task_id, None)
+            if context is None:
+                continue
             # An early wait consumes the response, but the engine retains the
             # graph and host-buffer ownership until it drains. It may then
             # retire the task before this sweep observes it (NOTFOUND).
-            status = _status_value(response)
             if status in {"failed", "cancelled"}:
                 self._log_cache_op(
                     context, "complete", status, direction="H2STORAGE",
@@ -2348,9 +2345,14 @@ class FlexKVConnector:
         return PreparedPrefix(tokens, self.page_size, namespace, cache_remote=True)
 
     def bind_tokenizer_prefix(self, rid, prefix):
-        if not hasattr(self, "_bootstrap_prefixes"):
-            self._bootstrap_prefixes = WeakValueDictionary()
-        self._bootstrap_prefixes[rid] = prefix
+        with getattr(self, "_prepared_prefix_lock", None) or nullcontext():
+            if not hasattr(self, "_bootstrap_prefixes"):
+                self._bootstrap_prefixes = WeakValueDictionary()
+            self._bootstrap_prefixes[rid] = prefix
+            tracked = getattr(self, "_prepared_cpu_prefixes", {})
+            old = tracked.get(rid)
+            if old is not None and prefix.covers(old.tokens, self.page_size, old.namespace):
+                tracked.pop(rid, None)
 
     def probe_tokenizer_prefixes(self, prefixes):
         """Batched read-only owner submission, sharing early L3 hash chains."""
@@ -2383,10 +2385,9 @@ class FlexKVConnector:
         return replace(job, prepared_prefix=prefix, bootstrap_query=BootstrapQuery(budget))
 
     def _prepared_prefix_for(self, rid):
-        prefix = getattr(self, "_prepared_cpu_prefixes", {}).get(rid)
-        if prefix is None:
-            prefix = getattr(self, "_bootstrap_prefixes", {}).get(rid)
-        return prefix
+        with getattr(self, "_prepared_prefix_lock", None) or nullcontext():
+            return (getattr(self, "_prepared_cpu_prefixes", {}).get(rid)
+                    or getattr(self, "_bootstrap_prefixes", {}).get(rid))
 
     _MAX_INFLIGHT_QUEUED_PREFETCH_CMDS = 4
 
@@ -2398,65 +2399,50 @@ class FlexKVConnector:
 
     @property
     def _queued_prefetch_future(self):
-        futures = getattr(self, "_queued_prefetch_futures", ())
-        if not futures:
-            return None
-        return self._unpack_queued_prefetch_cmd(futures[0])[0]
+        with getattr(self, "_queued_prefetch_cmd_lock", None) or nullcontext():
+            futures = getattr(self, "_queued_prefetch_futures", ())
+            return self._unpack_queued_prefetch_cmd(futures[0])[0] if futures else None
 
     @_queued_prefetch_future.setter
     def _queued_prefetch_future(self, value):
-        self._queued_prefetch_futures = (
-            [] if value is None else [(value, frozenset())]
-        )
-        self._inflight_queued_prefetch_job_ids = frozenset()
+        with getattr(self, "_queued_prefetch_cmd_lock", None) or nullcontext():
+            self._queued_prefetch_futures = (
+                [] if value is None else [(value, frozenset())]
+            )
+            self._inflight_queued_prefetch_job_ids = frozenset()
 
     @property
     def inflight_queued_prefetch_job_ids(self) -> frozenset[int]:
-        lock = getattr(self, "_queued_prefetch_cmd_lock", None)
-        if lock is not None:
-            with lock:
-                return getattr(self, "_inflight_queued_prefetch_job_ids", frozenset())
-        return getattr(self, "_inflight_queued_prefetch_job_ids", frozenset())
+        with getattr(self, "_queued_prefetch_cmd_lock", None) or nullcontext():
+            return getattr(self, "_inflight_queued_prefetch_job_ids", frozenset())
 
     def observe_queued_prefetch(self):
-        lock = getattr(self, "_queued_prefetch_cmd_lock", None)
         completed_sets = []
-        if lock is not None:
-            with lock:
-                remaining = []
-                inflight_ids: set[int] = set()
-                for item in self._queued_prefetch_futures:
-                    fut, job_ids = self._unpack_queued_prefetch_cmd(item)
+        with getattr(self, "_queued_prefetch_cmd_lock", None) or nullcontext():
+            futures = getattr(self, "_queued_prefetch_futures", [])
+            completed = []
+            try:
+                for index, item in enumerate(futures):
+                    fut, _ = self._unpack_queued_prefetch_cmd(item)
                     if fut.done():
-                        completed_sets.append(fut.result())
-                    else:
-                        remaining.append((fut, job_ids))
-                        inflight_ids.update(job_ids)
-                self._queued_prefetch_futures = remaining
-                self._inflight_queued_prefetch_job_ids = frozenset(inflight_ids)
-                can_submit = (
-                    len(self._queued_prefetch_futures)
-                    < self._MAX_INFLIGHT_QUEUED_PREFETCH_CMDS
-                )
-        else:
-            remaining = []
-            inflight_ids = set()
-            for item in getattr(self, "_queued_prefetch_futures", ()):
-                fut, job_ids = self._unpack_queued_prefetch_cmd(item)
-                if fut.done():
-                    completed_sets.append(fut.result())
-                else:
-                    remaining.append((fut, job_ids))
-                    inflight_ids.update(job_ids)
-            self._queued_prefetch_futures = remaining
-            self._inflight_queued_prefetch_job_ids = frozenset(inflight_ids)
-            can_submit = (
-                len(self._queued_prefetch_futures)
-                < self._MAX_INFLIGHT_QUEUED_PREFETCH_CMDS
-            )
-        considered = (
-            frozenset().union(*completed_sets) if completed_sets else None
-        )
+                        try:
+                            completed_sets.append(fut.result())
+                        except BaseException:
+                            # Leave successful acknowledgements available to the next poll.
+                            del futures[index]
+                            raise
+                        completed.append(fut)
+                self._queued_prefetch_futures = [
+                    item for item in futures
+                    if self._unpack_queued_prefetch_cmd(item)[0] not in completed
+                ]
+            finally:
+                self._inflight_queued_prefetch_job_ids = frozenset().union(*(
+                    self._unpack_queued_prefetch_cmd(item)[1]
+                    for item in getattr(self, "_queued_prefetch_futures", ())
+                ))
+            can_submit = len(self._queued_prefetch_futures) < self._MAX_INFLIGHT_QUEUED_PREFETCH_CMDS
+        considered = frozenset().union(*completed_sets) if completed_sets else None
         return (
             self._queued_prefetch.state,
             considered,
@@ -2470,58 +2456,32 @@ class FlexKVConnector:
             for c in candidates
             if isinstance((job_id := getattr(c, "job_id", None)), int)
         )
-        lock = getattr(self, "_queued_prefetch_cmd_lock", None)
-        if lock is not None:
-            with lock:
-                self._queued_prefetch_releases.update(releases)
-                if (
-                    len(self._queued_prefetch_futures)
-                    >= self._MAX_INFLIGHT_QUEUED_PREFETCH_CMDS
-                ):
-                    return False
-                if not candidates and not self._queued_prefetch_releases:
-                    return False
-                # Foreground admission can release another job while the tokenizer
-                # thread submits this command. Ack only the IDs sent to the owner.
-                released = frozenset(self._queued_prefetch_releases)
-                future = self._queued_prefetch.submit(candidates, released)
-                if future is None:
-                    return False
-                self._queued_prefetch_futures.append((future, sent_job_ids))
-                if sent_job_ids:
-                    self._inflight_queued_prefetch_job_ids = (
-                        getattr(self, "_inflight_queued_prefetch_job_ids", frozenset())
-                        | sent_job_ids
-                    )
-                self._queued_prefetch_releases.difference_update(released)
-                return True
-        self._queued_prefetch_releases.update(releases)
-        futures = getattr(self, "_queued_prefetch_futures", None)
-        if futures is None:
-            futures = []
-            self._queued_prefetch_futures = futures
-        if len(futures) >= self._MAX_INFLIGHT_QUEUED_PREFETCH_CMDS:
-            return False
-        if not candidates and not self._queued_prefetch_releases:
-            return False
-        released = frozenset(self._queued_prefetch_releases)
-        future = self._queued_prefetch.submit(candidates, released)
-        if future is None:
-            return False
-        futures.append((future, sent_job_ids))
-        if sent_job_ids:
+        with getattr(self, "_queued_prefetch_cmd_lock", None) or nullcontext():
+            self._queued_prefetch_releases.update(releases)
+            futures = self.__dict__.setdefault("_queued_prefetch_futures", [])
+            if len(futures) >= self._MAX_INFLIGHT_QUEUED_PREFETCH_CMDS:
+                return False
+            if not candidates and not self._queued_prefetch_releases:
+                return False
+            released = frozenset(self._queued_prefetch_releases)
+            future = self._queued_prefetch.submit(candidates, released)
+            if future is None:
+                return False
+            futures.append((future, sent_job_ids))
             self._inflight_queued_prefetch_job_ids = (
                 getattr(self, "_inflight_queued_prefetch_job_ids", frozenset())
                 | sent_job_ids
             )
-        self._queued_prefetch_releases.difference_update(released)
-        return True
+            self._queued_prefetch_releases.difference_update(released)
+            return True
 
     @property
     def has_queued_prefetch_commands(self):
-        return bool(getattr(self, "_queued_prefetch_futures", ())) or bool(
-            self._queued_prefetch_releases
-        )
+        with getattr(self, "_queued_prefetch_cmd_lock", None) or nullcontext():
+            return any(
+                not self._unpack_queued_prefetch_cmd(item)[0].done()
+                for item in getattr(self, "_queued_prefetch_futures", ())
+            )
 
     def configure_queued_prefetch_wait(self, wait_ms, throughput):
         if wait_ms < 0 or throughput <= 0:
@@ -2887,8 +2847,11 @@ class FlexKVConnector:
 
     def _release_prefetch_result(self, rid):
         if getattr(self, "_queued_prefetch_enabled", False):
-            if self._sync_ctx.is_sync_leader and rid in self._queued_prefetch_ready:
-                self._queued_prefetch_releases.add(self._queued_prefetch_ready[rid][0])
+            if self._sync_ctx.is_sync_leader:
+                with getattr(self, "_queued_prefetch_cmd_lock", None) or nullcontext():
+                    ready = self._queued_prefetch_ready.get(rid)
+                    if ready is not None:
+                        self._queued_prefetch_releases.add(ready[0])
             return
         handle = getattr(self, "_prefetch_result_sessions", {}).pop(rid, None)
         if handle is not None and self._sync_ctx.is_sync_leader:
@@ -2905,14 +2868,11 @@ class FlexKVConnector:
 
     def cancel_prefetch(self, rid: str) -> None:
         if getattr(self, "_chunked_prefetch", False):
-            if getattr(self, "_queued_prefetch_enabled", False):
-                if (
-                    self._sync_ctx.is_sync_leader
-                    and rid in self._queued_prefetch_pending
-                ):
-                    self._queued_prefetch_releases.add(
-                        self._queued_prefetch_pending[rid]
-                    )
+            if getattr(self, "_queued_prefetch_enabled", False) and self._sync_ctx.is_sync_leader:
+                with getattr(self, "_queued_prefetch_cmd_lock", None) or nullcontext():
+                    job_id = self._queued_prefetch_pending.get(rid)
+                    if job_id is not None:
+                        self._queued_prefetch_releases.add(job_id)
             handle = self._prefetch_sessions.pop(rid, None)
             if handle is not None and self._sync_ctx.is_sync_leader:
                 # release seals the session, whose resource ledger survives
@@ -3008,14 +2968,16 @@ class FlexKVConnector:
         load_reset_status = {"ok": True, "error": ""}
         if self._sync_ctx.is_sync_leader and self.kv_manager is not None:
             if getattr(self, "_queued_prefetch_enabled", False):
-                try:
-                    self._queued_prefetch.reset()
-                except Exception as exc:
-                    load_reset_status = {
-                        "ok": False, "error": f"{type(exc).__name__}: {exc}"
-                    }
-                self._queued_prefetch_future = None
-                self._queued_prefetch_releases.clear()
+                with getattr(self, "_queued_prefetch_cmd_lock", None) or nullcontext():
+                    try:
+                        self._queued_prefetch.reset()
+                    except Exception as exc:
+                        load_reset_status = {
+                            "ok": False, "error": f"{type(exc).__name__}: {exc}"
+                        }
+                    self._queued_prefetch_futures = []
+                    self._inflight_queued_prefetch_job_ids = frozenset()
+                    self._queued_prefetch_releases.clear()
             launched = list(dict.fromkeys(self._launched_load_tids))
             if launched:
                 try:
@@ -3167,6 +3129,12 @@ class FlexKVConnector:
             logger.info(
                 f"[FLEXKV] kv_manager.shutdown begin {self._label}",
             )
+            ledger = getattr(self, "_async_store_ledger", None)
+            if ledger is not None:
+                try:
+                    ledger.drain_tails()
+                except Exception as exc:
+                    logger.warning("[FlexKV] async store shutdown drain: %s", exc)
             try:
                 self.kv_manager.shutdown()
             except Exception as exc:  # noqa: BLE001
@@ -3721,6 +3689,8 @@ class FlexKVConnector:
         kv_caches: List[torch.Tensor],
         indexer_group: Optional[_IndexerBufferGroup],
     ) -> None:
+        if self.cache_config._block_counts_finalized:
+            return
         if self.model_config.layer_groups is None:
             layer_groups = None
             if getattr(self, "_layer_split_registration", None) is not None:
@@ -3731,17 +3701,16 @@ class FlexKVConnector:
                 layer_groups = self._build_indexer_layer_group_specs(
                     kv_caches, indexer_group
                 )
-            else:
-                return
 
-            # FlexKV freezes ModelConfig at the end of its SGLang adapter.
-            # Preserve that immutability contract by replacing the config
-            # rather than mutating the frozen instance in place.
-            model_config = replace(self.model_config, layer_groups=layer_groups)
-            model_config.freeze()
-            self.model_config = model_config
-            self.flexkv_config.model_config = model_config
-            self.rank_info = replace(self.rank_info, model_config=model_config)
+            if layer_groups is not None:
+                # FlexKV freezes ModelConfig at the end of its SGLang adapter.
+                # Preserve that immutability contract by replacing the config
+                # rather than mutating the frozen instance in place.
+                model_config = replace(self.model_config, layer_groups=layer_groups)
+                model_config.freeze()
+                self.model_config = model_config
+                self.flexkv_config.model_config = model_config
+                self.rank_info = replace(self.rank_info, model_config=model_config)
 
         old_cpu_blocks = self.cache_config.num_cpu_blocks
         swa = self.cache_config.swa
@@ -3753,25 +3722,27 @@ class FlexKVConnector:
         changed = recompute_cache_block_counts(
             self.model_config, self.cache_config, reserve_cpu_swa=reserve_cpu_swa
         )
-        if not changed and not reserve_cpu_swa:
-            return
-        logger.info(
-            "[FlexKV] recomputed cache capacity for %d groups: %s -> %s CPU blocks",
-            len(self.model_config.layer_groups),
-            old_cpu_blocks,
-            self.cache_config.num_cpu_blocks,
-        )
-        for attr in ("num_cpu_blocks", "num_ssd_blocks", "num_remote_blocks"):
-            value = getattr(self.cache_config, attr, None)
-            if value is not None and value > 0:
-                setattr(
-                    self.cache_config,
-                    attr,
-                    self._sync_ctx.all_reduce_min(int(value)),
-                )
-        if reserve_cpu_swa:
-            assert swa is not None
-            swa.num_slots = self._sync_ctx.all_reduce_min(swa.num_slots)
+        if changed or reserve_cpu_swa:
+            logger.info(
+                "[FlexKV] recomputed cache capacity for %d groups: %s -> %s CPU blocks",
+                len(self.model_config.layer_groups or ()),
+                old_cpu_blocks,
+                self.cache_config.num_cpu_blocks,
+            )
+        if self._sync_ctx.needs_sync:
+            # An unconfigured pool does not constrain configured stages, but
+            # every rank must still enter its collective in the same order.
+            unconfigured = (1 << 63) - 1
+            for attr in ("num_cpu_blocks", "num_ssd_blocks", "num_remote_blocks"):
+                value = getattr(self.cache_config, attr, None)
+                configured = value is not None and value > 0
+                minimum = self._sync_ctx.all_reduce_min(int(value) if configured else unconfigured)
+                if configured:
+                    setattr(self.cache_config, attr, minimum)
+            swa_slots = swa.num_slots if reserve_cpu_swa and swa is not None else unconfigured
+            minimum = self._sync_ctx.all_reduce_min(swa_slots)
+            if reserve_cpu_swa and swa is not None:
+                swa.num_slots = minimum
         self.cache_config._block_counts_finalized = True
 
     def _build_swa_slot_mapping(
@@ -3786,20 +3757,14 @@ class FlexKVConnector:
         swa_indices = translate(full_indices).to(device="cpu", dtype=torch.int64)
         return self._mapped_swa_tail(swa_indices)
 
-    @staticmethod
-    def _mapped_swa_tail(swa_indices: torch.Tensor) -> Optional[torch.Tensor]:
-        """Keep the contiguous live tail, after applying the FULL PUT mask."""
-        mapped = swa_indices > 0
-        if not bool(mapped.any()):
-            return None
-        unmapped = (~mapped).nonzero(as_tuple=False)
-        if unmapped.numel() > 0:
-            swa_indices = swa_indices[int(unmapped[-1].item()) + 1 :]
-        if swa_indices.numel() == 0:
-            return None
-        if not bool((swa_indices > 0).all()):
-            raise RuntimeError("SWA slot mapping contains the reserved slot 0")
-        return swa_indices
+    def _mapped_swa_tail(self, swa_indices: torch.Tensor) -> torch.Tensor:
+        """Return the live SWA window at the end of the requested prefix."""
+        if not swa_indices.numel() or swa_indices.numel() % self.page_size:
+            raise ValueError("SWA slot mapping must contain whole, non-empty pages")
+        tail = swa_indices[-self.page_size:]
+        if not bool((tail > 0).all()):
+            raise ValueError("SWA slot mapping has an unmapped slot in its trailing page")
+        return tail
 
     @staticmethod
     def _as_numpy_mask(mask) -> np.ndarray:
@@ -4266,24 +4231,32 @@ class FlexKVConnector:
 
         if not self._sync_ctx.is_sync_leader or not self.supports_queued_cpu_prefix_probe:
             return None
-        tracked = self.__dict__.setdefault("_prepared_cpu_prefixes", {})
         prepared = []
-        for rid, tokens, namespace in queries:
-            prefix = self._prepared_prefix_for(rid)
-            if (
-                prefix is None
-                or len(prefix.tokens) != len(tokens)
-                or not prefix.covers(tokens, self.page_size, namespace)
-            ):
-                prefix = PreparedPrefix(tokens, self.page_size, namespace)
-            tracked[rid] = prefix
-            prepared.append(prefix)
+        with getattr(self, "_prepared_prefix_lock", None) or nullcontext():
+            tracked = self.__dict__.setdefault("_prepared_cpu_prefixes", {})
+            bootstrap = getattr(self, "_bootstrap_prefixes", {})
+            for rid, tokens, namespace in queries:
+                covering = bootstrap.get(rid)
+                if covering is not None and covering.covers(tokens, self.page_size, namespace):
+                    tracked.pop(rid, None)
+                    prefix = covering
+                    if len(prefix.tokens) != len(tokens):
+                        prefix = covering.for_cpu_probe(len(tokens))
+                else:
+                    prefix = tracked.get(rid)
+                    if (prefix is None or len(prefix.tokens) != len(tokens)
+                            or not prefix.covers(tokens, self.page_size, namespace)):
+                        prefix = PreparedPrefix(tokens, self.page_size, namespace)
+                    tracked[rid] = prefix
+                prepared.append(prefix)
         future = self.kv_manager.submit_cpu_prefix_probe(
             prepared, swa_aware=self._swa_kv_pool is not None
         )
         if future is None:
-            for rid, _, _ in queries:
-                tracked.pop(rid, None)
+            with getattr(self, "_prepared_prefix_lock", None) or nullcontext():
+                for (rid, _, _), prefix in zip(queries, prepared):
+                    if tracked.get(rid) is prefix:
+                        tracked.pop(rid, None)
         return future
 
     def sync_cpu_prefix_probe(self, delta):
@@ -4294,12 +4267,9 @@ class FlexKVConnector:
         return delta
 
     def release_prepared_cpu_prefix(self, rid):
-        tracked = getattr(self, "_prepared_cpu_prefixes", None)
-        if tracked is not None:
-            tracked.pop(rid, None)
-        bootstrap = getattr(self, "_bootstrap_prefixes", None)
-        if bootstrap is not None:
-            bootstrap.pop(rid, None)
+        with getattr(self, "_prepared_prefix_lock", None) or nullcontext():
+            getattr(self, "_prepared_cpu_prefixes", {}).pop(rid, None)
+            getattr(self, "_bootstrap_prefixes", {}).pop(rid, None)
 
     def _observe_cpu_prefix_batch(self, queries):
         """Read-only runtime RPC on the cache leader, without a rank collective."""

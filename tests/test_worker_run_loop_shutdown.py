@@ -6,7 +6,6 @@ already-received batch, and a drained shutdown sentinel must not call subclass
 shutdown before ``_worker_process`` performs its single cleanup in ``finally``.
 """
 
-import types
 from unittest.mock import Mock
 
 import pytest
@@ -76,18 +75,23 @@ def _worker(pipe, monkeypatch):
     )
     launched = []
     shutdowns = []
-    instance = types.SimpleNamespace(
-        worker_id=0,
-        transfer_conn=pipe,
-        finished_ops_queue=_FakeQueue(),
-        kv_dim=2,
-        _bytes_per_block=1,
-        launch_transfer=lambda op: launched.append(op.transfer_op_id) or True,
-        shutdown=lambda: shutdowns.append(True),
-    )
-    instance.run = types.MethodType(
-        worker_module.TransferWorkerBase.run, instance)
-    return instance, launched, shutdowns
+    class Worker(worker_module.TransferWorkerBase):
+        def __init__(self):
+            self.worker_id = 0
+            self.transfer_conn = pipe
+            self.finished_ops_queue = _FakeQueue()
+
+        def launch_transfer(self, transfer_op):
+            launched.append(transfer_op.transfer_op_id)
+            return True
+
+        def _transfer_impl(self, *args, **kwargs):
+            raise AssertionError("The run-loop test does not submit transfers")
+
+        def shutdown(self):
+            shutdowns.append(True)
+
+    return Worker(), launched, shutdowns
 
 
 def test_eof_during_drain_runs_received_batch(monkeypatch):
@@ -115,7 +119,6 @@ def test_drained_sentinel_defers_shutdown_to_worker_process(monkeypatch):
 @pytest.mark.parametrize("has_failure_pipe", [False, True])
 def test_layerwise_submit_failure_wakes_owner_without_completing_op(monkeypatch, has_failure_pipe):
     from flexkv.common.transfer import TransferType
-    from flexkv.transfer.worker import TransferWorkerBase
     from flexkv.transfer.worker_op import TransferWorkerError
 
     op = _FakeOp(17)
@@ -123,7 +126,6 @@ def test_layerwise_submit_failure_wakes_owner_without_completing_op(monkeypatch,
     op.src_block_ids_h2d = [0]
     worker, _, _ = _worker(_SentinelPipe([op, None]), monkeypatch)
     worker.launch_transfer = Mock(side_effect=RuntimeError("callback submission failed"))
-    worker._stop_with_unknown_dma = types.MethodType(TransferWorkerBase._stop_with_unknown_dma, worker)
     if has_failure_pipe:
         worker._layer_failure_writer = Mock()
 

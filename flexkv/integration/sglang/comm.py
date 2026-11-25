@@ -47,6 +47,7 @@ class FlexKVScatterChannel(str, Enum):
     """Logical channels multiplexed over the hierarchical P2P fan-out."""
 
     LOOKUP = "lookup"
+    LOAD_COMPLETION = "load_completion"
     LAYERWISE_MANIFEST = "layerwise_manifest"
     LAYERWISE_BATCH = "layerwise_batch"
     STORE_COMPLETION = "store_completion"
@@ -73,9 +74,11 @@ _SCATTER_CHANNEL_OFFSETS = {
     FlexKVScatterChannel.LAYERWISE_BATCH: 10,
     FlexKVScatterChannel.PREFETCH_BATCH: 11,
     FlexKVScatterChannel.CPU_PREFIX_PROBE: 12,
+    FlexKVScatterChannel.LOAD_COMPLETION: 13,
 }
 _SCATTER_CHANNEL_TYPES = {
     FlexKVScatterChannel.LOOKUP: dict,
+    FlexKVScatterChannel.LOAD_COMPLETION: dict,
     FlexKVScatterChannel.LAYERWISE_MANIFEST: dict,
     FlexKVScatterChannel.STORE_COMPLETION: list,
     FlexKVScatterChannel.PREFETCH_START: dict,
@@ -595,9 +598,13 @@ class FlexKVComm:
 # libc / eventfd / SCM_RIGHTS shims for the layerwise UDS handshake
 # ----------------------------------------------------------------------
 
-_libc = ctypes.CDLL("libc.so.6", use_errno=True)
-_libc.eventfd.argtypes = [ctypes.c_uint, ctypes.c_int]
-_libc.eventfd.restype = ctypes.c_int
+try:
+    _libc = ctypes.CDLL("libc.so.6", use_errno=True)
+except OSError:
+    _libc = ctypes.CDLL(None, use_errno=True)
+if hasattr(_libc, "eventfd"):
+    _libc.eventfd.argtypes = [ctypes.c_uint, ctypes.c_int]
+    _libc.eventfd.restype = ctypes.c_int
 _libc.read.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t]
 _libc.read.restype = ctypes.c_ssize_t
 _libc.write.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t]
@@ -608,6 +615,8 @@ EFD_NONBLOCK = 0x800
 
 
 def eventfd(initval: int = 0, flags: int = 0) -> int:
+    if not hasattr(_libc, "eventfd"):
+        raise OSError(errno.ENOSYS, "eventfd requires Linux")
     fd = _libc.eventfd(ctypes.c_uint(initval), ctypes.c_int(flags))
     if fd == -1:
         err = ctypes.get_errno()

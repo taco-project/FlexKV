@@ -268,8 +268,10 @@ class KVManager:
                   namespace: Optional[List[str]] = None,
                   *,
                   compact_result: bool = False,
+                  skip_empty: bool = False,
                   prepared_remote_match: Optional[StoreMatch] = None,
-                  ) -> Tuple[int, Union[np.ndarray, PutTokenRange]]:
+                  ) -> Optional[Tuple[int, Union[np.ndarray, PutTokenRange]]]:
+        """Reserve a PUT. With skip_empty, retire empty graphs and return ID -1."""
         if isinstance(token_ids, torch.Tensor):
             token_ids = token_ids.numpy()
         if isinstance(token_mask, torch.Tensor):
@@ -279,17 +281,16 @@ class KVManager:
                 raise ValueError("Compact PUT results require an in-process manager")
             if prepared_remote_match is not None:
                 raise ValueError("Prepared store lookup requires an in-process manager")
-            task_id, mask = self.dp_client.put_match(token_ids, token_mask,
-                                                     namespace=namespace)
-        else:
-            task_id, mask = self.kv_task_engine.put_match(
-                token_ids=token_ids,
-                token_mask=token_mask,
-                namespace=namespace,
-                compact_result=compact_result,
-                prepared_remote_match=prepared_remote_match,
-            )
-        return task_id, mask
+            return self.dp_client.put_match(token_ids, token_mask,
+                                            namespace=namespace, skip_empty=skip_empty)
+        return self.kv_task_engine.put_match(
+            token_ids=token_ids,
+            token_mask=token_mask,
+            namespace=namespace,
+            compact_result=compact_result,
+            skip_empty=skip_empty,
+            prepared_remote_match=prepared_remote_match,
+        )
 
     def prefetch_async(self,
                        token_ids: np.ndarray,

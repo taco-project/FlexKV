@@ -16,9 +16,10 @@
 import logging
 import threading
 import time
+from copy import copy
 from functools import partial, wraps
 from queue import Queue
-from typing import List, Tuple, Optional, Dict, Callable, Union
+from typing import List, Tuple, Optional, Dict, Callable, Union, cast
 from dataclasses import dataclass, field, replace
 
 import numpy as np
@@ -186,6 +187,7 @@ class PutTransferPlan:
     # SWA slots reserved for this put but not yet mounted (publication happens
     # in an op callback); the abort path must return them to the host pool.
     swa_slots_to_free: List[Tuple[DeviceType, int]] = field(default_factory=list)
+    swa_nodes_to_unpin: List[Union[RadixNode, CRadixNode]] = field(default_factory=list)
 
     @classmethod
     def empty(cls) -> "PutTransferPlan":
@@ -1265,18 +1267,24 @@ class GlobalCacheEngine:
     def _publish_swa_put_slot(self,
                               device_type: DeviceType,
                               node,
-                              slot: int) -> None:
-        """Make a reserved PUT slot readable after its tier transfer completes.
-
-        The slot id is allocated before graph construction so the data plane can
-        address it, but it is deliberately not mounted on the radix node until
-        this callback.  Full-KV and SWA publication therefore remain independent:
-        either transfer may finish first without exposing unfilled SWA bytes.
-        """
+                              slot: int,
+                              slots_to_free: List[Tuple[DeviceType, int]],
+                              nodes_to_unpin: Optional[List[Union[RadixNode, CRadixNode]]] = None,
+                              ) -> None:
+        """Transfer ownership to the radix node when the tier write completes."""
         assert node is not None
-        assert slot >= 0
+        if node.has_swa():
+            # A concurrent PUT already published this boundary. Keep our slot
+            # detached until any downstream storage reads of it have drained.
+            return
         engine = self.cache_engines[device_type]
         engine.index.set_swa(node, int(slot))
+        slots_to_free.remove((device_type, slot))
+        if nodes_to_unpin is not None:
+            # The plan already holds the Full lock. Also protect the mounted
+            # slot from SWA-only eviction while storage ops read from it.
+            node.inc_swa_lock_ref()
+            nodes_to_unpin.append(node)
 
     def _fail_put_before_insert(
             self,
@@ -2040,6 +2048,13 @@ class GlobalCacheEngine:
                                          tokens_per_block=self.cache_config.tokens_per_block,
                                          namespace=namespace)
 
+        if block_end_idx < sequence_meta.num_blocks:
+            # A masked PUT can end before the sequence. Match the actual
+            # boundary so a deeper node's trailing SWA cannot satisfy it.
+            sequence_meta = copy(sequence_meta)
+            sequence_meta.token_ids = sequence_meta.token_ids[:block_end_idx * self.tokens_per_block]
+            sequence_meta.block_hashes = sequence_meta.block_hashes[:block_end_idx]
+
         assert not temp_cache_strategy.ignore_gpu
         if not self.cache_config.enable_remote or temp_cache_strategy.ignore_remote:
             plan = self._put_impl_local(
@@ -2086,12 +2101,15 @@ class GlobalCacheEngine:
                              node_to_unlock=plan.node_to_unlock,
                              buffer_to_free=plan.buffer_to_free,
                              deferred_inserts=plan.deferred_inserts,
-                             is_put=True),
+                             is_put=True,
+                             swa_slots_to_free=plan.swa_slots_to_free,
+                             swa_nodes_to_unpin=plan.swa_nodes_to_unpin),
             abort=partial(self._abort_transfer_plan,
                           node_to_unlock=plan.node_to_unlock,
                           buffer_to_free=plan.buffer_to_free,
                           deferred_inserts=plan.deferred_inserts,
-                          swa_slots_to_free=plan.swa_slots_to_free),
+                          swa_slots_to_free=plan.swa_slots_to_free,
+                          swa_nodes_to_unpin=plan.swa_nodes_to_unpin),
         )
 
         op_callback_dict = plan.op_callback_dict
@@ -2172,8 +2190,6 @@ class GlobalCacheEngine:
 
         num_skipped_blocks = len(cpu_matched_blocks)
         fragment12_num_blocks = len(gpu_block_ids) - num_skipped_blocks
-        if fragment12_num_blocks == 0 and not defer_put_commit:
-            return self._empty_put_return(request_id)
         fragment2_num_blocks = len(gpu_block_ids) - len(ssd_matched_blocks)
         if not enable_ssd:
             fragment2_num_blocks = 0
@@ -2187,18 +2203,45 @@ class GlobalCacheEngine:
             remote_put_hit_blocks = len(remote_matched_blocks)
             fragment3_num_blocks = len(gpu_block_ids) - len(remote_matched_blocks)
 
-        if (fragment12_num_blocks == 0
-                and fragment2_num_blocks == 0
-                and fragment3_num_blocks == 0):
+        requested_end = block_mask_end
+        if (requested_end <= block_mask_start or
+                (fragment12_num_blocks == 0
+                 and cpu_matched_result.num_ready_matched_blocks < requested_end)):
+            return self._empty_put_return(request_id)
+
+        swa_enabled = self.swa_op_constructor.enabled
+        cpu_boundary = None
+        if swa_enabled and fragment12_num_blocks == 0:
+            cpu_boundary = self._matched_boundary_node(cpu_matched_result, requested_end)
+        repair_cpu_swa = swa_enabled and (cpu_boundary is None or not cpu_boundary.has_swa())
+
+        repair_remote_swa = False
+        mooncake_swa_tail_hash: Optional[str] = None
+        if (swa_enabled and fragment3_num_blocks == 0
+                and getattr(self.remote_cache_engine, "swa_enabled", False)):
+            if defer_put_commit:
+                remote_swa_end = int(getattr(remote_matched_result, "swa_hit_blocks", 0) or 0)
+                if remote_swa_end != requested_end:
+                    tail_hash = str(sequence_meta.block_hashes[requested_end - 1])
+                    exists_fn = getattr(self.remote_cache_engine, "swa_tail_key_exists", None)
+                    repair_remote_swa = (
+                        remote_swa_end < requested_end or not callable(exists_fn)
+                        or not exists_fn(tail_hash)
+                    )
+            elif remote_matched_result.num_ready_matched_blocks >= requested_end:
+                boundary = self._matched_boundary_node(remote_matched_result, requested_end)
+                repair_remote_swa = boundary is None or not boundary.has_swa()
+
+        if not (fragment12_num_blocks or fragment2_num_blocks or fragment3_num_blocks
+                or repair_cpu_swa or repair_remote_swa):
             return self._empty_put_return(request_id)
 
         fragment12_gpu_blocks = gpu_block_ids[num_skipped_blocks:]
-
-        fragment12_cpu_blocks = self.cpu_cache_engine.take(
-            num_required_blocks=fragment12_num_blocks,
-            protected_node=(cpu_matched_result.last_ready_node
-                            if defer_put_commit else cpu_matched_result.last_node),
-            strict=False
+        cpu_anchor = (cpu_matched_result.last_ready_node
+                      if defer_put_commit else cpu_matched_result.last_node)
+        fragment12_cpu_blocks = (
+            self.cpu_cache_engine.take(fragment12_num_blocks, cpu_anchor, strict=False)
+            if fragment12_num_blocks else np.empty(0, dtype=np.int64)
         )
         if len(fragment12_cpu_blocks) < fragment12_num_blocks:
             self.cpu_cache_engine.recycle(fragment12_cpu_blocks)
@@ -2234,28 +2277,8 @@ class GlobalCacheEngine:
         cpu_swa_slot = -1
         ssd_swa_slot = -1
         remote_swa_slot = -1
-        mooncake_swa_tail_hash: Optional[str] = None
-        repair_remote_swa = False
-
-        if self.swa_op_constructor.enabled:
-            if (not put_to_remote
-                    and self.use_mooncake_store_backend
-                    and len(gpu_block_ids) > 0
-                    and getattr(self.remote_cache_engine, "swa_enabled", False)):
-                requested_end = block_mask_start + len(gpu_block_ids)
-                tail_hash = str(sequence_meta.block_hashes[requested_end - 1])
-                remote_swa_end = int(
-                    getattr(remote_matched_result, "swa_hit_blocks", 0) or 0)
-                if remote_swa_end < requested_end:
-                    repair_remote_swa = True
-                elif remote_swa_end > requested_end:
-                    exists_fn = getattr(
-                        self.remote_cache_engine, "swa_tail_key_exists", None)
-                    repair_remote_swa = (
-                        not exists_fn(tail_hash) if callable(exists_fn) else True)
-            cpu_swa_slot = self.cpu_cache_engine._alloc_swa_slot(
-                cpu_matched_result.last_ready_node
-                if defer_put_commit else cpu_matched_result.last_node)
+        if swa_enabled and (repair_cpu_swa or put_to_ssd or put_to_remote or repair_remote_swa):
+            cpu_swa_slot = self.cpu_cache_engine._alloc_swa_slot(cpu_anchor)
             if cpu_swa_slot >= 0 and put_to_ssd:
                 ssd_swa_slot = self.ssd_cache_engine._alloc_swa_slot(
                     ssd_matched_result.last_ready_node
@@ -2286,6 +2309,9 @@ class GlobalCacheEngine:
                     remote_blocks=fragment3_remote_blocks if put_to_remote else None,
                     remote_swa_slot=remote_swa_slot,
                 )
+
+        if not (fragment12_num_blocks or put_to_ssd or put_to_remote or cpu_swa_slot >= 0):
+            return self._empty_put_return(request_id)
 
         transfer_graph = TransferOpGraph()
         finished_ops_ids = []
@@ -2398,8 +2424,10 @@ class GlobalCacheEngine:
         if defer_put_commit:
             deferred_inserts: List[DeferredCacheInsert] = []
             node_to_unlock = {}
-            requested_end = block_mask_start + len(gpu_block_ids)
-            if fragment12_num_blocks > 0 or cpu_swa_slot >= 0:
+            op_callback_dict = {}
+            swa_slots_to_free = []
+            swa_nodes_to_unpin = []
+            if fragment12_num_blocks > 0:
                 deferred_inserts.append(DeferredCacheInsert(
                     device_type=DeviceType.CPU,
                     sequence_meta=sequence_meta,
@@ -2410,6 +2438,18 @@ class GlobalCacheEngine:
                     swa_slot=cpu_swa_slot,
                     publish_to_peer=self.cache_config.enable_p2p_cpu,
                 ))
+            elif cpu_swa_slot >= 0:
+                # The Full prefix is already ready. Its repaired SWA can be
+                # published as soon as D2H completes, even if a storage tail fails.
+                cpu_anchor = self._matched_boundary_node(
+                    cpu_matched_result, requested_end, split_engine=self.cpu_cache_engine)
+                assert cpu_anchor is not None
+                swa_slots_to_free.append((DeviceType.CPU, cpu_swa_slot))
+                op_callback_dict[swa_ops.d2h_id] = partial(
+                    self._publish_swa_put_slot, DeviceType.CPU, cpu_anchor,
+                    cpu_swa_slot, swa_slots_to_free,
+                    swa_nodes_to_unpin if swa_ops.h2disk_id is not None or swa_ops.h2remote_id is not None else None,
+                )
             if put_to_ssd:
                 deferred_inserts.append(DeferredCacheInsert(
                     device_type=DeviceType.SSD,
@@ -2424,7 +2464,6 @@ class GlobalCacheEngine:
 
             # Existing ready CPU blocks may feed H2DISK/H2REMOTE while the graph
             # is running.  Pin their deepest node until every consumer finishes.
-            cpu_anchor = cpu_matched_result.last_ready_node
             if len(cpu_matched_blocks) > 0 and cpu_anchor is not None:
                 node_to_unlock[DeviceType.CPU] = (cpu_anchor, 0)
             ssd_anchor = ssd_matched_result.last_ready_node
@@ -2436,22 +2475,29 @@ class GlobalCacheEngine:
                 transfer_graph=transfer_graph,
                 finished_ops_ids=finished_ops_ids,
                 node_to_unlock=node_to_unlock,
-                op_callback_dict={},
+                op_callback_dict=op_callback_dict,
                 buffer_to_free={},
                 num_gpu_blocks_to_transfer=len(fragment12_gpu_blocks),
                 skipped_gpu_blocks=skipped_gpu_blocks,
                 deferred_inserts=deferred_inserts,
+                swa_slots_to_free=swa_slots_to_free,
+                swa_nodes_to_unpin=swa_nodes_to_unpin,
             )
 
-        assert op_d2h is not None
-        cpu_node_to_unlock = self.cpu_cache_engine.insert(
-            sequence_meta,
-            fragment12_cpu_blocks,
-            is_ready=False,
-            match_result=cpu_matched_result,
-        )
-        op_node_to_ready[op_d2h.op_id] = (
-            DeviceType.CPU, cpu_node_to_unlock, cpu_node_to_unlock.size())
+        cpu_node_to_unlock = cpu_anchor
+        if op_d2h is not None:
+            cpu_node_to_unlock = self.cpu_cache_engine.insert(
+                sequence_meta,
+                fragment12_cpu_blocks,
+                is_ready=False,
+                match_result=cpu_matched_result,
+            )
+            op_node_to_ready[op_d2h.op_id] = (
+                DeviceType.CPU, cpu_node_to_unlock, cpu_node_to_unlock.size())
+        elif cpu_swa_slot >= 0:
+            cpu_node_to_unlock = self._matched_boundary_node(
+                cpu_matched_result, requested_end, split_engine=self.cpu_cache_engine)
+            assert cpu_node_to_unlock is not None
         ssd_node_to_unlock = None
         if put_to_ssd:
             ssd_node_to_unlock = self.ssd_cache_engine.insert(
@@ -2476,31 +2522,41 @@ class GlobalCacheEngine:
                 remote_node_to_unlock,
                 remote_node_to_unlock.size(),
             )
+        elif repair_remote_swa:
+            remote_node_to_unlock = self._matched_boundary_node(
+                remote_matched_result, requested_end, split_engine=self.remote_cache_engine)
+            assert remote_node_to_unlock is not None
         node_to_unlock = {}
         if cpu_node_to_unlock is not None:
             node_to_unlock[DeviceType.CPU] = (
-                cpu_node_to_unlock, cpu_node_to_unlock.size())
+                cpu_node_to_unlock, cpu_node_to_unlock.size() if op_d2h is not None else 0)
         if ssd_node_to_unlock is not None:
             node_to_unlock[DeviceType.SSD] = (
                 ssd_node_to_unlock, ssd_node_to_unlock.size())
         if remote_node_to_unlock is not None:
             node_to_unlock[DeviceType.REMOTE] = (
-                remote_node_to_unlock, remote_node_to_unlock.size())
+                remote_node_to_unlock, remote_node_to_unlock.size() if put_to_remote else 0)
 
+        swa_slots_to_free = [(device_type, slot) for device_type, slot in
+                             ((DeviceType.CPU, cpu_swa_slot),
+                              (DeviceType.SSD, ssd_swa_slot),
+                              (DeviceType.REMOTE, remote_swa_slot)) if slot >= 0]
+        swa_nodes_to_unpin = []
         op_callback_dict = self._build_op_callback_dict(op_node_to_ready)
         if cpu_swa_slot >= 0:
             self._append_op_callback(
                 op_callback_dict,
                 swa_ops.d2h_id,
                 partial(self._publish_swa_put_slot,
-                        DeviceType.CPU, cpu_node_to_unlock, cpu_swa_slot),
+                        DeviceType.CPU, cpu_node_to_unlock, cpu_swa_slot, swa_slots_to_free,
+                        swa_nodes_to_unpin if (ssd_swa_slot >= 0 or remote_swa_slot >= 0) else None),
             )
         if ssd_swa_slot >= 0:
             self._append_op_callback(
                 op_callback_dict,
                 swa_ops.h2disk_id,
                 partial(self._publish_swa_put_slot,
-                        DeviceType.SSD, ssd_node_to_unlock, ssd_swa_slot),
+                        DeviceType.SSD, ssd_node_to_unlock, ssd_swa_slot, swa_slots_to_free),
             )
         if remote_swa_slot >= 0:
             self._append_op_callback(
@@ -2508,13 +2564,9 @@ class GlobalCacheEngine:
                 swa_ops.h2remote_id,
                 partial(self._publish_swa_put_slot,
                         DeviceType.REMOTE, remote_node_to_unlock,
-                        remote_swa_slot),
+                        remote_swa_slot, swa_slots_to_free),
             )
         skipped_gpu_blocks = len(cpu_matched_blocks)
-        swa_slots_to_free = [(device_type, slot) for device_type, slot in
-                             ((DeviceType.CPU, cpu_swa_slot),
-                              (DeviceType.SSD, ssd_swa_slot),
-                              (DeviceType.REMOTE, remote_swa_slot)) if slot >= 0]
         return PutTransferPlan(
             transfer_graph=transfer_graph,
             finished_ops_ids=finished_ops_ids,
@@ -2524,6 +2576,7 @@ class GlobalCacheEngine:
             num_gpu_blocks_to_transfer=len(fragment12_gpu_blocks),
             skipped_gpu_blocks=skipped_gpu_blocks,
             swa_slots_to_free=swa_slots_to_free,
+            swa_nodes_to_unpin=swa_nodes_to_unpin,
         )
 
     def _put_impl_local(self,
@@ -2548,7 +2601,6 @@ class GlobalCacheEngine:
         enable_gpu = not temp_cache_strategy.ignore_gpu
         enable_cpu = self.cache_config.enable_cpu
         enable_ssd = self.cache_config.enable_ssd and not temp_cache_strategy.ignore_ssd
-        enable_gds = self.cache_config.enable_gds and not temp_cache_strategy.ignore_gds
         assert enable_gpu
         assert enable_cpu
         assert self.cpu_cache_engine is not None
@@ -2566,35 +2618,34 @@ class GlobalCacheEngine:
         ssd_matched_blocks = ssd_matched_result.physical_blocks[
             :ssd_matched_result.num_matched_blocks][block_mask_start:block_mask_end]
 
-        #if len(cpu_matched_blocks) > len(ssd_matched_blocks):
-        #    print(f"[PUT_LOCAL] CPU matched blocks are greater than SSD matched blocks, skipping")
-        #    return self._empty_put_return(request_id)
-
-
         num_skipped_blocks = len(cpu_matched_blocks)
         fragment12_num_blocks = len(gpu_block_ids) - num_skipped_blocks
-        if fragment12_num_blocks == 0:
+        fragment2_num_blocks = len(gpu_block_ids) - len(ssd_matched_blocks) if enable_ssd else 0
+
+        requested_end = block_mask_end
+        if (requested_end <= block_mask_start or
+                (fragment12_num_blocks == 0
+                 and cpu_matched_result.num_ready_matched_blocks < requested_end)):
             return self._empty_put_return(request_id)
-        fragment2_num_blocks = len(gpu_block_ids) - len(ssd_matched_blocks)
-        if not enable_ssd:
-            fragment2_num_blocks = 0
+        swa_enabled = self.swa_op_constructor.enabled
+        cpu_boundary = None
+        if swa_enabled and fragment12_num_blocks == 0:
+            cpu_boundary = self._matched_boundary_node(cpu_matched_result, requested_end)
+        write_swa = swa_enabled and (
+            cpu_boundary is None or not cpu_boundary.has_swa() or fragment2_num_blocks > 0
+        )
+        if not (fragment12_num_blocks or fragment2_num_blocks or write_swa):
+            return self._empty_put_return(request_id)
 
         fragment12_gpu_blocks = gpu_block_ids[num_skipped_blocks:]
-
-        fragment12_cpu_blocks = self.cpu_cache_engine.take(
-            num_required_blocks=fragment12_num_blocks,
-            protected_node = cpu_matched_result.last_node,
-            strict=False
+        fragment12_cpu_blocks = (
+            self.cpu_cache_engine.take(fragment12_num_blocks, cpu_matched_result.last_node, strict=False)
+            if fragment12_num_blocks else np.empty(0, dtype=np.int64)
         )
-
-        if enable_ssd:
-            fragment2_ssd_blocks = self.ssd_cache_engine.take(
-                num_required_blocks=fragment2_num_blocks,
-                protected_node = ssd_matched_result.last_node,
-                strict=False
-            )
-        else:
-            fragment2_ssd_blocks = np.array([], dtype=np.int64)
+        fragment2_ssd_blocks = (
+            self.ssd_cache_engine.take(fragment2_num_blocks, ssd_matched_result.last_node, strict=False)
+            if fragment2_num_blocks else np.empty(0, dtype=np.int64)
+        )
 
         if len(fragment12_cpu_blocks) < fragment12_num_blocks or \
             len(fragment2_ssd_blocks) < fragment2_num_blocks:
@@ -2609,7 +2660,7 @@ class GlobalCacheEngine:
         cpu_swa_slot = -1
         ssd_swa_slot = -1
 
-        if self.swa_op_constructor.enabled:
+        if write_swa:
             cpu_swa_slot = self.cpu_cache_engine._alloc_swa_slot(
                 cpu_matched_result.last_node)
             if cpu_swa_slot >= 0 and fragment2_num_blocks > 0:
@@ -2630,25 +2681,28 @@ class GlobalCacheEngine:
         finished_ops_ids = []
         op_node_to_ready = {}
 
-        op_d2h = TransferOp(
-            graph_id = transfer_graph.graph_id,
-            transfer_type = TransferType.D2H,
-            src_block_ids = fragment12_gpu_blocks,
-            dst_block_ids = fragment12_cpu_blocks,
-            dp_client_id = dp_client_id,
-        )
-        flexkv_logger.info(
-            "[FlexKV-SEGV-DEBUG] cache_engine create D2H op (local_put) "
-            f"request_id={request_id}, op_id={op_d2h.op_id}, "
-            f"graph_id={transfer_graph.graph_id}, dp_client_id={dp_client_id}, "
-            f"fragment12_num_blocks={fragment12_num_blocks}, "
-            f"fragment2_num_blocks={fragment2_num_blocks}, "
-            f"{summarize_id_tensor('gpu_src', fragment12_gpu_blocks)}, "
-            f"{summarize_id_tensor('cpu_dst', fragment12_cpu_blocks)}"
-        )
-        transfer_graph.add_transfer_op(op_d2h)
-        finished_ops_ids.append(op_d2h.op_id)
+        op_d2h = None
+        if fragment12_num_blocks > 0:
+            op_d2h = TransferOp(
+                graph_id = transfer_graph.graph_id,
+                transfer_type = TransferType.D2H,
+                src_block_ids = fragment12_gpu_blocks,
+                dst_block_ids = fragment12_cpu_blocks,
+                dp_client_id = dp_client_id,
+            )
+            flexkv_logger.info(
+                "[FlexKV-SEGV-DEBUG] cache_engine create D2H op (local_put) "
+                f"request_id={request_id}, op_id={op_d2h.op_id}, "
+                f"graph_id={transfer_graph.graph_id}, dp_client_id={dp_client_id}, "
+                f"fragment12_num_blocks={fragment12_num_blocks}, "
+                f"fragment2_num_blocks={fragment2_num_blocks}, "
+                f"{summarize_id_tensor('gpu_src', fragment12_gpu_blocks)}, "
+                f"{summarize_id_tensor('cpu_dst', fragment12_cpu_blocks)}"
+            )
+            transfer_graph.add_transfer_op(op_d2h)
+            finished_ops_ids.append(op_d2h.op_id)
 
+        op_h2disk = None
         if fragment2_num_blocks > 0:
             if len(fragment12_cpu_blocks) < fragment2_num_blocks:
                 flexkv_logger.warning(f"fragment12_cpu_blocks: {len(fragment12_cpu_blocks)}, "
@@ -2669,7 +2723,8 @@ class GlobalCacheEngine:
             )
             transfer_graph.add_transfer_op(op_h2disk)
 
-            transfer_graph.add_dependency(op_h2disk.op_id, op_d2h.op_id)
+            if op_d2h is not None:
+                transfer_graph.add_dependency(op_h2disk.op_id, op_d2h.op_id)
 
         if cpu_swa_slot >= 0:
             empty = np.array([], dtype=np.int64)
@@ -2688,16 +2743,25 @@ class GlobalCacheEngine:
                 assert swa_ops.h2disk_id is not None
             finished_ops_ids.append(swa_ops.d2h_id)
 
-        """insert and lock"""
-        cpu_node_to_unlock = self.cpu_cache_engine.insert(
-            sequence_meta,
-            fragment12_cpu_blocks,
-            is_ready=False,
-            match_result=cpu_matched_result,
-        )
-        op_node_to_ready[op_d2h.op_id] = (DeviceType.CPU, cpu_node_to_unlock, cpu_node_to_unlock.size())
+        if not finished_ops_ids and op_h2disk is not None:
+            finished_ops_ids.append(op_h2disk.op_id)
+
+        cpu_node_to_unlock = cpu_matched_result.last_node
+        if op_d2h is not None:
+            cpu_node_to_unlock = self.cpu_cache_engine.insert(
+                sequence_meta,
+                fragment12_cpu_blocks,
+                is_ready=False,
+                match_result=cpu_matched_result,
+            )
+            op_node_to_ready[op_d2h.op_id] = (
+                DeviceType.CPU, cpu_node_to_unlock, cpu_node_to_unlock.size())
+        elif cpu_swa_slot >= 0:
+            cpu_node_to_unlock = self._matched_boundary_node(
+                cpu_matched_result, requested_end, split_engine=self.cpu_cache_engine)
+            assert cpu_node_to_unlock is not None
         ssd_node_to_unlock = None
-        if len(fragment2_ssd_blocks) > 0:
+        if op_h2disk is not None:
             ssd_node_to_unlock = self.ssd_cache_engine.insert(
                 sequence_meta,
                 fragment2_ssd_blocks,
@@ -2707,29 +2771,32 @@ class GlobalCacheEngine:
             op_node_to_ready[op_h2disk.op_id] = (DeviceType.SSD, ssd_node_to_unlock, ssd_node_to_unlock.size())
         node_to_unlock = {}
         if cpu_node_to_unlock is not None:
-            node_to_unlock[DeviceType.CPU] = (cpu_node_to_unlock, cpu_node_to_unlock.size())
+            node_to_unlock[DeviceType.CPU] = (
+                cpu_node_to_unlock, cpu_node_to_unlock.size() if op_d2h is not None else 0)
         if ssd_node_to_unlock is not None:
             node_to_unlock[DeviceType.SSD] = (ssd_node_to_unlock, ssd_node_to_unlock.size())
 
+        swa_slots_to_free = [(device_type, slot) for device_type, slot in
+                             ((DeviceType.CPU, cpu_swa_slot),
+                              (DeviceType.SSD, ssd_swa_slot)) if slot >= 0]
+        swa_nodes_to_unpin = []
         op_callback_dict = self._build_op_callback_dict(op_node_to_ready)
         if cpu_swa_slot >= 0:
             self._append_op_callback(
                 op_callback_dict,
                 swa_ops.d2h_id,
                 partial(self._publish_swa_put_slot,
-                        DeviceType.CPU, cpu_node_to_unlock, cpu_swa_slot),
+                        DeviceType.CPU, cpu_node_to_unlock, cpu_swa_slot, swa_slots_to_free,
+                        swa_nodes_to_unpin if ssd_swa_slot >= 0 else None),
             )
         if ssd_swa_slot >= 0:
             self._append_op_callback(
                 op_callback_dict,
                 swa_ops.h2disk_id,
                 partial(self._publish_swa_put_slot,
-                        DeviceType.SSD, ssd_node_to_unlock, ssd_swa_slot),
+                        DeviceType.SSD, ssd_node_to_unlock, ssd_swa_slot, swa_slots_to_free),
             )
         skipped_gpu_blocks = len(cpu_matched_blocks)
-        swa_slots_to_free = [(device_type, slot) for device_type, slot in
-                             ((DeviceType.CPU, cpu_swa_slot),
-                              (DeviceType.SSD, ssd_swa_slot)) if slot >= 0]
         return PutTransferPlan(
             transfer_graph=transfer_graph,
             finished_ops_ids=finished_ops_ids,
@@ -2739,19 +2806,26 @@ class GlobalCacheEngine:
             num_gpu_blocks_to_transfer=len(fragment12_gpu_blocks),
             skipped_gpu_blocks=skipped_gpu_blocks,
             swa_slots_to_free=swa_slots_to_free,
+            swa_nodes_to_unpin=swa_nodes_to_unpin,
         )
 
     @staticmethod
-    def _matched_boundary_node(current_match, matched_blocks: int):
-        """Return the matched node only when ``matched_blocks`` ends on it."""
-        if int(current_match.num_matched_blocks) != matched_blocks:
+    def _matched_boundary_node(current_match, matched_blocks: int, *, split_engine=None):
+        """Find the exact boundary of a ready prefix; optionally split it."""
+        if (matched_blocks <= 0 or current_match.num_matched_blocks != matched_blocks
+                or current_match.num_ready_matched_blocks < matched_blocks):
             return None
         node = current_match.last_node
         if node is None:
             return None
-        if int(current_match.last_node_matched_length) != int(node.size()):
-            return None
-        return node
+        length = int(current_match.last_node_matched_length)
+        if length == node.size():
+            return node
+        if split_engine is not None and 0 < length < node.size():
+            if isinstance(node, RadixNode):
+                return split_engine.index.split_node(node, length)
+            return node.split(length)
+        return None
 
     @staticmethod
     def _release_pending_swa_slot(engine, pending: DeferredCacheInsert) -> None:
@@ -2841,15 +2915,17 @@ class GlobalCacheEngine:
                 engine._free_swa_slot(pending.swa_slot)
                 pending = replace(pending, swa_slot=-1)
 
-        # Hierarchical engines must rematch their local tree. match() may choose
-        # a distributed peer node, which is not a valid insertion anchor here.
+        # Hierarchical engines must rematch their local tree. Bound the match
+        # to the published window so a later resident node cannot hide its anchor.
+        sequence = pending.sequence_meta
+        if pending.requested_end_block < sequence.num_blocks:
+            sequence = copy(sequence)
+            sequence.token_ids = sequence.token_ids[:pending.requested_end_block * sequence.tokens_per_block]
+            sequence.block_hashes = sequence.block_hashes[:pending.requested_end_block]
         match_local = getattr(engine, "match_local", None)
         try:
-            current_match = (
-                match_local(pending.sequence_meta)
-                if callable(match_local)
-                else engine.match(pending.sequence_meta)
-            )
+            current_match = (match_local(sequence) if callable(match_local)
+                             else engine.match(sequence))
         except Exception:
             # No radix mutation has started, so all staging is still ours.
             self._discard_deferred_insert(engine, pending, physical_blocks)
@@ -2871,7 +2947,9 @@ class GlobalCacheEngine:
         if current_blocks >= publish_end:
             engine.recycle(physical_blocks)
             boundary_node = self._matched_boundary_node(
-                current_match, pending.requested_end_block)
+                current_match, pending.requested_end_block,
+                split_engine=engine if pending.swa_slot >= 0 and publish_end == pending.requested_end_block else None,
+            )
             if pending.swa_slot >= 0:
                 if boundary_node is None or publish_end != pending.requested_end_block:
                     self._release_pending_swa_slot(engine, pending)
@@ -2961,7 +3039,9 @@ class GlobalCacheEngine:
                            node_to_unlock: Dict[DeviceType, Tuple[RadixNode, int]],
                            buffer_to_free: Optional[Dict[DeviceType, np.ndarray]] = None,
                            deferred_inserts: Optional[List[DeferredCacheInsert]] = None,
-                           is_put: bool = False) -> None:
+                           is_put: bool = False,
+                           swa_slots_to_free: Optional[List[Tuple[DeviceType, int]]] = None,
+                           swa_nodes_to_unpin: Optional[List[Union[RadixNode, CRadixNode]]] = None) -> None:
         try:
             for pending in deferred_inserts or []:
                 try:
@@ -2983,6 +3063,10 @@ class GlobalCacheEngine:
                         exc_info=True,
                     )
         finally:
+            for node in swa_nodes_to_unpin or ():
+                node.dec_swa_lock_ref()
+            for device_type, slot in swa_slots_to_free or ():
+                self.cache_engines[device_type]._free_swa_slot(slot)
             if DeviceType.CPU in node_to_unlock:
                 assert self.cpu_cache_engine is not None
                 cpu_node = node_to_unlock[DeviceType.CPU][0]
@@ -3029,17 +3113,15 @@ class GlobalCacheEngine:
                              buffer_to_free: Optional[Dict[DeviceType, np.ndarray]] = None,
                              deferred_inserts: Optional[List[DeferredCacheInsert]] = None,
                              swa_reservation: Optional[SWAReadReservation] = None,
-                             swa_slots_to_free: Optional[List[Tuple[DeviceType, int]]] = None) -> None:
-        """Roll back a planned get/put whose graph was never launched.
+                             swa_slots_to_free: Optional[List[Tuple[DeviceType, int]]] = None,
+                             swa_nodes_to_unpin: Optional[List[Union[RadixNode, CRadixNode]]] = None) -> None:
+        """Release an unlaunched plan or a failed graph after its workers drain.
 
-        The completion path (:meth:`_transfer_callback`) unlocks, marks nodes
-        ready and recycles staging. On a cancelled plan no transfer ever ran,
-        so marking ready would publish unfilled blocks as valid cache — instead
-        every node is unlocked and any node this plan inserted unready is
-        removed and its blocks recycled. Nodes that pre-existed (matched, hence
-        ready) are only unlocked; ``rollback_unready_insert`` is a no-op for
-        them, so node_to_unlock can be processed uniformly.
+        Ready nodes and their published slots survive. Unready inserts and
+        detached staging are eligible for rollback.
         """
+        for node in swa_nodes_to_unpin or ():
+            node.dec_swa_lock_ref()
         for device_type, (node, _ready_length) in node_to_unlock.items():
             engine = self.cache_engines[device_type]
             engine.unlock(node)
@@ -3055,10 +3137,10 @@ class GlobalCacheEngine:
             self._discard_deferred_insert(engine, pending, physical_blocks)
         if swa_reservation is not None:
             self._release_swa_read_reservation(swa_reservation)
-        if swa_slots_to_free:
-            for device_type, slot in swa_slots_to_free:
-                if slot >= 0:
-                    self.cache_engines[device_type]._free_swa_slot(slot)
+        # Publication removes slots from this list. The tree can keep those
+        # slots alive or reclaim them in rollback/eviction.
+        for device_type, slot in swa_slots_to_free or ():
+            self.cache_engines[device_type]._free_swa_slot(slot)
 
     @_synchronized_cache_tree
     def _op_callback(self, device_type: DeviceType, node_to_ready: RadixNode, ready_length: int) -> None:
@@ -3434,7 +3516,8 @@ class GlobalCacheEngine:
                 else:
                     # False is essential: observation must not promote either
                     # Full-KV or SWA LRU entries as though they were consumed.
-                    match = cpu.index.match_prefix(torch.from_numpy(hashes), len(hashes), False)
+                    index = cast(CacheEngineAccel, cpu).index
+                    match = index.match_prefix(torch.from_numpy(hashes), len(hashes), False)
                     usable = min(int(match.num_ready_matched_blocks), end)
                     if spec.swa_aware:
                         swa_end = int(getattr(match, "swa_hit_blocks", 0))

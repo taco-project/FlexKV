@@ -288,15 +288,18 @@ class MooncakeChunkPlanner:
                 return None
         return start, target
 
+    def _match_prefix(self, context: PrefetchContext, end: int):
+        prefix = copy(context.sequence)
+        prefix.token_ids = prefix.token_ids[:end]
+        prefix.block_hashes = prefix.block_hashes[: end // self.block_size]
+        return self.cache.cpu_cache_engine.match(prefix)
+
     def _pin_prefix(
         self, context: PrefetchContext, end: int, reserved_to_release: int = 0,
         *, initial: bool = False,
     ) -> bool:
         cpu = self.cache.cpu_cache_engine
-        prefix = copy(context.sequence)
-        prefix.token_ids = prefix.token_ids[:end]
-        prefix.block_hashes = prefix.block_hashes[: end // self.block_size]
-        local = cpu.match(prefix)
+        local = self._match_prefix(context, end)
         if int(local.num_ready_matched_blocks) * self.block_size != end:
             raise RuntimeError("prefetch published prefix is not resident")
         node = local.last_ready_node
@@ -339,19 +342,22 @@ class MooncakeChunkPlanner:
         context.prefix_pinned = True
         return True
 
-    def ensure_prefix_pinned(self, context: PrefetchContext, start: int) -> bool:
-        """Pin the local prefix before the first GET after the target grows.
-
-        resolve() skips the pin when the confirmed gap is below min_load_tokens.
-        A later exists window can raise the target; that first read still needs
-        the prefix locked.
-        """
-        if context.prefix_pinned:
-            return True
-        if start <= 0:
-            context.prefix_pinned = True
-            return True
-        return self._pin_prefix(context, start, initial=True)
+    def ensure_prefix_pinned(self, context: PrefetchContext, start: int) -> Optional[int]:
+        """Pin the still-resident prefix before the first read, returning its end."""
+        with self.cache._cache_tree_lock:
+            if context.prefix_pinned:
+                return start
+            if start > 0:
+                local = self._match_prefix(context, start)
+                ready = int(local.num_ready_matched_blocks)
+                if context.swa_aware:
+                    ready = min(ready, int(local.swa_hit_blocks))
+                start = ready * self.block_size
+                if start > 0 and not self._pin_prefix(context, start, initial=True):
+                    return None
+            if start == 0:
+                context.prefix_pinned = True
+            return start
 
     def reserve(self, context, begin, target, options, available_bytes):
         block_bytes = self.block_bytes

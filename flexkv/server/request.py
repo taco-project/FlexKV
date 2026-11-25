@@ -105,6 +105,7 @@ class PutMatchRequest:
     token_mask: Optional[np.ndarray]
     task_id: int = -1
     namespace: Optional[List[str]] = None
+    skip_empty: bool = False
 
 
 @dataclass

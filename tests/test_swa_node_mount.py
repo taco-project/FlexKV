@@ -29,6 +29,7 @@ Invariants:
 """
 import random
 from dataclasses import dataclass, field
+from importlib import import_module
 from typing import Dict, List
 
 import numpy as np
@@ -372,9 +373,12 @@ def test_promote_swa_ignores_dead_node():
 # 2. C++ PRODUCTION — CRadixTreeIndex                                         #
 # =========================================================================== #
 
-c_ext = pytest.importorskip("flexkv.c_ext")
+try:
+    c_ext = import_module("flexkv.c_ext")
+except ImportError:
+    c_ext = None
 
-_CEXT_OK = "swa_host_slot" in dir(c_ext.CRadixNode) and all(
+_CEXT_OK = c_ext is not None and "swa_host_slot" in dir(c_ext.CRadixNode) and all(
     n in dir(c_ext.CRadixNode)
     for n in ("is_leaf", "get_lock_cnt", "has_swa", "lock", "unlock")
 )
@@ -498,6 +502,25 @@ def test_cpp_split_preserves_swa_on_suffix():
     assert t.drain_freed_swa_slots() == []
     mr = t.match_prefix(_hashes([1, 2, 3, 4, 5, 6, 7, 8]), 4, False)
     assert mr.last_swa_node is not None and mr.swa_hit_blocks == 4
+
+
+@cext
+def test_cpp_explicit_split_preserves_mixed_lock_ownership():
+    tree = _tree()
+    suffix = _insert(tree, [1, 2, 3, 4, 5, 6, 7, 8], 0)
+    tree.set_swa(suffix, 100)
+    tree.lock(suffix)
+    boundary = tree.inc_lock_ref(suffix)
+
+    prefix = suffix.split(2)
+    assert suffix.parent is prefix
+    assert (prefix.get_lock_cnt(), suffix.get_lock_cnt()) == (1, 2)
+    assert not prefix.has_swa()
+    assert suffix.swa_host_slot == 100 and suffix.swa_lock_ref == 1
+
+    tree.dec_lock_ref(suffix, boundary)
+    tree.unlock(suffix)
+    assert (prefix.get_lock_cnt(), suffix.get_lock_cnt(), suffix.swa_lock_ref) == (0, 0, 0)
 
 
 @cext
