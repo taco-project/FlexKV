@@ -227,7 +227,8 @@ class KVServer:
                        cache_config: CacheConfig,
                        gpu_register_port: str,
                        server_recv_port: str) -> None:
-
+        from flexkv.common.cpu_affinity import apply_configured_cpu_affinity
+        apply_configured_cpu_affinity("KVServer")
         server = KVServer(model_config, cache_config, gpu_register_port, server_recv_port)
         server.run()
 
@@ -278,7 +279,9 @@ class KVServer:
                 import sys
                 sys.path.insert(0, "{flexkv_root}")
                 from flexkv.server.server import KVServer
+                from flexkv.common.cpu_affinity import apply_configured_cpu_affinity
 
+                apply_configured_cpu_affinity("KVServer")
                 args_data = {args_data!r}
                 model_config, cache_config, gpu_register_port, server_recv_port = pickle.loads(args_data)
                 server = KVServer(model_config, cache_config, gpu_register_port, server_recv_port)

@@ -27,6 +27,7 @@ from flexkv.common.config import (
     recompute_cache_block_counts, GLOBAL_CONFIG_FROM_ENV,
 )
 from flexkv.common.debug import flexkv_logger
+from flexkv.common.cpu_affinity import apply_configured_cpu_affinity
 from flexkv.common.memory_handle import TensorSharedHandle
 from flexkv.common.transfer import DeviceType
 from flexkv.common.storage import KVCacheLayout
@@ -1043,6 +1044,7 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
                         ready_event,
                         start_event,
                         error_conn) -> None:
+        apply_configured_cpu_affinity("TransferManager")
         # multiprocessing.Process owns the worker exit status. A generic
         # waitpid(-1) SIGCHLD handler steals it: join() then sees ECHILD and
         # is_alive() can incorrectly remain true even after the worker exits.
