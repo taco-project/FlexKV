@@ -209,6 +209,7 @@ class KVManager:
                   namespace: Optional[List[str]] = None,
                   swa_aware: bool = False,
                   prepared_prefix=None,
+                  retry_hash_key: Optional[str] = None,
                   ) -> Tuple[int, np.ndarray]:
         """Match a prefix and build the load graph; return (task_id, mask).
 
@@ -235,6 +236,7 @@ class KVManager:
                 namespace=namespace,
                 swa_aware=swa_aware,
                 **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
+                **({"retry_hash_key": retry_hash_key} if retry_hash_key is not None else {}),
             )
         return task_id, mask
 

@@ -790,6 +790,9 @@ class CacheConfig:
         )
 
 GLOBAL_CONFIG_FROM_ENV: Namespace = Namespace(
+    # Reuse request-scoped block hashes on repeated local chunked-prefetch GETs.
+    reuse_retry_hash=bool(int(os.getenv('FLEXKV_L2_RETRY_HASH_REUSE', 1))),
+
     # Multi-instance configuration
     instance_num=int(os.getenv('FLEXKV_INSTANCE_NUM', 1)),
     instance_id=int(os.getenv('FLEXKV_INSTANCE_ID', 0)),

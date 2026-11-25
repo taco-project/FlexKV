@@ -1,3 +1,4 @@
+from collections import OrderedDict
 from copy import copy
 from dataclasses import dataclass, field
 from enum import Enum, auto
@@ -154,3 +155,36 @@ class PreparedPrefix:
         prefix.token_ids = sequence.token_ids[:end]
         prefix.block_hashes = sequence.block_hashes[: end // tokens_per_block]
         return prefix
+
+
+class RetryPrefixCache:
+    """Runtime-owner cache of immutable input snapshots and their block hashes."""
+
+    def __init__(self, max_bytes=64 << 20, min_tokens=65536):
+        self._entries = OrderedDict()
+        self._bytes = 0
+        self.max_bytes = max_bytes
+        self.min_tokens = min_tokens
+
+    def match(self, rid, token_ids, tokens_per_block, namespace):
+        length = len(token_ids) // tokens_per_block * tokens_per_block
+        size = (length + length // tokens_per_block) * np.dtype(np.int64).itemsize
+        if length < self.min_tokens or size > self.max_bytes:
+            return None
+        entry = self._entries.get(rid)
+        if entry is not None:
+            prepared, old_size = entry
+            sequence = prepared.match(token_ids, tokens_per_block, namespace)
+            if sequence is not None:
+                self._entries.move_to_end(rid)
+                return sequence
+            self._entries.pop(rid)
+            self._bytes -= old_size
+        while self._bytes + size > self.max_bytes:
+            _, (_, discarded_size) = self._entries.popitem(last=False)
+            self._bytes -= discarded_size
+        prepared = PreparedPrefix(token_ids[:length], tokens_per_block, namespace)
+        sequence = prepared.sequence()
+        self._entries[rid] = prepared, size
+        self._bytes += size
+        return sequence

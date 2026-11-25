@@ -18,7 +18,7 @@ from flexkv.prefetch.types import PrefetchCapabilities, PrefetchHandle, Prefetch
 from flexkv.common.config import CacheConfig, ModelConfig, GLOBAL_CONFIG_FROM_ENV
 from flexkv.prefetch.runtime import on_runtime
 from flexkv.common.debug import flexkv_logger
-from flexkv.common.block import SequenceMeta, hash_token
+from flexkv.common.block import SequenceMeta, RetryPrefixCache, hash_token
 from flexkv.common.type import MatchResultAccel, PutTokenRange, PreparedStoreMatch, StoreMatch
 from flexkv.common.transfer import (
     CompletedOp,
@@ -1142,6 +1142,7 @@ class KVTaskEngine(KVTaskManager):
         self.tracer = FlexKVTracer()
         self.tracer.trace_config(model_config, cache_config, gpu_layout=None)
 
+        self._retry_prefix_cache = RetryPrefixCache()
         self._runtime = None
         self._store_lookup_executor: Optional[ThreadPoolExecutor] = None
         self._store_lookup_client = None
@@ -1531,7 +1532,8 @@ class KVTaskEngine(KVTaskManager):
                   task_id: int = -1,
                   namespace: Optional[List[str]] = None,
                   swa_aware: bool = False,
-                  prepared_prefix=None) -> Tuple[int, np.ndarray]:
+                  prepared_prefix=None,
+                  retry_hash_key: Optional[str] = None) -> Tuple[int, np.ndarray]:
         """Match a prefix and build the load graph; return (task_id, return_mask).
 
         With ``swa_aware=True`` the Full-KV transfer is clamped to the reusable
@@ -1561,7 +1563,8 @@ class KVTaskEngine(KVTaskManager):
                                                            task_id=task_id,
                                                            namespace=namespace,
                                                            swa_aware=swa_aware,
-                                                           prepared_prefix=prepared_prefix)
+                                                           prepared_prefix=prepared_prefix,
+                                                           retry_hash_key=retry_hash_key)
         # trace get match request
         self.tracer.trace_request(
             request_type="GET_MATCH",
@@ -1584,7 +1587,8 @@ class KVTaskEngine(KVTaskManager):
                   task_id: int = -1,
                   namespace: Optional[List[str]] = None,
                   swa_aware: bool = False,
-                  prepared_prefix=None) -> Tuple[int, np.ndarray]:
+                  prepared_prefix=None,
+                  retry_hash_key: Optional[str] = None) -> Tuple[int, np.ndarray]:
         if token_mask is None:
             token_mask = np.ones_like(token_ids)
         if task_id == -1:
@@ -1593,6 +1597,11 @@ class KVTaskEngine(KVTaskManager):
             prepared_prefix.match(token_ids, self.cache_config.tokens_per_block, namespace)
             if prepared_prefix is not None else None
         )
+        if (prepared_sequence is None and retry_hash_key is not None and cpu_only
+                and self._runtime is not None and GLOBAL_CONFIG_FROM_ENV.reuse_retry_hash):
+            prepared_sequence = self._retry_prefix_cache.match(
+                retry_hash_key, token_ids, self.cache_config.tokens_per_block, namespace
+            )
         temp_cache_strategy = DEFAULT_CACHE_STRATEGY
         if cpu_only:
             temp_cache_strategy = CPUONLY_CACHE_STRATEGY
