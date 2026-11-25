@@ -35,6 +35,7 @@ import struct
 import time
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, replace
+from threading import Lock
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from weakref import WeakValueDictionary
 
@@ -2301,7 +2302,8 @@ class FlexKVConnector:
             except Exception as exc:
                 error = f"{type(exc).__name__}: {exc}"
         self._queued_prefetch_enabled = True
-        self._queued_prefetch_future = None
+        self._queued_prefetch_futures = []
+        self._queued_prefetch_cmd_lock = Lock()
         self._queued_prefetch_releases = set()
         self._queued_prefetch_epoch = None
         self._queued_prefetch_pending = {}
@@ -2385,37 +2387,96 @@ class FlexKVConnector:
             prefix = getattr(self, "_bootstrap_prefixes", {}).get(rid)
         return prefix
 
+    _MAX_INFLIGHT_QUEUED_PREFETCH_CMDS = 4
+
+    @property
+    def _queued_prefetch_future(self):
+        futures = getattr(self, "_queued_prefetch_futures", ())
+        return futures[0] if futures else None
+
+    @_queued_prefetch_future.setter
+    def _queued_prefetch_future(self, value):
+        self._queued_prefetch_futures = [] if value is None else [value]
+
     def observe_queued_prefetch(self):
-        future = self._queued_prefetch_future
-        considered = None
-        if future is not None and future.done():
-            considered = future.result()
-            self._queued_prefetch_future = None
+        lock = getattr(self, "_queued_prefetch_cmd_lock", None)
+        completed_sets = []
+        if lock is not None:
+            with lock:
+                remaining = []
+                for fut in self._queued_prefetch_futures:
+                    if fut.done():
+                        completed_sets.append(fut.result())
+                    else:
+                        remaining.append(fut)
+                self._queued_prefetch_futures = remaining
+                can_submit = (
+                    len(self._queued_prefetch_futures)
+                    < self._MAX_INFLIGHT_QUEUED_PREFETCH_CMDS
+                )
+        else:
+            remaining = []
+            for fut in getattr(self, "_queued_prefetch_futures", ()):
+                if fut.done():
+                    completed_sets.append(fut.result())
+                else:
+                    remaining.append(fut)
+            self._queued_prefetch_futures = remaining
+            can_submit = (
+                len(self._queued_prefetch_futures)
+                < self._MAX_INFLIGHT_QUEUED_PREFETCH_CMDS
+            )
+        considered = (
+            frozenset().union(*completed_sets) if completed_sets else None
+        )
         return (
             self._queued_prefetch.state,
             considered,
-            self._queued_prefetch_future is None,
+            can_submit,
             self._queued_prefetch.batch_limit,
         )
 
     def submit_queued_prefetch(self, candidates, releases):
+        lock = getattr(self, "_queued_prefetch_cmd_lock", None)
+        if lock is not None:
+            with lock:
+                self._queued_prefetch_releases.update(releases)
+                if (
+                    len(self._queued_prefetch_futures)
+                    >= self._MAX_INFLIGHT_QUEUED_PREFETCH_CMDS
+                ):
+                    return False
+                if not candidates and not self._queued_prefetch_releases:
+                    return False
+                # Foreground admission can release another job while the tokenizer
+                # thread submits this command. Ack only the IDs sent to the owner.
+                released = frozenset(self._queued_prefetch_releases)
+                future = self._queued_prefetch.submit(candidates, released)
+                if future is None:
+                    return False
+                self._queued_prefetch_futures.append(future)
+                self._queued_prefetch_releases.difference_update(released)
+                return True
         self._queued_prefetch_releases.update(releases)
-        if self._queued_prefetch_future is not None:
+        futures = getattr(self, "_queued_prefetch_futures", None)
+        if futures is None:
+            futures = []
+            self._queued_prefetch_futures = futures
+        if len(futures) >= self._MAX_INFLIGHT_QUEUED_PREFETCH_CMDS:
             return False
         if not candidates and not self._queued_prefetch_releases:
             return False
-        # Foreground admission can release another job while the tokenizer
-        # thread submits this command. Ack only the IDs sent to the owner.
         released = frozenset(self._queued_prefetch_releases)
-        self._queued_prefetch_future = self._queued_prefetch.submit(candidates, released)
-        if self._queued_prefetch_future is None:
+        future = self._queued_prefetch.submit(candidates, released)
+        if future is None:
             return False
+        futures.append(future)
         self._queued_prefetch_releases.difference_update(released)
         return True
 
     @property
     def has_queued_prefetch_commands(self):
-        return self._queued_prefetch_future is not None or bool(
+        return bool(getattr(self, "_queued_prefetch_futures", ())) or bool(
             self._queued_prefetch_releases
         )
 

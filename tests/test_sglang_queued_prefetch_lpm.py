@@ -52,3 +52,40 @@ def _observe_on_rank(rank, rendezvous):
 
 def test_queued_lpm_agrees_after_partial_completion_and_retirement(tmp_path):
     mp.spawn(_observe_on_rank, args=((tmp_path / "rendezvous").as_uri(),), nprocs=4)
+
+
+def test_foreground_queued_prefetch_submits_while_early_command_inflight():
+    from concurrent.futures import Future
+
+    submitted_batches = []
+
+    def fake_submit(candidates, released):
+        fut = Future()
+        submitted_batches.append((fut, tuple(candidates), released))
+        return fut
+
+    conn = FlexKVConnector.__new__(FlexKVConnector)
+    conn._queued_prefetch_enabled = True
+    conn._queued_prefetch_futures = []
+    conn._queued_prefetch_releases = set()
+    conn._queued_prefetch = SimpleNamespace(
+        state=SimpleNamespace(epoch=("e", 0), available_sessions=4),
+        batch_limit=8,
+        submit=fake_submit,
+    )
+
+    assert conn.submit_queued_prefetch(["early_tok_job"], set())
+    assert conn.has_queued_prefetch_commands
+
+    # Foreground waiting_queue can still observe can_submit=True and enqueue its batch.
+    _, considered, can_submit, _ = conn.observe_queued_prefetch()
+    assert considered is None
+    assert can_submit is True
+    assert conn.submit_queued_prefetch(["foreground_wait_job"], {99})
+
+    submitted_batches[0][0].set_result(frozenset({1}))
+    submitted_batches[1][0].set_result(frozenset({2}))
+    _, considered, can_submit, _ = conn.observe_queued_prefetch()
+    assert considered == frozenset({1, 2})
+    assert can_submit is True
+    assert not conn.has_queued_prefetch_commands

@@ -2235,8 +2235,24 @@ class GlobalCacheEngine:
         ssd_swa_slot = -1
         remote_swa_slot = -1
         mooncake_swa_tail_hash: Optional[str] = None
+        repair_remote_swa = False
 
         if self.swa_op_constructor.enabled:
+            if (not put_to_remote
+                    and self.use_mooncake_store_backend
+                    and len(gpu_block_ids) > 0
+                    and getattr(self.remote_cache_engine, "swa_enabled", False)):
+                requested_end = block_mask_start + len(gpu_block_ids)
+                tail_hash = str(sequence_meta.block_hashes[requested_end - 1])
+                remote_swa_end = int(
+                    getattr(remote_matched_result, "swa_hit_blocks", 0) or 0)
+                if remote_swa_end < requested_end:
+                    repair_remote_swa = True
+                elif remote_swa_end > requested_end:
+                    exists_fn = getattr(
+                        self.remote_cache_engine, "swa_tail_key_exists", None)
+                    repair_remote_swa = (
+                        not exists_fn(tail_hash) if callable(exists_fn) else True)
             cpu_swa_slot = self.cpu_cache_engine._alloc_swa_slot(
                 cpu_matched_result.last_ready_node
                 if defer_put_commit else cpu_matched_result.last_node)
@@ -2246,7 +2262,7 @@ class GlobalCacheEngine:
                     if defer_put_commit else ssd_matched_result.last_node)
             if (cpu_swa_slot >= 0 and
                     (not put_to_ssd or ssd_swa_slot >= 0) and
-                    put_to_remote):
+                    (put_to_remote or repair_remote_swa)):
                 if self.use_mooncake_store_backend:
                     # Key-addressed store: no remote slot to reserve / mount.
                     # SWA snapshot keyed by the tail hash of the written prefix.
@@ -2258,7 +2274,7 @@ class GlobalCacheEngine:
                         remote_matched_result.last_node)
             if (cpu_swa_slot < 0 or
                     (put_to_ssd and ssd_swa_slot < 0) or
-                    (put_to_remote and remote_swa_slot < 0
+                    ((put_to_remote or repair_remote_swa) and remote_swa_slot < 0
                      and mooncake_swa_tail_hash is None)):
                 return self._fail_put_before_insert(
                     request_id=request_id,
@@ -2367,7 +2383,7 @@ class GlobalCacheEngine:
             assert swa_ops.d2h_id is not None
             if put_to_ssd:
                 assert swa_ops.h2disk_id is not None
-            if put_to_remote and (remote_swa_slot >= 0 or put_remote_via_mooncake):
+            if remote_swa_slot >= 0 or put_remote_via_mooncake:
                 assert swa_ops.h2remote_id is not None
             finished_ops_ids.append(swa_ops.d2h_id)
 
