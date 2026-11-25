@@ -52,3 +52,53 @@ def _observe_on_rank(rank, rendezvous):
 
 def test_queued_lpm_agrees_after_partial_completion_and_retirement(tmp_path):
     mp.spawn(_observe_on_rank, args=((tmp_path / "rendezvous").as_uri(),), nprocs=4)
+
+
+def test_foreground_queued_prefetch_submits_while_early_command_inflight():
+    from concurrent.futures import Future
+
+    submitted_batches = []
+
+    def fake_submit(candidates, released):
+        fut = Future()
+        submitted_batches.append((fut, tuple(candidates), released))
+        return fut
+
+    conn = FlexKVConnector.__new__(FlexKVConnector)
+    conn._queued_prefetch_enabled = True
+    conn._queued_prefetch_futures = []
+    conn._inflight_queued_prefetch_job_ids = frozenset()
+    conn._queued_prefetch_releases = set()
+    conn._queued_prefetch = SimpleNamespace(
+        state=SimpleNamespace(epoch=("e", 0), available_sessions=4),
+        batch_limit=8,
+        submit=fake_submit,
+    )
+
+    early_job = SimpleNamespace(job_id=1)
+    fg_job = SimpleNamespace(job_id=2)
+    assert conn.submit_queued_prefetch([early_job], set())
+    assert conn.has_queued_prefetch_commands
+    assert conn.inflight_queued_prefetch_job_ids == frozenset({1})
+
+    # Foreground waiting_queue can still observe can_submit=True and enqueue its batch.
+    _, considered, can_submit, _ = conn.observe_queued_prefetch()
+    assert considered is None
+    assert can_submit is True
+    assert conn.submit_queued_prefetch([fg_job], {99})
+    assert conn.inflight_queued_prefetch_job_ids == frozenset({1, 2})
+
+    # When batch 0 finishes first, batch 1's job_id remains reported as in flight.
+    submitted_batches[0][0].set_result(frozenset({1}))
+    _, considered, can_submit, _ = conn.observe_queued_prefetch()
+    assert considered == frozenset({1})
+    assert can_submit is True
+    assert conn.has_queued_prefetch_commands
+    assert conn.inflight_queued_prefetch_job_ids == frozenset({2})
+
+    submitted_batches[1][0].set_result(frozenset({2}))
+    _, considered, can_submit, _ = conn.observe_queued_prefetch()
+    assert considered == frozenset({2})
+    assert can_submit is True
+    assert not conn.has_queued_prefetch_commands
+    assert conn.inflight_queued_prefetch_job_ids == frozenset()

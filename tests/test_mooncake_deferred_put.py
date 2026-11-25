@@ -388,3 +388,66 @@ def test_full_cpu_hit_swa_source_fence_excludes_full_storage_tail():
     assert len(readers) == 1 and readers[0].is_swa
     assert retry.finished_ops_ids == [readers[0].op_id]
     assert _find_op(retry, TransferType.H2REMOTE).op_id not in retry.finished_ops_ids
+
+
+def test_mooncake_put_repairs_missing_remote_swa_when_full_kv_already_exists():
+    from flexkv.common.transfer import TransferOp
+
+    manager = _manager(remote_hit=3)
+    manager.remote_cache_engine.swa_enabled = True
+    sequence = _sequence([1, 2, 3])
+    manager.cpu_cache_engine._alloc_swa_slot = Mock(return_value=5)
+    recorded_tail_hashes = []
+
+    def swa_chain(graph, **kwargs):
+        recorded_tail_hashes.append(kwargs.get("mooncake_tail_hashes"))
+        d2h = TransferOp(
+            graph_id=graph.graph_id,
+            transfer_type=TransferType.D2H,
+            src_block_ids=np.array([0], dtype=np.int64),
+            dst_block_ids=np.array([5], dtype=np.int64),
+            is_swa=True,
+        )
+        remote = None
+        if kwargs.get("mooncake_tail_hashes"):
+            remote = TransferOp(
+                graph_id=graph.graph_id,
+                transfer_type=TransferType.H2REMOTE,
+                src_block_ids=np.array([5], dtype=np.int64),
+                dst_block_ids=np.array([0], dtype=np.int64),
+                is_swa=True,
+            )
+            graph.add_transfer_op(d2h)
+            graph.add_transfer_op(remote)
+            graph.add_dependency(remote.op_id, d2h.op_id)
+        else:
+            graph.add_transfer_op(d2h)
+        return SimpleNamespace(
+            d2h_id=d2h.op_id,
+            h2disk_id=None,
+            h2remote_id=remote.op_id if remote is not None else None,
+        )
+
+    manager.swa_op_constructor = SimpleNamespace(enabled=True, build_put_chain=swa_chain)
+
+    # Case 1: Remote has FULL KV (kv_matched_blocks=3) but lacks SWA (swa_hit_blocks=0).
+    plan = _plan(manager, 1, sequence)
+    assert recorded_tail_hashes[-1] == [str(sequence.block_hashes[2])]
+    swa_h2remote = [
+        op
+        for op in plan.transfer_graph._op_map.values()
+        if op.transfer_type == TransferType.H2REMOTE and op.is_swa
+    ]
+    assert len(swa_h2remote) == 1
+
+    # Case 2: Remote already has both FULL KV and SWA at requested_end=3 -> no duplicate SWA write.
+    manager2 = _manager(remote_hit=3)
+    manager2.remote_cache_engine.swa_enabled = True
+    orig_match = manager2.remote_cache_engine.match
+    manager2.remote_cache_engine.match = lambda meta: replace(
+        orig_match(meta), swa_hit_blocks=3
+    )
+    manager2.cpu_cache_engine._alloc_swa_slot = Mock(return_value=6)
+    manager2.swa_op_constructor = SimpleNamespace(enabled=True, build_put_chain=swa_chain)
+    _plan(manager2, 2, sequence)
+    assert recorded_tail_hashes[-1] is None
