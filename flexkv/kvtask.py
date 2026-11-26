@@ -9,7 +9,7 @@ from dataclasses import dataclass, field, replace
 from typing import Callable
 import multiprocessing as mp
 import copy
-import nvtx
+from flexkv.common import nvtx_compat as nvtx
 import numpy as np
 
 from flexkv.prefetch.types import PrefetchCapabilities, PrefetchHandle, PrefetchOptions, PrefetchSnapshot

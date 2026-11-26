@@ -13,6 +13,7 @@ import torch
 from flexkv.common.storage import (
     KVCacheLayout, KVCacheLayoutType, align_host_block_bytes)
 from flexkv.common.debug import flexkv_logger
+from flexkv.common.platform import apply_non_kernel_stack_env_presets
 
 
 def assert_mooncake_prefetch_ready(cache_config, prefetch_enabled: bool) -> None:
@@ -848,6 +849,8 @@ class CacheConfig:
             f", num_cpu_blocks={self.num_cpu_blocks}"
             f", num_ssd_blocks={self.num_ssd_blocks})"
         )
+
+apply_non_kernel_stack_env_presets()
 
 GLOBAL_CONFIG_FROM_ENV: Namespace = Namespace(
     # Multi-instance configuration
