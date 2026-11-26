@@ -23,7 +23,7 @@ from abc import ABC, abstractmethod
 from multiprocessing.connection import Connection
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
-import nvtx
+from flexkv.common import nvtx_compat as nvtx
 import torch
 from torch.multiprocessing import Queue as MPQueue
 
