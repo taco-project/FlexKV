@@ -49,7 +49,7 @@ def test_lookup_accepts_sglang_array_token_ids():
     connector._sync_ctx = SimpleNamespace(
         is_sync_leader=False,
         needs_sync=True,
-        scatter=MagicMock(return_value={"task_id": -1, "hit": 0}),
+        scatter=MagicMock(return_value=torch.tensor([-1, 0], dtype=torch.int64)),
     )
     connector._pending_lookups = {}
     connector._pending_lookup_contexts = {}
@@ -103,14 +103,15 @@ def test_local_probe_preserves_lookup_policy_and_releases_task(chunked, cpu_only
     connector._release_prefetch_result.assert_not_called()
 
 
-def test_local_probe_broadcasts_hit_to_follower():
+@pytest.mark.parametrize("hit", [8, 11])
+def test_local_probe_broadcasts_hit_to_follower(hit):
     connector = FlexKVConnector.__new__(FlexKVConnector)
     connector.page_size = 4
     connector.kv_manager = None
     connector._sync_ctx = SimpleNamespace(
         is_sync_leader=False,
         needs_sync=True,
-        scatter=MagicMock(return_value={"task_id": 23, "hit": 8}),
+        scatter=MagicMock(return_value=torch.tensor([23, hit], dtype=torch.int64)),
     )
     connector._new_op_context = MagicMock(return_value=SimpleNamespace(task_id=-1))
     connector._log_cache_op = MagicMock()
@@ -119,8 +120,12 @@ def test_local_probe_broadcasts_hit_to_follower():
         list(range(12)), torch.ones(12, dtype=torch.bool), cpu_only=True
     ) == (23, 8)
     assert connector._sync_ctx.scatter.call_args.kwargs == {
-        "channel": FlexKVScatterChannel.LOOKUP
+        "channel": FlexKVScatterChannel.LOOKUP_RESULT
     }
+    payload = connector._sync_ctx.scatter.call_args.args[0]
+    assert payload.dtype == torch.int64
+    assert payload.device.type == "cpu"
+    assert payload.tolist() == [-1, 0]
 
 
 @pytest.mark.parametrize("local_ready", [False, True])
