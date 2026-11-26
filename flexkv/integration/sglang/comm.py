@@ -60,6 +60,7 @@ class FlexKVScatterChannel(str, Enum):
     STORE_START = "store_start"
     STORE_RESET = "store_reset"
     STORE_READY = "store_ready"
+    STORE_EVENTS = "store_events"
 
 
 _SCATTER_CHANNEL_OFFSETS = {
@@ -77,6 +78,7 @@ _SCATTER_CHANNEL_OFFSETS = {
     FlexKVScatterChannel.CPU_PREFIX_PROBE: 12,
     FlexKVScatterChannel.LOOKUP_RESULT: 13,
     FlexKVScatterChannel.LOAD_COMPLETION: 14,
+    FlexKVScatterChannel.STORE_EVENTS: 15,
 }
 _SCATTER_CHANNEL_TYPES = {
     FlexKVScatterChannel.LOOKUP: dict,
@@ -92,6 +94,7 @@ _SCATTER_CHANNEL_TYPES = {
     FlexKVScatterChannel.STORE_START: dict,
     FlexKVScatterChannel.STORE_RESET: dict,
     FlexKVScatterChannel.STORE_READY: list,
+    FlexKVScatterChannel.STORE_EVENTS: dict,
     FlexKVScatterChannel.LAYERWISE_BATCH: dict,
 }
 
@@ -362,6 +365,14 @@ class FlexKVComm:
     ) -> None:
         expected_type = _SCATTER_CHANNEL_TYPES[channel]
         if isinstance(data, expected_type):
+            if channel == FlexKVScatterChannel.STORE_EVENTS and (
+                not isinstance(data.get("completed_rids"), list)
+                or not isinstance(data.get("ready_rids"), list)
+            ):
+                raise TypeError(
+                    "[FlexKV] invalid store event frame: "
+                    f"rank={self.world_rank} source={source}"
+                )
             if channel == FlexKVScatterChannel.LOOKUP_RESULT and (
                 data.device.type != "cpu"
                 or data.dtype != torch.int64
