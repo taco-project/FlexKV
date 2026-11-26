@@ -203,7 +203,22 @@ def test_split_mrs_unregister_once_in_reverse_order():
 
 
 def test_idle_connector_polls_detached_tasks():
-    manager = MagicMock()
+    manager = NS(kv_task_engine=NS(_runtime=None), try_wait=MagicMock())
     connector = NS(_sync_ctx=NS(is_sync_leader=True), kv_manager=manager, _launched_load_tids={})
     FlexKVConnector.drain_launched_loads(connector)
+    manager.try_wait.assert_called_once_with(task_ids=[])
+
+
+def test_idle_connector_delegates_detached_poll_to_owner():
+    runtime = NS(try_call=MagicMock())
+    engine = NS(_runtime=runtime, graph_to_task={}, _prefetch_queue=deque())
+    manager = NS(kv_task_engine=engine, try_wait=MagicMock())
+    connector = NS(_sync_ctx=NS(is_sync_leader=True), kv_manager=manager, _launched_load_tids={})
+
+    FlexKVConnector.drain_launched_loads(connector)
+
+    runtime.try_call.assert_called_once()
+    manager.try_wait.assert_not_called()
+    poll, = runtime.try_call.call_args.args
+    poll()
     manager.try_wait.assert_called_once_with(task_ids=[])
