@@ -15,6 +15,10 @@ from setuptools import find_packages, setup
 from torch.utils import cpp_extension
 
 
+# The Gongfeng mirror can be checked out without the upstream release tags.
+DEFAULT_PUBLIC_VERSION = "1.2.0"
+
+
 def is_rocm_build() -> bool:
     """Return whether this extension is being built against ROCm PyTorch."""
     if os.environ.get("FLEXKV_USE_ROCM") == "1":
@@ -292,7 +296,7 @@ def get_version(commit):
         return "0.0.0+unknown"
 
     tag = git_output("describe", "--tags", "--abbrev=0", "--match", "v[0-9]*")
-    public_version = tag[1:].partition("+")[0] or "0.0.0"
+    public_version = tag[1:].partition("+")[0] or DEFAULT_PUBLIC_VERSION
     branch = (
         os.environ.get("FLEXKV_BUILD_BRANCH")
         or os.environ.get("GITHUB_HEAD_REF")
