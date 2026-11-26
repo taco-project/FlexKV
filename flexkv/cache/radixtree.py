@@ -612,10 +612,9 @@ class RadixTreeIndex:
         evicted_block_hashes = np.array([], dtype=np.int64)
         while len(evicted_blocks) < num_evicted and candidates:
             priority, node = heapq.heappop(candidates)
-            if node.size() > num_evicted - len(evicted_blocks):
+            # A shortened SWA leaf would lose its snapshot and violate I2.
+            if not self._swa_enabled and node.size() > num_evicted - len(evicted_blocks):
                 physical_blocks, _block_hashes = node.shrink(num_evicted - len(evicted_blocks))
-                # SWA: node survives but its trailing page changed, so its old
-                # window no longer covers the last page — release it (I1).
                 self.record_freed_swa_slot(node)
             else:
                 assert node._path_lock_cnt == node.lock_cnt == 0

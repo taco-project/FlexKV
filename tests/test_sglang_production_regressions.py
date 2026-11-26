@@ -17,6 +17,37 @@ from flexkv.integration.sglang.comm import FlexKVScatterChannel
 from test_sglang_store_sync_prepare import leader
 
 
+@pytest.mark.parametrize(
+    "rank_matches, agreed",
+    [
+        ([(0, 65536, 65536), (0, None, 0)], (0, None, 0)),
+        ([(32768, 65536, 65536), (32768, None, 32768)], (32768, None, 32768)),
+        ([(32768, 65536, 65536)] * 2, (32768, 65536, 65536)),
+        ([(32768, 65536, 65536), (0, 65536, 65536)], (0, None, 0)),
+    ],
+)
+def test_device_prefix_and_swa_share_one_cp_vote(monkeypatch, rank_matches, agreed):
+    group = object()
+    for rank, local in enumerate(rank_matches):
+        sync = object.__new__(comm.FlexKVComm)
+        sync.needs_sync = True
+        sync.attn_tp_size = sync.pp_size = 1
+        sync.attn_cp_size = 2
+        sync.attn_cp_cpu_group = group
+        conn = leader()
+        conn._sync_ctx = sync
+        peer = torch.tensor([v or 0 for v in rank_matches[1 - rank]])
+
+        def reduce(vote, *, op, group):
+            assert group is sync.attn_cp_cpu_group and op == torch.distributed.ReduceOp.MIN
+            torch.minimum(vote, torch.stack((peer, -peer)), out=vote)
+
+        collective = Mock(side_effect=reduce)
+        monkeypatch.setattr(comm.dist, "all_reduce", collective)
+        assert conn.agree_device_prefix_match(*local, rid="r") == agreed
+        collective.assert_called_once()
+
+
 def test_eventfd_absence_only_fails_when_used(monkeypatch):
     monkeypatch.setattr(comm, "_libc", object())
     with pytest.raises(OSError, match="eventfd requires Linux") as error:

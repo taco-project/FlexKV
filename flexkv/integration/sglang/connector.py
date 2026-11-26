@@ -1003,6 +1003,20 @@ class FlexKVConnector:
         length = self._common_device_prefix_length(local_length, low >> 1, high >> 1, rid)
         return length, bool(length and (low & 1))
 
+    def agree_device_prefix_match(
+        self, local_length: int, swa_branch: Optional[int], full_length: int, *, rid: str
+    ) -> tuple[int, Optional[int], int]:
+        """Vote on the usable prefix and its SWA repair boundary together."""
+        if not self._sync_ctx.needs_sync:
+            return local_length, swa_branch, full_length
+        (min_l1, min_branch, min_full), (max_l1, max_branch, _) = self._sync_ctx.all_reduce_minmax_values(
+            (local_length, swa_branch or 0, full_length)
+        )
+        length = self._common_device_prefix_length(local_length, min_l1, max_l1, rid)
+        if min_l1 != max_l1:
+            return length, None, 0
+        return length, min_branch if min_branch == max_branch > length else None, min_full
+
     def _common_device_prefix_length(self, local_length: int, low: int, high: int, rid: str) -> int:
         if low == high:
             return local_length

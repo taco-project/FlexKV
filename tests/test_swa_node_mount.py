@@ -420,6 +420,42 @@ def _evict_swa(tree, k):
     return buf.numpy(), freed
 
 
+@pytest.mark.parametrize("swa_enabled", [False, True])
+def test_py_full_eviction_smaller_than_leaf(swa_enabled):
+    tree = RadixTreeIndex(tokens_per_block=TPB)
+    seq = _seq([1, 2, 3, 4, 5, 6, 7, 8])
+    seq.block_hashes = np.arange(10, 14, dtype=np.int64)
+    node = tree.insert(seq, _phys(0, 1, 2, 3), is_ready=True)
+    if swa_enabled:
+        tree.set_swa(node, 17)
+    blocks, hashes = tree.evict(1)
+    start = 0 if swa_enabled else 3
+    assert blocks.tolist() == list(range(start, 4))
+    assert hashes.tolist() == seq.block_hashes[start:].astype(np.int64).tolist()
+    assert tree.match_prefix(seq).num_matched_blocks == start
+    assert tree.is_empty() == swa_enabled
+    assert tree.drain_freed_swa_slots() == ([17] if swa_enabled else [])
+
+
+@cext
+@pytest.mark.parametrize("swa_enabled", [False, True])
+def test_cpp_full_eviction_smaller_than_leaf(swa_enabled):
+    tree = _tree()
+    ids = [1, 2, 3, 4, 5, 6, 7, 8]
+    node = _insert(tree, ids, 0)
+    if swa_enabled:
+        tree.set_swa(node, 17)
+    blocks, hashes = torch.empty(1, dtype=torch.int64), torch.empty(1, dtype=torch.int64)
+    start = 0 if swa_enabled else 3
+    assert tree.evict(blocks, hashes, 1) == 4 - start
+    assert blocks.tolist() == list(range(start, 4))
+    key = _hashes(ids)
+    assert hashes.tolist() == key[start:].tolist()
+    assert tree.match_prefix(key, 4, False).num_matched_blocks == start
+    assert tree.is_empty() == swa_enabled
+    assert tree.drain_freed_swa_slots() == ([17] if swa_enabled else [])
+
+
 @cext
 def test_cpp_match_reports_last_swa_node():
     t = _tree()
@@ -448,10 +484,11 @@ def test_cpp_reuse_promotes_swa_over_never_reused():
     mr = t.match_prefix(_hashes([1, 2, 3, 4]), 2, True)
     assert mr.last_swa_node is not None and mr.last_swa_node.swa_host_slot == 10
     # Evict one SWA slot: B (never reused) must go, A (just reused) survives.
-    _evf, nfreed = _evict_swa(t, 1)
+    freed, nfreed = _evict_swa(t, 1)
     assert nfreed == 1
     assert a.has_swa(), "reused SWA A was evicted (C++ match did not promote)"
-    assert not b.has_swa()
+    assert freed.tolist() == [4, 5]
+    assert t.match_prefix(_hashes([5, 6, 7, 8]), 2, False).num_matched_blocks == 0
 
 
 @cext
@@ -467,9 +504,10 @@ def test_cpp_match_probe_does_not_promote_swa_lru():
     # Probe A without cache-info update — must not promote it.
     t.match_prefix(_hashes([1, 2, 3, 4]), 2, False)
     # A is still the LRU victim: evicting one drops A, keeps B.
-    _evf, nfreed = _evict_swa(t, 1)
+    freed, nfreed = _evict_swa(t, 1)
     assert nfreed == 1
-    assert not a.has_swa(), "probe wrongly promoted A (should stay LRU victim)"
+    assert freed.tolist() == [0, 1]
+    assert t.match_prefix(_hashes([1, 2, 3, 4]), 2, False).num_matched_blocks == 0
     assert b.has_swa()
 
 

@@ -392,19 +392,21 @@ class FlexKVComm:
 
     def all_reduce_minmax(self, value: int) -> tuple[int, int]:
         """Agree on a host-side length with one collective per topology axis."""
-        tensor = torch.tensor([value, -value], dtype=torch.int64)
+        (low,), (high,) = self.all_reduce_minmax_values((value,))
+        return low, high
+
+    def all_reduce_minmax_values(self, values: tuple[int, ...]) -> tuple[list[int], list[int]]:
+        tensor = torch.tensor([values, tuple(-value for value in values)], dtype=torch.int64)
         if self.attn_tp_size > 1 and self.attn_tp_cpu_group is not None:
             dist.all_reduce(tensor, op=dist.ReduceOp.MIN, group=self.attn_tp_cpu_group)
         if self.attn_cp_size > 1 and self.attn_cp_cpu_group is not None:
             dist.all_reduce(tensor, op=dist.ReduceOp.MIN, group=self.attn_cp_cpu_group)
         if self.pp_size > 1 and self.is_pp_stage_leader:
-            # The PP control protocol carries one scalar per exchange.
-            for item in tensor.unbind():
-                self._pp_all_reduce_min_p2p(item)
+            self._pp_all_reduce_min_p2p(tensor)
         if self.pp_size > 1:
             self._bcast_to_stage_members(tensor, self._TAG_AR_BCAST)
         low, negative_high = tensor.tolist()
-        return low, -negative_high
+        return low, [-value for value in negative_high]
 
     def barrier(self) -> None:
         if self.attn_tp_size > 1 and self.attn_tp_cpu_group is not None:
@@ -559,12 +561,10 @@ class FlexKVComm:
         other_leaders = self._pp_stage_leader_ranks[1:]
         tag = self._TAG_PP_AR_MIN
         if self.world_rank == leader_rank:
-            result = int(tensor.item())
+            other = torch.empty_like(tensor)
             for src in other_leaders:
-                other = torch.tensor(0, dtype=torch.int64)
                 self._recv_tensor(other, src=src, tag=tag, group=self._world_cpu_group)
-                result = min(result, int(other.item()))
-            tensor.fill_(result)
+                torch.minimum(tensor, other, out=tensor)
             for dst in other_leaders:
                 self._send_tensor(tensor, dst=dst, tag=tag, group=self._world_cpu_group)
         else:

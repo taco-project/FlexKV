@@ -453,14 +453,11 @@ int CRadixTreeIndex::evict(torch::Tensor &evicted_blocks, int num_evicted) {
 int CRadixTreeIndex::evict(torch::Tensor &evicted_blocks,
                            torch::Tensor &evicted_block_hashes,
                            int num_evicted) {
-  // Accumulate ALL freed blocks/hashes in vectors (primary eviction + any I2
-  // tombstone cascade that overflows num_evicted), then resize_ the output
-  // tensors at the end — the cascade can free ancestors beyond num_evicted, so
-  // the pre-sized fixed buffer can no longer be indexed directly (mirrors the
-  // evict_swa() pattern).
+  // A whole SWA leaf and its tombstone ancestors can exceed num_evicted.
+  // Accumulate all blocks/hashes, then resize the output tensors as in evict_swa().
   std::vector<int64_t> freed_blocks;
   std::vector<int64_t> freed_hashes;
-  int has_evicted = 0; // counts only the primary (num_evicted-bounded) blocks
+  int has_evicted = 0; // counts primary leaf evictions, excluding cascades
 
   // Optimization: Batch build the priority queue to reduce overhead from O(N
   // log N) to O(N)
@@ -480,7 +477,9 @@ int CRadixTreeIndex::evict(torch::Tensor &evicted_blocks,
     auto node = candidate.top();
     candidate.pop();
 
-    if (node->size() > num_evicted - has_evicted) {
+    // Shrinking a ready SWA leaf would invalidate its tail snapshot and
+    // leave an unlocked tombstone leaf (I2). Evict the whole leaf instead.
+    if (!swa_enabled_ && node->size() > num_evicted - has_evicted) {
       auto [blocks, block_hashes] = node->shrink(num_evicted - has_evicted);
       for (auto it = blocks->begin(); it != blocks->end(); it++) {
         freed_blocks.push_back(*it);
@@ -491,9 +490,6 @@ int CRadixTreeIndex::evict(torch::Tensor &evicted_blocks,
       }
       delete blocks;
       delete block_hashes;
-      // SWA: node survives but its trailing range was removed, so any snapshot
-      // on it no longer covers the full range. Release the slot. (No cascade:
-      // the node still has children / is not deleted.)
       record_freed_swa_slot(node);
     } else {
       has_evicted += node->size();
