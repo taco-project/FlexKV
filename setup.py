@@ -1,7 +1,12 @@
 import importlib.metadata
 import importlib.util
 import os
+import re
 import shutil
+import subprocess
+from datetime import datetime, timezone
+from email.parser import Parser
+from hashlib import sha256
 from pathlib import Path
 from typing import NamedTuple
 
@@ -254,42 +259,56 @@ def _enable_nvcomp_build(cpp_sources, hpp_sources, include_dirs, library_dirs,
     extra_compile_args.append("-DFLEXKV_ENABLE_NVCOMP")
     nvcc_compile_args.append("-DFLEXKV_ENABLE_NVCOMP")
 
-def get_version():
-    import subprocess
+def git_output(*args):
     try:
-        # e.g. "v1.0.0-0-gabc1234" or "v1.0.0-3-gabc1234"
-        raw = subprocess.check_output(
-            ["git", "describe", "--tags", "--long", "--match", "v*"],
-            stderr=subprocess.PIPE,
-            cwd=os.path.dirname(os.path.abspath(__file__)),
-        ).decode().strip()
-        # parse: v1.0.0-<distance>-g<hash>
-        parts = raw.rsplit("-", 2)
-        if len(parts) != 3:
-            raise ValueError(f"Unexpected git describe output format: {raw!r}")
-        tag, distance, git_hash = parts
-        tag = tag.lstrip("v")
-        if distance == "0":
-            return tag  # clean release
-        else:
-            return f"{tag}+git{git_hash[1:]}"  # dev build
-    except Exception:
+        return subprocess.check_output(
+            ["git", *args],
+            stderr=subprocess.DEVNULL,
+            cwd=Path(__file__).resolve().parent,
+            text=True,
+            encoding="utf-8",
+        ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return ""
+
+
+def normalize_branch(branch):
+    parts = re.findall(r"[a-z0-9]+", branch.lower())
+    label = ".".join((part.lstrip("0") or "0") if part.isdigit() else part for part in parts)
+    if label and len(label) <= 64:
+        return label
+    # Keep long or non-ASCII-only branch names within the wheel filename budget.
+    digest = sha256(branch.encode("utf-8")).hexdigest()[:12]
+    return f"{label[:50].rstrip('.') or 'branch'}.b{digest}"
+
+
+def get_version(commit):
+    commit_epoch = git_output("log", "-1", "--format=%ct")
+    if not commit_epoch or commit == "unknown":
+        pkg_info = Path(__file__).with_name("PKG-INFO")
+        if pkg_info.is_file():
+            metadata = Parser().parsestr(pkg_info.read_text(encoding="utf-8"), headersonly=True)
+            return metadata.get("Version", "0.0.0+unknown")
         return "0.0.0+unknown"
+
+    tag = git_output("describe", "--tags", "--abbrev=0", "--match", "v[0-9]*")
+    public_version = tag[1:].partition("+")[0] or "0.0.0"
+    branch = (
+        os.environ.get("FLEXKV_BUILD_BRANCH")
+        or os.environ.get("GITHUB_HEAD_REF")
+        or (os.environ.get("GITHUB_REF_NAME") if os.environ.get("GITHUB_REF_TYPE") == "branch" else "")
+        or git_output("symbolic-ref", "--quiet", "--short", "HEAD")
+        or "detached"
+    )
+    # The wheel scripts set this once at build start. Git time keeps separate
+    # PEP 517 metadata and wheel invocations consistent without an explicit epoch.
+    epoch = int(os.environ.get("SOURCE_DATE_EPOCH") or commit_epoch)
+    timestamp = datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y%m%d%H%M%S")
+    return f"{public_version}+{normalize_branch(branch)}.git{commit}.{timestamp}"
 
 
 def get_git_commit():
-    commit = os.environ.get("FLEXKV_GIT_COMMIT") or os.environ.get("GITHUB_SHA")
-    if not commit:
-        import subprocess
-        try:
-            commit = subprocess.check_output(
-                ["git", "rev-parse", "HEAD"],
-                stderr=subprocess.PIPE,
-                cwd=os.path.dirname(os.path.abspath(__file__)),
-            ).decode().strip()
-        except Exception:
-            return "unknown"
-
+    commit = os.environ.get("FLEXKV_GIT_COMMIT") or os.environ.get("GITHUB_SHA") or git_output("rev-parse", "HEAD")
     commit = commit.strip().lower()
     if not commit or any(char not in "0123456789abcdef" for char in commit):
         return "unknown"
@@ -546,7 +565,7 @@ with open("requirements.txt") as f:
 setup(
     name="flexkv",
     description="A global KV-Cache manager for LLM inference",
-    version=get_version(),
+    version=get_version(build_git_commit),
     packages=find_packages(exclude=("benchmarks", "csrc", "examples", "tests")),
     package_data={
         "flexkv": ["*.so", "lib/*.so", "lib/*.so.*"],
