@@ -388,7 +388,12 @@ class MooncakeChunkPlanner:
         with self.cache._cache_tree_lock:
             cpu = self.cache.cpu_cache_engine
             try:
-                physical = cpu.take(blocks, protected_node=context.node, strict=True)
+                physical = self.cache._take_cpu_blocks(
+                    context.client_id,
+                    num_required_blocks=blocks,
+                    protected_node=context.node,
+                    strict=True,
+                )
             except RuntimeError:
                 return None
             swa_slot = -1

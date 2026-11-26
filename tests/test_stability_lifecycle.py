@@ -191,12 +191,15 @@ def test_shared_worker_has_one_shutdown_owner():
 def test_split_mrs_unregister_once_in_reverse_order():
     worker = MooncakeStoreTransferWorker.__new__(MooncakeStoreTransferWorker)
     calls = []
-    worker.mooncake_client = NS(unregister_buffer=lambda ptr: calls.append(ptr))
+    worker.mooncake_client = NS(
+        shutdown_get_workers=lambda: calls.append("drain"),
+        unregister_buffer=lambda ptr: calls.append(ptr),
+    )
     worker._mooncake_registered_regions = [(100, 32), (132, 32), (164, 32)]
     with patch.object(TransferWorkerBase, 'shutdown', lambda self: None):
         worker.shutdown()
         worker.shutdown()
-    assert calls == [164, 132, 100]
+    assert calls == ["drain", 164, 132, 100, "drain"]
 
 
 def test_idle_connector_polls_detached_tasks():
