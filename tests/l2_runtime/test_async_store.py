@@ -436,3 +436,29 @@ def test_failed_completion_fanout_latches_without_retiring_lease(fixture):
     with pytest.raises(RuntimeError, match="uncertain fanout"):
         f.ledger.poll()
     assert f.ledger.error and "a" in f.ledger.jobs
+
+
+def test_shadow_tails_are_separate_and_fence_drains_only_on_owner(fixture, monkeypatch):
+    f = fixture
+    runtime = f.engine._runtime
+    f.connector._store_tail_tasks = {10: "scheduler"}
+    shadow = runtime.submit(f.ledger._shadow).result(timeout=2)
+    assert shadow._store_tail_tasks == {}
+
+    def add_tail():
+        shadow._store_tail_tasks[20] = "owner"
+
+    runtime.submit(add_tail).result(timeout=2)
+    calls = []
+
+    def drain(connector):
+        assert runtime.is_owner and connector is shadow
+        calls.append(dict(connector._store_tail_tasks))
+        if len(calls) == 2:
+            connector._store_tail_tasks.pop(20)
+
+    monkeypatch.setattr(type(f.connector), "_drain_store_tails", drain, raising=False)
+    f.ledger.fence()
+    assert calls == [{20: "owner"}, {20: "owner"}]
+    assert f.connector._store_tail_tasks == {10: "scheduler"}
+    assert shadow._store_tail_tasks == {} and f.ledger.generation == 1

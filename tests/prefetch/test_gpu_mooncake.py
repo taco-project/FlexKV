@@ -59,7 +59,9 @@ def cluster():
     )
     cfg = CacheConfig(
         tokens_per_block=16,
-        num_cpu_blocks=768,
+        # Half the pool minus one block is usable by speculative leases.
+        # The overlap case retains four 512-block leases until all are ready.
+        num_cpu_blocks=2 * (4 * 512 + 1),
         enable_cpu=True,
         enable_ssd=False,
         enable_remote=True,
@@ -139,7 +141,10 @@ def clean(cluster):
         assert c.engine._prefetch.reserved_bytes == 0
         assert c.engine._prefetch_backend.pinned_bytes == 0
         c.engine._clear_cpu_cache()
-        assert c.engine.cache_engine.cpu_cache_engine.mempool.num_free_blocks == 768
+        assert (
+            c.engine.cache_engine.cpu_cache_engine.mempool.num_free_blocks
+            == c.cfg.num_cpu_blocks
+        )
 
     c.engine._runtime.call(clear)
     for t in c.tensors:
@@ -212,8 +217,7 @@ def test_real_full_roundtrip(clean, policy, window, chunk):
         elapsed_ms=(time.monotonic() - before) * 1000,
     )
     assert snap.loaded_tokens == len(c.tokens)
-    # 512 KiB/block: the 32 MiB byte cap also limits a 128-block option to 64.
-    assert snap.submitted_chunks == 512 // min(chunk, 64)
+    assert snap.submitted_chunks == 512 // chunk
     assert verify_load(c, h, snap) == len(c.tokens)
 
 

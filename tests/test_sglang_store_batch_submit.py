@@ -23,11 +23,12 @@ def members():
 def manager():
     sdk = MagicMock()
 
-    def put_match(*, token_ids, namespace, token_mask):
+    def put_match(*, token_ids, namespace, token_mask, skip_empty):
         assert token_mask is None and len(token_ids) == 4
+        assert skip_empty
         rid = namespace[0]
         masks = {"first": [1, 0, 1, 0], "cached": [0] * 4, "last": [1] * 4}
-        return {"first": 17, "cached": 18, "last": 19}[rid], np.array(masks[rid], dtype=bool)
+        return {"first": 17, "cached": -1, "last": 19}[rid], np.array(masks[rid], dtype=bool)
 
     sdk.put_match.side_effect = put_match
     return sdk
@@ -39,7 +40,6 @@ def test_bulk_dispatch_preserves_skips_masks_and_independent_task_ids():
     conn.kv_manager = manager()
     items = members()
     items[0].swa_indices = torch.arange(4, 9)
-    conn._mapped_swa_tail = lambda tensor: tensor
     conn._build_swa_slot_mapping = lambda tensor: None
     assert conn.store_kv_many(items) == [17, -1, -1, 19]
     assert conn._inflight_stores == {"first": 17, "last": 19}
@@ -48,7 +48,7 @@ def test_bulk_dispatch_preserves_skips_masks_and_independent_task_ids():
     kwargs = conn.kv_manager.launch.call_args.kwargs
     assert kwargs["task_ids"] == [17, 19] and kwargs["as_batch"] is False
     assert [x.tolist() for x in kwargs["slot_mappings"]] == [[100, 102], [103, 104, 105, 106]]
-    assert kwargs["swa_slot_mappings"][0].tolist() == [4, 6]
+    assert kwargs["swa_slot_mappings"][0].tolist() == [4, 5, 6, 7]
     # A vector launch keeps both child IDs visible to the ordinary completion
     # sweep. Finishing the second D2H first must retain the first source.
     conn._track_store_tail = MagicMock()

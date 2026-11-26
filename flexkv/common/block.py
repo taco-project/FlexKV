@@ -143,6 +143,9 @@ class PreparedPrefix:
             and np.array_equal(self.tokens[:end], token_ids[:end])
         )
 
+    def for_cpu_probe(self, length: int):
+        return _PreparedPrefixProbe(self, length)
+
     def match(self, token_ids, tokens_per_block, namespace):
         if not self.covers(token_ids, tokens_per_block, namespace):
             return None
@@ -154,3 +157,20 @@ class PreparedPrefix:
         prefix.token_ids = sequence.token_ids[:end]
         prefix.block_hashes = sequence.block_hashes[: end // tokens_per_block]
         return prefix
+
+
+@dataclass(frozen=True)
+class _PreparedPrefixProbe:
+    prefix: PreparedPrefix
+    length: int
+
+    @property
+    def tokens_per_block(self):
+        return self.prefix.tokens_per_block
+
+    def sequence(self):
+        # Hash lazily on the owner, using the same chain as the L3 query.
+        sequence = copy(self.prefix.sequence())
+        sequence.token_ids = sequence.token_ids[:self.length]
+        sequence.block_hashes = sequence.block_hashes[: self.length // self.tokens_per_block]
+        return sequence

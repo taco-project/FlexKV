@@ -21,8 +21,9 @@ from flexkv.integration.sglang.connector import FlexKVConnector
 class _FakeKVManager:
     explicit_waits = 0
 
-    def put_match(self, *, token_ids, token_mask, namespace=None):
+    def put_match(self, *, token_ids, token_mask, namespace=None, skip_empty=False):
         del token_mask
+        assert skip_empty
         return 17, np.ones(len(token_ids), dtype=np.bool_)
 
     def launch(self, **kwargs):

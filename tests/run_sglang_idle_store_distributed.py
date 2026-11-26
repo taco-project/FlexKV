@@ -31,10 +31,13 @@ class Manager:
         pass
 
     def wait(self, tasks, *, timeout, completely):
-        assert tasks == [self.task] and completely is True
-        self.polls += 1
-        if self.polls < 4:
-            return {}
+        assert tasks == [self.task]
+        if not completely:
+            self.polls += 1
+            if self.polls < 4:
+                return {}
+        else:
+            assert self.polls >= 4
         return {self.task: SimpleNamespace(status=SimpleNamespace(value='success'))}
 
 

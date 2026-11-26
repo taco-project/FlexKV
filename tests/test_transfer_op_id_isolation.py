@@ -11,6 +11,11 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 
+from tests.flexkv_cpu_test_support import load_control_plane
+
+# Spawned test workers do not load the pytest plugin.
+load_control_plane()
+
 from flexkv.common.transfer import (
     LayerwiseTransferOp,
     TransferOp,

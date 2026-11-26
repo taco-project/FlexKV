@@ -6,6 +6,11 @@ import numpy as np
 import pytest
 import torch
 
+from tests.flexkv_cpu_test_support import load_control_plane
+
+# Gloo rank processes use spawn and do not inherit the pytest plugin.
+load_control_plane()
+
 from flexkv.integration.sglang.comm import FlexKVComm, FlexKVScatterChannel
 from flexkv.integration.sglang.connector import FlexKVConnector
 from flexkv.common.request import KVResponseStatus

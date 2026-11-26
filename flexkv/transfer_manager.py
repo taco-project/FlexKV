@@ -730,7 +730,7 @@ class TransferManagerOnRemote(TransferManager):
             if task_id in self._pending_graphs:
                 # Graph already arrived, set GPU blocks and prepare for submit
                 graph, task_end_op_id = self._pending_graphs.pop(task_id)
-                graph.set_gpu_blocks(slot_mapping)
+                graph.set_full_gpu_blocks(slot_mapping)
                 flexkv_logger.debug(
                     f"[TransferManagerOnRemote] set_slot_mapping: "
                     f"graph for task_id={task_id} submitted (graph arrived first)"
@@ -760,7 +760,7 @@ class TransferManagerOnRemote(TransferManager):
             if task_id in self._pending_slot_mappings:
                 # slot_mapping already arrived, set GPU blocks and submit
                 slot_mapping = self._pending_slot_mappings.pop(task_id)
-                graph.set_gpu_blocks(slot_mapping)
+                graph.set_full_gpu_blocks(slot_mapping)
                 flexkv_logger.debug(
                     f"[TransferManagerOnRemote] submit: "
                     f"graph for task_id={task_id} submitted (slot_mapping arrived first)"

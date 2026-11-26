@@ -94,6 +94,7 @@ class RadixNode:
     swa_lru_prev: Optional['RadixNode'] = None
     swa_lru_next: Optional['RadixNode'] = None
     on_swa_lru: bool = False
+    _path_lock_cnt: int = field(default=0, init=False)
 
     def __post_init__(self) -> None:
         assert self.block_hashes.ndim == 1
@@ -124,6 +125,7 @@ class RadixNode:
     def in_use(self) -> bool:
         # A node is in use (not full-evictable) if its Full KV is locked, its SWA
         # is locked (I3: swa_lock_ref>0 implies it must stay), or it is not ready.
+        assert 0 <= self._path_lock_cnt <= self.lock_cnt
         return self.lock_cnt > 0 or self.swa_lock_ref > 0 or not self.is_ready
 
     def has_swa(self) -> bool:
@@ -143,18 +145,18 @@ class RadixNode:
         self.swa_lock_ref -= 1
 
     def lock(self) -> None:
-        assert self.lock_cnt >= 0
+        assert 0 <= self._path_lock_cnt <= self.lock_cnt
         self.lock_cnt += 1
 
     def unlock(self) -> None:
-        assert self.lock_cnt > 0
+        assert 0 <= self._path_lock_cnt < self.lock_cnt
         self.lock_cnt -= 1
 
     def split(self, prefix_length: int) -> 'RadixNode':
         assert prefix_length < self.size()
         assert prefix_length > 0
         assert self.parent is not None
-        # assert not self.in_use()
+        assert 0 <= self._path_lock_cnt <= self.lock_cnt
         # new_node is the PREFIX half and becomes parent of self; self becomes
         # the SUFFIX half. SWA (I0) lives on the node's LAST page, which after the
         # split still belongs to self (the suffix). So SWA stays on self and
@@ -164,12 +166,14 @@ class RadixNode:
             block_hashes=self.block_hashes[:prefix_length],
             physical_blocks=self.physical_blocks[:prefix_length],
             is_ready=self.is_ready,
-            lock_cnt=0,  # Note: only lock near-leaf node
+            lock_cnt=self._path_lock_cnt,
             grace_time=self.grace_time,
             hit_count=self.hit_count,
             creation_time=self.creation_time,
             last_access_time=self.last_access_time,
         )
+        # Only locks released by an ancestor walk also cover the new parent.
+        new_node._path_lock_cnt = self._path_lock_cnt
         # new_node (prefix) inherits NO SWA — its trailing page is an interior
         # page of the original node, which never carried a window.
         assert new_node.swa_host_slot == -1 and new_node.swa_tombstone
@@ -196,9 +200,11 @@ class RadixNode:
         self.physical_blocks = self.physical_blocks[:remaining_length]
         return physical_blocks, evicted_block_hashes
 
-    def merge_child(self) -> None:  # ignore status
+    def merge_child(self) -> None:
         assert self.num_children() == 1
         child = list(self.children.values())[0]
+        assert not self.in_use()
+        assert child.is_leaf() and not child.in_use()
         self.block_hashes = np.concatenate([self.block_hashes, child.block_hashes])
         self.physical_blocks = np.concatenate([self.physical_blocks, child.physical_blocks])
         self.grace_time = max(self.grace_time, child.grace_time)
@@ -359,6 +365,10 @@ class RadixTreeIndex:
         child = list(node.children.values())[0]
         child_slot = child.swa_host_slot
         node.merge_child()  # block-level merge + children.clear()
+        self.leaf_nodes.pop(child.head_hash())
+        child.parent = None
+        if node is not self.root_node:
+            self.leaf_nodes[node.head_hash()] = node
         # SWA handoff (I0): release parent's own (now-stale) SWA, then move the
         # child's SWA onto the merged node.
         self.record_freed_swa_slot(node)          # frees parent's old slot (if any)
@@ -517,22 +527,25 @@ class RadixTreeIndex:
             last_access_time=now,
         )
 
-        last_node_leaf = last_node.is_leaf() and not last_node.is_root()
-        if last_node_leaf:
-            self.leaf_nodes.pop(last_node.head_hash(), None)
-
         if last_node_matched_length < last_node.size():
-            last_node.split(last_node_matched_length)
-            if last_node_leaf:
-                self.leaf_nodes[last_node.head_hash()] = last_node
-            last_node = last_node.parent
-            assert last_node is not None
+            last_node = self.split_node(last_node, last_node_matched_length)
+        elif last_node.is_leaf() and not last_node.is_root():
+            self.leaf_nodes.pop(last_node.head_hash(), None)
 
         new_node.parent = last_node
         last_node.children[new_node.head_hash()] = new_node
         self.leaf_nodes[new_node.head_hash()] = new_node
 
         return new_node
+
+    def split_node(self, node: RadixNode, prefix_length: int) -> RadixNode:
+        is_leaf = node.is_leaf()
+        if is_leaf:
+            self.leaf_nodes.pop(node.head_hash(), None)
+        prefix = node.split(prefix_length)
+        if is_leaf:
+            self.leaf_nodes[node.head_hash()] = node
+        return prefix
 
     def _validate_insert_target(
         self,
@@ -599,12 +612,12 @@ class RadixTreeIndex:
         evicted_block_hashes = np.array([], dtype=np.int64)
         while len(evicted_blocks) < num_evicted and candidates:
             priority, node = heapq.heappop(candidates)
-            if node.size() > num_evicted - len(evicted_blocks):
+            # A shortened SWA leaf would lose its snapshot and violate I2.
+            if not self._swa_enabled and node.size() > num_evicted - len(evicted_blocks):
                 physical_blocks, _block_hashes = node.shrink(num_evicted - len(evicted_blocks))
-                # SWA: node survives but its trailing page changed, so its old
-                # window no longer covers the last page — release it (I1).
                 self.record_freed_swa_slot(node)
             else:
+                assert node._path_lock_cnt == node.lock_cnt == 0
                 parent = node.parent
                 assert parent is not None  # node is not root
                 parent.children.pop(node.head_hash())
@@ -670,6 +683,7 @@ class RadixTreeIndex:
                 num_swa_freed += 1
             else:
                 # Leaf, Full unlocked: delete the whole node (Full + SWA).
+                assert x._path_lock_cnt == x.lock_cnt == 0
                 self.record_freed_swa_slot(x)
                 num_swa_freed += 1
                 parent = x.parent
@@ -708,6 +722,7 @@ class RadixTreeIndex:
                 or node.lock_cnt > 0 or node.swa_lock_ref > 0
                 or not node.is_leaf()):
             return np.array([], dtype=np.int64)
+        assert node._path_lock_cnt == node.lock_cnt == 0
         parent = node.parent
         assert parent is not None
         parent.children.pop(node.head_hash(), None)
@@ -735,6 +750,7 @@ class RadixTreeIndex:
         freed_hashes = np.array([], dtype=np.int64)
         while (node is not None and not node.is_root() and node.is_leaf()
                and node.swa_tombstone and node.lock_cnt == 0 and node.is_ready):
+            assert node._path_lock_cnt == 0
             parent = node.parent
             assert parent is not None
             parent.children.pop(node.head_hash(), None)
@@ -767,7 +783,8 @@ class RadixTreeIndex:
         swa_boundary: Optional[RadixNode] = None
         cur = node
         while cur is not None and not cur.is_root():
-            cur.lock_cnt += 1
+            cur.lock()
+            cur._path_lock_cnt += 1
             if swa_boundary is None and cur.has_swa():
                 cur.swa_lock_ref += 1
                 assert cur.lock_cnt >= cur.swa_lock_ref  # I3
@@ -783,8 +800,9 @@ class RadixTreeIndex:
         SWA was already released early via dec_swa_lock_only)."""
         cur = node
         while cur is not None and not cur.is_root():
-            assert cur.lock_cnt > 0
-            cur.lock_cnt -= 1
+            assert 0 < cur._path_lock_cnt <= cur.lock_cnt
+            cur._path_lock_cnt -= 1
+            cur.unlock()
             # Release the SWA lock only on the exact boundary node (symmetric
             # with inc_lock_ref, which locked only that one node).
             if not skip_swa and cur is swa_boundary and cur.swa_lock_ref > 0:
@@ -837,12 +855,10 @@ class RadixTreeIndex:
             )
 
     def lock(self, node: RadixNode) -> None:
-        assert node.lock_cnt >= 0
-        node.lock_cnt += 1
+        node.lock()
 
     def unlock(self, node: RadixNode) -> None:
-        assert node.lock_cnt > 0
-        node.lock_cnt -= 1
+        node.unlock()
 
     def set_ready(self, node: RadixNode, is_ready: bool = True, ready_length: int = -1) -> None:
         node.is_ready = is_ready

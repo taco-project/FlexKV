@@ -278,8 +278,15 @@ class PrefetchCoordinator:
         if len(session.chunks) >= session.options.max_inflight_chunks:
             return None
         ensure_pin = getattr(self.backend, "ensure_prefix_pinned", None)
-        if ensure_pin is not None and not ensure_pin(session.context, session.start):
-            return None
+        if ensure_pin is not None and not session.submitted and not session.chunks:
+            start = ensure_pin(session.context, session.start)
+            if start is None:
+                return None
+            if start < session.start:
+                # The remote prefix already covers target (> the old start).
+                # Re-read the evicted part before submitting any later chunk.
+                session.start = session.cursor = session.committed = start
+                session.version += 1
         chunk = self.backend.reserve(
             session.context,
             session.cursor,

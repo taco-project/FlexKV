@@ -80,6 +80,7 @@ class StoreLedger:
             )
             value._inflight_stores = {}
             value._inflight_store_contexts = {}
+            value._store_tail_tasks = {}
             self.shadow = value
         return self.shadow
 
@@ -344,7 +345,35 @@ class StoreLedger:
             self.error = repr(exc)
             raise
 
+    def _poll_tails(self):
+        shadow = self.shadow
+        if shadow is None or not shadow._store_tail_tasks:
+            return True
+        shadow._drain_store_tails()
+        return not shadow._store_tail_tasks
+
+    def drain_tails(self, deadline=None):
+        """Drain the shadow's storage tails through its owner."""
+        runtime = self._runtime()
+        runtime_resume = getattr(runtime, "resume", None)
+        if runtime_resume is not None:
+            runtime_resume()
+        if deadline is None:
+            deadline = time.monotonic() + 30
+        while (remaining := deadline - time.monotonic()) > 0:
+            try:
+                poll = runtime.submit(self._poll_tails)
+            except queue.Full:
+                pass
+            else:
+                if poll.result(timeout=remaining):
+                    return
+            time.sleep(0.001)
+        raise TimeoutError("Async store storage tails did not drain")
+
     def fence(self):
+        from flexkv.integration.sglang.comm import FlexKVScatterChannel as Channel
+
         if self.connector._sync_ctx.is_sync_leader:
             try:
                 runtime = self._runtime()
@@ -359,7 +388,16 @@ class StoreLedger:
                 time.sleep(0.001)
         if self.error:
             raise RuntimeError(self.error)
-        if self.poll_future is not None:
-            self.poll_future.result(timeout=30)
-            self.poll_future = None
+        status = {"error": ""}
+        if self.connector._sync_ctx.is_sync_leader:
+            try:
+                if self.poll_future is not None:
+                    self.poll_future.result(timeout=max(0, deadline - time.monotonic()))
+                    self.poll_future = None
+                self.drain_tails(deadline)
+            except Exception as exc:
+                status["error"] = repr(exc)
+        status = self._fanout(status, Channel.STORE_RESET)
+        if status["error"]:
+            raise RuntimeError(status["error"])
         self.generation += 1

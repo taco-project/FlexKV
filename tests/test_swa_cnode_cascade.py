@@ -16,15 +16,10 @@ import torch
 
 c_ext = pytest.importorskip("flexkv.c_ext")
 
-if not hasattr(c_ext, "LocalRadixTree"):
-    pytest.skip("LocalRadixTree not built (needs FLEXKV_ENABLE_P2P=1)",
-                allow_module_level=True)
-
 if "swa_host_slot" not in dir(c_ext.CRadixNode):
     pytest.skip("CRadixNode SWA bindings not present (rebuild c_ext)",
                 allow_module_level=True)
 
-from flexkv.cache.radix_remote import LocalRadixTree
 from flexkv.common.block import SequenceMeta
 
 pytestmark = pytest.mark.unit
@@ -39,11 +34,11 @@ def _block_hashes(token_ids: np.ndarray) -> torch.Tensor:
     return torch.from_numpy(seq.block_hashes.astype(np.int64))
 
 
-def _make_tree() -> LocalRadixTree:
-    return LocalRadixTree(tokens_per_block=TPB, max_num_blocks=1024)
+def _make_tree() -> c_ext.CRadixTreeIndex:
+    return c_ext.CRadixTreeIndex(tokens_per_block=TPB, max_num_blocks=1024)
 
 
-def _insert(tree: LocalRadixTree, token_ids: np.ndarray, base_block: int):
+def _insert(tree: c_ext.CRadixTreeIndex, token_ids: np.ndarray, base_block: int):
     """Insert a fresh sequence; return the new leaf CRadixNode."""
     num_blocks = len(token_ids) // TPB
     block_hashes = _block_hashes(token_ids)
@@ -70,8 +65,7 @@ class TestStep1Fields:
         tree = _make_tree()
         tokens = np.arange(0, TPB * 3, dtype=np.int64)
         node, _ = _insert(tree, tokens, 0)
-        node.swa_host_slot = 7
-        node.swa_tombstone = False
+        tree.set_swa(node, 7)
         assert node.swa_host_slot == 7
         assert node.swa_tombstone is False
 
@@ -120,8 +114,7 @@ class TestStep2Cascade:
         # Long sequence, then a sequence sharing a prefix to force a split.
         long_tokens = np.arange(0, TPB * 4, dtype=np.int64)
         node, _ = _insert(tree, long_tokens, 200)
-        node.swa_host_slot = 9
-        node.swa_tombstone = False
+        tree.set_swa(node, 9)
 
         # Shared first 2 blocks, divergent tail -> split of the existing node.
         shared = np.arange(0, TPB * 2, dtype=np.int64)
@@ -139,8 +132,7 @@ class TestStep2Cascade:
         tree = _make_tree()
         tokens = np.arange(0, TPB * 2, dtype=np.int64)
         node, _ = _insert(tree, tokens, 100)
-        node.swa_host_slot = 5
-        node.swa_tombstone = False
+        tree.set_swa(node, 5)
         buf = torch.zeros(64, dtype=torch.int64)
         tree.evict(buf, 64)
         assert 5 in tree.drain_freed_swa_slots()

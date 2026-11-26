@@ -54,6 +54,7 @@ bool CRadixNode::Compare::operator()(CRadixNode *a, CRadixNode *b) {
 CRadixNode::CRadixNode(CRadixTreeIndex *index, bool ready, int lock_cnt,
                        bool enable_block_node_ids) {
   assert(index != nullptr);
+  assert(lock_cnt >= 0);
 
   this->on_leaf = false;
   this->parent = nullptr;
@@ -79,6 +80,7 @@ CRadixNode::CRadixNode(CRadixTreeIndex *index, bool ready, int lock_cnt,
 
 CRadixNode::~CRadixNode() {
   assert(parent == nullptr);
+  assert(0 <= path_lock_cnt && path_lock_cnt <= lock_cnt);
 
   block_hashes.clear();
   physical_blocks.clear();
@@ -98,8 +100,12 @@ CRadixNode *CRadixNode::split(int prefix_length) {
   assert(prefix_length < size());
   assert(prefix_length > 0);
   assert(parent != nullptr);
+  assert(0 <= path_lock_cnt && path_lock_cnt <= lock_cnt);
   bool enable_block_node_ids = (block_node_ids != nullptr);
-  auto new_node = new CRadixNode(index, is_ready(), 0, enable_block_node_ids);
+  // Only locks released by an ancestor walk also cover the new parent.
+  auto new_node = new CRadixNode(index, is_ready(), path_lock_cnt,
+                                 enable_block_node_ids);
+  new_node->path_lock_cnt = path_lock_cnt;
   new_node->set_time(get_time());
   new_node->set_last_access_time(get_last_access_time());
   new_node->set_creation_time(get_creation_time());
@@ -147,10 +153,10 @@ CRadixNode *CRadixNode::split(int prefix_length) {
 }
 
 void CRadixNode::merge_child() {
-  auto child = children.begin()->second;
-
   assert(get_num_children() == 1);
-  assert(child->is_leaf());
+  auto child = children.begin()->second;
+  assert(!in_use());
+  assert(child->is_leaf() && !child->in_use());
 
   block_hashes.insert(block_hashes.end(), child->get_block_hashes().cbegin(),
                       child->get_block_hashes().cend());
@@ -200,6 +206,9 @@ void CRadixNode::merge_child() {
   child->clear_parent();
   index->remove_leaf(child);
   index->remove_node(child);
+  if (!index->is_root(this)) {
+    index->add_leaf(this);
+  }
 }
 
 std::pair<std::deque<int64_t> *, std::deque<HashType> *>
@@ -387,6 +396,7 @@ CRadixNode *
 CRadixTreeIndex::detach_leaf_collect(CRadixNode *node,
                                      std::vector<int64_t> &out_blocks,
                                      std::vector<int64_t> *out_hashes) {
+  assert(node->get_lock_cnt() == 0 && node->get_path_lock_cnt() == 0);
   auto parent = node->get_parent();
   assert(parent != nullptr);
   parent->remove_child(node->get_head_hash());
@@ -443,14 +453,11 @@ int CRadixTreeIndex::evict(torch::Tensor &evicted_blocks, int num_evicted) {
 int CRadixTreeIndex::evict(torch::Tensor &evicted_blocks,
                            torch::Tensor &evicted_block_hashes,
                            int num_evicted) {
-  // Accumulate ALL freed blocks/hashes in vectors (primary eviction + any I2
-  // tombstone cascade that overflows num_evicted), then resize_ the output
-  // tensors at the end — the cascade can free ancestors beyond num_evicted, so
-  // the pre-sized fixed buffer can no longer be indexed directly (mirrors the
-  // evict_swa() pattern).
+  // A whole SWA leaf and its tombstone ancestors can exceed num_evicted.
+  // Accumulate all blocks/hashes, then resize the output tensors as in evict_swa().
   std::vector<int64_t> freed_blocks;
   std::vector<int64_t> freed_hashes;
-  int has_evicted = 0; // counts only the primary (num_evicted-bounded) blocks
+  int has_evicted = 0; // counts primary leaf evictions, excluding cascades
 
   // Optimization: Batch build the priority queue to reduce overhead from O(N
   // log N) to O(N)
@@ -470,7 +477,9 @@ int CRadixTreeIndex::evict(torch::Tensor &evicted_blocks,
     auto node = candidate.top();
     candidate.pop();
 
-    if (node->size() > num_evicted - has_evicted) {
+    // Shrinking a ready SWA leaf would invalidate its tail snapshot and
+    // leave an unlocked tombstone leaf (I2). Evict the whole leaf instead.
+    if (!swa_enabled_ && node->size() > num_evicted - has_evicted) {
       auto [blocks, block_hashes] = node->shrink(num_evicted - has_evicted);
       for (auto it = blocks->begin(); it != blocks->end(); it++) {
         freed_blocks.push_back(*it);
@@ -481,9 +490,6 @@ int CRadixTreeIndex::evict(torch::Tensor &evicted_blocks,
       }
       delete blocks;
       delete block_hashes;
-      // SWA: node survives but its trailing range was removed, so any snapshot
-      // on it no longer covers the full range. Release the slot. (No cascade:
-      // the node still has children / is not deleted.)
       record_freed_swa_slot(node);
     } else {
       has_evicted += node->size();
@@ -586,7 +592,7 @@ CRadixNode *CRadixTreeIndex::inc_lock_ref(CRadixNode *node) {
   CRadixNode *swa_boundary = nullptr;
   CRadixNode *cur = node;
   while (cur != nullptr && !is_root(cur)) {
-    cur->lock(); // full_lock on every node from [node, root)
+    cur->lock_path_ref();
     // SWA-lock only the single deepest node carrying a live SWA.
     if (swa_boundary == nullptr && cur->has_swa()) {
       cur->inc_swa_lock_ref();
@@ -602,7 +608,7 @@ void CRadixTreeIndex::dec_lock_ref(CRadixNode *node, CRadixNode *swa_boundary,
                                    bool skip_swa) {
   CRadixNode *cur = node;
   while (cur != nullptr && !is_root(cur)) {
-    cur->unlock(); // asserts lock_cnt > 0
+    cur->unlock_path_ref();
     // Release the SWA lock only on the exact boundary node inc_lock_ref locked.
     if (!skip_swa && cur == swa_boundary && cur->get_swa_lock_ref() > 0) {
       cur->dec_swa_lock_ref();

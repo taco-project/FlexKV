@@ -1,4 +1,4 @@
-"""Checkpoint-time SWA sidebands must follow the exact FULL unmatched mask."""
+"""Checkpoint-time SWA sidebands must follow the stored prefix end."""
 
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -17,24 +17,22 @@ pytestmark = pytest.mark.unit
     [
         ([True] * 8, [40, 41, 42, 43]),
         ([False] * 4 + [True] * 4, [40, 41, 42, 43]),
-        ([True] * 4 + [False] * 4, None),
+        ([True] * 4 + [False] * 4, [40, 41, 42, 43]),
+        ([False] * 8, [40, 41, 42, 43]),
     ],
 )
-def test_store_uses_snapshot_with_full_mask_without_late_gpu_translation(mask, expected):
+def test_store_uses_exact_snapshot_tail_independent_of_full_mask(mask, expected):
     connector = leader()
     connector.page_size = 4
     connector.kv_manager.put_match.return_value = (17, np.asarray(mask))
     connector._build_swa_slot_mapping = MagicMock(side_effect=AssertionError("late translation"))
     indices = torch.arange(8, 16)
-    snapshot = torch.tensor([0, 0, 0, 0, 40, 41, 42, 43])
+    snapshot = torch.tensor([20, 21, 22, 23, 40, 41, 42, 43])
     assert connector.store_kv("request", list(range(8)), indices, swa_indices=snapshot) == 17
     launch = connector.kv_manager.launch.call_args.kwargs
     torch.testing.assert_close(launch["slot_mappings"][0], indices[np.asarray(mask)])
     actual = launch["swa_slot_mappings"][0]
-    if expected is None:
-        assert actual is None
-    else:
-        assert actual.tolist() == expected
+    assert actual.tolist() == expected
     connector._build_swa_slot_mapping.assert_not_called()
     assert connector._inflight_stores == {"request": 17}
 
