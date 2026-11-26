@@ -307,7 +307,8 @@ def get_version(commit):
     # The wheel scripts set this once at build start. Git time keeps separate
     # PEP 517 metadata and wheel invocations consistent without an explicit epoch.
     epoch = int(os.environ.get("SOURCE_DATE_EPOCH") or commit_epoch)
-    timestamp = datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y%m%d%H%M%S")
+    # The "t" keeps PEP 440 from stripping leading zeros from the time.
+    timestamp = datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y%m%d.t%H%M")
     return f"{public_version}+{normalize_branch(branch)}.git{commit}.{timestamp}"
 
 
