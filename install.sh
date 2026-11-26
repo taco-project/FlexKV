@@ -492,14 +492,17 @@ if [ "$BUILD_TYPE" = "debug" ]; then
 elif [ "$BUILD_TYPE" = "release" ]; then
     export FLEXKV_DEBUG=0
     info "Building release wheel..."
-    python3 setup.py bdist_wheel -v
-    # Install the built wheel
-    WHEEL_FILE=$(ls dist/flexkv-*.whl 2>/dev/null | head -n 1)
-    if [ -n "$WHEEL_FILE" ]; then
-        pip install "$WHEEL_FILE"
-    else
-        error "Wheel file not found in dist/"
-    fi
+    (
+        mkdir -p dist
+        wheel_dir=$(mktemp -d dist/.flexkv-wheel.XXXXXXXX)
+        trap 'rm -rf -- "$wheel_dir"' EXIT
+        SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(date -u +%s)}" \
+            python3 setup.py bdist_wheel -v --dist-dir "$wheel_dir"
+        set -- "$wheel_dir"/flexkv-*.whl
+        [ "$#" -eq 1 ] && [ -f "$1" ] || error "Expected exactly one newly built FlexKV wheel"
+        mv -- "$1" "dist/${1##*/}"
+        python3 -m pip install "dist/${1##*/}"
+    )
 fi
 success "FlexKV Python package installed."
 
