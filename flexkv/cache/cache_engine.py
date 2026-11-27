@@ -2088,6 +2088,7 @@ class GlobalCacheEngine:
             namespace: Optional[List[str]] = None,
             *,
             compact_result: bool = False,
+            unbound_gpu_slots: bool = False,
             prepared_remote_match: Optional[StoreMatch] = None) \
                 -> Tuple[TransferOpGraph, Union[np.ndarray, PutTokenRange], Callable, Dict, int]:
         self._check_input(token_ids, token_mask, slot_mapping)
@@ -2101,8 +2102,13 @@ class GlobalCacheEngine:
             block_start_idx, block_end_idx = self._get_block_range(token_mask)
             assert block_start_idx == 0
 
-        gpu_block_ids = self.slot_mapping_to_block_ids(slot_mapping,
-                                                       self.tokens_per_block)[:block_end_idx-block_start_idx]
+        if unbound_gpu_slots:
+            # Compact PUT match binds the real GPU blocks at launch.
+            gpu_block_ids = np.zeros(block_end_idx - block_start_idx, dtype=slot_mapping.dtype)
+        else:
+            gpu_block_ids = self.slot_mapping_to_block_ids(
+                slot_mapping, self.tokens_per_block
+            )[:block_end_idx - block_start_idx]
 
         if isinstance(prepared_remote_match, PreparedStoreMatch):
             sequence_meta = prepared_remote_match.sequence
@@ -3535,8 +3541,9 @@ class GlobalCacheEngine:
             return
         assert token_mask.ndim == 1
         assert token_ids.size == token_mask.size, f"token_ids.size={token_ids.size}, token_mask.size={token_mask.size}"
-        assert slot_mapping.size == token_mask.sum(), \
-            f"slot_mapping.size={slot_mapping.size}, token_mask.sum()={token_mask.sum()}"
+        assert slot_mapping.size == (
+            np.count_nonzero(token_mask) if token_mask.dtype == np.bool_ else token_mask.sum()
+        ), f"slot_mapping.size={slot_mapping.size}, token_mask.sum()={token_mask.sum()}"
 
     @staticmethod
     def slot_mapping_to_block_ids(slot_mapping: np.ndarray, tokens_per_block: int) -> np.ndarray:
@@ -3551,6 +3558,10 @@ class GlobalCacheEngine:
 
     def _get_block_range(self,
                          token_mask: np.ndarray) -> Tuple[int, int]:
+        if token_mask.dtype == np.bool_ and token_mask.size and token_mask[-1]:
+            # The final token already gives the upper bound, even with holes.
+            first = int(token_mask.argmax())
+            return first // self.tokens_per_block, (token_mask.size - 1) // self.tokens_per_block + 1
         mask_idx = np.where(token_mask)[0]
         if len(mask_idx) == 0:
             return 0, 0

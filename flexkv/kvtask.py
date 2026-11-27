@@ -413,10 +413,14 @@ class KVTaskManager:
             raise ValueError(f"Task ID {task_id} already exists")
         task_mask = token_mask
         if task_mask is None:
-            # Preserve the stored mask while allowing put() to use the known full range.
-            task_mask = np.ones_like(token_ids)
             page_size = self.cache_engine.tokens_per_block
-            task_mask[token_ids.size // page_size * page_size:] = False
+            aligned = token_ids.size // page_size * page_size
+            if compact_result and is_fake_slot_mapping and aligned == token_ids.size:
+                # The batch builder consumes this read-only broadcast view of the all-valid mask.
+                task_mask = np.broadcast_to(np.ones((), dtype=token_ids.dtype), token_ids.shape)
+            else:
+                task_mask = np.ones_like(token_ids)
+                task_mask[aligned:] = False
         graph, return_mask, callback, op_callback_dict, task_end_op_id = self.cache_engine.put(
             request_id=task_id,
             token_ids=token_ids,
@@ -425,6 +429,7 @@ class KVTaskManager:
             dp_client_id=dp_client_id,
             namespace=namespace,
             prepared_remote_match=prepared_remote_match,
+            unbound_gpu_slots=compact_result and is_fake_slot_mapping and token_mask is None,
             compact_result=compact_result)
         self.tasks[task_id] = KVTask(
             task_id=task_id,
@@ -1649,7 +1654,11 @@ class KVTaskEngine(KVTaskManager):
                   skip_empty: bool = False,
                   prepared_remote_match: Optional[StoreMatch] = None) -> Tuple[int, Union[np.ndarray, PutTokenRange]]:
         self._update_tasks(timeout=0)
-        fake_slot_mapping = np.zeros_like(token_ids)
+        if compact_result and token_mask is None:
+            # This broadcast placeholder is read-only. Real GPU slots are bound at launch.
+            fake_slot_mapping = np.broadcast_to(np.zeros((), dtype=token_ids.dtype), token_ids.shape)
+        else:
+            fake_slot_mapping = np.zeros_like(token_ids)
         result_task_id, return_mask = self._put_match_impl(token_ids,
                                                            fake_slot_mapping,
                                                            is_fake_slot_mapping=True,
