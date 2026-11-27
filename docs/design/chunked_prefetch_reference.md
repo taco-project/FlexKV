@@ -6,7 +6,7 @@ This reference retains the detailed interface and ownership contracts.
 When chunked prefetch is enabled, SGLang routes the configured `wait_complete`
 policy to the original whole-task `prefetch_async` API and disables the chunk
 runtime before creating KVManager.
-`timeout` and `best_effort` use the session API below. An explicit FlexKV policy
+`timeout`, `best_effort`, and `dynamic_etc` use the session API below. An explicit FlexKV policy
 takes precedence over SGLang's policy argument. The explicit session API retains
 its existing `wait_complete` support for direct callers; SGLang's whole-task
 route does not use it. An external KVServer retains its own runtime configuration;
@@ -16,19 +16,21 @@ enable chunking or deadline-based stopping.
 
 ## Scope and semantics
 
-This opt-in implementation adds `wait_complete`, `timeout`, and `best_effort` to
-node-local Mooncake → CPU prefetch, including Full+SWA checkpoint publication.
+This opt-in implementation adds chunked policies to node-local Mooncake → CPU
+prefetch, including Full+SWA checkpoint publication.
 The existing prefetch API remains available. SSD, P2P, multi-node and TRT remote
 mode are rejected when chunked prefetch is enabled. SWA requires the C++ radix
 engine and registered SWA transfer buffers; multi-group state also requires the
-adapter-inferred `SWAPoolConfig.snapshot_bytes` for reservation accounting. No transfer-worker code, GPU kernel,
-`TransferOp` schema, or existing graph submission/result wire format is changed.
+adapter-inferred `SWAPoolConfig.snapshot_bytes` for reservation accounting. No GPU
+kernel or graph submission protocol changes; Mooncake read results carry an
+optional worker-side bandwidth sample.
 
 | Policy | When admission stops | When the caller may consume the result |
 | --- | --- | --- |
 | `wait_complete` | All planned chunks claimed, or backend/capacity failure | All claimed graphs have reached terminal and publication has finished |
 | `timeout` | Monotonic budget expires; checked again immediately before claim | After the claimed window drains |
 | `best_effort` | Scheduler demand, when the request is considered for admission | After the claimed window drains |
+| `dynamic_etc` | Queued scheduler chooses recompute, or the hard deadline expires | Queued admission can use the committed prefix while the claimed window drains |
 
 `timeout` bounds admission, **not total response latency**. The sealed window
 includes graphs in the local outbox, IPC pipe, transfer-manager queue, and worker.
@@ -165,6 +167,37 @@ takes precedence over these environment-backed UserConfig values.
 Timeout budget is `min(max_s, base_s + per_ki_s * candidate_tokens / 1024)`;
 `timeout_budget_s` overrides the formula. Configuration policy wins over SGLang's
 `--hicache-storage-prefetch-policy` when both are supplied.
+
+For queued PP=1 prefetch, `policy: "dynamic_etc"` enables RECS on the sync
+leader and keeps this timeout as a hard safety deadline. The scheduler may call
+`configure_recs_prefetch(prefill_throughput_tps=...)` and then
+`update_recs_signals(gpu_queue_wait_s=..., h2d_bw_bps=..., pd_inflight_bytes=..., pd_bw_bps=...)`.
+The prefill model also accepts `(linear, attention)` cost coefficients or a
+callable `estimate_prefill_s(total_tokens, cached_tokens)` in seconds. Without
+signals, RECS uses a linear prior of 80k tokens/s, a 4 GB/s storage prior, and no
+H2D or P→D penalty. Unresolved metadata does not advertise an L3 target.
+
+`enable_partial_fetch` permits proactive selection of a reusable prefix when
+fetching it and recomputing the suffix is preferable to a full fetch or full
+recompute. `slo_target_s` optionally constrains that choice; zero disables the
+SLO constraint. The coordinator applies the chosen boundary via `cap_target`,
+respecting block or SWA checkpoint alignment and already submitted work.
+Set `FLEXKV_RECS_TRACE_FILE` to a writable JSONL path to asynchronously record
+changes in RECS decisions and runtime signals on the sync leader.
+
+`observed_l3_prefix_end(rid)` returns the replicated predicted absolute prefix
+end while RECS waits, or the committed L3 prefix after fallback. It is a reporting
+hint, not a cache lease or a substitute for foreground lookup. Fallback stops
+new chunks and publishes the existing contiguous prefix without waiting for the
+remaining DMA to drain. Detached buffers are retained until completion and then
+discarded. `get_recs_metrics()` reports worker-native versus owner-visible read
+bandwidth, reserved bytes, tail risk, and committed versus discarded reservation
+bytes. Owner-visible bandwidth includes transfer queueing and completion delivery.
+
+For experiments only, `FLEXKV_TEST_SIM_L3_BW_GBPS` paces completion visibility
+at decimal GB/s. `FLEXKV_TEST_L3_STALL_PROB` and `FLEXKV_TEST_L3_STALL_MS`
+delay the first chunk of selected sessions; selection is deterministic for a
+fixed coordinator epoch and session ID. Neither hook slows or cancels actual DMA.
 
 The SGLang changes are proposed in
 [review PR XingLiu1/sglang#6](https://github.com/XingLiu1/sglang/pull/6),
@@ -346,3 +379,40 @@ classification, error-detail logging and API annotation changes; exact source
 differences are retained in the run evidence. GPU teardown emitted a PyTorch CUDA
 IPC warning; after process exit each GPU used 4 MiB at 0% utilization, and after
 stopping the dedicated keeper/container all eight GPUs used 0 MiB with no GPU processes.
+
+### RECS observability
+
+SGLang exports `sglang:recs_*` through its scheduler `/metrics` endpoint. The
+FlexKV owner records session outcomes on transitions and includes them in the
+existing immutable queued snapshot; its existing metrics delta replicates the
+snapshot to scheduler ranks. `full_fetch_sessions`, `partial_fetch_sessions`,
+`fallback_sessions`, and `deadline_sessions` count sessions, not advisor polls.
+A tightened cap adds only the incremental saved tokens. A deadline is not also
+counted as a RECS fallback. A session can be counted as partial and later as
+fallback if both transitions occurred.
+
+Scheduler reporting samples snapshots periodically and updates prebound
+Prometheus children there. Transfer bytes are classified as committed or wasted;
+P-to-D gauges and reroutes come from the transfer-pressure snapshot. Cumulative
+counter deltas are reset-aware. Scheduler IO yield is accumulated as plain
+scalars and flushed with the periodic report. With metrics disabled, yield
+accounting is skipped; none of the RECS advisor, coordinator tick or transfer
+enqueue paths invokes a Prometheus client. Session transition accounting and the
+reroute scalar still perform small amounts of CPU work; this is not a claim of
+literally zero instruction overhead. Target-device performance and real P/D
+metrics must be validated separately.
+
+The scheduler series are `sglang:recs_l3_scheduler_visible_bw_bytes_per_s`,
+`sglang:recs_l3_native_bw_bytes_per_s`, `sglang:recs_l3_reserved_bytes`,
+`sglang:recs_l3_tail_excess_seconds`, `sglang:recs_l3_stall_ewma`,
+`sglang:recs_l3_stalled_chunks`, `sglang:recs_l3_query_p90_seconds`,
+`sglang:recs_l3_transfer_bytes_total` (`outcome=committed|wasted`),
+`sglang:recs_prefetch_decisions_total` (`action=full_fetch|partial_fetch|seal_fallback|deadline`),
+`sglang:recs_partial_fetch_saved_tokens_total`,
+`sglang:recs_prefill_estimated_tok_per_s`,
+`sglang:recs_prefill_attention_quad_ms_per_32k`, `sglang:recs_pd_inflight_bytes`,
+`sglang:recs_pd_ewma_bw_bytes_per_s`, `sglang:recs_pd_stalled_shards`,
+`sglang:recs_pd_max_shard_stall_seconds`, and `sglang:recs_pd_shard_reroutes_total`.
+An active cap/fallback/deadline sample is visible on the next reporting interval;
+labels identify scheduler instances and must not be summed across ranks without
+considering replicated prefetch state.

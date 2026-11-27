@@ -18,6 +18,7 @@ Three public objects are exposed:
 from __future__ import annotations
 
 import os
+import math
 import threading
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import suppress
@@ -270,6 +271,12 @@ class MooncakeStoreClient:
 
     def __init__(self, config: MooncakeStoreConfig, query_only: bool = False) -> None:
         self._config = config
+        self._bw_limit_bps = float(os.getenv("FLEXKV_REMOTE_BW_LIMIT_MBPS", "0") or 0.0) * 1e6
+        if not math.isfinite(self._bw_limit_bps) or self._bw_limit_bps < 0:
+            raise ValueError("FLEXKV_REMOTE_BW_LIMIT_MBPS must be finite and nonnegative")
+        if self._bw_limit_bps > 0:
+            self._bw_next_free_ts = 0.0
+            self._bw_lock = threading.Lock()
         concurrency = int(os.getenv("FLEXKV_MOONCAKE_GET_CONCURRENCY", "1"))
         if not 1 <= concurrency <= 8:
             raise ValueError("FLEXKV_MOONCAKE_GET_CONCURRENCY must be in [1, 8]")
@@ -636,7 +643,20 @@ class MooncakeStoreClient:
         # Serialize outer callers too: the aggregate byte bound applies to this
         # client, rather than multiplying with concurrent batch_get invocations.
         with self._get_lock:
-            return self._batch_get_bounded(key_strs, buffer_ptrs, buffer_sizes)
+            results = self._batch_get_bounded(key_strs, buffer_ptrs, buffer_sizes)
+        if self._bw_limit_bps > 0:
+            if not self._query_only:
+                total_bytes = sum(size for size, ok in zip(buffer_sizes, results) if ok)
+                if total_bytes:
+                    needed_s = total_bytes / self._bw_limit_bps
+                    with self._bw_lock:
+                        now = time.monotonic()
+                        target = max(now, self._bw_next_free_ts) + needed_s
+                        self._bw_next_free_ts = target
+                        sleep_s = target - time.monotonic()
+                    if sleep_s > 0:
+                        time.sleep(sleep_s)
+        return results
 
     def _batch_get_bounded(
         self, key_strs: List[str], buffer_ptrs: List[int], buffer_sizes: List[int]

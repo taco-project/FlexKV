@@ -1,6 +1,8 @@
 """One pool-wide prefetch byte policy shared by backend and serving adapters."""
 
 from dataclasses import dataclass
+import math
+import os
 from typing import Optional
 
 
@@ -46,6 +48,9 @@ def resolve_prefetch_budget(model, cache, *, cpu_blocks: Optional[int] = None,
     # Reserve half the Full-KV pool for foreground work, plus one block.
     # Round the half-pool bound down to whole blocks before subtracting the
     # spare block. Sidecars consume this same credit conservatively.
-    capacity_blocks = max(0, cpu_blocks // 2 - 1)
+    ratio = float(os.getenv("FLEXKV_PREFETCH_MAX_L2_RATIO", "0.5"))
+    if not math.isfinite(ratio) or not 0.0 < ratio <= 0.85:
+        raise ValueError("FLEXKV_PREFETCH_MAX_L2_RATIO must be in (0, 0.85]")
+    capacity_blocks = max(0, (cpu_blocks // 2 if ratio == 0.5 else int(cpu_blocks * ratio)) - 1)
     limit = min(configured_limit, capacity_blocks * block_bytes)
     return PrefetchBudget(cache.tokens_per_block, block_bytes, swa_bytes, limit)

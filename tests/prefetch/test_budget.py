@@ -269,3 +269,73 @@ def test_clients_share_the_backend_pin_budget(geometry):
         assert tail.pinned_bytes == 0
     finally:
         planner.executor.shutdown()
+
+
+@pytest.mark.parametrize("ratio, blocks, expected", [("0.5", 5, 1), ("0.75", 10, 6), ("0.85", 10, 7)])
+def test_l2_pool_ratio_override(geometry, monkeypatch, ratio, blocks, expected):
+    monkeypatch.setenv("FLEXKV_PREFETCH_MAX_L2_RATIO", ratio)
+    _, model, cache = geometry
+    cache.num_cpu_blocks = blocks
+    assert resolve_prefetch_budget(model, cache).byte_limit == expected * GIB
+
+
+@pytest.mark.parametrize("ratio", ["0", "-1", "0.86", "nan", "inf", "bad"])
+def test_invalid_l2_pool_ratio_rejected(geometry, monkeypatch, ratio):
+    monkeypatch.setenv("FLEXKV_PREFETCH_MAX_L2_RATIO", ratio)
+    _, model, cache = geometry
+    with pytest.raises(ValueError):
+        resolve_prefetch_budget(model, cache)
+
+
+def test_bootstrap_query_worker_limit_allows_parallel_work(geometry, monkeypatch):
+    monkeypatch.setenv("FLEXKV_PREFETCH_BOOTSTRAP_QUERY_WORKERS", "2")
+    planner, _ = planner_fixture(geometry)
+    rendezvous = threading.Barrier(2, timeout=2)
+    try:
+        a = planner._bootstrap_executor.submit(rendezvous.wait)
+        b = planner._bootstrap_executor.submit(rendezvous.wait)
+        a.result(timeout=3)
+        b.result(timeout=3)
+        assert planner._bootstrap_workers == 2
+    finally:
+        planner.shutdown()
+
+
+@pytest.mark.parametrize("workers", ["0", "9", "bad"])
+def test_bootstrap_query_worker_limit_validation(geometry, monkeypatch, workers):
+    monkeypatch.setenv("FLEXKV_PREFETCH_BOOTSTRAP_QUERY_WORKERS", workers)
+    with pytest.raises(ValueError):
+        planner_fixture(geometry)
+
+
+def test_parallel_bootstrap_tracks_one_client_per_worker(geometry, monkeypatch):
+    import numpy as np
+    import flexkv.external.mooncake_store_utils as store_utils
+
+    monkeypatch.setenv("FLEXKV_PREFETCH_BOOTSTRAP_QUERY_WORKERS", "2")
+    barrier = threading.Barrier(2, timeout=3)
+    created = []
+
+    class Client:
+        def __init__(self, config, query_only):
+            assert query_only
+            created.append(self)
+
+        def batch_exists(self, keys):
+            barrier.wait()
+            return len(keys)
+
+    monkeypatch.setattr(store_utils, "MooncakeStoreClient", Client)
+    monkeypatch.setattr(store_utils.MooncakeStoreConfig, "from_file", lambda *a, **k: None)
+    planner, _ = planner_fixture(geometry)
+    planner.cache.remote_cache_engine = NS(_build_pool_key=lambda value, kind: value)
+    contexts = [NS(cancel_query=threading.Event(), sequence=NS(num_blocks=1, block_hashes=np.array([1])),
+                   bootstrap_prefix=None, bootstrap=True, swa_aware=False, query_lock=threading.Lock(),
+                   checkpoints=(), query_published=False) for _ in range(2)]
+    try:
+        futures = [planner._bootstrap_executor.submit(planner._query, ctx) for ctx in contexts]
+        assert [f.result(timeout=4)[1] for f in futures] == [1, 1]
+        assert len(created) == 2
+        assert set(planner._bootstrap_clients) == set(created)
+    finally:
+        planner.shutdown()

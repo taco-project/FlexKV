@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field, replace
 import logging
+import os
 from queue import Full
 from threading import Lock
 import time
@@ -10,6 +11,7 @@ from typing import Mapping, NamedTuple, Optional, Tuple
 
 import numpy as np
 
+from .recs import StorageRuntimeMetrics
 from .types import PrefetchOptions
 
 
@@ -49,6 +51,31 @@ class QueuedPrefetchResult(NamedTuple):
     l3_loaded_spans: Tuple[Tuple[int, int], ...]
 
 
+@dataclass(frozen=True, slots=True)
+class QueuedJobProgress:
+    total_tokens: int
+    start: int
+    target: Optional[int]
+    committed: int
+    inflight_bytes: int
+    remaining_bytes: int
+    read_started_at: Optional[float]
+    created_at: float
+    query_pending: bool = False
+    stalled_since: Optional[float] = None
+    stopping: bool = False
+    candidate_start: int = 0
+    local_h2d_bytes: int = 0
+    inflight_started_at: Optional[float] = None
+    inflight_chunk_bytes: int = 0
+    checkpoints: Tuple[int, ...] = ()
+    block_size: int = 256
+    min_load_tokens: int = 0
+    cursor_tokens: int = 0
+    swa_aware: bool = False
+    ahead_inflight_bytes: Optional[int] = None
+
+
 @dataclass(frozen=True)
 class QueuedPrefetchState:
     epoch: Tuple[str, int]
@@ -58,6 +85,8 @@ class QueuedPrefetchState:
     reading: Mapping[int, Tuple[float, int]] = field(default_factory=dict)
     query_p90_s: Optional[float] = None
     formal_query_backlog: bool = False
+    jobs_progress: Mapping[int, QueuedJobProgress] = field(default_factory=dict)
+    storage_metrics: StorageRuntimeMetrics = field(default_factory=StorageRuntimeMetrics)
 
 
 class QueuedPrefetch:
@@ -70,6 +99,11 @@ class QueuedPrefetch:
         self._generation = 0
         self._published_revision = None
         self._state = None
+        options = getattr(getattr(coordinator.backend, "engine", None), "_prefetch_options", None)
+        default_limit = 4 if getattr(options, "policy", None) == "dynamic_etc" else 1
+        self.formal_query_backlog_limit = int(os.getenv("FLEXKV_PREFETCH_FORMAL_QUERY_BACKLOG_LIMIT", str(default_limit)))
+        if self.formal_query_backlog_limit < 0:
+            raise ValueError("FLEXKV_PREFETCH_FORMAL_QUERY_BACKLOG_LIMIT must be nonnegative")
         self.batch_limit = coordinator.max_batch_graphs
         coordinator.separate_result_budget()
         self.publish()
@@ -82,17 +116,17 @@ class QueuedPrefetch:
             ) from self._runtime.error
         return self._state
 
-    def submit(self, requests, releases):
+    def submit(self, requests, releases, *, seal_jobs=(), cap_targets=()):
         """Enqueue one batch, or return None when the task inbox is full."""
-        requests, releases = tuple(requests), tuple(releases)
+        requests, releases, seal_jobs, cap_targets = tuple(requests), tuple(releases), tuple(seal_jobs), tuple(cap_targets)
         try:
             if any(req.bootstrap_query is not None for req in requests):
-                return self._submit_bootstrap(requests, releases)
-            return self._runtime.submit(self._apply, requests, releases)
+                return self._submit_bootstrap(requests, releases, seal_jobs, cap_targets)
+            return self._runtime.submit(self._apply, requests, releases, None, seal_jobs, cap_targets)
         except Full:
             return None
 
-    def _submit_bootstrap(self, requests, releases):
+    def _submit_bootstrap(self, requests, releases, seal_jobs, cap_targets):
         # Start exists from the submitting thread. An earlier L2 command may
         # still own the runtime; the result is visible even before _apply runs.
         backend = self._coordinator.backend
@@ -131,7 +165,7 @@ class QueuedPrefetch:
                 self._dispatching.difference_update(claimed_ids)
 
         future = self._runtime.submit_with_setup(
-            dispatch, self._apply, requests, releases, contexts
+            dispatch, self._apply, requests, releases, contexts, seal_jobs, cap_targets
         )
         future.add_done_callback(discard_unclaimed)
         return future
@@ -143,9 +177,17 @@ class QueuedPrefetch:
         self._generation += 1
         self._apply((), tuple(self._handles))
 
-    def _apply(self, requests, releases, contexts=None):
+    def _apply(self, requests, releases, contexts=None, seal_jobs=(), cap_targets=()):
         # Runs only on the TaskRuntime owner, like tick and the DMA callbacks.
         coordinator = self._coordinator
+        for job_id, cap in cap_targets:
+            entry = self._handles.get(job_id)
+            if entry is not None:
+                coordinator.cap_target(entry[0], cap)
+        for job_id in seal_jobs:
+            entry = self._handles.get(job_id)
+            if entry is not None:
+                coordinator.seal_fallback(entry[0])
         for job_id in releases:
             entry = self._handles.pop(job_id, None)
             if entry is not None:
@@ -201,27 +243,80 @@ class QueuedPrefetch:
         revision = (epoch, coordinator.session_revision)
         if revision == self._published_revision:
             return
-        pending, ready, reading = set(), {}, {}
+        pending, ready, reading, jobs_progress = set(), {}, {}, {}
         formal_queries = 0
         read_p90 = self._p90(coordinator.read_latency)
+        now = coordinator.clock()
+        block_size = getattr(coordinator.backend, "block_size", 1)
+        block_bytes = getattr(coordinator.backend, "block_bytes", block_size)
+        submitted_bytes = 0
+        last_read_prefix = {} if coordinator.chunk_reads else None
+        for graph_id in coordinator.chunk_reads:
+            owner = coordinator.graphs[graph_id]
+            chunk = owner.chunks[graph_id]
+            if not chunk.done:
+                submitted_bytes += chunk.nbytes
+                last_read_prefix[owner.handle] = submitted_bytes
         for job_id, (handle, queried_tokens) in tuple(self._handles.items()):
             session = coordinator.sessions.get(handle)
             if session is None or session.released or session.discard_result:
                 del self._handles[job_id]
             elif session.terminal_at is None:
                 pending.add(job_id)
-                if session.bootstrap_query is None:
-                    future = getattr(session.context, "future", None)
-                    if future is not None and not future.done():
-                        formal_queries += 1
-                if (
-                    read_p90 is not None
-                    and session.read_started_at is not None
-                    and session.reason == "complete"
-                    and session.committed < session.target
-                ):
+                future = getattr(session.context, "future", None)
+                scanning = future is not None and not future.done()
+                if session.bootstrap_query is None and scanning and session.reason is None:
+                    formal_queries += 1
+                start = session.start if session.target is not None else session.options.candidate_start_token
+                committed = max(start, coordinator.backend.result_end(session.context, session.committed))
+                inflight_bytes = 0
+                active_read_bytes = 0
+                stalled_since = None
+                inflight_started_at = None
+                inflight_chunk_bytes = 0
+                for graph_id, chunk in session.chunks.items():
+                    inflight_bytes += chunk.nbytes
+                    read = coordinator.chunk_reads[graph_id]
+                    if not chunk.done:
+                        active_read_bytes += chunk.nbytes
+                        if inflight_started_at is None:
+                            inflight_started_at = read.submitted_at
+                            inflight_chunk_bytes = chunk.nbytes
+                        if read.stalled and stalled_since is None:
+                            stalled_since = read.submitted_at
+                # The prefix through our last unfinished read includes all of
+                # our own active reads. A new read would go at the tail.
+                ahead = (last_read_prefix[handle] - active_read_bytes
+                         if active_read_bytes else submitted_bytes)
+                remaining_bytes = inflight_bytes + self._unsubmitted_bytes(coordinator, session)
+                candidate_start = session.options.candidate_start_token
+                local_h2d_bytes = max(0, committed - max(start, candidate_start)) // block_size * block_bytes
+                context = session.context
+                lock = getattr(context, "query_lock", None)
+                if lock is not None:
+                    with lock:
+                        checkpoints = tuple(context.checkpoints)
+                else:
+                    checkpoints = tuple(getattr(context, "checkpoints", ()))
+                jobs_progress[job_id] = QueuedJobProgress(
+                    queried_tokens, start, session.target, committed, inflight_bytes,
+                    remaining_bytes, session.read_started_at, session.created,
+                    session.target is None or scanning, stalled_since,
+                    session.reason not in (None, "complete"),
+                    candidate_start, local_h2d_bytes, inflight_started_at, inflight_chunk_bytes,
+                    checkpoints, block_size, session.options.min_load_tokens, session.cursor,
+                    getattr(context, "swa_aware", False), ahead,
+                )
+                if session.fallback and committed > start:
+                    ready[job_id] = QueuedPrefetchResult(queried_tokens, 0, ((start, committed),))
+                if (session.read_started_at is not None and session.reason in (None, "complete")
+                        and session.committed < session.target and stalled_since is None):
+                    ready_at = (
+                        now + remaining_bytes / coordinator.storage.bw_eff_bps
+                        if read_p90 is None else session.read_started_at + read_p90
+                    )
                     reading[job_id] = (
-                        session.read_started_at + read_p90,
+                        ready_at,
                         session.target - session.start,
                     )
             else:
@@ -233,13 +328,38 @@ class QueuedPrefetch:
                         if snapshot.outcome == "complete" else 0,
                         snapshot.l3_loaded_spans,
                     )
+        query_p90 = self._p90(coordinator.query_latency)
         self._state = QueuedPrefetchState(
             epoch,
             coordinator.available_sessions(),
             frozenset(pending),
             MappingProxyType(ready),
             MappingProxyType(reading),
-            self._p90(coordinator.query_latency),
-            formal_queries > 1,
+            query_p90,
+            formal_queries > self.formal_query_backlog_limit,
+            MappingProxyType(jobs_progress),
+            coordinator.storage.metrics(
+                reserved_bytes=coordinator.reserved_bytes,
+                query_p90_s=query_p90 if query_p90 is not None else max(coordinator.query_latency, default=None),
+                stalled_chunks=coordinator.stalled_chunks,
+                full_fetch_sessions=coordinator.full_fetch_sessions,
+                partial_fetch_sessions=coordinator.partial_fetch_sessions,
+                partial_fetch_saved_tokens=coordinator.partial_fetch_saved_tokens,
+                fallback_sessions=coordinator.fallback_sessions,
+                deadline_sessions=coordinator.deadline_sessions,
+            ),
         )
         self._published_revision = revision
+
+    @staticmethod
+    def _unsubmitted_bytes(coordinator, session):
+        if session.target is None or session.reason is not None or session.cursor >= session.target:
+            return 0
+        backend = coordinator.backend
+        block_size = getattr(backend, "block_size", 1)
+        block_bytes = getattr(backend, "block_bytes", block_size)
+        blocks = (session.target - session.cursor) // block_size
+        return (
+            blocks * block_bytes
+            + (getattr(backend, "swa_slot_bytes", 0) if session.options.swa_aware else 0)
+        )

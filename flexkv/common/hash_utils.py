@@ -1,12 +1,10 @@
 import ctypes
+from functools import lru_cache
 import time
 from typing import NewType, Optional
 
 import numpy as np
 import torch
-
-from flexkv import c_ext
-
 
 HashType = NewType('HashType', int)
 _DTYPE_CACHE: dict[np.dtype, torch.dtype] = {}
@@ -33,10 +31,14 @@ def _as_c_tensor_no_warn(array: np.ndarray) -> torch.Tensor:
 
 
 def get_hash_size() -> int:
+    from flexkv import c_ext
+
     return int(c_ext.get_hash_size())
 
 class Hasher:
     def __init__(self) -> None:
+        from flexkv import c_ext
+
         self.hasher = c_ext.Hasher()
 
     def reset(self) -> None:
@@ -48,22 +50,28 @@ class Hasher:
     def digest(self) -> HashType:
         return HashType(self.hasher.digest())
 
-_HASHER = Hasher()
+@lru_cache(maxsize=1)
+def _shared_hasher() -> Hasher:
+    return Hasher()
 
 def hash_array(array: np.ndarray) -> HashType:
-    _HASHER.reset()
-    _HASHER.update(array)
-    return HashType(_HASHER.digest())
+    hasher = _shared_hasher()
+    hasher.reset()
+    hasher.update(array)
+    return hasher.digest()
 
 def hash_array_with_prefix(array: np.ndarray, prefix: int) -> HashType:
     """Hash array with a prefix value (e.g., device type) to avoid collisions."""
-    _HASHER.reset()
+    hasher = _shared_hasher()
+    hasher.reset()
     # Add prefix as a single-element array to the hash
-    _HASHER.update(np.array([prefix], dtype=np.int64))
-    _HASHER.update(array)
-    return HashType(_HASHER.digest())
+    hasher.update(np.array([prefix], dtype=np.int64))
+    hasher.update(array)
+    return hasher.digest()
 
 def gen_hashes(token_ids: np.ndarray, tokens_per_block: int, hasher: Optional[Hasher] = None) -> np.ndarray:
+    from flexkv import c_ext
+
     block_hashes = np.zeros(token_ids.size // tokens_per_block, dtype=np.uint64)
     if hasher is None:
         hasher = Hasher()

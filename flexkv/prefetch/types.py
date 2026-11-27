@@ -98,7 +98,7 @@ class PrefetchSnapshot:
 @dataclass(frozen=True)
 class PrefetchCapabilities:
     protocol_version: int = 1
-    policies: Tuple[str, ...] = ("wait_complete", "timeout", "best_effort")
+    policies: Tuple[str, ...] = ("wait_complete", "timeout", "best_effort", "dynamic_etc")
     stop_and_drain: bool = True
     partial_dense: bool = True
     partial_swa_checkpoints: bool = False

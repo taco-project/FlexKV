@@ -45,4 +45,5 @@ def _best_effort(event, now, deadline):
 
 register_prefetch_policy("wait_complete", _wait_complete)
 register_prefetch_policy("timeout", _timeout)
+register_prefetch_policy("dynamic_etc", _timeout)
 register_prefetch_policy("best_effort", _best_effort)

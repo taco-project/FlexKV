@@ -101,6 +101,60 @@ def finish(coordinator, chunk, success=None):
     coordinator.on_completion(completion)
 
 
+def test_dynamic_srpt_finishes_equal_burst_earlier_than_round_robin():
+    def completion_times(policy):
+        clock, backend = Clock(), Backend(target=12)
+        coordinator = PrefetchCoordinator(backend, clock=clock, max_batch_graphs=2)
+        options = PrefetchOptions(
+            policy=policy, chunk_max_blocks=4, max_inflight_chunks=2, timeout_budget_s=5,
+        )
+        handles = [coordinator.start(range(12), options) for _ in range(4)]
+        for index in range(12):
+            coordinator.tick()
+            # One shared link completes one queued chunk every 10 ms.
+            clock.now += 0.01
+            finish(coordinator, backend.sent[index])
+        coordinator.tick()
+        return [coordinator.sessions[handle].terminal_at for handle in handles]
+
+    rr = completion_times("wait_complete")
+    srpt = completion_times("dynamic_etc")
+    assert min(srpt) <= 0.8 * min(rr)
+    assert sum(srpt) < sum(rr)
+
+
+def test_dynamic_srpt_promotes_an_aged_long_session_over_new_short_sessions():
+    clock, backend = Clock(), Backend(target=100)
+    coordinator = PrefetchCoordinator(backend, clock=clock, max_batch_graphs=1)
+    options = PrefetchOptions(
+        policy="dynamic_etc", chunk_max_blocks=4, max_inflight_chunks=2, timeout_budget_s=5,
+    )
+    old = coordinator.start(range(100), options)
+    coordinator.tick()
+    finish(coordinator, backend.sent[-1])
+    backend.target = 4
+    clock.now = 0.001
+    short = coordinator.start(range(4), options)
+    coordinator.tick()
+    assert coordinator.graphs[backend.sent[-1].graph.graph_id].handle == short
+    finish(coordinator, backend.sent[-1])
+    clock.now = 0.51
+    coordinator.start(range(4), options)
+    coordinator.tick()
+    assert coordinator.graphs[backend.sent[-1].graph.graph_id].handle == old
+
+
+def test_dynamic_srpt_pipelines_top_session_after_first_pass():
+    backend = Backend(target=16)
+    coordinator = PrefetchCoordinator(backend, max_batch_graphs=4)
+    options = PrefetchOptions(policy="dynamic_etc", chunk_max_blocks=4, max_inflight_chunks=3)
+    first, second = (coordinator.start(range(16), options) for _ in range(2))
+    assert coordinator.tick() == 4
+    assert [coordinator.graphs[chunk.graph.graph_id].handle for chunk in backend.sent] == [
+        first, second, first, first,
+    ]
+
+
 def test_peer_io_holding_all_credits_is_not_a_permanent_cache_miss():
     b = Backend(target=4)
     c = PrefetchCoordinator(b, max_reserved_bytes=4)

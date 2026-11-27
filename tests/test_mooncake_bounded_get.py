@@ -5,6 +5,28 @@ import pytest
 from flexkv.external.mooncake_store_utils import MooncakeStoreClient, MooncakeStoreConfig
 
 
+@pytest.mark.parametrize("rate", ["-1", "nan", "inf", "-inf"])
+def test_invalid_remote_bandwidth_limit(monkeypatch, rate):
+    monkeypatch.setenv("FLEXKV_REMOTE_BW_LIMIT_MBPS", rate)
+    with pytest.raises(ValueError, match="FLEXKV_REMOTE_BW_LIMIT_MBPS must be finite and nonnegative"):
+        MooncakeStoreClient(MooncakeStoreConfig())
+
+
+def test_remote_bandwidth_limit_paces_successful_bytes(monkeypatch):
+    import flexkv.external.mooncake_store_utils as store
+    monkeypatch.setenv("FLEXKV_REMOTE_BW_LIMIT_MBPS", "2")
+    monkeypatch.setattr(MooncakeStoreClient, "setup", lambda self: setattr(self, "_is_setup", True))
+    monkeypatch.setattr(MooncakeStoreClient, "check_server", lambda self: None)
+    monkeypatch.setattr(MooncakeStoreClient, "warm_up", lambda self: None)
+    monkeypatch.setattr(store.time, "monotonic", lambda: 100.0)
+    sleeps = []
+    monkeypatch.setattr(store.time, "sleep", sleeps.append)
+    c = MooncakeStoreClient(MooncakeStoreConfig())
+    c.zero_copy_get_impl = lambda keys, ptrs, sizes: [sizes[0], -1]
+    assert c.batch_get(["hit", "miss"], [1, 2], [500_000, 500_000]) == [True, False]
+    assert sleeps == [pytest.approx(0.25)]
+
+
 def client(limit, responses=None):
     c = MooncakeStoreClient.__new__(MooncakeStoreClient)
     c._config = SimpleNamespace(max_get_batch_bytes=limit)
@@ -14,6 +36,7 @@ def client(limit, responses=None):
     c._get_concurrency = 1
     c._get_max_inflight_bytes = 512 * 1024 * 1024
     c._get_executor = None
+    c._bw_limit_bps = 0.0
     calls = []
     def get(keys, ptrs, sizes):
         calls.append((list(keys),list(ptrs),list(sizes)))

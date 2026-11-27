@@ -31,6 +31,7 @@ class CompletedOp:
     # one of its ops failed. Defaults False so the message stays pickle- and
     # constructor-compatible with existing producers/consumers.
     failed: bool = False
+    native_bw_bps: float = 0.0
 
     def is_graph_completed(self) -> bool:
         return self.op_id == -1 and not self.failed
@@ -155,6 +156,7 @@ class TransferOp:
     # used for distributed cpu and ssd
     src_block_node_ids: Optional[np.ndarray] = None
     pending_count: int = 0
+    native_bw_bps: float = field(default=0.0, init=False)
     # ---- SWA (Sliding Window Attention) routing -------------------------------
     # When True, this op moves SWA KV (an independent GPU/CPU/SSD/REMOTE pool with
     # its own slot-id space), so the transfer engine routes it to the dedicated

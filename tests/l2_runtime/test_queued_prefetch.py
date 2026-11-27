@@ -41,6 +41,9 @@ class Backend:
     def discard(self, context, chunk):
         pass
 
+    def complete(self, chunk, completion):
+        chunk.done = completion.op_id == -1
+
 
 @pytest.fixture
 def engine():
@@ -153,13 +156,14 @@ def test_reset_cancels_queued_work_and_changes_the_view_epoch(engine):
 
     def hold_transfer():
         session = next(iter(coordinator.sessions.values()))
-        chunk = SimpleNamespace(done=False, nbytes=1)
+        chunk = SimpleNamespace(done=False, nbytes=1, begin=0, end=1, graph=SimpleNamespace(graph_id=1))
         session.chunks[1] = chunk
         coordinator.graphs[1] = session
         coordinator.reserved_bytes = 1
-        return session, chunk
+        coordinator._track_submission(chunk, coordinator.clock())
+        return session
 
-    session, chunk = runtime.call(hold_transfer)
+    session = runtime.call(hold_transfer)
     queued.reset()
     state = wait_for_state(queued, lambda view: view.epoch != previous_epoch)
     assert not state.pending and not state.ready
@@ -168,7 +172,7 @@ def test_reset_cancels_queued_work_and_changes_the_view_epoch(engine):
 
     def finish_transfer():
         session.discard_result = True
-        chunk.done = True
+        coordinator.on_completion(SimpleNamespace(graph_id=1, op_id=-1))
 
     runtime.call(finish_transfer)
     wait_for_state(queued, lambda view: view.available_sessions == 1)

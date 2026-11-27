@@ -1182,9 +1182,11 @@ class TransferEngine:
                                 op_succeeded = True
                                 metrics = None
                                 block_results = None
+                                native_bw_bps = 0.0
                                 if isinstance(payload, WorkerTransferResult):
                                     op_id = payload.transfer_op_id
                                     block_results = payload.block_results
+                                    native_bw_bps = payload.native_bw_bps
                                 elif isinstance(payload, tuple):
                                     if len(payload) >= 3:
                                         first, op_succeeded, metrics = (
@@ -1194,6 +1196,7 @@ class TransferEngine:
                                     if isinstance(first, WorkerTransferResult):
                                         op_id = first.transfer_op_id
                                         block_results = first.block_results
+                                        native_bw_bps = first.native_bw_bps
                                     else:
                                         op_id = first
                                 else:
@@ -1215,6 +1218,7 @@ class TransferEngine:
                                         nvtx.end_range(self.op_id_to_nvtx_range.pop(op_id))
                                     self._emit_xfer_trace(op_id, metrics)
                                     parent_op = self.op_id_to_op[parent_op_id]
+                                    parent_op.native_bw_bps = max(parent_op.native_bw_bps, native_bw_bps)
                                     self._merge_block_results(
                                         parent_op, child_op.block_results)
                                     parent_op.pending_count -= 1
@@ -1225,6 +1229,7 @@ class TransferEngine:
                                         f"parent op {parent_op_id} pending_count={parent_op.pending_count}")
                                 else:
                                     op = self.op_id_to_op[op_id]
+                                    op.native_bw_bps += native_bw_bps
                                     self._merge_block_results(op, block_results)
                                     op.pending_count -= 1
                                     self._emit_xfer_trace(op_id, metrics)
@@ -1418,6 +1423,7 @@ class TransferEngine:
             num_blocks=num_blocks,
             num_bytes=num_bytes,
             block_results=op.block_results,
+            native_bw_bps=op.native_bw_bps,
         ))
         finished_ops.append(op)
         del self.op_id_to_op[op.op_id]
