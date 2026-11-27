@@ -191,16 +191,34 @@ def test_shared_worker_has_one_shutdown_owner():
 def test_split_mrs_unregister_once_in_reverse_order():
     worker = MooncakeStoreTransferWorker.__new__(MooncakeStoreTransferWorker)
     calls = []
-    worker.mooncake_client = NS(unregister_buffer=lambda ptr: calls.append(ptr))
+    worker.mooncake_client = NS(
+        shutdown_get_workers=lambda: calls.append("drain"),
+        unregister_buffer=lambda ptr: calls.append(ptr),
+    )
     worker._mooncake_registered_regions = [(100, 32), (132, 32), (164, 32)]
     with patch.object(TransferWorkerBase, 'shutdown', lambda self: None):
         worker.shutdown()
         worker.shutdown()
-    assert calls == [164, 132, 100]
+    assert calls == ["drain", 164, 132, 100, "drain"]
 
 
 def test_idle_connector_polls_detached_tasks():
-    manager = MagicMock()
+    manager = NS(kv_task_engine=NS(_runtime=None), try_wait=MagicMock())
     connector = NS(_sync_ctx=NS(is_sync_leader=True), kv_manager=manager, _launched_load_tids={})
     FlexKVConnector.drain_launched_loads(connector)
+    manager.try_wait.assert_called_once_with(task_ids=[])
+
+
+def test_idle_connector_delegates_detached_poll_to_owner():
+    runtime = NS(try_call=MagicMock())
+    engine = NS(_runtime=runtime, graph_to_task={}, _prefetch_queue=deque())
+    manager = NS(kv_task_engine=engine, try_wait=MagicMock())
+    connector = NS(_sync_ctx=NS(is_sync_leader=True), kv_manager=manager, _launched_load_tids={})
+
+    FlexKVConnector.drain_launched_loads(connector)
+
+    runtime.try_call.assert_called_once()
+    manager.try_wait.assert_not_called()
+    poll, = runtime.try_call.call_args.args
+    poll()
     manager.try_wait.assert_called_once_with(task_ids=[])

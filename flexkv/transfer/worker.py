@@ -32,6 +32,7 @@ except ImportError:
     transfer_kv_blocks_gds = None
     TPGDSTransferThreadGroup = None
 
+from flexkv.common import numa
 from flexkv.common.debug import flexkv_logger
 from flexkv.transfer.cuda_sync import synchronize_cuda_devices
 from flexkv.transfer.worker_sender import OrderedPipeSender, SenderClosed, SenderFull
@@ -4445,38 +4446,63 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
         )
         self.mooncake_client = MooncakeStoreClient(store_config)
         self._mooncake_registered_regions: List[Tuple[int, int]] = []
+        self._mooncake_registered_regions = _register_mooncake_regions(
+            self.mooncake_client, self._registration_regions(mapped_size)
+        )
+
+    def _registration_regions(self, mapped_size: Optional[int]) -> List[Tuple[int, int]]:
         base_ptr = self._cpu_buffer.data_ptr()
         logical_size = self._cpu_buffer.numel() * self._cpu_buffer.element_size()
-        if mapped_size is None:
-            regions = [(base_ptr, logical_size)]
-        else:
+        page_align = numa.PAGE_SIZE
+        if mapped_size is not None:
             hugepage_size = int(self.cache_config.hugepage_size_bytes)
-            size_alignment = int(
-                os.getenv(
-                    "FLEXKV_HUGEPAGE_MAPPING_ALIGNMENT_BYTES",
-                    str(hugepage_size),
+            size_alignment = int(os.getenv(
+                "FLEXKV_HUGEPAGE_MAPPING_ALIGNMENT_BYTES", str(hugepage_size)))
+            page_align = math.lcm(hugepage_size, size_alignment)
+
+        numa_regions = numa.plan_cpu_pool_numa_regions(
+            logical_size, self.block_size_bytes, page_align)
+        planned = numa_regions or [(0, logical_size, -1)]
+        total_mapped = logical_size if mapped_size is None else mapped_size
+        regions: List[Tuple[int, int]] = []
+        for i, (off, length, _) in enumerate(planned):
+            region_mapped = total_mapped - off if i == len(planned) - 1 else length
+            if mapped_size is None:
+                regions.append((base_ptr + off, region_mapped))
+            else:
+                regions.extend(_split_mooncake_registration_regions(
+                    base_ptr=base_ptr + off,
+                    logical_size=length,
+                    mapped_size=region_mapped,
+                    block_size=self.block_size_bytes,
+                    max_mr_size=int(self.cache_config.mooncake_max_mr_size_bytes),
+                    size_alignment=size_alignment,
+                    pointer_alignment=hugepage_size,
+                    mr_split_policy=self.cache_config.mooncake_mr_split_policy,
+                ))
+
+        if numa_regions:
+            # Mooncake picks each MR's NICs based on the first page. Read it
+            # into this process's page table without modifying the shared pool.
+            starts = [ptr for ptr, _ in regions]
+            numa.touch_pages(starts)
+            try:
+                locations = numa.query_page_nodes(starts)
+                flexkv_logger.info(
+                    f"[MooncakeStoreTransferWorker] planned NUMA regions={numa_regions}, "
+                    f"MR first-page NUMA nodes={locations}"
                 )
-            )
-            max_mr_size = int(self.cache_config.mooncake_max_mr_size_bytes)
-            regions = _split_mooncake_registration_regions(
-                base_ptr=base_ptr,
-                logical_size=logical_size,
-                mapped_size=mapped_size,
-                block_size=self.block_size_bytes,
-                max_mr_size=max_mr_size,
-                size_alignment=size_alignment,
-                pointer_alignment=hugepage_size,
-                mr_split_policy=self.cache_config.mooncake_mr_split_policy,
-            )
+            except OSError as e:
+                flexkv_logger.warning(
+                    f"[MooncakeStoreTransferWorker] cannot query MR NUMA nodes: {e}"
+                )
         flexkv_logger.info(
             "[MooncakeStoreTransferWorker] registering external MRs: "
-            f"logical_size={logical_size} mapped_size={mapped_size or logical_size} "
+            f"logical_size={logical_size} mapped_size={total_mapped} "
             f"mr_split_policy={self.cache_config.mooncake_mr_split_policy} "
             f"regions={regions}"
         )
-        self._mooncake_registered_regions = _register_mooncake_regions(
-            self.mooncake_client, regions
-        )
+        return regions
 
     def shutdown(self) -> None:
         """Release every split MR; also tolerate incomplete initialization."""

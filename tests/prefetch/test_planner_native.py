@@ -17,7 +17,7 @@ pytest.importorskip("flexkv.c_ext")
 from flexkv.cache.cache_engine import CacheEngine, CacheEngineAccel, GlobalCacheEngine
 from flexkv.common.block import PreparedPrefix, SequenceMeta
 from flexkv.common.config import CacheConfig, ModelConfig, LayerGroupSpec
-from flexkv.common.transfer import CompletedOp, DeviceType
+from flexkv.common.transfer import CompletedOp, DeviceType, TransferType
 from flexkv.integration.sglang.connector import FlexKVConnector
 from flexkv.prefetch.coordinator import PrefetchCoordinator
 from flexkv.prefetch.planner import MooncakeChunkPlanner
@@ -139,6 +139,44 @@ def write_and_report(env, graph, bitmap=None, missing=False):
 def finish(env, graph, bitmap=None, failed=False, missing=False):
     write_and_report(env, graph, bitmap, missing)
     env.c.on_completion(CompletedOp(graph.graph_id, -1, failed=failed))
+
+
+@pytest.mark.parametrize("occupied,expected", [
+    (0, [32, 33, 34, 35]),
+    (30, [62, 63, 0, 1]),
+])
+def test_chunk_reserve_prefers_client_local_remote2h_blocks(env, occupied, expected):
+    cache = env.engine.cache_engine
+    cache._cpu_numa_block_ranges = ()
+    cache.confirm_cpu_numa_block_ranges(((0, 32, 0), (32, 64, 1)))
+    cache._client_numa_nodes = {7: 1}
+    held = env.cpu.mempool.allocate_blocks(occupied, preferred_node=1)
+    try:
+        handle = env.c.start(env.tokens[:16], PrefetchOptions(chunk_max_blocks=4), client_id=7)
+        env.c.sessions[handle].context.future.result(timeout=2)
+        env.c.tick()
+        graph, = env.sent
+        op, = graph._op_map.values()
+        assert op.transfer_type == TransferType.REMOTE2H
+        assert op.dp_client_id == 7
+        assert op.dst_block_ids.tolist() == expected
+        finish(env, graph)
+        env.c.tick()
+    finally:
+        env.cpu.recycle(held)
+
+
+def test_chunk_reserve_recycles_local_blocks_when_swa_slot_unavailable(env, monkeypatch):
+    cache = env.engine.cache_engine
+    cache._cpu_numa_block_ranges = ()
+    cache.confirm_cpu_numa_block_ranges(((0, 32, 0), (32, 64, 1)))
+    cache._client_numa_nodes = {7: 1}
+    monkeypatch.setattr(env.cpu, "_alloc_swa_slot", lambda protected_node: -1)
+    context = NS(node=None, client_id=7, checkpoints=[16], swa_aware=True)
+    chunk = env.planner.reserve(context, 0, 16, PrefetchOptions(chunk_max_blocks=4), 1 << 20)
+    assert chunk is None
+    assert env.cpu.mempool.num_free_blocks == 64
+    assert not env.sent
 
 
 def test_bootstrap_receipt_and_automatic_get_with_busy_data_slot(env):

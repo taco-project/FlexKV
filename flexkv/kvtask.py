@@ -269,7 +269,12 @@ class KVTaskManager:
             transfer_handle.start()
 
     def is_ready(self) -> bool:
-        return all(transfer_handle.is_ready() for transfer_handle in self.transfer_handles)
+        if not all(transfer_handle.is_ready() for transfer_handle in self.transfer_handles):
+            return False
+        block_ranges = getattr(self.transfer_handles[0], "cpu_numa_block_ranges", None)
+        if block_ranges is not None:
+            self.cache_engine.confirm_cpu_numa_block_ranges(block_ranges)
+        return True
 
     def __del__(self) -> None:
         self.shutdown()
@@ -992,7 +997,7 @@ class KVTaskManager:
         if task.graph.num_ops == 0:
             self._mark_completed(task_id)
 
-    def _get_completed_ops(self, timeout: Optional[float] = None) -> List[CompletedOp]:
+    def _get_completed_ops(self, timeout: Optional[Union[int, float]] = None) -> List[CompletedOp]:
         results = []
         # Keep lightweight test/fallback managers created with ``__new__``
         # compatible with the pre-bitmap state shape.
