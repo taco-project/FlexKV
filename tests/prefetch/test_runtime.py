@@ -1,13 +1,16 @@
 """Actual background threads and pipes; transfer bytes are tested separately."""
 
 from concurrent.futures import Future, ThreadPoolExecutor
+from queue import Queue
+import socket
 import threading
 import time
 from types import SimpleNamespace as NS
+from unittest.mock import Mock
 
 import pytest
 
-from flexkv.prefetch.runtime import QueuedTransferHandle, TaskRuntime, on_runtime
+from flexkv.prefetch.runtime import QueuedTransferHandle, TaskRuntime, WakeupSocket, on_runtime
 
 
 class Engine:
@@ -72,6 +75,197 @@ def test_foreground_commands_pass_queued_puts_and_puts_keep_progress(monkeypatch
     assert [item for item in observed if item.startswith("put")] == [
         "put-0", "put-1", "put-2"
     ]
+
+
+def test_paused_background_queue_cannot_block_foreground_rpc(monkeypatch):
+    monkeypatch.delenv("FLEXKV_ASYNC_STORE_DISPATCH_BACKGROUND", raising=False)
+    monkeypatch.setenv("FLEXKV_FORWARD_PAUSE_MAX_MS", "5000")
+    engine = Engine()
+    runtime = engine._runtime
+    background = runtime.background_commands
+    assert background is not None
+    limit = background.maxsize
+    assert limit == runtime.commands.maxsize
+    runtime.pause()
+    runtime.start()
+    try:
+        observed = []
+        puts = [runtime.submit_background(observed.append, i) for i in range(limit - 1)]
+        # A PUT submitted from inside a foreground RPC must queue as well.
+        puts.append(runtime.call(runtime.submit_background, observed.append, limit - 1))
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            calls = [pool.submit(engine.mutation) for _ in range(16)]
+            calls += [pool.submit(runtime.call, threading.get_ident) for _ in range(16)]
+            assert all(f.result(timeout=1) >= 0 for f in calls)
+        assert runtime.submit(lambda: 42).result(timeout=1) == 42
+        assert runtime.is_paused()
+        assert observed == [] and not any(f.done() for f in puts)
+        runtime.resume()
+        for future in puts:
+            future.result(timeout=1)
+        assert observed == list(range(limit))
+        assert engine.owners == {runtime.thread.ident}
+    finally:
+        runtime.stop()
+
+
+def test_pause_and_resume_do_not_wake_an_idle_runtime():
+    engine = Engine()
+    runtime = engine._runtime
+    engine.polling = False
+    runtime.wake.set = Mock(wraps=runtime.wake.set)
+    runtime.start()
+    try:
+        runtime.pause()
+        assert runtime.is_paused()
+        runtime.resume()
+        assert not runtime.is_paused()
+        runtime.wake.set.assert_not_called()
+    finally:
+        runtime.stop()
+
+
+def test_paused_idle_runtime_does_not_spin_on_pending_put_completion(monkeypatch):
+    monkeypatch.setenv("FLEXKV_FORWARD_PAUSE_MAX_MS", "5000")
+    engine = Engine()
+    reader, writer = socket.socketpair()
+    with reader, writer:
+        reader.setblocking(False)
+        runtime = engine._runtime
+        engine.graph_to_task = {1: 1}
+        runtime.wake = wake = WakeupSocket([reader])
+        waiting = threading.Event()
+        pump = Mock()
+        reap = engine._reap_completed_tasks = Mock()
+
+        def update(timeout):
+            assert reader.recv(1) == b"x"
+            pump()
+            engine.polling = False
+
+        original_wait = wake.wait
+
+        def wait(timeout, *, transfer_completions=True):
+            if not transfer_completions:
+                assert timeout > 1
+                waiting.set()
+            return original_wait(timeout, transfer_completions=transfer_completions)
+
+        engine._update_tasks = update
+        wake.wait = wait
+        writer.sendall(b"x")
+        runtime.pause()
+        runtime.start()
+        try:
+            assert waiting.wait(1)
+            with runtime.changed:
+                assert not runtime.changed.wait_for(lambda: pump.called, timeout=0.04)
+            reap.assert_not_called()
+            runtime.resume()
+            with runtime.changed:
+                assert runtime.changed.wait_for(lambda: pump.called, timeout=1)
+            reap.assert_called_once()
+        finally:
+            runtime.stop()
+
+
+def test_paused_active_prefetch_wakes_for_each_chunk_and_coalesces_timer(monkeypatch):
+    monkeypatch.setenv("FLEXKV_FORWARD_PAUSE_MAX_MS", "5000")
+    monkeypatch.delenv("FLEXKV_FORWARD_PAUSE_POLL_MS", raising=False)
+    engine = Engine()
+    runtime = engine._runtime
+    reader, writer = socket.socketpair()
+    with reader, writer:
+        reader.setblocking(False)
+        engine.transfer_handles = [NS(error=None, completion_reader=reader)]
+        session = NS(reason=None, target=3, cursor=1, chunks=[1],
+                     options=NS(max_inflight_chunks=1))
+        engine._prefetch.sessions[1] = session
+        timeouts = Queue()
+        completed = False
+        published = Queue()
+
+        def update(timeout):
+            nonlocal completed
+            assert timeout == 0
+            try:
+                completed = reader.recv(1) == b"x"
+            except BlockingIOError:
+                completed = False
+
+        def tick():
+            if completed:
+                session.cursor += 1
+            return completed
+
+        engine._update_tasks = update
+        engine._prefetch.tick = tick
+        engine._queued_prefetch = NS(
+            publish=lambda: published.put(session.cursor) if completed else None
+        )
+
+        def watch():
+            runtime.watch_transfer_completions()
+            wake = runtime.wake
+            assert isinstance(wake, WakeupSocket)
+            original_wait = wake.wait
+
+            def wait(timeout, *, transfer_completions=True):
+                timeouts.put(timeout)
+                # A long wait makes the test independent of the poll timer.
+                return original_wait(2, transfer_completions=transfer_completions)
+
+            wake.wait = wait
+
+        runtime.pause()
+        watch_ready = runtime.submit(watch)
+        runtime.start()
+        try:
+            watch_ready.result(timeout=1)
+            assert runtime.pause_poll_s == timeouts.get(timeout=1) == 0.025
+            for cursor in (2, 3):
+                writer.sendall(b"x")
+                assert published.get(timeout=1) == cursor
+                assert timeouts.get(timeout=1) == 0.025
+            assert runtime.is_paused()
+        finally:
+            runtime.stop()
+
+
+@pytest.mark.parametrize("fence", ["flush", "stop"])
+def test_fence_releases_pause_and_drains_both_queues(monkeypatch, fence):
+    monkeypatch.setenv("FLEXKV_FORWARD_PAUSE_MAX_MS", "5000")
+    runtime = Engine()._runtime
+    runtime.pause()
+    observed = []
+    jobs = [runtime.submit(observed.append, i) for i in range(80)]
+    jobs += [runtime.submit_background(observed.append, -i) for i in range(1, 81)]
+    runtime.start()
+    try:
+        with pytest.raises(RuntimeError, match="task owner"):
+            runtime.submit(runtime.flush).result(timeout=1)
+        getattr(runtime, fence)()
+        assert not runtime.is_paused()
+        assert all(f.done() and f.exception() is None for f in jobs)
+        assert [i for i in observed if i >= 0] == list(range(80))
+        assert [i for i in observed if i < 0] == list(range(-1, -81, -1))
+    finally:
+        runtime.stop()
+
+
+@pytest.mark.parametrize("max_ms", ["0", "40"])
+def test_paused_background_drains_without_explicit_resume(monkeypatch, max_ms):
+    monkeypatch.setenv("FLEXKV_FORWARD_PAUSE_MAX_MS", max_ms)
+    runtime = Engine()._runtime
+    runtime.pause()
+    assert runtime.is_paused() == (max_ms != "0")
+    result = runtime.submit_background(lambda: 42)
+    runtime.start()
+    try:
+        assert result.result(timeout=1) == 42
+        assert not runtime.is_paused()
+    finally:
+        runtime.stop()
 
 
 def test_runtime_failure_wakes_callers_and_retains_failure():
