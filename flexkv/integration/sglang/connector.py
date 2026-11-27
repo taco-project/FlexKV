@@ -51,6 +51,7 @@ from flexkv.integration.sglang.comm import (
     send_fds,
 )
 
+from flexkv.common.block import as_immutable_int64_tokens
 from flexkv.common.config import (
     GLOBAL_CONFIG_FROM_ENV,
     LayerGroupSpec,
@@ -2331,8 +2332,7 @@ class FlexKVConnector:
     ):
         from flexkv.prefetch.queued import QueuedPrefetchRequest
 
-        tokens = np.array(token_ids, dtype=np.int64, copy=True)
-        tokens.setflags(write=False)
+        tokens = as_immutable_int64_tokens(token_ids)
         self._next_queued_prefetch_job_id += 1
         return QueuedPrefetchRequest(
             self._next_queued_prefetch_job_id,
