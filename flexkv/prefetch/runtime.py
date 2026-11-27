@@ -1,12 +1,14 @@
 """Single task-state/completion owner and bounded control-IPC outbox."""
 
 from concurrent.futures import Future
+from contextlib import suppress
 from functools import wraps
 from multiprocessing.connection import wait as wait_for_readers
 import os
 import queue
 import socket
 import threading
+import time
 
 
 def on_runtime(method):
@@ -33,10 +35,9 @@ class WakeupSocket:
         return self._reader.fileno()
 
     def set(self):
-        try:
+        # A full socket is already readable.
+        with suppress(BlockingIOError):
             self._writer.send(b"\0")
-        except BlockingIOError:
-            pass  # A full socket is already readable.
 
     def clear(self):
         try:
@@ -45,8 +46,9 @@ class WakeupSocket:
         except BlockingIOError:
             pass
 
-    def wait(self, timeout):
-        return bool(wait_for_readers(self._readers, timeout))
+    def wait(self, timeout, *, transfer_completions=True):
+        readers = self._readers if transfer_completions else (self._reader,)
+        return bool(wait_for_readers(readers, timeout))
 
     def close(self):
         self._reader.close()
@@ -66,12 +68,21 @@ class TaskRuntime:
     def __init__(self, engine, poll_s=0.002):
         self.engine = engine
         self.poll_s = poll_s
+        # A full PUT queue must leave room for synchronous foreground RPCs.
         self.commands = queue.Queue(maxsize=1024)
         self.background_commands = (
             queue.Queue(maxsize=self.commands.maxsize)
-            if os.getenv("FLEXKV_ASYNC_STORE_DISPATCH_BACKGROUND", "0") == "1"
+            if os.getenv("FLEXKV_ASYNC_STORE_DISPATCH_BACKGROUND", "1") != "0"
             else None
         )
+        self.max_pause_s = max(
+            0.0, float(os.getenv("FLEXKV_FORWARD_PAUSE_MAX_MS", "500")) / 1000
+        )
+        self.pause_poll_s = max(
+            poll_s, float(os.getenv("FLEXKV_FORWARD_PAUSE_POLL_MS", "25")) / 1000
+        )
+        self._paused = False
+        self._pause_until = 0.0
         self.wake = threading.Event()
         self.changed = threading.Condition()
         self.stopping = False
@@ -87,6 +98,80 @@ class TaskRuntime:
 
     def start(self):
         self.thread.start()
+
+    def pause(self):
+        with self.state_lock:
+            if self.stopping or not self.max_pause_s:
+                return
+            self._paused = True
+            self._pause_until = time.monotonic() + self.max_pause_s
+            callback = getattr(self.engine, "on_runtime_pause", None)
+            if callback is not None:
+                callback(self._pause_until)
+
+    def _resume_locked(self):
+        self._paused = False
+        self._pause_until = 0.0
+        callback = getattr(self.engine, "on_runtime_resume", None)
+        if callback is not None:
+            callback()
+
+    def resume(self):
+        with self.state_lock:
+            if not self._paused:
+                return
+            self._resume_locked()
+            coordinator = getattr(self.engine, "_prefetch", None)
+            if (
+                self._background_pending()
+                or getattr(self.engine, "graph_to_task", None)
+                or (coordinator is not None and coordinator.sessions)
+            ):
+                self.wake.set()
+
+    def _pause_remaining(self):
+        with self.state_lock:
+            if not self._paused:
+                return 0.0
+            remaining = self._pause_until - time.monotonic()
+            if remaining > 0:
+                return remaining
+            self._resume_locked()
+            # A non-owner can observe expiry just before the owner waits.
+            if not self.is_owner and self._background_pending():
+                self.wake.set()
+            return 0.0
+
+    def is_paused(self):
+        return self._pause_remaining() > 0
+
+    def _background_pending(self):
+        return (
+            self.background_commands is not None
+            and not self.background_commands.empty()
+        )
+
+    def flush(self, timeout=30):
+        if self.is_owner:
+            raise RuntimeError("Cannot fence queued commands from the task owner")
+        deadline = time.monotonic() + timeout
+        self.resume()
+        submissions = (self.submit,)
+        if self.background_commands is not None:
+            submissions = (self.submit, self.submit_background)
+        for submit in submissions:
+            while True:
+                try:
+                    barrier = submit(lambda: None)
+                except queue.Full:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("FlexKV task runtime fence timed out") from None
+                    with self.changed:
+                        self.changed.wait(min(remaining, self.poll_s))
+                else:
+                    break
+            barrier.result(timeout=max(0, deadline - time.monotonic()))
 
     def watch_transfer_completions(self):
         """Enable readiness-driven I/O for the queued prefetch owner."""
@@ -129,7 +214,10 @@ class TaskRuntime:
 
     def _submit(self, commands, fn, args, kwargs, *, setup=None):
         future = Future()
-        if self.is_owner:
+        # Accepted commands may own setup state and must execute even when
+        # their caller has given up waiting for the result.
+        future.set_running_or_notify_cancel()
+        if self.is_owner and commands is self.commands:
             try:
                 if setup is not None:
                     setup()
@@ -144,12 +232,6 @@ class TaskRuntime:
                 ) from self.error
             if self.stopping:
                 raise RuntimeError("FlexKV task runtime is stopped")
-            if (
-                self.background_commands is not None
-                and self.commands.qsize() + self.background_commands.qsize()
-                >= self.commands.maxsize
-            ):
-                raise queue.Full
             if setup is not None:
                 if commands.full():
                     raise queue.Full
@@ -160,20 +242,23 @@ class TaskRuntime:
         return future
 
     def _next_command(self, *, background_first=False):
-        first, second = self.commands, self.background_commands
-        if second is None:
-            return first.get_nowait()
-        if background_first:
-            first, second = second, first
-        try:
-            return first.get_nowait()
-        except queue.Empty:
-            return second.get_nowait()
+        with self.state_lock:
+            first, second = self.commands, self.background_commands
+            if second is None or self._paused:
+                return first.get_nowait()
+            if background_first:
+                first, second = second, first
+            try:
+                return first.get_nowait()
+            except queue.Empty:
+                return second.get_nowait()
 
     def _run(self):
         try:
-            while not self.stopping:
+            while True:
                 self.wake.clear()
+                self._pause_remaining()
+                executed = False
                 for index in range(64):
                     try:
                         # Foreground RPCs may pass accepted PUT jobs. Give an
@@ -183,30 +268,40 @@ class TaskRuntime:
                         )
                     except queue.Empty:
                         break
+                    executed = True
                     try:
-                        future.set_result(fn(*args, **kwargs))
-                    except Exception as exc:
+                        result = fn(*args, **kwargs)
+                    except BaseException as exc:
                         future.set_exception(exc)
+                        if not isinstance(exc, Exception):
+                            raise
+                    else:
+                        future.set_result(result)
                 for handle in self.engine.transfer_handles:
                     if handle.error:
                         raise RuntimeError(
                             "transfer submission failed; completion is uncertain"
                         ) from handle.error
-                self.engine._update_tasks(timeout=0)
-                self.engine._reap_completed_tasks()
+                if self.stopping:
+                    if self.commands.empty() and not self._background_pending():
+                        break
+                    continue
                 coordinator = getattr(self.engine, "_prefetch", None)
-                submitted = coordinator.tick() if coordinator is not None else False
-                queued_prefetch = getattr(self.engine, "_queued_prefetch", None)
-                if queued_prefetch is not None:
-                    queued_prefetch.publish()
-                with self.changed:
-                    self.changed.notify_all()
+                active = coordinator.sessions.values() if coordinator is not None else ()
+                submitted = False
+                if executed or active or not self.is_paused():
+                    self.engine._update_tasks(timeout=0)
+                    self.engine._reap_completed_tasks()
+                    if coordinator is not None:
+                        submitted = coordinator.tick()
+                    queued_prefetch = getattr(self.engine, "_queued_prefetch", None)
+                    if queued_prefetch is not None:
+                        queued_prefetch.publish()
+                    with self.changed:
+                        self.changed.notify_all()
                 # Do not sleep while a second window slot can be filled. Once
                 # the window is full, wait for completion/command, not busy-spin.
-                active = (
-                    coordinator.sessions.values() if coordinator is not None else ()
-                )
-                runnable = any(
+                runnable = submitted and any(
                     s.reason is None
                     and s.target is not None
                     and s.cursor < s.target
@@ -214,18 +309,27 @@ class TaskRuntime:
                     for s in active
                 )
                 if self.stopping:
-                    break
+                    continue
                 # A command batch is bounded above; pending commands must not
                 # sleep after their wake event was consumed at loop entry.
-                if (
-                    (runnable and submitted)
-                    or not self.commands.empty()
-                    or (
-                        self.background_commands is not None
-                        and not self.background_commands.empty()
-                    )
+                remaining = self._pause_remaining()
+                if runnable or not self.commands.empty() or (
+                    not remaining and self._background_pending()
                 ):
                     timeout = 0
+                elif remaining and not active:
+                    # A retained PUT completion pipe can stay readable until
+                    # we resume pumping tasks. Watch commands only here.
+                    if isinstance(self.wake, WakeupSocket):
+                        self.wake.wait(remaining, transfer_completions=False)
+                    else:
+                        self.wake.wait(remaining)
+                    continue
+                elif remaining:
+                    next_wakeup = self.engine._next_runtime_wakeup(self.poll_s)
+                    timeout = remaining if next_wakeup is None else min(
+                        remaining, max(self.pause_poll_s, next_wakeup)
+                    )
                 else:
                     timeout = self.engine._next_runtime_wakeup(self.poll_s)
                 self.wake.wait(timeout)
@@ -234,6 +338,8 @@ class TaskRuntime:
         finally:
             with self.state_lock:
                 self.stopping = True
+                if self._paused:
+                    self._resume_locked()
             while True:
                 try:
                     future, _, _, _ = self._next_command()
@@ -249,6 +355,8 @@ class TaskRuntime:
         with self.state_lock:
             if not self.stopping:
                 self.stopping = True
+                if self._paused:
+                    self._resume_locked()
                 self.wake.set()
         if not self.is_owner:
             self.thread.join()
