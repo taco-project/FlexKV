@@ -1141,6 +1141,9 @@ class KVTaskEngine(KVTaskManager):
         self.tracer.trace_config(model_config, cache_config, gpu_layout=None)
 
         self._runtime = None
+        self._bg_pause_cond = threading.Condition()
+        self._bg_pause_until = 0.0
+        self._store_lookup_closing = False
         self._store_lookup_executor: Optional[ThreadPoolExecutor] = None
         self._store_lookup_client = None
         if cache_config.enable_chunked_prefetch:
@@ -1211,10 +1214,29 @@ class KVTaskEngine(KVTaskManager):
             raise RuntimeError("Async Mooncake store lookup is disabled")
         return executor.submit(self._lookup_store_prefix, token_ids, namespace, validate_slots=validate_slots)
 
+    def on_runtime_pause(self, until: float) -> None:
+        with self._bg_pause_cond:
+            self._bg_pause_until = until
+
+    def on_runtime_resume(self) -> None:
+        with self._bg_pause_cond:
+            self._bg_pause_until = 0.0
+            self._bg_pause_cond.notify_all()
+
+    def _wait_for_store_lookup_window(self) -> None:
+        with self._bg_pause_cond:
+            while not self._store_lookup_closing:
+                remaining = self._bg_pause_until - time.monotonic()
+                if remaining <= 0:
+                    return
+                self._bg_pause_cond.wait(remaining)
+            raise RuntimeError("FlexKV store lookup is shutting down")
+
     def _lookup_store_prefix(
         self, token_ids: Sequence[int], namespace: Optional[List[str]],
         *, validate_slots: Optional[Callable[[], None]] = None,
     ) -> StoreMatch:
+        self._wait_for_store_lookup_window()
         from flexkv.external.mooncake_store_utils import (
             MooncakeStoreCacheEngine, MooncakeStoreClient, MooncakeStoreConfig,
         )
@@ -1232,6 +1254,7 @@ class KVTaskEngine(KVTaskManager):
                 raise ValueError("Missing Mooncake Store configuration")
             self._store_lookup_client = MooncakeStoreClient(config, query_only=True)
         match = remote.match(sequence, query_client=self._store_lookup_client)
+        self._wait_for_store_lookup_window()
         if validate_slots is None:
             return match
         validate_slots()
@@ -1317,6 +1340,16 @@ class KVTaskEngine(KVTaskManager):
         return responses
 
     def shutdown(self) -> None:
+        executor = getattr(self, "_store_lookup_executor", None)
+        if executor is not None:
+            with self._bg_pause_cond:
+                self._store_lookup_closing = True
+                self._bg_pause_cond.notify_all()
+            # Finish lookup callbacks before fencing the PUT commands they
+            # could already have submitted to the runtime.
+            executor.shutdown(wait=True, cancel_futures=True)
+            self._store_lookup_executor = None
+            self._store_lookup_client = None
         runtime = getattr(self, "_runtime", None)
         if runtime is not None:
             if runtime.error:
@@ -1353,11 +1386,6 @@ class KVTaskEngine(KVTaskManager):
             self._runtime = None
             if coordinator is not None:
                 self._prefetch_backend.shutdown()
-        executor = getattr(self, "_store_lookup_executor", None)
-        if executor is not None:
-            executor.shutdown(wait=True, cancel_futures=True)
-            self._store_lookup_executor = None
-            self._store_lookup_client = None
         super().shutdown()
 
     @on_runtime

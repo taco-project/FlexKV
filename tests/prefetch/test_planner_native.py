@@ -5,6 +5,7 @@ this suite does not claim a GPU/Mooncake end-to-end run.
 """
 
 from concurrent.futures import Future
+from array import array
 from types import SimpleNamespace as NS
 import threading
 import time
@@ -17,6 +18,7 @@ from flexkv.cache.cache_engine import CacheEngine, CacheEngineAccel, GlobalCache
 from flexkv.common.block import PreparedPrefix, SequenceMeta
 from flexkv.common.config import CacheConfig, ModelConfig, LayerGroupSpec
 from flexkv.common.transfer import CompletedOp, DeviceType, TransferType
+from flexkv.integration.sglang.connector import FlexKVConnector
 from flexkv.prefetch.coordinator import PrefetchCoordinator
 from flexkv.prefetch.planner import MooncakeChunkPlanner
 from flexkv.prefetch.queued import BootstrapQuery, QueuedPrefetch, QueuedPrefetchRequest
@@ -64,6 +66,50 @@ def env(request):
     planner.shutdown()
     assert planner.pinned_bytes == 0
     assert coordinator.reserved_bytes == 0
+
+
+@pytest.mark.parametrize("source_kind", ["readonly", "prefix", "strided", "writable", "list", "array"])
+def test_token_snapshot_is_shared_only_when_immutable_and_contiguous(env, source_kind):
+    source = np.arange(40, dtype=np.int64)
+    if source_kind in {"readonly", "prefix", "strided"}:
+        source.setflags(write=False)
+    if source_kind == "prefix":
+        source = source[:32]
+    elif source_kind == "strided":
+        source = source[::2]
+    elif source_kind == "list":
+        source = source.tolist()
+    elif source_kind == "array":
+        source = array("q", source)
+    expected = np.array(source, dtype=np.int64, copy=True)
+
+    connector = FlexKVConnector.__new__(FlexKVConnector)
+    connector._next_queued_prefetch_job_id = 0
+    connector._chunked_prefetch_options = PrefetchOptions()
+    connector._swa_kv_pool = None
+    prefix = PreparedPrefix(source, 4, None)
+    job = connector.make_queued_prefetch("request", source, 0)
+    context = env.planner.begin(job.token_ids, None, 0, job.options)
+    direct = env.planner.begin(source, None, 0, job.options)
+    assert context.future.result(timeout=2)[1] == direct.future.result(timeout=2)[1]
+
+    assert context.tokens is job.token_ids
+    if source_kind in {"writable", "list", "array"}:
+        source[0] = 999
+    for snapshot in (prefix.tokens, job.token_ids, direct.tokens):
+        assert snapshot.dtype == np.int64 and snapshot.flags.c_contiguous
+        assert not snapshot.flags.writeable
+        np.testing.assert_array_equal(snapshot, expected)
+        if isinstance(source, np.ndarray):
+            assert np.shares_memory(snapshot, source) == (source_kind in {"readonly", "prefix"})
+        if source_kind in {"readonly", "prefix"}:
+            assert snapshot is source
+
+
+@pytest.mark.parametrize("invalid", [np.zeros((2, 2), dtype=np.int64), np.zeros(4, dtype=np.int32)])
+def test_token_snapshot_preserves_planner_shape_and_dtype_validation(env, invalid):
+    with pytest.raises(ValueError, match="one-dimensional int64"):
+        env.planner.begin(invalid, None, 0, PrefetchOptions())
 
 
 def start(env, **options):

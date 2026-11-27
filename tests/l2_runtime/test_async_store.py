@@ -7,6 +7,7 @@ from types import SimpleNamespace as NS
 import pytest
 import torch
 from flexkv.prefetch.handoff import HandoffRuntime as TaskRuntime
+from flexkv.prefetch.runtime import TaskRuntime as PollingRuntime
 from flexkv.integration.sglang.async_store import StoreLedger, _StoreLookup
 
 
@@ -196,6 +197,63 @@ def test_accepted_lookup_launches_before_scheduler_poll(fixture, monkeypatch):
     assert "a" in f.ledger.jobs and f.ledger.lookup_callback_dispatches == 1
     f.drained.set()
     until(lambda: f.ledger.poll() == ["a"])
+
+
+@pytest.mark.parametrize("background", ["0", "1"])
+def test_lookup_callback_yields_to_foreground_poll(monkeypatch, background):
+    monkeypatch.setenv("FLEXKV_ASYNC_STORE_DISPATCH_ON_LOOKUP", "1")
+    monkeypatch.setenv("FLEXKV_ASYNC_STORE_DISPATCH_BACKGROUND", background)
+    monkeypatch.setenv("FLEXKV_FORWARD_PAUSE_MAX_MS", "5000")
+    runtime = PollingRuntime(Engine())
+    ledger = StoreLedger(NS(), None, lambda shadow: [], lookup=object())
+    monkeypatch.setattr(ledger, "_runtime", lambda: runtime)
+    monkeypatch.setattr(ledger, "_shadow", object)
+    execute = []
+
+    def store(pending, match):
+        execute.append((pending, match))
+        return 1
+
+    monkeypatch.setattr(ledger, "_execute", store)
+    runtime.pause()
+    runtime.start()
+    try:
+        lookup = _StoreLookup("receipt", Future())
+        ledger.record_accepted("receipt", lookup)
+        # Execute the future callback from the runtime owner too. It must
+        # never launch the resolved PUT inline during a foreground RPC.
+        runtime.submit(lookup.future.set_result, "match").result(timeout=1)
+        assert ledger.prepare_poll() is False
+        assert ledger.poll_future is not None
+        assert ledger.poll_future.result(timeout=1) == []
+        assert not execute
+        assert (lookup.submitted is not None) == (background == "1")
+        runtime.resume()
+        ledger.prepare_poll()
+        assert lookup.submitted is not None
+        assert lookup.submitted.result(timeout=1) == 1
+        assert execute == [("receipt", "match")]
+    finally:
+        runtime.stop()
+
+
+def test_direct_async_store_queues_behind_forward_pause(monkeypatch):
+    monkeypatch.setenv("FLEXKV_L2_STORE_PRIORITY", "1")
+    monkeypatch.setenv("FLEXKV_ASYNC_STORE_DISPATCH_BACKGROUND", "1")
+    runtime = PollingRuntime(Engine())
+    ledger = StoreLedger(NS(), None, None)
+    monkeypatch.setattr(ledger, "_runtime", lambda: runtime)
+    monkeypatch.setattr(ledger, "_execute", lambda pending: pending)
+    runtime.pause()
+    runtime.start()
+    try:
+        put = ledger.submit("receipt")
+        assert runtime.submit(lambda: 42).result(timeout=1) == 42
+        assert not put.done()
+        runtime.resume()
+        assert put.result(timeout=1) == "receipt"
+    finally:
+        runtime.stop()
 
 
 def test_full_owner_queue_retries_completion_poll_without_latching(monkeypatch):

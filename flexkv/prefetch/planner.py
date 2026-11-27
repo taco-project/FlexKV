@@ -17,7 +17,7 @@ from flexkv.cache.cache_engine import (
     DeferredPublishResult,
     MooncakeLoadResult,
 )
-from flexkv.common.block import SequenceMeta
+from flexkv.common.block import SequenceMeta, as_immutable_int64_tokens
 from flexkv.common.transfer import DeviceType, TransferOp, TransferOpGraph, TransferType
 from flexkv.prefetch.types import PrefetchCapacityExhausted
 
@@ -97,13 +97,15 @@ class MooncakeChunkPlanner:
             raise PrefetchCapacityExhausted("L2 pool cannot fit a speculative block")
         if options.swa_aware and not self.cache.swa_op_constructor.enabled:
             raise ValueError("SWA prefetch requires enabled SWA storage and transfer")
-        tokens = np.asarray(tokens)
+        if not isinstance(tokens, np.ndarray):
+            tokens = np.asarray(tokens)
         if tokens.ndim != 1 or tokens.dtype != np.int64:
             raise ValueError("prefetch token_ids must be a one-dimensional int64 array")
         if options.candidate_start_token > len(tokens):
             raise ValueError("candidate_start_token exceeds request length")
+        tokens = as_immutable_int64_tokens(tokens)
         context = PrefetchContext(
-            tokens.copy(),
+            tokens,
             list(namespace) if namespace else None,
             client_id,
             swa_aware=options.swa_aware,

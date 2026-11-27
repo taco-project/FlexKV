@@ -2,12 +2,27 @@ from copy import copy
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from threading import Lock
-from typing import List, NewType, Optional
+from typing import Any, List, NewType, Optional
 
 import numpy as np
 import torch
 
 from flexkv.common.hash_utils import HashType, Hasher, gen_hashes, get_hash_size
+
+
+def as_immutable_int64_tokens(token_ids: Any) -> np.ndarray:
+    """Reuse a read-only token key, or take a private snapshot."""
+    if (
+        isinstance(token_ids, np.ndarray)
+        and token_ids.ndim == 1
+        and token_ids.dtype == np.int64
+        and token_ids.flags.c_contiguous
+        and not token_ids.flags.writeable
+    ):
+        return token_ids
+    tokens = np.array(token_ids, dtype=np.int64, copy=True)
+    tokens.setflags(write=False)
+    return tokens
 
 
 def _get_namespace_hash_key(namespace: Optional[List[str]]) -> Optional[np.ndarray]:
@@ -113,10 +128,10 @@ class SequenceMeta:
 
 
 class PreparedPrefix:
-    """One owned token key shared by the L2 owner and the L3 query worker."""
+    """One immutable token key shared by the L2 owner and the L3 query worker."""
 
     def __init__(self, token_ids, tokens_per_block, namespace, *, cache_remote=False):
-        self.tokens = np.array(token_ids, dtype=np.int64, copy=True)
+        self.tokens = as_immutable_int64_tokens(token_ids)
         self.tokens_per_block = tokens_per_block
         self.namespace = tuple(namespace or ())
         self._sequence = None

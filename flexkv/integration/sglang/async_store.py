@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from typing import Any, Optional
 
 from flexkv.common.type import PreparedStoreMatch
+from flexkv.integration.sglang.l2_config import Switch
 
 
 class _InvalidStoreMapping(RuntimeError):
@@ -51,9 +52,9 @@ class StoreLedger:
         )
         self.lookup_callback_dispatches = 0
         self.dispatch_background = (
-            self.dispatch_on_lookup
-            and os.getenv("FLEXKV_ASYNC_STORE_DISPATCH_BACKGROUND", "0") == "1"
+            os.getenv("FLEXKV_ASYNC_STORE_DISPATCH_BACKGROUND", "1") != "0"
         )
+        self.store_priority = Switch("FLEXKV_L2_STORE_PRIORITY").exists()
         self.lookup_background_dispatches = 0
         self._ready_lookups = deque()
         self._ready_lookup_lock = Lock()
@@ -136,7 +137,12 @@ class StoreLedger:
                 validate_slots=partial(self._validate_background_mapping, pending),
             )
             return _StoreLookup(pending, future)
-        return self._runtime().submit(self._execute, pending)
+        runtime = self._runtime()
+        if self.store_priority or self.dispatch_background:
+            submit_background = getattr(runtime, "submit_background", None)
+            if submit_background is not None:
+                return submit_background(self._execute, pending)
+        return runtime.submit(self._execute, pending)
 
     def _dispatch_completed_lookups(self, runtime):
         if self.lookup is None:
@@ -146,6 +152,8 @@ class StoreLedger:
             for rid, job in self.jobs.items():
                 if isinstance(job, _StoreLookup) and job.submitted is not None:
                     self.jobs[rid] = job.submitted
+            return
+        if self._defer_lookup_dispatch(runtime):
             return
         for rid, job in self.jobs.items():
             if not isinstance(job, _StoreLookup):
@@ -183,6 +191,8 @@ class StoreLedger:
 
     def _progress_ready_lookups(self, runtime, *, from_callback=False):
         with self._ready_lookup_lock:
+            if self._ready_lookups and self._defer_lookup_dispatch(runtime):
+                return
             while self._ready_lookups:
                 rid, job = self._ready_lookups[0]
                 if not job.future.done():
@@ -194,6 +204,12 @@ class StoreLedger:
                 self._ready_lookups.popleft()
                 if from_callback:
                     self.lookup_callback_dispatches += 1
+
+    def _defer_lookup_dispatch(self, runtime):
+        if self.dispatch_background and getattr(runtime, "background_commands", None) is not None:
+            return False
+        is_paused = getattr(runtime, "is_paused", None)
+        return is_paused is not None and is_paused()
 
     def record_accepted(self, rid, job):
         self.jobs[rid] = job
