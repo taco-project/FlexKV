@@ -113,8 +113,7 @@ class PrefetchCoordinator:
         return max(0, self.max_sessions - occupied)
 
     def start(self, tokens, options=None, namespace=None, client_id=0, *,
-              prepared_prefix=None, bootstrap_query=None, query_context=None,
-              owns_token_snapshot=False):
+              prepared_prefix=None, bootstrap_query=None, query_context=None):
         options = options or PrefetchOptions()
         options.validate()
         if not self.accepting:
@@ -131,7 +130,6 @@ class PrefetchCoordinator:
                 tokens, namespace, client_id, options,
                 **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
                 **({"bootstrap_query": bootstrap_query} if bootstrap_query is not None else {}),
-                **({"owns_token_snapshot": True} if owns_token_snapshot else {}),
             )
         n = max(0, len(tokens) - options.candidate_start_token)
         deadline = now + options.budget(n) if options.policy == "timeout" else None

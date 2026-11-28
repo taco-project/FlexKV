@@ -1285,6 +1285,7 @@ class GlobalCacheEngine:
             and not plan.node_to_unlock
             and not plan.deferred_inserts
             and plan.swa_reservation is None
+            and not any(len(bufs) > 0 for bufs in plan.buffer_to_free.values())
         ):
             return None, 0, None, {}, -1
 

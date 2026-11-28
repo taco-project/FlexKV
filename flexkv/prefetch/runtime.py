@@ -11,15 +11,23 @@ import threading
 import time
 
 
-def on_runtime(method):
-    @wraps(method)
-    def call(self, *args, **kwargs):
-        runtime = getattr(self, "_runtime", None)
-        if runtime is not None and not runtime.is_owner:
-            return runtime.call(method, self, *args, **kwargs)
-        return method(self, *args, **kwargs)
+def on_runtime(method=None, *, inline=False):
+    def decorate(fn):
+        if inline:
+            fn._flexkv_inline_ok = True
 
-    return call
+        @wraps(fn)
+        def call(self, *args, **kwargs):
+            runtime = getattr(self, "_runtime", None)
+            if runtime is not None and not runtime.is_owner:
+                return runtime.call(fn, self, *args, **kwargs)
+            return fn(self, *args, **kwargs)
+
+        return call
+
+    if method is not None:
+        return decorate(method)
+    return decorate
 
 
 class WakeupSocket:
@@ -89,6 +97,7 @@ class TaskRuntime:
         self.error = None
         self.state_lock = threading.Lock()
         self._gate = threading.Lock()
+        self._inline_enabled = os.getenv("FLEXKV_INLINE_RUNTIME_CALL", "1") != "0"
         self._owner_ident = None
         self._callers_waiting = 0
         self._cmd_seq = 0
@@ -107,7 +116,8 @@ class TaskRuntime:
 
     def can_run_inline(self):
         return (
-            not self.stopping
+            self._inline_enabled
+            and not self.stopping
             and self.error is None
             and self.commands.empty()
             and not self._gate.locked()
@@ -222,8 +232,7 @@ class TaskRuntime:
     def call(self, fn, *args, **kwargs):
         if self.is_owner:
             return fn(*args, **kwargs)
-        fname = getattr(fn, "__name__", "")
-        inline_ok = fname in ("get_match", "peek_cpu_prefix_batch", "invoke")
+        inline_ok = self._inline_enabled and bool(getattr(fn, "_flexkv_inline_ok", False))
         if (
             inline_ok
             and not self.stopping
@@ -281,11 +290,13 @@ class TaskRuntime:
                             self.changed.notify_all()
             finally:
                 self._gate.release()
-        self._callers_waiting += 1
+        with self.state_lock:
+            self._callers_waiting += 1
         try:
             return self.submit(fn, *args, **kwargs).result()
         finally:
-            self._callers_waiting -= 1
+            with self.state_lock:
+                self._callers_waiting -= 1
 
     def submit(self, fn, *args, **kwargs):
         """Return an owned Future; background jobs never perform rank I/O."""
@@ -353,6 +364,10 @@ class TaskRuntime:
         try:
             while True:
                 served_caller = False
+                wait_commands_only = False
+                should_break = False
+                should_continue = False
+                timeout = 0.0
                 with self._gate:
                     if self.error is not None:
                         raise self.error
@@ -362,7 +377,7 @@ class TaskRuntime:
                         self._pause_remaining()
                         executed = False
                         for index in range(64):
-                            if index > 0 and self._callers_waiting and self.commands.empty():
+                            if index > 0 and self._callers_waiting > 0 and self.commands.empty():
                                 break
                             try:
                                 # Preserve 1-in-8 background fairness even under
@@ -383,7 +398,7 @@ class TaskRuntime:
                                     raise
                             else:
                                 future.set_result(result)
-                            if self._callers_waiting:
+                            if self._callers_waiting > 0:
                                 served_caller = True
                         for handle in self.engine.transfer_handles:
                             if handle.error:
@@ -392,74 +407,85 @@ class TaskRuntime:
                                 ) from handle.error
                         if self.stopping:
                             if self.commands.empty() and not self._background_pending():
-                                break
-                            continue
-                        coordinator = getattr(self.engine, "_prefetch", None)
-                        active = coordinator.sessions.values() if coordinator is not None else ()
-                        submitted = False
-                        now_mono = time.monotonic()
-                        defer_maint = (
-                            (served_caller or self._callers_waiting > 0)
-                            and self._cmds_since_maint < 16
-                            and (now_mono - self._last_maint_ts) < 0.008
-                        )
-                        if not defer_maint and (
-                            executed or active or not self.is_paused()
-                        ):
-                            self._cmds_since_maint = 0
-                            self._last_maint_ts = now_mono
-                            self.engine._update_tasks(timeout=0)
-                            self.engine._reap_completed_tasks()
-                            if coordinator is not None:
-                                submitted = coordinator.tick()
-                            if hasattr(self.engine, "_inline_prefetch_completed"):
-                                self.engine._inline_prefetch_completed = False
-                            queued_prefetch = getattr(self.engine, "_queued_prefetch", None)
-                            if queued_prefetch is not None:
-                                queued_prefetch.publish()
-                        with self.changed:
-                            self.changed.notify_all()
+                                should_break = True
+                            else:
+                                should_continue = True
+                        else:
+                            coordinator = getattr(self.engine, "_prefetch", None)
+                            active = coordinator.sessions.values() if coordinator is not None else ()
+                            submitted = False
+                            now_mono = time.monotonic()
+                            defer_maint = (
+                                (served_caller or self._callers_waiting > 0)
+                                and self._cmds_since_maint < 16
+                                and (now_mono - self._last_maint_ts) < 0.008
+                            )
+                            if not defer_maint and (
+                                executed or active or not self.is_paused()
+                            ):
+                                self._cmds_since_maint = 0
+                                self._last_maint_ts = now_mono
+                                self.engine._update_tasks(timeout=0)
+                                self.engine._reap_completed_tasks()
+                                if coordinator is not None:
+                                    submitted = coordinator.tick()
+                                if hasattr(self.engine, "_inline_prefetch_completed"):
+                                    self.engine._inline_prefetch_completed = False
+                                queued_prefetch = getattr(self.engine, "_queued_prefetch", None)
+                                if queued_prefetch is not None:
+                                    queued_prefetch.publish()
+                            with self.changed:
+                                self.changed.notify_all()
+                            # Compute runnable and wakeup timeout inside _gate so
+                            # concurrent inline callers cannot mutate tasks,
+                            # graph_to_task, or coordinator.sessions mid-iteration.
+                            runnable = submitted and any(
+                                s.reason is None
+                                and s.target is not None
+                                and s.cursor < s.target
+                                and len(s.chunks) < s.options.max_inflight_chunks
+                                for s in active
+                            )
+                            if self.stopping:
+                                should_continue = True
+                            else:
+                                # A command batch is bounded above; pending commands must not
+                                # sleep after their wake event was consumed at loop entry.
+                                remaining = self._pause_remaining()
+                                if (
+                                    served_caller
+                                    or self._callers_waiting > 0
+                                    or getattr(coordinator, "_yielded_to_caller", False)
+                                    or runnable
+                                    or not self.commands.empty()
+                                    or (not remaining and self._background_pending())
+                                ):
+                                    timeout = 0
+                                elif remaining and not active:
+                                    timeout = remaining
+                                    wait_commands_only = True
+                                elif remaining:
+                                    next_wakeup = self.engine._next_runtime_wakeup(self.poll_s)
+                                    timeout = remaining if next_wakeup is None else min(
+                                        remaining, max(self.pause_poll_s, next_wakeup)
+                                    )
+                                else:
+                                    timeout = self.engine._next_runtime_wakeup(self.poll_s)
                     finally:
                         self._owner_ident = None
-                # Do not sleep while a second window slot can be filled. Once
-                # the window is full, wait for completion/command, not busy-spin.
-                runnable = submitted and any(
-                    s.reason is None
-                    and s.target is not None
-                    and s.cursor < s.target
-                    and len(s.chunks) < s.options.max_inflight_chunks
-                    for s in active
-                )
-                if self.stopping:
+                if should_break:
+                    break
+                if should_continue:
                     continue
-                # A command batch is bounded above; pending commands must not
-                # sleep after their wake event was consumed at loop entry.
-                remaining = self._pause_remaining()
-                if (
-                    served_caller
-                    or self._callers_waiting
-                    or getattr(coordinator, "_yielded_to_caller", False)
-                    or runnable
-                    or not self.commands.empty()
-                    or (not remaining and self._background_pending())
-                ):
-                    timeout = 0
-                elif remaining and not active:
+                if wait_commands_only:
                     # A retained PUT completion pipe can stay readable until
                     # we resume pumping tasks. Watch commands only here.
                     if isinstance(self.wake, WakeupSocket):
-                        self.wake.wait(remaining, transfer_completions=False)
+                        self.wake.wait(timeout, transfer_completions=False)
                     else:
-                        self.wake.wait(remaining)
+                        self.wake.wait(timeout)
                     continue
-                elif remaining:
-                    next_wakeup = self.engine._next_runtime_wakeup(self.poll_s)
-                    timeout = remaining if next_wakeup is None else min(
-                        remaining, max(self.pause_poll_s, next_wakeup)
-                    )
-                else:
-                    timeout = self.engine._next_runtime_wakeup(self.poll_s)
-                if served_caller or (timeout == 0 and self._callers_waiting):
+                if served_caller or (timeout == 0 and self._callers_waiting > 0):
                     time.sleep(0)
                 else:
                     self.wake.wait(timeout)

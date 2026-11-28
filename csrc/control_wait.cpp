@@ -108,7 +108,8 @@ struct alignas(64) RingSlot {
     std::atomic<uint64_t> seq;
     int64_t task_id;
     int64_t hit_length;
-    char pad[40];
+    int64_t check_tag;
+    char pad[32];
 };
 
 struct alignas(64) ShmLookupRing {
@@ -138,7 +139,8 @@ void shm_ring_publish(
     uint64_t seq,
     int64_t task_id,
     int64_t hit_length,
-    double timeout_s) {
+    double timeout_s,
+    int64_t check_tag) {
     if (seq == 0) {
         throw std::runtime_error("shm lookup seq must be positive");
     }
@@ -182,6 +184,7 @@ void shm_ring_publish(
     RingSlot& slot = ring->slots[seq & kRingMask];
     slot.task_id = task_id;
     slot.hit_length = hit_length;
+    slot.check_tag = check_tag;
     slot.seq.store(seq, std::memory_order_release);
 }
 
@@ -189,7 +192,8 @@ std::pair<int64_t, int64_t> shm_ring_wait(
     uintptr_t addr,
     int rank,
     uint64_t seq,
-    double timeout_s) {
+    double timeout_s,
+    int64_t expected_tag) {
     if (seq == 0) {
         throw std::runtime_error("shm lookup seq must be positive");
     }
@@ -204,14 +208,31 @@ std::pair<int64_t, int64_t> shm_ring_wait(
     if (slot.seq.load(std::memory_order_acquire) == seq) {
         int64_t tid = slot.task_id;
         int64_t hit = slot.hit_length;
+        int64_t tag = slot.check_tag;
         ring->cursors[rank].ack_seq.store(seq, std::memory_order_release);
+        if (tag != expected_tag) {
+            ring->closed.store(1, std::memory_order_release);
+            throw std::runtime_error(
+                "FlexKV shm lookup rank desync: check_tag mismatch (" +
+                std::to_string(tag) + " != " + std::to_string(expected_tag) + ")");
+        }
         return {tid, hit};
     }
     int64_t tid = -1;
     int64_t hit = 0;
+    int64_t tag = 0;
     {
         py::gil_scoped_release unlock;
-        constexpr uint64_t kHotSpins = 4000000;
+        // Bound pure hot-spin to ~1.5-2ms (covering normal <1ms lookup_kv P99.9)
+        // before falling back to yield + deadline checks to avoid excessive CPU burn.
+        constexpr uint64_t kMaxHotSpins = 300000;
+        const uint64_t hot_limit = timeout_s <= 0.0
+            ? 0
+            : std::min<uint64_t>(
+                  kMaxHotSpins,
+                  static_cast<uint64_t>(timeout_s * 1.5e8) + 1024);
+        const auto deadline = std::chrono::steady_clock::now() +
+            std::chrono::duration<double>(timeout_s);
         uint64_t spins = 0;
         while (slot.seq.load(std::memory_order_acquire) != seq) {
             cpu_relax();
@@ -219,9 +240,7 @@ std::pair<int64_t, int64_t> shm_ring_wait(
             if ((spins & 1023) == 0 && ring->closed.load(std::memory_order_acquire)) {
                 throw std::runtime_error("FlexKV shm lookup channel closed");
             }
-            if (spins >= kHotSpins) {
-                const auto deadline = std::chrono::steady_clock::now() +
-                    std::chrono::duration<double>(timeout_s);
+            if (spins >= hot_limit) {
                 while (slot.seq.load(std::memory_order_acquire) != seq) {
                     if (ring->closed.load(std::memory_order_acquire)) {
                         throw std::runtime_error("FlexKV shm lookup channel closed");
@@ -242,7 +261,14 @@ std::pair<int64_t, int64_t> shm_ring_wait(
         }
         tid = slot.task_id;
         hit = slot.hit_length;
+        tag = slot.check_tag;
         ring->cursors[rank].ack_seq.store(seq, std::memory_order_release);
+    }
+    if (tag != expected_tag) {
+        ring->closed.store(1, std::memory_order_release);
+        throw std::runtime_error(
+            "FlexKV shm lookup rank desync: check_tag mismatch (" +
+            std::to_string(tag) + " != " + std::to_string(expected_tag) + ")");
     }
     return {tid, hit};
 }
@@ -263,8 +289,24 @@ void register_control_wait_bindings(py::module_& m) {
     m.def("gen_hashes_nogil", &gen_hashes_nogil);
     m.def("poll_two_fds_idle", &poll_two_fds_idle);
     m.def("shm_ring_bytes", &shm_ring_bytes);
-    m.def("shm_ring_publish", &shm_ring_publish);
-    m.def("shm_ring_wait", &shm_ring_wait);
+    m.def(
+        "shm_ring_publish",
+        &shm_ring_publish,
+        py::arg("addr"),
+        py::arg("world_size"),
+        py::arg("seq"),
+        py::arg("task_id"),
+        py::arg("hit_length"),
+        py::arg("timeout_s"),
+        py::arg("check_tag") = 0);
+    m.def(
+        "shm_ring_wait",
+        &shm_ring_wait,
+        py::arg("addr"),
+        py::arg("rank"),
+        py::arg("seq"),
+        py::arg("timeout_s"),
+        py::arg("expected_tag") = 0);
     m.def("shm_ring_close", &shm_ring_close);
 }
 

@@ -1,8 +1,10 @@
 """Lock-free node-local /dev/shm ring channel for lookup_kv (task_id, hit_length)."""
+from contextlib import suppress
 import ctypes
 import mmap
 import os
 import tempfile
+import threading
 
 import torch.distributed as dist
 
@@ -29,6 +31,8 @@ class LocalLookupChannel:
     def __init__(self, mm, addr, rank, world_size, timeout, path=None):
         self._mm = mm
         self._addr = addr
+        self._lock = threading.Lock()
+        self._inflight = 0
         self.rank = rank
         self.world_size = world_size
         self.writer = rank == 0
@@ -61,10 +65,8 @@ class LocalLookupChannel:
                     os.close(fd)
             except OSError:
                 if path:
-                    try:
+                    with suppress(OSError):
                         os.unlink(path)
-                    except OSError:
-                        pass
                 path = None
         bcast = [path]
         dist.broadcast_object_list(bcast, src=leader, group=group)
@@ -94,44 +96,64 @@ class LocalLookupChannel:
             dist.all_gather_object(statuses, local_ok, group=group)
         finally:
             if rank == 0:
-                try:
+                with suppress(OSError):
                     os.unlink(path)
-                except OSError:
-                    pass
 
         if not all(statuses):
             if mm is not None:
-                try:
+                with suppress(Exception):
                     mm.close()
-                except Exception:
-                    pass
             return None
 
         return cls(mm, addr, rank, size, timeout)
 
-    def share(self, task_id, hit_length):
-        if self.failed:
-            raise RuntimeError("FlexKV lookup channel is closed")
-        self.seq += 1
-        s = self.seq
+    def share(self, task_id, hit_length, *, check_tag: int = 0):
+        with self._lock:
+            if self.failed or not self._addr:
+                raise RuntimeError("FlexKV lookup channel is closed")
+            self._inflight += 1
+            self.seq += 1
+            s = self.seq
+            addr = self._addr
         try:
             if self.writer:
-                shm_ring_publish(self._addr, self.world_size, s, int(task_id), int(hit_length), self.timeout)
+                shm_ring_publish(
+                    addr,
+                    self.world_size,
+                    s,
+                    int(task_id),
+                    int(hit_length),
+                    self.timeout,
+                    int(check_tag),
+                )
                 return task_id, hit_length
-            return shm_ring_wait(self._addr, self.rank, s, self.timeout)
+            return shm_ring_wait(addr, self.rank, s, self.timeout, int(check_tag))
         except BaseException:
             self.close()
             raise
+        finally:
+            mm_to_close = None
+            with self._lock:
+                self._inflight -= 1
+                if self.failed and self._inflight == 0 and self._mm is not None:
+                    mm_to_close = self._mm
+                    self._mm = None
+                    self._addr = 0
+            if mm_to_close is not None:
+                with suppress(Exception):
+                    mm_to_close.close()
 
     def close(self):
-        if not self.failed:
-            self.failed = True
-            if self._addr:
-                shm_ring_close(self._addr)
-                self._addr = 0
-            if self._mm is not None:
-                try:
-                    self._mm.close()
-                except Exception:
-                    pass
+        mm_to_close = None
+        with self._lock:
+            if not self.failed:
+                self.failed = True
+                if self._addr:
+                    shm_ring_close(self._addr)
+            if self._inflight == 0 and self._mm is not None:
+                mm_to_close = self._mm
                 self._mm = None
+                self._addr = 0
+        if mm_to_close is not None:
+            with suppress(Exception):
+                mm_to_close.close()

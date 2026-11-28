@@ -1571,7 +1571,7 @@ class KVTaskEngine(KVTaskManager):
             end_time = time.time()
             flexkv_logger.debug(f"sync prefetch task {prefetch_task_id} cost {(end_time - start_time) * 1000} ms")
 
-    @on_runtime
+    @on_runtime(inline=True)
     def get_match(self,
                   token_ids: np.ndarray,
                   dp_client_id: int = 0,
@@ -2034,7 +2034,7 @@ class KVTaskEngine(KVTaskManager):
             ))
         return self.peek_cpu_prefix_batch(specs)
 
-    @on_runtime
+    @on_runtime(inline=True)
     def peek_cpu_prefix_batch(self, specs):
         """Publish ready completions once, then observe without creating tasks."""
         if not specs:

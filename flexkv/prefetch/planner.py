@@ -91,7 +91,7 @@ class MooncakeChunkPlanner:
         self._bootstrap_query_client = None
 
     def begin(self, tokens, namespace, client_id, options, *, prepared_prefix=None,
-              bootstrap_query=None, owns_token_snapshot=False):
+              bootstrap_query=None):
         minimum = self.block_bytes + (self.swa_slot_bytes if options.swa_aware else 0)
         if self.max_pinned_bytes < minimum:
             raise PrefetchCapacityExhausted("L2 pool cannot fit a speculative block")

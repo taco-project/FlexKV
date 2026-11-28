@@ -1,4 +1,4 @@
-"""Regression tests for DSV4.1 lookup_kv fastpath, shm ring, and TaskRuntime safety."""
+"""Regression tests for lookup_kv fastpath, shm ring, and TaskRuntime concurrency safety."""
 
 import ctypes
 import datetime
@@ -9,13 +9,17 @@ import tempfile
 import threading
 import time
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
+import torch
 import torch.distributed as dist
 
+from flexkv.cache.cache_engine import GlobalCacheEngine
 from flexkv.common.block import PreparedPrefix
+from flexkv.common.config import CacheConfig, ModelConfig, SWAPoolConfig
+from flexkv.integration.sglang.connector import FlexKVConnector
 from flexkv.integration.sglang.local_lookup import (
     LocalLookupChannel,
     shm_ring_bytes,
@@ -23,9 +27,10 @@ from flexkv.integration.sglang.local_lookup import (
     shm_ring_wait,
 )
 from flexkv.kvmanager import KVManager
+from flexkv.kvtask import TaskStatus
 from flexkv.prefetch.coordinator import PrefetchCoordinator, PrefetchOptions
 from flexkv.prefetch.handoff import HandoffRuntime
-from flexkv.prefetch.runtime import TaskRuntime
+from flexkv.prefetch.runtime import TaskRuntime, on_runtime
 from flexkv.transfer_manager import TransferManagerInterProcessHandle
 
 
@@ -199,21 +204,289 @@ def test_task_runtime_maintenance_and_background_progress_under_load():
         for th in threads:
             th.join(3)
         rt.stop()
+    assert rt._callers_waiting == 0
+
+
+def test_concurrent_inline_mutations_and_runtime_wakeup_race():
+    """Stress inline @on_runtime(inline=True) mutations against _run wakeup iteration."""
+
+    class _RaceEngine:
+        transfer_handles = ()
+
+        def __init__(self):
+            self.tasks = {}
+            self.graph_to_task = {}
+            self._terminal_tasks = {}
+            self._seq = 0
+            self._prefetch = SimpleNamespace(
+                sessions={},
+                tick=self._tick,
+            )
+
+        def _tick(self):
+            # Mutate sessions dict from control thread
+            k = self._seq & 7
+            self._prefetch.sessions[k] = SimpleNamespace(
+                reason=None,
+                target=32,
+                cursor=16,
+                chunks={},
+                options=SimpleNamespace(max_inflight_chunks=2),
+            )
+            if (k + 4) & 7 in self._prefetch.sessions:
+                self._prefetch.sessions.pop((k + 4) & 7, None)
+            return 1
+
+        def _update_tasks(self, timeout=0):
+            pass
+
+        def _reap_completed_tasks(self):
+            pass
+
+        def _next_runtime_wakeup(self, poll):
+            # Exact iteration pattern of KVTaskEngine._next_runtime_wakeup
+            if any(
+                self.tasks[tid].status == TaskStatus.RUNNING
+                for tid in self.graph_to_task.values()
+            ):
+                return poll
+            for _ in self._prefetch.sessions.values():
+                pass
+            if self._terminal_tasks:
+                _ = next(iter(self._terminal_tasks.values()))
+            return 0.0005
+
+        @on_runtime(inline=True)
+        def fast_mutate(self):
+            self._seq += 1
+            tid = self._seq
+            gid = tid + 100000
+            self.tasks[tid] = SimpleNamespace(status=TaskStatus.UNREADY)
+            self.graph_to_task[gid] = tid
+            if len(self.graph_to_task) > 16:
+                old_gid = next(iter(self.graph_to_task))
+                old_tid = self.graph_to_task.pop(old_gid)
+                self.tasks.pop(old_tid, None)
+                self._terminal_tasks[old_tid] = time.monotonic()
+                if len(self._terminal_tasks) > 16:
+                    self._terminal_tasks.pop(next(iter(self._terminal_tasks)), None)
+            return tid
+
+        @on_runtime
+        def slow_rpc(self):
+            return self._seq
+
+    eng = _RaceEngine()
+    rt = TaskRuntime(eng, poll_s=0.0005)
+    eng._runtime = rt
+    rt.start()
+    stop = threading.Event()
+    errors = []
+
+    def inline_hammer():
+        try:
+            while not stop.is_set():
+                eng.fast_mutate()
+                rt.notify()
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    def slow_hammer():
+        try:
+            while not stop.is_set():
+                eng.slow_rpc()
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    workers = [threading.Thread(target=inline_hammer) for _ in range(4)] + [
+        threading.Thread(target=slow_hammer) for _ in range(4)
+    ]
+    for w in workers:
+        w.start()
+    try:
+        time.sleep(0.35)
+    finally:
+        stop.set()
+        for w in workers:
+            w.join(3)
+        rt.stop()
+
+    assert not errors, f"Worker raised: {errors}"
+    assert rt.error is None, f"TaskRuntime crashed with: {rt.error!r}"
+    assert rt._callers_waiting == 0
+
+
+@pytest.mark.skipif(
+    not hasattr(pytest.importorskip("flexkv.c_ext"), "CRadixTreeIndex"),
+    reason="requires flexkv.c_ext",
+)
+def test_count_only_matches_dense_mask_across_queries():
+    mc = ModelConfig(
+        num_layers=4,
+        num_kv_heads=1,
+        head_size=128,
+        kv_dim=1,
+        dtype=torch.bfloat16,
+        tp_size=1,
+        dp_size=1,
+    )
+    cc = CacheConfig(
+        tokens_per_block=16,
+        enable_cpu=True,
+        enable_ssd=False,
+        enable_remote=False,
+        num_cpu_blocks=32,
+    )
+    cc.swa = SWAPoolConfig(
+        enabled=True,
+        num_slots=8,
+        num_swa_layers=1,
+        bytes_per_token_per_layer=64,
+    )
+    cc.enable_swa_transfer = True
+
+    eng = GlobalCacheEngine(cc, mc)
+    rng = np.random.default_rng(197)
+    tokens = rng.integers(1, 50000, 128, dtype=np.int64)
+    put_mask = np.ones(64, dtype=np.int64)
+    put_slots = np.arange(64, dtype=np.int64)
+    _g, _rm, put_cb, put_opcb, _ = eng.put(1, tokens[:64], put_mask, put_slots, dp_client_id=0)
+    for c in put_opcb.values():
+        c()
+    put_cb()
+
+    for n in (0, 15, 16, 32, 63, 64, 65, 81, 127):
+        for miss in (False, True):
+            for start in (0, 16, 48):
+                for swa in (False, True):
+                    for ns in (None, ["other_ns"]):
+                        q = tokens[:n].copy()
+                        if miss and n > 0:
+                            q[0] ^= 1
+
+                        mask_dense = np.arange(n) >= start
+                        slots_dense = np.arange(int(mask_dense.sum()), dtype=np.int64)
+                        g_ref, ret_ref, cb_ref, opcb_ref, _ = eng.get(
+                            10, q, mask_dense.copy(), slots_dense, 0, namespace=ns, swa_aware=swa
+                        )
+                        hit_ref = int(np.sum(ret_ref))
+                        ops_ref = []
+                        if g_ref is not None and hit_ref:
+                            g_ref.set_gpu_blocks(
+                                np.arange(12, 12 + hit_ref // 16, dtype=np.int64),
+                                np.array([97], dtype=np.int64),
+                            )
+                            ops_ref = [
+                                (op.transfer_type.name, bool(op.is_swa), op.src_block_ids.tolist(), op.dst_block_ids.tolist())
+                                for op in g_ref._op_map.values()
+                                if op.transfer_type.name != "VIRTUAL"
+                            ]
+                        for c in opcb_ref.values():
+                            c()
+                        if cb_ref:
+                            cb_ref()
+
+                        mask_fast = np.arange(n) >= start
+                        mask_fast.flags.writeable = False
+                        g_opt, ret_opt, cb_opt, opcb_opt, _ = eng.get(
+                            10,
+                            q,
+                            mask_fast,
+                            np.empty(0, dtype=np.int64),
+                            0,
+                            namespace=ns,
+                            swa_aware=swa,
+                            unbound_gpu_slots=True,
+                            count_only=True,
+                        )
+                        hit_opt = (
+                            ret_opt
+                            if type(ret_opt) is int
+                            else (ret_opt.stop - ret_opt.start if hasattr(ret_opt, "stop") else int(np.sum(ret_opt)))
+                        )
+                        ops_opt = []
+                        if g_opt is not None and hit_opt:
+                            g_opt.set_gpu_blocks(
+                                np.arange(12, 12 + hit_opt // 16, dtype=np.int64),
+                                np.array([97], dtype=np.int64),
+                            )
+                            ops_opt = [
+                                (op.transfer_type.name, bool(op.is_swa), op.src_block_ids.tolist(), op.dst_block_ids.tolist())
+                                for op in g_opt._op_map.values()
+                                if op.transfer_type.name != "VIRTUAL"
+                            ]
+                        for c in opcb_opt.values():
+                            c()
+                        if cb_opt:
+                            cb_opt()
+
+                        assert hit_opt == hit_ref
+                        assert ops_opt == ops_ref
+
+
+def test_fallback_env_switches(monkeypatch):
+    monkeypatch.setenv("FLEXKV_INLINE_RUNTIME_CALL", "0")
+    rt = TaskRuntime(SimpleNamespace(transfer_handles=()))
+    assert rt.can_run_inline() is False
+
+    monkeypatch.setenv("FLEXKV_LOOKUP_COUNT_ONLY", "0")
+    conn = FlexKVConnector.__new__(FlexKVConnector)
+    conn.page_size = 16
+    conn._swa_kv_pool = None
+    conn._chunked_prefetch = False
+    conn._sync_ctx = SimpleNamespace(is_sync_leader=True, needs_sync=False)
+    conn._new_op_context = lambda *a, **k: SimpleNamespace(task_id=-1)
+    conn._log_cache_op = lambda *a, **k: None
+    conn._prepared_prefix_for = lambda rid: None
+    conn.kv_manager = MagicMock()
+    conn.kv_manager.get_match.return_value = (-1, np.zeros(16, dtype=np.bool_))
+    assert conn.lookup_kv([1] * 16, torch.ones(16, dtype=torch.bool)) == (-1, 0)
+    assert conn.kv_manager.get_match.call_args.kwargs["count_only"] is False
 
 
 @pytest.mark.skipif(shm_ring_bytes is None, reason="native shm_ring bindings unavailable")
-def test_shm_ring_full_boundary_and_close_safety():
+def test_shm_ring_full_boundary_check_tag_and_concurrent_close():
     mm = mmap.mmap(-1, shm_ring_bytes())
     buf = ctypes.c_char.from_buffer(mm)
     addr = ctypes.addressof(buf)
     del buf
+
+    # 1. Full 1024-slot boundary + check_tag verification
     for seq in range(1, 1025):
-        shm_ring_publish(addr, 2, seq, seq, seq * 2, 0.2)
-    assert shm_ring_wait(addr, 1, 1, 0.2) == (1, 2)
-    shm_ring_publish(addr, 2, 1025, 1025, 2050, 0.05)
+        shm_ring_publish(addr, 2, seq, seq, seq * 2, 0.2, seq * 7)
+    assert shm_ring_wait(addr, 1, 1, 0.2, 7) == (1, 2)
+    shm_ring_publish(addr, 2, 1025, 1025, 2050, 0.05, 1025 * 7)
     for seq in range(2, 1026):
-        assert shm_ring_wait(addr, 1, seq, 0.2) == (seq, seq * 2)
+        assert shm_ring_wait(addr, 1, seq, 0.2, seq * 7) == (seq, seq * 2)
+
+    # 2. Mismatched check_tag raises desync error and closes ring
+    shm_ring_publish(addr, 2, 1026, 9, 16, 0.2, 111)
+    with pytest.raises(RuntimeError, match="check_tag mismatch"):
+        shm_ring_wait(addr, 1, 1026, 0.2, 222)
     mm.close()
+
+    # 3. Concurrent close() while follower is spinning in shm_ring_wait must not segfault
+    mm2 = mmap.mmap(-1, shm_ring_bytes())
+    buf2 = ctypes.c_char.from_buffer(mm2)
+    addr2 = ctypes.addressof(buf2)
+    del buf2
+    ch = LocalLookupChannel(mm2, addr2, rank=1, world_size=2, timeout=5.0)
+    caught = []
+
+    def waiter():
+        try:
+            ch.share(-1, 0, check_tag=1)
+        except RuntimeError as exc:
+            caught.append(str(exc))
+
+    th = threading.Thread(target=waiter)
+    th.start()
+    time.sleep(0.015)
+    ch.close()
+    th.join(2)
+    assert not th.is_alive()
+    assert len(caught) == 1 and "closed" in caught[0]
+    assert ch._mm is None and ch._addr == 0
 
 
 @pytest.mark.skipif(shm_ring_bytes is None, reason="native shm_ring bindings unavailable")

@@ -872,13 +872,17 @@ class FlexKVConnector:
                 # A DSv4 prefix is reusable only when the same host node also
                 # owns its SWA window and compress-state sidecars.
                 prepared = self._prepared_prefix_for(rid)
+                count_only = getattr(self, "_lookup_count_only", None)
+                if count_only is None:
+                    count_only = os.getenv("FLEXKV_LOOKUP_COUNT_ONLY", "1") != "0"
+                    self._lookup_count_only = count_only
                 res = self.kv_manager.get_match(
                     token_ids=tids_np,
                     token_mask=mask_np,
                     cpu_only=cpu_only or getattr(self, "_chunked_prefetch", False),
                     swa_aware=self._swa_kv_pool is not None,
                     namespace=namespace,
-                    count_only=True,
+                    count_only=count_only,
                     **({"prepared_prefix": prepared} if prepared is not None else {}),
                 )
             except Exception as exc:  # noqa: BLE001
@@ -898,7 +902,15 @@ class FlexKVConnector:
         if self._sync_ctx.needs_sync:
             local_lookup = getattr(self._sync_ctx, "local_lookup", None)
             if local_lookup is not None:
-                fkv_task_id, hit_length = local_lookup.share(fkv_task_id, hit_length)
+                n_tok = len(token_ids)
+                check_tag = (
+                    (n_tok << 32)
+                    ^ (((int(token_ids[0]) & 0xFFFF) << 16) if n_tok > 0 else 0)
+                    ^ ((int(token_ids[n_tok - 1]) & 0xFFFF) if n_tok > 0 else 0)
+                )
+                fkv_task_id, hit_length = local_lookup.share(
+                    fkv_task_id, hit_length, check_tag=check_tag
+                )
             else:
                 payload = self._sync_ctx.scatter(
                     torch.tensor([fkv_task_id, hit_length], dtype=torch.int64, device="cpu"),

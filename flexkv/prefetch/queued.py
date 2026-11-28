@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field, replace
 import logging
 from queue import Full
+import threading
 from threading import Lock
 import time
 from types import MappingProxyType
@@ -35,7 +36,6 @@ class QueuedPrefetchRequest:
     created_at: float = field(default_factory=time.monotonic)
     prepared_prefix: object = None
     bootstrap_query: Optional[BootstrapQuery] = None
-    owns_token_snapshot: bool = False
 
     @property
     def deadline(self):
@@ -89,7 +89,7 @@ class QueuedPrefetch:
         if inbox is not None and inbox.full():
             return None
         requests, releases = tuple(requests), tuple(releases)
-        if __import__('threading').current_thread() is not __import__('threading').main_thread():
+        if threading.current_thread() is not threading.main_thread():
             for req in requests:
                 prefix = req.prepared_prefix
                 if prefix is not None and hasattr(prefix, 'sequence'):
@@ -128,7 +128,6 @@ class QueuedPrefetch:
                         req.token_ids, req.namespace, 0, req.options,
                         prepared_prefix=req.prepared_prefix,
                         bootstrap_query=req.bootstrap_query,
-                        **({"owns_token_snapshot": True} if req.owns_token_snapshot else {}),
                     )
                 except Exception as exc:
                     contexts[req.job_id] = exc
@@ -190,7 +189,6 @@ class QueuedPrefetch:
                     **({"bootstrap_query": req.bootstrap_query}
                        if req.bootstrap_query is not None else {}),
                     **({"query_context": ctx} if ctx is not None else {}),
-                    **({"owns_token_snapshot": True} if req.owns_token_snapshot else {}),
                 )
                 if ctx is not None:
                     contexts.pop(req.job_id)
