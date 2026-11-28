@@ -149,6 +149,8 @@ class FlexKVComm:
         attn_tp_group=None,
         attn_cp_group=None,
         world_group=None,
+        *,
+        enable_collective_sync: bool = True,
     ):
         model_config = rank_info.model_config
         self.world_rank = world_rank
@@ -233,23 +235,27 @@ class FlexKVComm:
         if self._control_inline_bytes and self.pp_size > 1:
             raise ValueError("inline control framing requires node-local PP=1")
 
-        self.needs_sync = (
+        self.needs_sync = enable_collective_sync and (
             self.pp_size > 1 or self.attn_tp_size > 1 or self.attn_cp_size > 1
         )
 
         self._world_cpu_group = self._resolve_world_cpu_group()
         self.local_lookup = None
-        _default_local_lookup = "1" if os.getenv("FLEXKV_L2_PROFILE") == "dsv41" else "0"
-        if (os.getenv("FLEXKV_LOCAL_LOOKUP", _default_local_lookup) == "1" and self.needs_sync
-                and self.pp_size == 1
-                and dist.get_world_size(self._world_cpu_group) == self.attn_cp_size * self.attn_tp_size):
+        if (
+            self.needs_sync and self.pp_size == 1
+            and dist.get_world_size(self._world_cpu_group) == stride
+        ):
             from flexkv.integration.sglang.local_lookup import LocalLookupChannel
+
+            default_local_lookup = "1" if os.getenv("FLEXKV_L2_PROFILE") == "dsv41" else "0"
             try:
                 timeout_s = self._world_cpu_group._get_backend(torch.device("cpu")).options._timeout.total_seconds()
             except Exception:
                 timeout_s = 1800.0
             self.local_lookup = LocalLookupChannel.create(
-                self._world_cpu_group, timeout_s, writer=self.is_sync_leader
+                self._world_cpu_group, timeout_s,
+                writer=self.is_sync_leader,
+                enabled=os.getenv("FLEXKV_LOCAL_LOOKUP", default_local_lookup) == "1",
             )
             if self.is_sync_leader:
                 logger.info("[FlexKV] local lookup channel enabled=%s", self.local_lookup is not None)

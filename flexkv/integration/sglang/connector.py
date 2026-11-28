@@ -362,13 +362,13 @@ class FlexKVConnector:
             pp_group=pp_group,
             attn_tp_group=attn_tp_group,
             attn_cp_group=attn_cp_group,
+            enable_collective_sync=GLOBAL_CONFIG_FROM_ENV.enable_collective_sync,
         )
         # Master switch: FLEXKV_ENABLE_COLLECTIVE_SYNC=0 disables all
         # cross-rank scatter/barrier/all_reduce. Every rank then acts
         # independently (TP-only deployments that share one FlexKV
         # instance per rank do not need collective sync).
         if not GLOBAL_CONFIG_FROM_ENV.enable_collective_sync:
-            self._sync_ctx.needs_sync = False
             logger.info(
                 "[FlexKV] Collective sync disabled "
                 "(FLEXKV_ENABLE_COLLECTIVE_SYNC=0): "

@@ -42,19 +42,20 @@ class LocalLookupChannel:
         self._path = path
 
     @classmethod
-    def create(cls, group, timeout, *, writer):
-        if shm_ring_bytes is None:
-            return None
+    def create(cls, group, timeout, *, writer, enabled=True):
         rank = dist.get_rank(group)
         size = dist.get_world_size(group)
         if size <= 1 or size > 16:
             return None
-        leader = dist.get_global_rank(group, 0)
-        writers = [None] * size
-        dist.all_gather_object(writers, bool(writer), group=group)
-        if [i for i, w in enumerate(writers) if w] != [0]:
+        # A local opt-out or missing binding must select Gloo on every rank.
+        nbytes = shm_ring_bytes() if enabled and shm_ring_bytes is not None else 0
+        participants = [(0, False)] * size
+        dist.all_gather_object(participants, (nbytes, bool(writer)), group=group)
+        if not nbytes or any(
+            peer != (nbytes, i == 0) for i, peer in enumerate(participants)
+        ):
             return None
-        nbytes = shm_ring_bytes()
+        leader = dist.get_global_rank(group, 0)
         path = None
         if rank == 0:
             try:
