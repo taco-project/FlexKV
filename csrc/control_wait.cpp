@@ -98,6 +98,7 @@ bool poll_two_fds_idle(int fd0, int fd1) {
 constexpr size_t kMaxRanks = 16;
 constexpr size_t kRingSlots = 1024;
 constexpr size_t kRingMask = kRingSlots - 1;
+constexpr uint64_t kStoppedBit = 1ULL << 63;
 
 struct alignas(64) RankCursor {
     std::atomic<uint64_t> ack_seq;
@@ -113,7 +114,8 @@ struct alignas(64) RingSlot {
 };
 
 struct alignas(64) ShmLookupRing {
-    std::atomic<uint64_t> closed;
+    // Bit 63 (kStoppedBit): ring stopped; bits 0..62: highest published seq.
+    std::atomic<uint64_t> state;
     char pad0[56];
     RankCursor cursors[kMaxRanks];
     RingSlot slots[kRingSlots];
@@ -133,23 +135,37 @@ size_t shm_ring_bytes() {
     return sizeof(ShmLookupRing);
 }
 
-void shm_ring_publish(
+std::pair<uint64_t, bool> shm_ring_state(uintptr_t addr) {
+    ShmLookupRing* ring = ring_from_addr(addr);
+    uint64_t st = ring->state.load(std::memory_order_acquire);
+    return {st & ~kStoppedBit, (st & kStoppedBit) != 0};
+}
+
+bool shm_ring_publish(
     uintptr_t addr,
     int world_size,
     uint64_t seq,
     int64_t task_id,
     int64_t hit_length,
     double timeout_s,
-    int64_t check_tag) {
-    if (seq == 0) {
-        throw std::runtime_error("shm lookup seq must be positive");
+    int64_t check_tag,
+    bool stop_on_timeout) {
+    if (seq == 0 || (seq & kStoppedBit) != 0) {
+        throw std::runtime_error("shm lookup seq must be positive and < 2^63");
     }
     if (world_size <= 0 || static_cast<size_t>(world_size) > kMaxRanks) {
         throw std::runtime_error("invalid world_size for shm lookup ring");
     }
     ShmLookupRing* ring = ring_from_addr(addr);
-    if (ring->closed.load(std::memory_order_acquire)) {
-        throw std::runtime_error("FlexKV shm lookup channel is closed");
+    uint64_t st = ring->state.load(std::memory_order_acquire);
+    if (st & kStoppedBit) {
+        throw std::runtime_error("FlexKV shm lookup fallback: channel closed");
+    }
+    if ((st & ~kStoppedBit) != seq - 1) {
+        ring->state.fetch_or(kStoppedBit, std::memory_order_acq_rel);
+        throw std::runtime_error(
+            "FlexKV shm lookup publisher sequence desync (" +
+            std::to_string(st & ~kStoppedBit) + " != " + std::to_string(seq - 1) + ")");
     }
     if (seq > kRingSlots && world_size > 1) {
         bool need_wait = false;
@@ -160,24 +176,37 @@ void shm_ring_publish(
             }
         }
         if (need_wait) {
-            py::gil_scoped_release unlock;
-            const auto deadline = std::chrono::steady_clock::now() +
-                std::chrono::duration<double>(timeout_s);
-            for (int r = 1; r < world_size; ++r) {
-                uint64_t spins = 0;
-                while (ring->cursors[r].ack_seq.load(std::memory_order_acquire) + kRingSlots < seq) {
-                    if (ring->closed.load(std::memory_order_acquire)) {
-                        throw std::runtime_error("FlexKV shm lookup channel closed");
-                    }
-                    cpu_relax();
-                    if ((++spins & 4095) == 0) {
-                        if (std::chrono::steady_clock::now() >= deadline) {
-                            ring->closed.store(1, std::memory_order_release);
-                            throw std::runtime_error("FlexKV shm lookup backpressure timeout");
+            bool timed_out_slice = false;
+            {
+                py::gil_scoped_release unlock;
+                const auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::duration<double>(timeout_s);
+                for (int r = 1; r < world_size; ++r) {
+                    uint64_t spins = 0;
+                    while (ring->cursors[r].ack_seq.load(std::memory_order_acquire) + kRingSlots < seq) {
+                        if (ring->state.load(std::memory_order_acquire) & kStoppedBit) {
+                            throw std::runtime_error("FlexKV shm lookup fallback: channel closed");
                         }
-                        std::this_thread::yield();
+                        cpu_relax();
+                        if ((++spins & 4095) == 0) {
+                            if (std::chrono::steady_clock::now() >= deadline) {
+                                if (!stop_on_timeout) {
+                                    timed_out_slice = true;
+                                    break;
+                                }
+                                ring->state.fetch_or(kStoppedBit, std::memory_order_acq_rel);
+                                throw std::runtime_error("FlexKV shm lookup fallback: backpressure timeout");
+                            }
+                            std::this_thread::yield();
+                        }
+                    }
+                    if (timed_out_slice) {
+                        break;
                     }
                 }
+            }
+            if (timed_out_slice) {
+                return false;
             }
         }
     }
@@ -186,41 +215,56 @@ void shm_ring_publish(
     slot.hit_length = hit_length;
     slot.check_tag = check_tag;
     slot.seq.store(seq, std::memory_order_release);
+    uint64_t expected = seq - 1;
+    if (!ring->state.compare_exchange_strong(
+            expected, seq, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        if (expected & kStoppedBit) {
+            throw std::runtime_error("FlexKV shm lookup fallback: channel closed");
+        }
+        ring->state.fetch_or(kStoppedBit, std::memory_order_acq_rel);
+        throw std::runtime_error(
+            "FlexKV shm lookup publisher sequence desync (" +
+            std::to_string(expected) + " != " + std::to_string(seq - 1) + ")");
+    }
+    return true;
 }
 
-std::pair<int64_t, int64_t> shm_ring_wait(
+py::object shm_ring_wait(
     uintptr_t addr,
     int rank,
     uint64_t seq,
     double timeout_s,
-    int64_t expected_tag) {
-    if (seq == 0) {
-        throw std::runtime_error("shm lookup seq must be positive");
+    int64_t expected_tag,
+    bool stop_on_timeout) {
+    if (seq == 0 || (seq & kStoppedBit) != 0) {
+        throw std::runtime_error("shm lookup seq must be positive and < 2^63");
     }
     if (rank <= 0 || static_cast<size_t>(rank) >= kMaxRanks) {
         throw std::runtime_error("invalid follower rank for shm lookup ring");
     }
     ShmLookupRing* ring = ring_from_addr(addr);
-    if (ring->closed.load(std::memory_order_acquire)) {
-        throw std::runtime_error("FlexKV shm lookup channel is closed");
-    }
     RingSlot& slot = ring->slots[seq & kRingMask];
-    if (slot.seq.load(std::memory_order_acquire) == seq) {
+    uint64_t st = ring->state.load(std::memory_order_acquire);
+    if ((st & ~kStoppedBit) >= seq) {
         int64_t tid = slot.task_id;
         int64_t hit = slot.hit_length;
         int64_t tag = slot.check_tag;
         ring->cursors[rank].ack_seq.store(seq, std::memory_order_release);
         if (tag != expected_tag) {
-            ring->closed.store(1, std::memory_order_release);
+            ring->state.fetch_or(kStoppedBit, std::memory_order_acq_rel);
             throw std::runtime_error(
                 "FlexKV shm lookup rank desync: check_tag mismatch (" +
                 std::to_string(tag) + " != " + std::to_string(expected_tag) + ")");
         }
-        return {tid, hit};
+        return py::make_tuple(tid, hit);
+    }
+    if (st & kStoppedBit) {
+        throw std::runtime_error("FlexKV shm lookup fallback: channel closed");
     }
     int64_t tid = -1;
     int64_t hit = 0;
     int64_t tag = 0;
+    bool timed_out_slice = false;
     {
         py::gil_scoped_release unlock;
         // Bound pure hot-spin to ~1.5-2ms (covering normal <1ms lookup_kv P99.9)
@@ -234,48 +278,79 @@ std::pair<int64_t, int64_t> shm_ring_wait(
         const auto deadline = std::chrono::steady_clock::now() +
             std::chrono::duration<double>(timeout_s);
         uint64_t spins = 0;
-        while (slot.seq.load(std::memory_order_acquire) != seq) {
-            cpu_relax();
-            ++spins;
-            if ((spins & 1023) == 0 && ring->closed.load(std::memory_order_acquire)) {
-                throw std::runtime_error("FlexKV shm lookup channel closed");
+        while (true) {
+            st = ring->state.load(std::memory_order_acquire);
+            if ((st & ~kStoppedBit) >= seq) {
+                break;
             }
-            if (spins >= hot_limit) {
-                while (slot.seq.load(std::memory_order_acquire) != seq) {
-                    if (ring->closed.load(std::memory_order_acquire)) {
-                        throw std::runtime_error("FlexKV shm lookup channel closed");
+            if (st & kStoppedBit) {
+                throw std::runtime_error("FlexKV shm lookup fallback: channel closed");
+            }
+            cpu_relax();
+            if (++spins >= hot_limit) {
+                while (true) {
+                    st = ring->state.load(std::memory_order_acquire);
+                    if ((st & ~kStoppedBit) >= seq) {
+                        break;
                     }
+                    if (st & kStoppedBit) {
+                        throw std::runtime_error("FlexKV shm lookup fallback: channel closed");
+                    }
+                    bool ready = false;
                     for (int k = 0; k < 256; ++k) {
                         cpu_relax();
-                        if (slot.seq.load(std::memory_order_acquire) == seq) break;
+                        st = ring->state.load(std::memory_order_acquire);
+                        if ((st & ~kStoppedBit) >= seq) {
+                            ready = true;
+                            break;
+                        }
+                        if (st & kStoppedBit) {
+                            throw std::runtime_error("FlexKV shm lookup fallback: channel closed");
+                        }
                     }
-                    if (slot.seq.load(std::memory_order_acquire) == seq) break;
+                    if (ready) {
+                        break;
+                    }
                     if (std::chrono::steady_clock::now() >= deadline) {
-                        ring->closed.store(1, std::memory_order_release);
-                        throw std::runtime_error("FlexKV shm lookup follower timeout");
+                        if (!stop_on_timeout) {
+                            timed_out_slice = true;
+                            break;
+                        }
+                        uint64_t prev = ring->state.fetch_or(kStoppedBit, std::memory_order_acq_rel);
+                        if ((prev & ~kStoppedBit) >= seq) {
+                            // Publisher committed seq right before fetch_or; consume seq normally
+                            // so every rank stops cleanly at (prev & ~kStoppedBit) + 1.
+                            break;
+                        }
+                        throw std::runtime_error("FlexKV shm lookup fallback: follower timeout");
                     }
                     std::this_thread::yield();
                 }
                 break;
             }
         }
-        tid = slot.task_id;
-        hit = slot.hit_length;
-        tag = slot.check_tag;
-        ring->cursors[rank].ack_seq.store(seq, std::memory_order_release);
+        if (!timed_out_slice) {
+            tid = slot.task_id;
+            hit = slot.hit_length;
+            tag = slot.check_tag;
+            ring->cursors[rank].ack_seq.store(seq, std::memory_order_release);
+        }
+    }
+    if (timed_out_slice) {
+        return py::none();
     }
     if (tag != expected_tag) {
-        ring->closed.store(1, std::memory_order_release);
+        ring->state.fetch_or(kStoppedBit, std::memory_order_acq_rel);
         throw std::runtime_error(
             "FlexKV shm lookup rank desync: check_tag mismatch (" +
             std::to_string(tag) + " != " + std::to_string(expected_tag) + ")");
     }
-    return {tid, hit};
+    return py::make_tuple(tid, hit);
 }
 
 void shm_ring_close(uintptr_t addr) {
     if (addr && (addr % 64) == 0) {
-        reinterpret_cast<ShmLookupRing*>(addr)->closed.store(1, std::memory_order_release);
+        reinterpret_cast<ShmLookupRing*>(addr)->state.fetch_or(kStoppedBit, std::memory_order_acq_rel);
     }
 }
 
@@ -289,6 +364,7 @@ void register_control_wait_bindings(py::module_& m) {
     m.def("gen_hashes_nogil", &gen_hashes_nogil);
     m.def("poll_two_fds_idle", &poll_two_fds_idle);
     m.def("shm_ring_bytes", &shm_ring_bytes);
+    m.def("shm_ring_state", &shm_ring_state);
     m.def(
         "shm_ring_publish",
         &shm_ring_publish,
@@ -298,7 +374,8 @@ void register_control_wait_bindings(py::module_& m) {
         py::arg("task_id"),
         py::arg("hit_length"),
         py::arg("timeout_s"),
-        py::arg("check_tag") = 0);
+        py::arg("check_tag") = 0,
+        py::arg("stop_on_timeout") = true);
     m.def(
         "shm_ring_wait",
         &shm_ring_wait,
@@ -306,7 +383,8 @@ void register_control_wait_bindings(py::module_& m) {
         py::arg("rank"),
         py::arg("seq"),
         py::arg("timeout_s"),
-        py::arg("expected_tag") = 0);
+        py::arg("expected_tag") = 0,
+        py::arg("stop_on_timeout") = true);
     m.def("shm_ring_close", &shm_ring_close);
 }
 

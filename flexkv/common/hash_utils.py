@@ -80,7 +80,6 @@ def gen_hashes(token_ids: np.ndarray, tokens_per_block: int, hasher: Optional[Ha
         _gen_hashes_nogil is not None
         and hasher is not _HASHER
         and token_ids.size >= 4096
-        and threading.current_thread() is not threading.main_thread()
     ):
         _gen_hashes_nogil(hasher.hasher, t_in, tokens_per_block, torch.from_numpy(block_hashes))
     else:

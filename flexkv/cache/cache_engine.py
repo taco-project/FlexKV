@@ -1209,22 +1209,26 @@ class GlobalCacheEngine:
             count_only: bool = False) \
                  -> Tuple[Optional[TransferOpGraph], Union[np.ndarray, PutTokenRange, int], Optional[Callable], Dict, int]:
         if unbound_gpu_slots and count_only and not temp_cache_strategy.ignore_gpu:
-            assert token_ids.dtype == np.int64 and token_ids.ndim == 1
-            assert token_mask.ndim == 1 and token_ids.size == token_mask.size
+            self._check_unbound_input(token_ids, token_mask)
             aligned_length = (token_ids.shape[0] // self.tokens_per_block) * self.tokens_per_block
             if aligned_length == 0:
                 return None, 0, None, {}, -1
             aligned_token_ids = token_ids[:aligned_length]
-            mask_view = token_mask[:aligned_length]
-            if mask_view.dtype == np.bool_ and mask_view[aligned_length - 1]:
-                first = 0 if mask_view[0] else int(mask_view.argmax())
-                block_start_idx = first // self.tokens_per_block
+            if token_mask is None:
+                block_start_idx = 0
                 block_end_idx = aligned_length // self.tokens_per_block
             else:
-                if not mask_view.any():
-                    return None, 0, None, {}, -1
-                block_start_idx, block_end_idx = self._get_block_range(mask_view)
-            assert block_end_idx <= aligned_length // self.tokens_per_block
+                mask_view = token_mask[:aligned_length]
+                if mask_view.dtype == np.bool_ and mask_view[aligned_length - 1]:
+                    first = 0 if mask_view[0] else int(mask_view.argmax())
+                    block_start_idx = first // self.tokens_per_block
+                    block_end_idx = aligned_length // self.tokens_per_block
+                else:
+                    if not mask_view.any():
+                        return None, 0, None, {}, -1
+                    block_start_idx, block_end_idx = self._get_block_range(mask_view)
+            if block_end_idx > aligned_length // self.tokens_per_block:
+                raise ValueError("block_end_idx exceeds aligned block count")
             gpu_block_ids = np.broadcast_to(_ZERO_BLOCK_ID, (block_end_idx - block_start_idx,))
         else:
             self._check_input(token_ids, token_mask, slot_mapping)
@@ -1282,6 +1286,8 @@ class GlobalCacheEngine:
             and not temp_cache_strategy.ignore_gpu
             and plan.num_gpu_blocks_to_transfer == 0
             and plan.transfer_graph.num_ops == 0
+            and not plan.finished_ops_ids
+            and not plan.op_callback_dict
             and not plan.node_to_unlock
             and not plan.deferred_inserts
             and plan.swa_reservation is None
@@ -3596,6 +3602,23 @@ class GlobalCacheEngine:
             remote_matched_result = self.remote_cache_engine.match(sequence_meta)
 
         return cpu_matched_result, ssd_matched_result, remote_matched_result
+
+    @staticmethod
+    def _check_unbound_input(
+        token_ids: np.ndarray,
+        token_mask: Optional[np.ndarray],
+    ) -> None:
+        if not isinstance(token_ids, np.ndarray) or token_ids.dtype != np.int64 or token_ids.ndim != 1:
+            raise ValueError(
+                f"token_ids must be a 1-D int64 ndarray, got {type(token_ids).__name__} "
+                f"dtype={getattr(token_ids, 'dtype', None)} ndim={getattr(token_ids, 'ndim', None)}"
+            )
+        if token_mask is not None:
+            if not isinstance(token_mask, np.ndarray) or token_mask.ndim != 1 or token_ids.size != token_mask.size:
+                raise ValueError(
+                    f"token_mask must be a 1-D ndarray matching token_ids.size={token_ids.size}, "
+                    f"got {type(token_mask).__name__} shape={getattr(token_mask, 'shape', None)}"
+                )
 
     def _check_input(self,
                       token_ids: np.ndarray,

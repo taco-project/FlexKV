@@ -248,10 +248,14 @@ class FlexKVComm:
             from flexkv.integration.sglang.local_lookup import LocalLookupChannel
 
             default_local_lookup = "1" if os.getenv("FLEXKV_L2_PROFILE") == "dsv41" else "0"
-            try:
-                timeout_s = self._world_cpu_group._get_backend(torch.device("cpu")).options._timeout.total_seconds()
-            except Exception:
-                timeout_s = 1800.0
+            env_timeout = os.getenv("FLEXKV_LOCAL_LOOKUP_TIMEOUT_S")
+            if env_timeout is not None:
+                timeout_s = float(env_timeout)
+            else:
+                try:
+                    timeout_s = self._world_cpu_group._get_backend(torch.device("cpu")).options._timeout.total_seconds()
+                except Exception:
+                    timeout_s = 1800.0
             self.local_lookup = LocalLookupChannel.create(
                 self._world_cpu_group, timeout_s,
                 writer=self.is_sync_leader,
@@ -310,6 +314,36 @@ class FlexKVComm:
     # ------------------------------------------------------------------
     # Public collectives
     # ------------------------------------------------------------------
+
+    def disable_local_lookup(self, *, failed_seq: int, reason: str) -> None:
+        """Collectively align all ranks at ``failed_seq`` and switch to Gloo scatter."""
+        channel = self.local_lookup
+        self.local_lookup = None
+        if channel is None:
+            return
+        try:
+            group = self._world_cpu_group
+            if group is not None and dist.is_initialized():
+                size = dist.get_world_size(group)
+                states = [None] * size
+                dist.all_gather_object(
+                    states, (int(failed_seq), str(reason)), group=group
+                )
+                seqs = {item[0] for item in states if item is not None}
+                if len(seqs) > 1:
+                    raise RuntimeError(
+                        f"[FlexKV] local lookup fallback seq mismatch across ranks: {states}"
+                    )
+                if self.is_sync_leader:
+                    reasons = sorted({item[1] for item in states if item and item[1]})
+                    logger.warning(
+                        "[FlexKV] Disabling local shm lookup at seq=%d and falling back "
+                        "to Gloo scatter (%s)",
+                        failed_seq,
+                        "; ".join(reasons) or reason,
+                    )
+        finally:
+            channel.close()
 
     def scatter(
         self,

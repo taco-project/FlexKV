@@ -506,3 +506,130 @@ def test_local_lookup_channel_collective_fallback_on_single_rank_open_failure():
     if os.path.isdir("/dev/shm"):
         after = set(p for p in os.listdir("/dev/shm") if p.startswith("fkv_lkp_"))
         assert after - before == set()
+
+
+def test_runtime_is_owner_unconditional_for_control_thread():
+    """M1: control thread remains is_owner even while an inline caller holds _gate."""
+    entered_inline = threading.Event()
+    checked_control = threading.Event()
+    control_saw_owner = []
+
+    class _Engine:
+        transfer_handles = ()
+
+        def _update_tasks(self, timeout=0):
+            pass
+
+        def _reap_completed_tasks(self):
+            pass
+
+        def _next_runtime_wakeup(self, poll):
+            return poll
+
+    rt = TaskRuntime(_Engine())
+
+    def _control_probe():
+        assert entered_inline.wait(2)
+        control_saw_owner.append(rt.is_owner)
+        checked_control.set()
+
+    rt.thread = threading.Thread(target=_control_probe, name="flexkv-task-control-test")
+    rt.thread.start()
+
+    @on_runtime(inline=True)
+    def _inline_fn(_self):
+        assert rt.is_owner is True
+        entered_inline.set()
+        assert checked_control.wait(2)
+        return "ok"
+
+    holder = SimpleNamespace(_runtime=rt)
+    assert _inline_fn(holder) == "ok"
+    rt.thread.join(2)
+    assert control_saw_owner == [True]
+    # Once _gate is released, even if _inline_owner_ident were stale, is_owner must be False.
+    rt._inline_owner_ident = threading.get_ident()
+    try:
+        assert rt.is_owner is False
+    finally:
+        rt._inline_owner_ident = None
+
+
+def test_count_only_input_validation_and_early_return_guards(monkeypatch):
+    """M2: explicit ValueError validation (active under python -O) and plan callback/op guards."""
+    from flexkv.cache.cache_engine import GlobalCacheEngine
+
+    with pytest.raises(ValueError, match="token_ids must be a 1-D int64 ndarray"):
+        GlobalCacheEngine._check_unbound_input(np.ones(16, dtype=np.int32), np.ones(16, dtype=np.bool_))
+    with pytest.raises(ValueError, match="token_mask must be a 1-D ndarray"):
+        GlobalCacheEngine._check_unbound_input(np.ones(16, dtype=np.int64), np.ones(8, dtype=np.bool_))
+    GlobalCacheEngine._check_unbound_input(np.ones(16, dtype=np.int64), None)
+
+    cache_cfg = CacheConfig(
+        tokens_per_block=16,
+        enable_cpu=True,
+        enable_ssd=False,
+        enable_remote=False,
+        num_cpu_blocks=32,
+    )
+    model_cfg = ModelConfig(
+        num_layers=4,
+        num_kv_heads=1,
+        head_size=128,
+        kv_dim=1,
+        dtype=torch.bfloat16,
+        tp_size=1,
+        dp_size=1,
+    )
+    eng = GlobalCacheEngine(cache_cfg, model_cfg)
+    tok = np.arange(32, dtype=np.int64)
+    # token_mask=None on unbound_gpu_slots + count_only
+    g, ret, cb, opcb, _ = eng.get(
+        request_id=1,
+        token_ids=tok,
+        token_mask=None,
+        slot_mapping=np.empty(0, dtype=np.int64),
+        dp_client_id=0,
+        unbound_gpu_slots=True,
+        count_only=True,
+    )
+    assert g is None and ret == 0 and cb is None and opcb == {}
+
+    # Non-empty op_callback_dict must NOT bypass callback/graph construction
+    orig_local = eng._get_impl_local
+
+    def _plan_with_op_cb(*args, **kwargs):
+        plan = orig_local(*args, **kwargs)
+        plan.op_callback_dict[999] = lambda: None
+        return plan
+
+    monkeypatch.setattr(eng, "_get_impl_local", _plan_with_op_cb)
+    g2, ret2, cb2, opcb2, _ = eng.get(
+        request_id=2,
+        token_ids=tok,
+        token_mask=np.ones(32, dtype=np.bool_),
+        slot_mapping=np.empty(0, dtype=np.int64),
+        dp_client_id=0,
+        unbound_gpu_slots=True,
+        count_only=True,
+    )
+    assert g2 is not None and 999 in opcb2
+
+
+def test_main_thread_uses_nogil_hash_for_long_sequences(monkeypatch):
+    """M3: main thread must also take _gen_hashes_nogil when token_ids.size >= 4096."""
+    from flexkv.common import hash_utils
+
+    assert threading.current_thread() is threading.main_thread()
+    called = []
+    orig = hash_utils.c_ext.gen_hashes
+
+    def _fake_nogil(hasher, t_in, tpb, out):
+        called.append(int(t_in.numel()))
+        orig(hasher, t_in, tpb, out)
+
+    monkeypatch.setattr(hash_utils, "_gen_hashes_nogil", _fake_nogil)
+    tokens = np.arange(4096, dtype=np.int64)
+    hashes = hash_utils.gen_hashes(tokens, 16)
+    assert called == [4096]
+    assert hashes.shape == (256,)

@@ -98,7 +98,7 @@ class TaskRuntime:
         self.state_lock = threading.Lock()
         self._gate = threading.Lock()
         self._inline_enabled = os.getenv("FLEXKV_INLINE_RUNTIME_CALL", "1") != "0"
-        self._owner_ident = None
+        self._inline_owner_ident = None
         self._callers_waiting = 0
         self._cmd_seq = 0
         self._cmds_since_maint = 0
@@ -109,10 +109,14 @@ class TaskRuntime:
 
     @property
     def is_owner(self):
-        ident = self._owner_ident
-        if ident is not None:
-            return threading.get_ident() == ident
-        return threading.current_thread() is self.thread
+        if threading.current_thread() is self.thread:
+            return True
+        ident = self._inline_owner_ident
+        return (
+            ident is not None
+            and self._gate.locked()
+            and threading.get_ident() == ident
+        )
 
     def can_run_inline(self):
         return (
@@ -248,7 +252,7 @@ class TaskRuntime:
                 if self.stopping:
                     raise RuntimeError("FlexKV task runtime is stopped")
                 if self.commands.empty():
-                    self._owner_ident = threading.get_ident()
+                    self._inline_owner_ident = threading.get_ident()
                     try:
                         result = fn(*args, **kwargs)
                         for handle in getattr(self.engine, "transfer_handles", ()):
@@ -285,7 +289,7 @@ class TaskRuntime:
                             self._latch_fatal(exc)
                         raise
                     finally:
-                        self._owner_ident = None
+                        self._inline_owner_ident = None
                         with self.changed:
                             self.changed.notify_all()
             finally:
@@ -371,7 +375,6 @@ class TaskRuntime:
                 with self._gate:
                     if self.error is not None:
                         raise self.error
-                    self._owner_ident = threading.get_ident()
                     try:
                         self.wake.clear()
                         self._pause_remaining()
@@ -472,7 +475,7 @@ class TaskRuntime:
                                 else:
                                     timeout = self.engine._next_runtime_wakeup(self.poll_s)
                     finally:
-                        self._owner_ident = None
+                        pass
                 if should_break:
                     break
                 if should_continue:

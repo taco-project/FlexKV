@@ -902,15 +902,30 @@ class FlexKVConnector:
         if self._sync_ctx.needs_sync:
             local_lookup = getattr(self._sync_ctx, "local_lookup", None)
             if local_lookup is not None:
+                from flexkv.integration.sglang.local_lookup import LocalLookupFallbackError
+
                 n_tok = len(token_ids)
                 check_tag = (
                     (n_tok << 32)
                     ^ (((int(token_ids[0]) & 0xFFFF) << 16) if n_tok > 0 else 0)
                     ^ ((int(token_ids[n_tok - 1]) & 0xFFFF) if n_tok > 0 else 0)
                 )
-                fkv_task_id, hit_length = local_lookup.share(
-                    fkv_task_id, hit_length, check_tag=check_tag
-                )
+                try:
+                    fkv_task_id, hit_length = local_lookup.share(
+                        fkv_task_id, hit_length, check_tag=check_tag
+                    )
+                except LocalLookupFallbackError as exc:
+                    disable_fn = getattr(self._sync_ctx, "disable_local_lookup", None)
+                    if disable_fn is not None:
+                        disable_fn(failed_seq=local_lookup.seq, reason=str(exc))
+                    else:
+                        self._sync_ctx.local_lookup = None
+                        local_lookup.close()
+                    payload = self._sync_ctx.scatter(
+                        torch.tensor([fkv_task_id, hit_length], dtype=torch.int64, device="cpu"),
+                        channel=FlexKVScatterChannel.LOOKUP_RESULT,
+                    )
+                    fkv_task_id, hit_length = payload.tolist()
             else:
                 payload = self._sync_ctx.scatter(
                     torch.tensor([fkv_task_id, hit_length], dtype=torch.int64, device="cpu"),
