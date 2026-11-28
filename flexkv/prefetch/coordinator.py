@@ -113,7 +113,8 @@ class PrefetchCoordinator:
         return max(0, self.max_sessions - occupied)
 
     def start(self, tokens, options=None, namespace=None, client_id=0, *,
-              prepared_prefix=None, bootstrap_query=None, query_context=None):
+              prepared_prefix=None, bootstrap_query=None, query_context=None,
+              owns_token_snapshot=False):
         options = options or PrefetchOptions()
         options.validate()
         if not self.accepting:
@@ -130,6 +131,7 @@ class PrefetchCoordinator:
                 tokens, namespace, client_id, options,
                 **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
                 **({"bootstrap_query": bootstrap_query} if bootstrap_query is not None else {}),
+                **({"owns_token_snapshot": True} if owns_token_snapshot else {}),
             )
         n = max(0, len(tokens) - options.candidate_start_token)
         deadline = now + options.budget(n) if options.policy == "timeout" else None
@@ -176,7 +178,14 @@ class PrefetchCoordinator:
                 self.seal(session, reason)
 
     def tick(self):
+        if getattr(self, "fatal_error", None) is not None:
+            raise RuntimeError(
+                "Prefetch coordinator halted after publication failure"
+            ) from self.fatal_error
         batch = []
+        self._yielded_to_caller = False
+        runtime = getattr(getattr(self.backend, 'engine', None), '_runtime', None)
+        checked = 0
         # Rotate active requests for fair bounded admission.
         for handle in list(self.sessions):
             session = self.sessions[handle]
@@ -193,6 +202,12 @@ class PrefetchCoordinator:
                 continue
             if len(batch) >= self.max_batch_graphs:
                 break
+            if checked > 0 and runtime is not None and (
+                runtime._callers_waiting > 0 or not runtime.commands.empty()
+            ):
+                self._yielded_to_caller = True
+                break
+            checked += 1
             try:
                 chunk = self._plan_and_claim(session)
                 if chunk is not None:
@@ -369,6 +384,10 @@ class PrefetchCoordinator:
         return True
 
     def _commit_ready(self, session):
+        if getattr(self, "fatal_error", None) is not None:
+            raise RuntimeError(
+                "Prefetch coordinator halted after publication failure"
+            ) from self.fatal_error
         while session.chunks:
             graph_id, chunk = next(iter(session.chunks.items()))
             if not chunk.done:
@@ -378,13 +397,19 @@ class PrefetchCoordinator:
             else:
                 try:
                     end = self.backend.commit(session.context, chunk)
-                except Exception as exc:
-                    # A cache mutation failure has ambiguous ownership; stop the
-                    # runtime instead of double-freeing partially inserted data.
+                except BaseException as exc:
+                    # A cache mutation failure has ambiguous ownership; latch
+                    # fatal_error and stop the runtime instead of retrying or
+                    # double-freeing partially inserted data.
+                    self.fatal_error = exc
+                    self.accepting = False
                     session.error = f"publication failure: {exc}"
                     raise
                 if not chunk.begin <= end <= chunk.end:
-                    raise RuntimeError("invalid published prefetch prefix")
+                    err = RuntimeError("invalid published prefetch prefix")
+                    self.fatal_error = err
+                    self.accepting = False
+                    raise err
                 if end > chunk.begin:
                     self._add_span(session, chunk.begin, end)
                 session.committed = end

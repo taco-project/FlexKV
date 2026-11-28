@@ -35,6 +35,7 @@ class QueuedPrefetchRequest:
     created_at: float = field(default_factory=time.monotonic)
     prepared_prefix: object = None
     bootstrap_query: Optional[BootstrapQuery] = None
+    owns_token_snapshot: bool = False
 
     @property
     def deadline(self):
@@ -84,11 +85,20 @@ class QueuedPrefetch:
 
     def submit(self, requests, releases):
         """Enqueue one batch, or return None when the task inbox is full."""
+        inbox = getattr(self._runtime, "commands", None)
+        if inbox is not None and inbox.full():
+            return None
         requests, releases = tuple(requests), tuple(releases)
+        if __import__('threading').current_thread() is not __import__('threading').main_thread():
+            for req in requests:
+                prefix = req.prepared_prefix
+                if prefix is not None and hasattr(prefix, 'sequence'):
+                    prefix.sequence()
         try:
             if any(req.bootstrap_query is not None for req in requests):
                 return self._submit_bootstrap(requests, releases)
-            return self._runtime.submit(self._apply, requests, releases)
+            submit_bg = getattr(self._runtime, 'submit_background', self._runtime.submit)
+            return submit_bg(self._apply, requests, releases)
         except Full:
             return None
 
@@ -118,6 +128,7 @@ class QueuedPrefetch:
                         req.token_ids, req.namespace, 0, req.options,
                         prepared_prefix=req.prepared_prefix,
                         bootstrap_query=req.bootstrap_query,
+                        **({"owns_token_snapshot": True} if req.owns_token_snapshot else {}),
                     )
                 except Exception as exc:
                     contexts[req.job_id] = exc
@@ -130,7 +141,10 @@ class QueuedPrefetch:
             with self._dispatch_lock:
                 self._dispatching.difference_update(claimed_ids)
 
-        future = self._runtime.submit_with_setup(
+        submit_setup = getattr(
+            self._runtime, 'submit_background_with_setup', self._runtime.submit_with_setup
+        )
+        future = submit_setup(
             dispatch, self._apply, requests, releases, contexts
         )
         future.add_done_callback(discard_unclaimed)
@@ -176,6 +190,7 @@ class QueuedPrefetch:
                     **({"bootstrap_query": req.bootstrap_query}
                        if req.bootstrap_query is not None else {}),
                     **({"query_context": ctx} if ctx is not None else {}),
+                    **({"owns_token_snapshot": True} if req.owns_token_snapshot else {}),
                 )
                 if ctx is not None:
                     contexts.pop(req.job_id)

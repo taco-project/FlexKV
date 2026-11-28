@@ -5,7 +5,15 @@ from typing import NewType, Optional
 import numpy as np
 import torch
 
+import threading
 from flexkv import c_ext
+try:
+    from flexkv.c_ext import gen_hashes_nogil as _gen_hashes_nogil
+except ImportError:
+    try:
+        from flexkv._control_wait import gen_hashes_nogil as _gen_hashes_nogil
+    except ImportError:
+        _gen_hashes_nogil = None
 
 
 HashType = NewType('HashType', int)
@@ -67,7 +75,16 @@ def gen_hashes(token_ids: np.ndarray, tokens_per_block: int, hasher: Optional[Ha
     block_hashes = np.zeros(token_ids.size // tokens_per_block, dtype=np.uint64)
     if hasher is None:
         hasher = Hasher()
-    c_ext.gen_hashes(hasher.hasher, _as_c_tensor_no_warn(token_ids), tokens_per_block, torch.from_numpy(block_hashes))
+    t_in = _as_c_tensor_no_warn(token_ids)
+    if (
+        _gen_hashes_nogil is not None
+        and hasher is not _HASHER
+        and token_ids.size >= 4096
+        and threading.current_thread() is not threading.main_thread()
+    ):
+        _gen_hashes_nogil(hasher.hasher, t_in, tokens_per_block, torch.from_numpy(block_hashes))
+    else:
+        c_ext.gen_hashes(hasher.hasher, t_in, tokens_per_block, torch.from_numpy(block_hashes))
     return block_hashes
 
 if __name__ == "__main__":

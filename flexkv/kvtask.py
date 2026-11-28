@@ -42,7 +42,10 @@ from flexkv.cache.redis_meta import RedisMeta
 from flexkv.integration.dynamo.collector import KVEventCollector
 from flexkv.integration.sglang.lookup_metadata import (
     selected_placeholder as _l2_lookup_placeholder,
+    selected_count as _l2_lookup_count,
 )
+_ONE_BOOL_SCALAR = np.ones((), dtype=np.bool_)
+_EMPTY_SLOT_PLACEHOLDER = np.zeros(0, dtype=np.int64)
 from flexkv.integration.sglang.l2_config import Switch, uses_mooncake_prefetch
 from flexkv.metrics.collector import get_global_collector
 from flexkv.transfer_manager import TransferManagerMultiNodeHandle
@@ -367,6 +370,9 @@ class KVTaskManager:
                         namespace: Optional[List[str]] = None,
                         swa_aware: bool = False,
                         prepared_sequence: Optional[SequenceMeta] = None,
+                        *,
+                        unbound_gpu_slots: bool = False,
+                        count_only: bool = False,
                         ) -> None:
         if task_id in self.tasks:
             raise ValueError(f"Task ID {task_id} already exists")
@@ -379,8 +385,19 @@ class KVTaskManager:
             temp_cache_strategy=temp_cache_strategy,
             namespace=namespace,
             swa_aware=swa_aware,
+            unbound_gpu_slots=unbound_gpu_slots,
+            count_only=count_only,
             **({"prepared_sequence": prepared_sequence} if prepared_sequence is not None else {}),
         )
+        if graph is None:
+            return
+        task_mask = token_mask
+        if count_only and task_mask is not None:
+            tpb = self.cache_config.tokens_per_block
+            aligned_len = (token_ids.size // tpb) * tpb
+            if aligned_len < token_ids.size:
+                task_mask = task_mask.copy() if not task_mask.flags.writeable else task_mask
+                task_mask[aligned_len:] = False
         self.tasks[task_id] = KVTask(
             task_id=task_id,
             task_type=TaskType.GET,
@@ -389,7 +406,7 @@ class KVTaskManager:
             status=TaskStatus.UNREADY if is_fake_slot_mapping else TaskStatus.READY,
             token_ids=token_ids,
             slot_mapping=slot_mapping,
-            token_mask=token_mask,
+            token_mask=task_mask,
             graph=graph,
             return_mask=return_mask,
             callback=callback,
@@ -527,6 +544,7 @@ class KVTaskManager:
         for completed_op in completed_ops:
             coordinator = getattr(self, "_prefetch", None)
             if coordinator is not None and coordinator.on_completion(completed_op):
+                self._inline_prefetch_completed = True
                 continue
             if completed_op.graph_id not in self.graph_to_task:
                 continue
@@ -996,8 +1014,8 @@ class KVTaskManager:
             self._release_task(task_id)
 
     def _process_empty_graph(self, task_id: int) -> None:
-        task = self.tasks[task_id]
-        if task.graph is None:
+        task = self.tasks.get(task_id)
+        if task is None or task.graph is None:
             return
         if task.graph.num_ops == 0:
             self._mark_completed(task_id)
@@ -1562,7 +1580,10 @@ class KVTaskEngine(KVTaskManager):
                   task_id: int = -1,
                   namespace: Optional[List[str]] = None,
                   swa_aware: bool = False,
-                  prepared_prefix=None) -> Tuple[int, np.ndarray]:
+                  prepared_prefix=None,
+                  *,
+                  count_only: bool = False,
+                  prepared_sequence: Optional[SequenceMeta] = None) -> Tuple[int, Union[np.ndarray, int]]:
         """Match a prefix and build the load graph; return (task_id, return_mask).
 
         With ``swa_aware=True`` the Full-KV transfer is clamped to the reusable
@@ -1581,8 +1602,16 @@ class KVTaskEngine(KVTaskManager):
         # which comes too late (after get_match).
         self._update_tasks(timeout=0)
         if token_mask is None:
-            token_mask = np.ones_like(token_ids, dtype=bool)
-        fake_slot_mapping = _l2_lookup_placeholder(self, token_ids, token_mask)
+            token_mask = (
+                np.broadcast_to(_ONE_BOOL_SCALAR, token_ids.shape)
+                if count_only
+                else np.ones_like(token_ids, dtype=bool)
+            )
+        fake_slot_mapping = (
+            _EMPTY_SLOT_PLACEHOLDER
+            if count_only
+            else _l2_lookup_placeholder(self, token_ids, token_mask)
+        )
         result_task_id, return_mask = self._get_match_impl(token_ids,
                                                            fake_slot_mapping,
                                                            is_fake_slot_mapping=True,
@@ -1592,7 +1621,9 @@ class KVTaskEngine(KVTaskManager):
                                                            task_id=task_id,
                                                            namespace=namespace,
                                                            swa_aware=swa_aware,
-                                                           prepared_prefix=prepared_prefix)
+                                                           prepared_prefix=prepared_prefix,
+                                                           count_only=count_only,
+                                                           prepared_sequence=prepared_sequence)
         # trace get match request
         self.tracer.trace_request(
             request_type="GET_MATCH",
@@ -1615,14 +1646,21 @@ class KVTaskEngine(KVTaskManager):
                   task_id: int = -1,
                   namespace: Optional[List[str]] = None,
                   swa_aware: bool = False,
-                  prepared_prefix=None) -> Tuple[int, np.ndarray]:
+                  prepared_prefix=None,
+                  *,
+                  count_only: bool = False,
+                  prepared_sequence: Optional[SequenceMeta] = None) -> Tuple[int, Union[np.ndarray, int]]:
         if token_mask is None:
             token_mask = np.ones_like(token_ids)
         if task_id == -1:
             task_id = self._gen_task_id()
         prepared_sequence = (
-            prepared_prefix.match(token_ids, self.cache_config.tokens_per_block, namespace)
-            if prepared_prefix is not None else None
+            prepared_sequence
+            if prepared_sequence is not None
+            else (
+                prepared_prefix.match(token_ids, self.cache_config.tokens_per_block, namespace)
+                if prepared_prefix is not None else None
+            )
         )
         temp_cache_strategy = DEFAULT_CACHE_STRATEGY
         if cpu_only:
@@ -1637,9 +1675,19 @@ class KVTaskEngine(KVTaskManager):
                              temp_cache_strategy=temp_cache_strategy,
                              namespace=namespace,
                              swa_aware=swa_aware,
+                             unbound_gpu_slots=count_only and is_fake_slot_mapping,
+                             count_only=count_only,
                              **({"prepared_sequence": prepared_sequence} if prepared_sequence is not None else {}))
         self._process_empty_graph(task_id)
         nvtx.pop_range()
+        if count_only:
+            task = self.tasks.get(task_id)
+            if task is None:
+                return task_id, 0
+            mask = task.return_mask
+            if isinstance(mask, PutTokenRange):
+                return task_id, mask.stop - mask.start
+            return task_id, int(_l2_lookup_count(mask)) if mask is not None else 0
         return task_id, self.tasks[task_id].return_mask
 
     @on_runtime

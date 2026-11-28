@@ -878,6 +878,7 @@ class FlexKVConnector:
                     cpu_only=cpu_only or getattr(self, "_chunked_prefetch", False),
                     swa_aware=self._swa_kv_pool is not None,
                     namespace=namespace,
+                    count_only=True,
                     **({"prepared_prefix": prepared} if prepared is not None else {}),
                 )
             except Exception as exc:  # noqa: BLE001
@@ -888,14 +889,22 @@ class FlexKVConnector:
                 hit_length = 0
             else:
                 fkv_task_id, matched_mask = res
-                hit_length = int(_l2_mask_count(matched_mask)) if matched_mask is not None else 0
+                hit_length = (
+                    matched_mask
+                    if type(matched_mask) is int
+                    else (int(_l2_mask_count(matched_mask)) if matched_mask is not None else 0)
+                )
 
         if self._sync_ctx.needs_sync:
-            payload = self._sync_ctx.scatter(
-                torch.tensor([fkv_task_id, hit_length], dtype=torch.int64, device="cpu"),
-                channel=FlexKVScatterChannel.LOOKUP_RESULT,
-            )
-            fkv_task_id, hit_length = payload.tolist()
+            local_lookup = getattr(self._sync_ctx, "local_lookup", None)
+            if local_lookup is not None:
+                fkv_task_id, hit_length = local_lookup.share(fkv_task_id, hit_length)
+            else:
+                payload = self._sync_ctx.scatter(
+                    torch.tensor([fkv_task_id, hit_length], dtype=torch.int64, device="cpu"),
+                    channel=FlexKVScatterChannel.LOOKUP_RESULT,
+                )
+                fkv_task_id, hit_length = payload.tolist()
 
         # Page-align: FlexKV transfers whole pages.
         if hit_length > 0 and self.page_size > 1:
@@ -2350,9 +2359,13 @@ class FlexKVConnector:
 
     def prepare_tokenizer_prefix(self, tokens, namespace):
         """Create an unregistered key. An orphan hint cannot replace a live RID."""
+        import threading
         from flexkv.common.block import PreparedPrefix
 
-        return PreparedPrefix(tokens, self.page_size, namespace, cache_remote=True)
+        prefix = PreparedPrefix(tokens, self.page_size, namespace, cache_remote=True)
+        if threading.current_thread() is not threading.main_thread():
+            prefix.sequence()
+        return prefix
 
     def bind_tokenizer_prefix(self, rid, prefix):
         with getattr(self, "_prepared_prefix_lock", None) or nullcontext():
@@ -3165,6 +3178,12 @@ class FlexKVConnector:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("[FlexKV] remote process shutdown: %s", exc)
             self._remote_process = None
+        local_lookup = getattr(self._sync_ctx, "local_lookup", None)
+        if local_lookup is not None:
+            local_lookup.close()
+        close_reaper = getattr(self._sync_ctx, "shutdown_reaper", None)
+        if close_reaper is not None:
+            close_reaper()
         logger.info("[FlexKV] connector shutdown done %s", self._label)
 
     # ------------------------------------------------------------------
@@ -3778,10 +3797,12 @@ class FlexKVConnector:
 
     @staticmethod
     def _as_numpy_mask(mask) -> np.ndarray:
+        if type(mask) is np.ndarray:
+            return mask
         if mask is None:
             return None
         if isinstance(mask, torch.Tensor):
-            return mask.detach().cpu().numpy()
+            return mask.numpy() if not mask.is_cuda else mask.detach().cpu().numpy()
         return np.asarray(mask)
 
     @staticmethod

@@ -38,6 +38,14 @@ from typing import Any, Dict, List, Optional
 import torch
 import torch.distributed as dist
 
+try:
+    from flexkv.c_ext import wait_control_sends as _native_wait_control_sends
+except ImportError:
+    try:
+        from flexkv._control_wait import wait_control_sends as _native_wait_control_sends
+    except ImportError:
+        _native_wait_control_sends = None
+
 logger = logging.getLogger(__name__)
 
 CMD_LAYERWISE = 3
@@ -230,6 +238,21 @@ class FlexKVComm:
         )
 
         self._world_cpu_group = self._resolve_world_cpu_group()
+        self.local_lookup = None
+        _default_local_lookup = "1" if os.getenv("FLEXKV_L2_PROFILE") == "dsv41" else "0"
+        if (os.getenv("FLEXKV_LOCAL_LOOKUP", _default_local_lookup) == "1" and self.needs_sync
+                and self.pp_size == 1
+                and dist.get_world_size(self._world_cpu_group) == self.attn_cp_size * self.attn_tp_size):
+            from flexkv.integration.sglang.local_lookup import LocalLookupChannel
+            try:
+                timeout_s = self._world_cpu_group._get_backend(torch.device("cpu")).options._timeout.total_seconds()
+            except Exception:
+                timeout_s = 1800.0
+            self.local_lookup = LocalLookupChannel.create(
+                self._world_cpu_group, timeout_s, writer=self.is_sync_leader
+            )
+            if self.is_sync_leader:
+                logger.info("[FlexKV] local lookup channel enabled=%s", self.local_lookup is not None)
 
         self.pp_group = (
             self.pp_cpu_group
@@ -502,6 +525,9 @@ class FlexKVComm:
         return data
 
     def _wait_control_sends(self, limit: int) -> int:
+        if (_native_wait_control_sends is not None and min(limit, len(self._async_works)) >= 32
+                and isinstance(self._async_works[0], dist.Work)):
+            return _native_wait_control_sends(self._async_works, limit)
         drained = 0
         try:
             for work in self._async_works[:limit]:

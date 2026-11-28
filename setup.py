@@ -367,6 +367,7 @@ cpp_sources = [
     "csrc/radix_tree.cpp",
     "csrc/eviction_strategy.cpp",
     "csrc/layerwise.cpp",
+    "csrc/control_wait.cpp",
     "csrc/monitoring/metrics_manager.cpp",  # Monitoring support
 ]
 
@@ -378,6 +379,7 @@ hpp_sources = [
     "csrc/radix_tree.h",
     "csrc/eviction_strategy.h",
     "csrc/layerwise.h",
+    "csrc/control_wait.h",
     "csrc/ce_transfer.h",
     "csrc/ce_trace.h",
     "csrc/host_chunk_map.h",
