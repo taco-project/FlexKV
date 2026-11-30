@@ -52,6 +52,7 @@
 namespace py = pybind11;
 
 namespace flexkv {
+void register_control_wait_bindings(pybind11::module_& m);
 #ifdef FLEXKV_ENABLE_NVCOMP
 void register_common_compression_bindings(pybind11::module_& m);
 void register_ans_bindings(pybind11::module_& m);
@@ -1462,6 +1463,8 @@ PYBIND11_MODULE(c_ext, m) {
       .def("inc_ref_cnt", &flexkv::RefRadixTree::inc_ref_cnt)
       .def("get_generation", &flexkv::RefRadixTree::get_generation);
 #endif
+
+  flexkv::register_control_wait_bindings(m);
 
 #ifdef FLEXKV_ENABLE_NVCOMP
   flexkv::register_common_compression_bindings(m);

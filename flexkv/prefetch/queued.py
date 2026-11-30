@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field, replace
 import logging
 from queue import Full
+import threading
 from threading import Lock
 import time
 from types import MappingProxyType
@@ -84,11 +85,20 @@ class QueuedPrefetch:
 
     def submit(self, requests, releases):
         """Enqueue one batch, or return None when the task inbox is full."""
+        inbox = getattr(self._runtime, "commands", None)
+        if inbox is not None and inbox.full():
+            return None
         requests, releases = tuple(requests), tuple(releases)
+        if threading.current_thread() is not threading.main_thread():
+            for req in requests:
+                prefix = req.prepared_prefix
+                if prefix is not None and hasattr(prefix, 'sequence'):
+                    prefix.sequence()
         try:
             if any(req.bootstrap_query is not None for req in requests):
                 return self._submit_bootstrap(requests, releases)
-            return self._runtime.submit(self._apply, requests, releases)
+            submit_bg = getattr(self._runtime, 'submit_background', self._runtime.submit)
+            return submit_bg(self._apply, requests, releases)
         except Full:
             return None
 
@@ -130,7 +140,10 @@ class QueuedPrefetch:
             with self._dispatch_lock:
                 self._dispatching.difference_update(claimed_ids)
 
-        future = self._runtime.submit_with_setup(
+        submit_setup = getattr(
+            self._runtime, 'submit_background_with_setup', self._runtime.submit_with_setup
+        )
+        future = submit_setup(
             dispatch, self._apply, requests, releases, contexts
         )
         future.add_done_callback(discard_unclaimed)

@@ -1,3 +1,4 @@
+import ctypes
 from copy import copy
 from dataclasses import dataclass, field
 from enum import Enum, auto
@@ -124,7 +125,39 @@ class SequenceMeta:
         assert self.block_hashes.ndim == 1
         assert self.block_hashes.size == self.num_blocks
         assert self.block_hashes.itemsize == get_hash_size()
+        self._block_hashes_i64 = torch.from_numpy(self.block_hashes.view(np.int64))
         self._has_hashes = True
+
+    def block_hashes_i64(self) -> torch.Tensor:
+        tensor = getattr(self, "_block_hashes_i64", None)
+        if tensor is None or tensor.numel() != self.block_hashes.size:
+            self.gen_hashes()
+            tensor = torch.from_numpy(self.block_hashes.view(np.int64))
+            self._block_hashes_i64 = tensor
+        return tensor
+
+
+_memcmp = getattr(ctypes.CDLL(None), "memcmp", None)
+if _memcmp is not None:
+    _memcmp.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t)
+    _memcmp.restype = ctypes.c_int
+
+
+def _same_token_prefix(stored, tokens, end):
+    if (
+        type(tokens) is np.ndarray
+        and tokens.ndim == stored.ndim == 1
+        and tokens.dtype == np.int64
+        and stored.dtype == np.int64
+        and tokens.flags.c_contiguous
+        and stored.flags.c_contiguous
+        and end <= min(stored.size, tokens.size)
+    ):
+        if stored.ctypes.data == tokens.ctypes.data:
+            return True
+        if end >= 4096 and _memcmp is not None:
+            return _memcmp(stored.ctypes.data, tokens.ctypes.data, end * stored.itemsize) == 0
+    return np.array_equal(stored[:end], tokens[:end])
 
 
 class PreparedPrefix:
@@ -155,7 +188,7 @@ class PreparedPrefix:
             tokens_per_block == self.tokens_per_block
             and tuple(namespace or ()) == self.namespace
             and end <= len(self.tokens)
-            and np.array_equal(self.tokens[:end], token_ids[:end])
+            and _same_token_prefix(self.tokens, token_ids, end)
         )
 
     def for_cpu_probe(self, length: int):
@@ -168,9 +201,11 @@ class PreparedPrefix:
         sequence = self.sequence()
         if end == len(self.tokens):
             return sequence
+        num_blocks = end // tokens_per_block
         prefix = copy(sequence)
         prefix.token_ids = sequence.token_ids[:end]
-        prefix.block_hashes = sequence.block_hashes[: end // tokens_per_block]
+        prefix.block_hashes = sequence.block_hashes[:num_blocks]
+        prefix._block_hashes_i64 = sequence.block_hashes_i64()[:num_blocks]
         return prefix
 
 
@@ -185,7 +220,9 @@ class _PreparedPrefixProbe:
 
     def sequence(self):
         # Hash lazily on the owner, using the same chain as the L3 query.
+        num_blocks = self.length // self.tokens_per_block
         sequence = copy(self.prefix.sequence())
         sequence.token_ids = sequence.token_ids[:self.length]
-        sequence.block_hashes = sequence.block_hashes[: self.length // self.tokens_per_block]
+        sequence.block_hashes = sequence.block_hashes[:num_blocks]
+        sequence._block_hashes_i64 = sequence.block_hashes_i64()[:num_blocks]
         return sequence

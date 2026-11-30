@@ -38,6 +38,14 @@ from typing import Any, Dict, List, Optional
 import torch
 import torch.distributed as dist
 
+try:
+    from flexkv.c_ext import wait_control_sends as _native_wait_control_sends
+except ImportError:
+    try:
+        from flexkv._control_wait import wait_control_sends as _native_wait_control_sends
+    except ImportError:
+        _native_wait_control_sends = None
+
 logger = logging.getLogger(__name__)
 
 CMD_LAYERWISE = 3
@@ -141,6 +149,8 @@ class FlexKVComm:
         attn_tp_group=None,
         attn_cp_group=None,
         world_group=None,
+        *,
+        enable_collective_sync: bool = True,
     ):
         model_config = rank_info.model_config
         self.world_rank = world_rank
@@ -225,11 +235,34 @@ class FlexKVComm:
         if self._control_inline_bytes and self.pp_size > 1:
             raise ValueError("inline control framing requires node-local PP=1")
 
-        self.needs_sync = (
+        self.needs_sync = enable_collective_sync and (
             self.pp_size > 1 or self.attn_tp_size > 1 or self.attn_cp_size > 1
         )
 
         self._world_cpu_group = self._resolve_world_cpu_group()
+        self.local_lookup = None
+        if (
+            self.needs_sync and self.pp_size == 1
+            and dist.get_world_size(self._world_cpu_group) == stride
+        ):
+            from flexkv.integration.sglang.local_lookup import LocalLookupChannel
+
+            default_local_lookup = "1" if os.getenv("FLEXKV_L2_PROFILE") == "dsv41" else "0"
+            env_timeout = os.getenv("FLEXKV_LOCAL_LOOKUP_TIMEOUT_S")
+            if env_timeout is not None:
+                timeout_s = float(env_timeout)
+            else:
+                try:
+                    timeout_s = self._world_cpu_group._get_backend(torch.device("cpu")).options._timeout.total_seconds()
+                except Exception:
+                    timeout_s = 1800.0
+            self.local_lookup = LocalLookupChannel.create(
+                self._world_cpu_group, timeout_s,
+                writer=self.is_sync_leader,
+                enabled=os.getenv("FLEXKV_LOCAL_LOOKUP", default_local_lookup) == "1",
+            )
+            if self.is_sync_leader:
+                logger.info("[FlexKV] local lookup channel enabled=%s", self.local_lookup is not None)
 
         self.pp_group = (
             self.pp_cpu_group
@@ -281,6 +314,36 @@ class FlexKVComm:
     # ------------------------------------------------------------------
     # Public collectives
     # ------------------------------------------------------------------
+
+    def disable_local_lookup(self, *, failed_seq: int, reason: str) -> None:
+        """Collectively align all ranks at ``failed_seq`` and switch to Gloo scatter."""
+        channel = self.local_lookup
+        self.local_lookup = None
+        if channel is None:
+            return
+        try:
+            group = self._world_cpu_group
+            if group is not None and dist.is_initialized():
+                size = dist.get_world_size(group)
+                states = [None] * size
+                dist.all_gather_object(
+                    states, (int(failed_seq), str(reason)), group=group
+                )
+                seqs = {item[0] for item in states if item is not None}
+                if len(seqs) > 1:
+                    raise RuntimeError(
+                        f"[FlexKV] local lookup fallback seq mismatch across ranks: {states}"
+                    )
+                if self.is_sync_leader:
+                    reasons = sorted({item[1] for item in states if item and item[1]})
+                    logger.warning(
+                        "[FlexKV] Disabling local shm lookup at seq=%d and falling back "
+                        "to Gloo scatter (%s)",
+                        failed_seq,
+                        "; ".join(reasons) or reason,
+                    )
+        finally:
+            channel.close()
 
     def scatter(
         self,
@@ -502,6 +565,9 @@ class FlexKVComm:
         return data
 
     def _wait_control_sends(self, limit: int) -> int:
+        if (_native_wait_control_sends is not None and min(limit, len(self._async_works)) >= 32
+                and isinstance(self._async_works[0], dist.Work)):
+            return _native_wait_control_sends(self._async_works, limit)
         drained = 0
         try:
             for work in self._async_works[:limit]:

@@ -1,5 +1,13 @@
 import os
 from contextlib import suppress
+
+try:
+    from flexkv.c_ext import poll_two_fds_idle as _poll_two_fds_idle
+except ImportError:
+    try:
+        from flexkv._control_wait import poll_two_fds_idle as _poll_two_fds_idle
+    except ImportError:
+        _poll_two_fds_idle = None
 import multiprocessing as mp
 import signal
 import time
@@ -1284,6 +1292,21 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
         nvtx.end_range(nvtx_range)
 
     def wait(self, timeout: Optional[Union[int, float]] = None) -> List[CompletedOp]:
+        if (
+            timeout == 0
+            and timeout is not False
+            and not self._worker_error
+            and (self.process is None or self.process.exitcode is None)
+            and _poll_two_fds_idle is not None
+        ):
+            try:
+                r_fd = self.result_parent_conn.fileno()
+                e_fd = self.error_parent_conn.fileno()
+            except (AttributeError, OSError, ValueError):
+                pass
+            else:
+                if _poll_two_fds_idle(r_fd, e_fd):
+                    return []
         self._check_worker_health()
         finished_ops: List[CompletedOp] = []
         try:
