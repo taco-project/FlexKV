@@ -1858,6 +1858,11 @@ class FlexKVConnectorV1Impl:
         """Layer-wise loads wait for each layer between CUDA graph pieces."""
         return bool(extra_config.get("use_layerwise", False))
 
+    @classmethod
+    def supports_sleep_mode(cls, kv_transfer_config: "KVTransferConfig") -> bool:
+        """unregister_kv_caches / restore_kv_caches follow the sleep remap."""
+        return True
+
     def reset_cache(self) -> Optional[bool]:
         """Reset the FlexKV cache. Only meaningful on the scheduler side
         (vLLM invokes connector.reset_cache() from the scheduler process).
@@ -2023,6 +2028,16 @@ class FlexKVConnectorV1Impl:
         """Register the KV caches again after vLLM wakes up."""
         if self.role == KVConnectorRole.WORKER:
             self.connector.after_device_wake()
+
+    def on_kv_cache_ready(self) -> None:
+        """Nothing deferred: register_kv_caches gets the final KV caches, as
+        LEGACY_IPC keeps vLLM's extensible KV cache off."""
+        pass
+
+    def handle_preemptions(self, kv_connector_metadata: KVConnectorMetadata) -> None:
+        """Nothing on the worker: the scheduler side handles a preemption in
+        build_connector_meta (FlexKVSchedulerConnector.handle_preemptions)."""
+        pass
 
     # ==============================
     # Scheduler-side methods
@@ -2227,6 +2242,17 @@ class FlexKVConnectorV1Impl:
         if _FlexKVConnectorStats is None:
             return None
         return _FlexKVConnectorStats(data=dict(data or {}))
+
+    @classmethod
+    def build_prom_metrics(
+        cls,
+        vllm_config: "VllmConfig",
+        metric_types: dict[Any, Any],
+        labelnames: list[str],
+        per_engine_labelvalues: dict[int, list[object]],
+    ) -> None:
+        """None yet: FlexKV's stats go to the log (build_kv_connector_stats)."""
+        return None
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         """None: FlexKV reports a failed load per request

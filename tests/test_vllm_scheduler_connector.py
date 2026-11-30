@@ -125,6 +125,8 @@ def test_connector_hooks_ask_for_what_flexkv_needs():
     assert Impl.get_required_kvcache_layout(None) == "LBNHC"
     assert Impl.requires_piecewise_for_cudagraph({"use_layerwise": True})
     assert not Impl.requires_piecewise_for_cudagraph({})
+    assert Impl.supports_sleep_mode(None)
+    assert Impl.build_prom_metrics(None, {}, [], {}) is None
 
 
 def test_the_extensible_kv_cache_stays_off():

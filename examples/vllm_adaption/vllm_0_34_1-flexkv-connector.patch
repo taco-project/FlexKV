@@ -1,8 +1,8 @@
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/flexkv_connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/flexkv_connector.py
-index 4b502ba63c..d2793cd71f 100644
+index 4b502ba63c..89ccabf4f1 100644
 --- a/vllm/distributed/kv_transfer/kv_connector/v1/flexkv_connector.py
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/flexkv_connector.py
-@@ -6,10 +6,13 @@ from typing import TYPE_CHECKING, Any
+@@ -6,12 +6,20 @@ from typing import TYPE_CHECKING, Any
  import torch
  
  from vllm.config import KVTransferConfig, VllmConfig
@@ -13,10 +13,18 @@ index 4b502ba63c..d2793cd71f 100644
      KVConnectorRole,
 +    KVConnectorTransferResults,
 +    SupportsHMA,
++)
++from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
++    KVConnectorPromMetrics,
++    KVConnectorStats,
++    PromMetric,
++    PromMetricT,
  )
- from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
+-from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
  from vllm.logger import init_logger
-@@ -20,19 +23,28 @@ if TYPE_CHECKING:
+ from vllm.v1.core.sched.output import SchedulerOutput
+ from vllm.v1.outputs import KVConnectorOutput
+@@ -20,19 +28,28 @@ if TYPE_CHECKING:
      from vllm.distributed.kv_events import KVCacheEvent
      from vllm.forward_context import ForwardContext
      from vllm.v1.attention.backend import AttentionMetadata
@@ -47,7 +55,7 @@ index 4b502ba63c..d2793cd71f 100644
      r"""KV Connector that offloads KV cache to FlexKV.
  
      FlexKV is a distributed KV Store and multi-level cache management system
-@@ -57,7 +69,19 @@ class FlexKVConnectorV1(KVConnectorBase_V1):
+@@ -57,7 +74,19 @@ class FlexKVConnectorV1(KVConnectorBase_V1):
      def supports_lookahead_block_hashes(
          cls, kv_transfer_config: KVTransferConfig
      ) -> bool:
@@ -68,7 +76,7 @@ index 4b502ba63c..d2793cd71f 100644
  
      def __init__(
          self,
-@@ -77,27 +101,47 @@ class FlexKVConnectorV1(KVConnectorBase_V1):
+@@ -77,27 +106,53 @@ class FlexKVConnectorV1(KVConnectorBase_V1):
                  "for installation instructions."
              ) from e
  
@@ -91,6 +99,12 @@ index 4b502ba63c..d2793cd71f 100644
 +        if (impl := _flexkv_impl_cls()) is None:
 +            return super().requires_piecewise_for_cudagraph(extra_config)
 +        return impl.requires_piecewise_for_cudagraph(extra_config)
++
++    @classmethod
++    def supports_sleep_mode(cls, kv_transfer_config: KVTransferConfig) -> bool:
++        if (impl := _flexkv_impl_cls()) is None:
++            return super().supports_sleep_mode(kv_transfer_config)
++        return impl.supports_sleep_mode(kv_transfer_config)
 +
      # ==============================
      # Worker-side methods
@@ -123,7 +137,7 @@ index 4b502ba63c..d2793cd71f 100644
  
          Args:
              forward_context (ForwardContext): the forward context.
-@@ -107,13 +151,10 @@ class FlexKVConnectorV1(KVConnectorBase_V1):
+@@ -107,13 +162,10 @@ class FlexKVConnectorV1(KVConnectorBase_V1):
          self._flexkv_connector.start_load_kv(forward_context, **kwargs)
  
      def wait_for_layer_load(self, layer_name: str) -> None:
@@ -139,7 +153,7 @@ index 4b502ba63c..d2793cd71f 100644
  
          """
          self._flexkv_connector.wait_for_layer_load(layer_name)
-@@ -173,6 +214,16 @@ class FlexKVConnectorV1(KVConnectorBase_V1):
+@@ -173,6 +225,16 @@ class FlexKVConnectorV1(KVConnectorBase_V1):
          """
          return self._flexkv_connector.get_finished(finished_req_ids)
  
@@ -156,7 +170,7 @@ index 4b502ba63c..d2793cd71f 100644
      def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
          """Initialize with the KV caches. Useful for pre-registering the
          KV caches in the KVConnector (e.g. for NIXL).
-@@ -183,6 +234,14 @@ class FlexKVConnectorV1(KVConnectorBase_V1):
+@@ -183,6 +245,20 @@ class FlexKVConnectorV1(KVConnectorBase_V1):
          """
          self._flexkv_connector.register_kv_caches(kv_caches)
  
@@ -168,10 +182,16 @@ index 4b502ba63c..d2793cd71f 100644
 +        """Register the KV caches with FlexKV again after wake-up."""
 +        self._flexkv_connector.restore_kv_caches()
 +
++    def on_kv_cache_ready(self) -> None:
++        self._flexkv_connector.on_kv_cache_ready()
++
++    def handle_preemptions(self, kv_connector_metadata: KVConnectorMetadata) -> None:
++        self._flexkv_connector.handle_preemptions(kv_connector_metadata)
++
      # ==============================
      # Scheduler-side methods
      # ==============================
-@@ -190,7 +249,7 @@ class FlexKVConnectorV1(KVConnectorBase_V1):
+@@ -190,7 +266,7 @@ class FlexKVConnectorV1(KVConnectorBase_V1):
          self,
          request: "Request",
          num_computed_tokens: int,
@@ -180,7 +200,7 @@ index 4b502ba63c..d2793cd71f 100644
          """Get the number of new tokens that can be loaded from the
          external KV cache beyond `num_computed_tokens`.
  
-@@ -202,13 +261,18 @@ class FlexKVConnectorV1(KVConnectorBase_V1):
+@@ -202,13 +278,18 @@ class FlexKVConnectorV1(KVConnectorBase_V1):
          Returns:
              Tuple of (num_external_tokens, is_ready) where
              num_external_tokens is the number of additional tokens that
@@ -200,7 +220,7 @@ index 4b502ba63c..d2793cd71f 100644
      def update_state_after_alloc(
          self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
      ):
-@@ -217,6 +281,10 @@ class FlexKVConnectorV1(KVConnectorBase_V1):
+@@ -217,6 +298,10 @@ class FlexKVConnectorV1(KVConnectorBase_V1):
              request, blocks, num_external_tokens
          )
  
@@ -211,7 +231,7 @@ index 4b502ba63c..d2793cd71f 100644
      def build_connector_meta(
          self, scheduler_output: SchedulerOutput
      ) -> KVConnectorMetadata:
-@@ -258,6 +326,29 @@ class FlexKVConnectorV1(KVConnectorBase_V1):
+@@ -258,6 +343,29 @@ class FlexKVConnectorV1(KVConnectorBase_V1):
          """
          return self._flexkv_connector.request_finished(request, block_ids)
  
@@ -241,7 +261,7 @@ index 4b502ba63c..d2793cd71f 100644
      def take_events(self) -> Iterable["KVCacheEvent"]:
          """Collect buffered KV cache events.
  
-@@ -271,6 +362,23 @@ class FlexKVConnectorV1(KVConnectorBase_V1):
+@@ -271,6 +379,39 @@ class FlexKVConnectorV1(KVConnectorBase_V1):
          """Get the KV connector stats collected during the last interval."""
          return self._flexkv_connector.get_kv_connector_stats()
  
@@ -253,6 +273,22 @@ index 4b502ba63c..d2793cd71f 100644
 +        if (impl := _flexkv_impl_cls()) is None:
 +            return super().build_kv_connector_stats(data)
 +        return impl.build_kv_connector_stats(data)
++
++    @classmethod
++    def build_prom_metrics(
++        cls,
++        vllm_config: VllmConfig,
++        metric_types: dict[type[PromMetric], type[PromMetricT]],
++        labelnames: list[str],
++        per_engine_labelvalues: dict[int, list[object]],
++    ) -> KVConnectorPromMetrics | None:
++        if (impl := _flexkv_impl_cls()) is None:
++            return super().build_prom_metrics(
++                vllm_config, metric_types, labelnames, per_engine_labelvalues
++            )
++        return impl.build_prom_metrics(
++            vllm_config, metric_types, labelnames, per_engine_labelvalues
++        )
 +
      def get_block_ids_with_load_errors(self) -> set[int]:
          """Get the block ids that have failed to load."""
