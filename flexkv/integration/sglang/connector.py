@@ -75,7 +75,7 @@ _INFO_STATUSES = {"hit", "miss", "skipped", "success"}
 _WARNING_STATUSES = {"cancelled", "failed", "missing", "not_found", "timeout"}
 
 _RECS_TRACE_KEYS = ("ts", "mono_ts", "bw_eff_mbps", "reserved_mb", "tail_excess_ms",
-                    "stall_ewma", "stalled_chunks", "gpu_queue_wait_ms", "pd_inflight_mb", "decisions")
+                    "stall_ewma", "stalled_chunks", "gpu_queue_wait_ms", "pd_inflight_mb", "pd_stall_ms", "decisions")
 _RECS_DECISION_KEYS = ("rid", "total_tokens", "local_ready_tokens", "remaining_l3_tokens",
                        "should_wait", "should_seal_fallback", "effective_cached_tokens", "cap_end_tokens",
                        "etc_fetch_ms", "etc_recompute_ms")
@@ -2583,6 +2583,12 @@ class FlexKVConnector:
     def queued_prefetch_query_p90(self):
         return self._queued_prefetch.state.query_p90_s
 
+    supports_recs_pd_stall = True
+
+    @property
+    def supports_recs_request_context(self):
+        return getattr(self, "_recs_advisor", None) is not None
+
     def configure_recs_prefetch(self, **signals):
         """Enable the leader's RECS advisor with a scheduler-provided cost model or defaults."""
         if self._sync_ctx.is_sync_leader:
@@ -2595,11 +2601,12 @@ class FlexKVConnector:
         if advisor is not None and self._sync_ctx.is_sync_leader:
             advisor.update_signals(**signals)
 
-    def update_recs_runtime_signals(self, *, gpu_queue_wait_s, pd_inflight_bytes, pd_bw_bps):
+    def update_recs_runtime_signals(self, *, gpu_queue_wait_s, pd_inflight_bytes, pd_bw_bps, pd_stall_s=0.0):
         advisor = getattr(self, "_recs_advisor", None)
         if advisor is not None and self._sync_ctx.is_sync_leader:
             advisor.update_runtime_signals(
-                gpu_queue_wait_s=gpu_queue_wait_s, pd_inflight_bytes=pd_inflight_bytes, pd_bw_bps=pd_bw_bps
+                gpu_queue_wait_s=gpu_queue_wait_s, pd_inflight_bytes=pd_inflight_bytes,
+                pd_bw_bps=pd_bw_bps, pd_stall_s=pd_stall_s,
             )
 
     def observed_l3_prefix_end(self, rid: str) -> int:
@@ -2609,7 +2616,7 @@ class FlexKVConnector:
     def get_recs_metrics(self) -> dict:
         return dict(getattr(self, "_queued_prefetch_recs_metrics", {}))
 
-    def _recs_prefetch_delta(self, state, pending, ready, now):
+    def _recs_prefetch_delta(self, state, pending, ready, now, request_context):
         previous = getattr(self, "_queued_prefetch_fallback_jobs", {})
         if state.epoch != self._queued_prefetch_epoch:
             previous = {}
@@ -2634,8 +2641,9 @@ class FlexKVConnector:
             if rid in fallbacks:
                 continue
             local_ready = max(committed, progress.candidate_start)
+            total, arrival = request_context.get(rid, (progress.total_tokens, None))
             candidates[rid] = RECSPrefetchCandidate(
-                progress.total_tokens, local_ready, max(0, (progress.target or 0) - local_ready),
+                total, local_ready, max(0, (progress.target or 0) - local_ready),
                 progress.remaining_bytes, progress.read_started_at is not None, progress.query_pending,
                 progress.inflight_bytes, max(0.0, now - progress.created_at),
                 max(0.0, now - progress.inflight_started_at)
@@ -2645,7 +2653,8 @@ class FlexKVConnector:
                 progress.local_h2d_bytes, progress.stalled_since is not None, progress.inflight_chunk_bytes,
                 checkpoints=progress.checkpoints, block_size=progress.block_size,
                 min_load_tokens=max(0, progress.start + progress.min_load_tokens - local_ready),
-                request_age_s=max(0.0, now - progress.created_at), cursor_tokens=progress.cursor_tokens,
+                request_age_s=max(0.0, now - (arrival or progress.created_at)), cursor_tokens=progress.cursor_tokens,
+                query_end_tokens=progress.total_tokens,
                 swa_aware=progress.swa_aware,
                 ahead_inflight_bytes=progress.ahead_inflight_bytes,
             )
@@ -2713,6 +2722,7 @@ class FlexKVConnector:
                 records.put((time.time(), now, metrics.bw_eff_bps * 8 / 1e6, metrics.reserved_bytes / 1e6,
                          metrics.tail_excess_s * 1000, metrics.stall_ewma, metrics.stalled_chunks,
                          signals.gpu_queue_wait_s * 1000, signals.pd_inflight_bytes / 1e6,
+                         signals.pd_stall_s * 1000,
                          tuple((rid, candidate.total_tokens, candidate.local_ready_tokens,
                                 candidate.remaining_l3_tokens, decision.should_wait, decision.should_seal_fallback,
                                 decision.effective_cached_tokens, decision.cap_end_tokens,
@@ -2731,32 +2741,37 @@ class FlexKVConnector:
         self._recs_next_eval_ts = next_eval
         return delta
 
+    def recs_refresh_due(self, state, visible_jobs, submitted, now=None):
+        """Read-only bootstrap vote; defer seals/caps until current link pressure is known."""
+        return not (
+            state is getattr(self, "_recs_last_state_obj", None)
+            and self._recs_advisor._signals_version == self._recs_last_signals_ver
+            and visible_jobs == self._recs_last_visible
+            and submitted == self._recs_last_submitted
+            and (time.monotonic() if now is None else now) < self._recs_next_eval_ts
+        )
+
     def queued_prefetch_delta(self, state, visible_jobs, submitted):
         advisor = getattr(self, "_recs_advisor", None)
         recs_enabled = advisor is not None and self._sync_ctx.is_sync_leader
         if recs_enabled:
             now = time.monotonic()
-            if (state is getattr(self, "_recs_last_state_obj", None)
-                    and advisor._signals_version == self._recs_last_signals_ver
-                    and visible_jobs == self._recs_last_visible
-                    and submitted == self._recs_last_submitted
-                    and now < self._recs_next_eval_ts):
+            if not self.recs_refresh_due(state, visible_jobs, submitted, now):
                 return _EMPTY_RECS_DELTA
         # Only publish attempts whose original request is still waiting.
-        pending = {
-            rid: job_id
-            for job_id, rid in visible_jobs
-            if job_id in state.pending or (job_id in submitted and job_id not in state.ready)
-        }
-        ready = {
-            rid: (job_id, state.ready[job_id])
-            for job_id, rid in visible_jobs
-            if job_id in state.ready
-        }
+        pending, ready, request_context = {}, {}, {}
+        for job in visible_jobs:
+            job_id, rid = job[:2]
+            if job_id in state.pending or (job_id in submitted and job_id not in state.ready):
+                pending[rid] = job_id
+                if len(job) == 4:
+                    request_context[rid] = job[2:]
+            if job_id in state.ready:
+                ready[rid] = (job_id, state.ready[job_id])
         previous = self._queued_prefetch_ready
         delta = {}
         if recs_enabled:
-            delta.update(self._recs_prefetch_delta(state, pending, ready, now))
+            delta.update(self._recs_prefetch_delta(state, pending, ready, now, request_context))
         elif getattr(self, "_queued_prefetch_wait_ms", 0):
             now = time.monotonic()
             deadlines = self._queued_prefetch_wait_deadlines

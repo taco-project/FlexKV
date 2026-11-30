@@ -50,6 +50,7 @@ class RobustStorageBandwidthTracker:
         self._bucket_count = 0
         self._bucket0 = self._bucket1 = self._bucket2 = self._bucket3 = 0.0
         self._visible_ewma = initial_bw_bps
+        self._consecutive_fast = 0
         self._consecutive_slow = 0
         self.dev_s = 0.0
         self.scheduler_visible_bw_bps = initial_bw_bps
@@ -133,7 +134,15 @@ class RobustStorageBandwidthTracker:
                 self.stall_ewma = 0.0
         if not (read_failed or timed_out or stall_observed) and elapsed_s > 0:
             bw = nbytes / elapsed_s
-            if bw > 0 and math.isfinite(bw) and bw <= 4 * self.bw_eff_bps:
+            fast = (math.isfinite(bw) and bw > 4 * self.bw_eff_bps
+                    and committed_bytes == nbytes and not slow)
+            self._consecutive_fast = self._consecutive_fast + 1 if fast else 0
+            if self._consecutive_fast >= 3:
+                # A single very short completion can be timestamp noise. Follow a
+                # sustained step up gradually, even with no intermediate samples.
+                self._update_visible(min(bw, 2 * self.bw_eff_bps))
+                self._consecutive_slow = 0
+            elif bw > 0 and math.isfinite(bw) and bw <= 4 * self.bw_eff_bps:
                 if slow and bw < 0.25 * self.bw_eff_bps:
                     self._consecutive_slow += 1
                     if self._consecutive_slow >= 2:
@@ -149,7 +158,7 @@ class RobustStorageBandwidthTracker:
                 elif 0.25 * self.native_bw_bps <= native_bw_bps <= 4 * self.native_bw_bps:
                     self.native_bw_bps += self._alpha * (native_bw_bps - self.native_bw_bps)
         else:
-            self._consecutive_slow = 0
+            self._consecutive_fast = self._consecutive_slow = 0
 
     def metrics(self, *, reserved_bytes=0, query_p90_s=None, stalled_chunks=0, **session_counters) -> StorageRuntimeMetrics:
         return StorageRuntimeMetrics(
@@ -180,6 +189,7 @@ class RECSPrefetchCandidate:
     cursor_tokens: int = 0
     swa_aware: bool = False
     ahead_inflight_bytes: Optional[int] = None
+    query_end_tokens: Optional[int] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,6 +210,7 @@ class RECSPrefetchSignals:
     enable_partial_fetch: bool = True
     slo_target_s: float = 0.0
     prefill_chunk_tokens: int = 32768
+    pd_stall_s: float = 0.0
 
     def __post_init__(self):
         if not isinstance(self.prefill_chunk_tokens, int) or self.prefill_chunk_tokens < 0:
@@ -209,7 +220,7 @@ class RECSPrefetchSignals:
                 raise ValueError(f"{name} must be positive")
         for name in (
             "gpu_queue_wait_s", "pd_inflight_bytes", "shared_nic_contention_weight", "risk_weight",
-            "hysteresis_s", "safety_margin_s", "initial_query_s", "slo_target_s",
+            "hysteresis_s", "safety_margin_s", "initial_query_s", "slo_target_s", "pd_stall_s",
         ):
             value = getattr(self, name)
             if not math.isfinite(value) or value < 0:
@@ -263,18 +274,19 @@ class RECSPrefetchAdvisor:
             self.signals = updated
             self._signals_version += 1
 
-    def update_runtime_signals(self, *, gpu_queue_wait_s, pd_inflight_bytes, pd_bw_bps):
+    def update_runtime_signals(self, *, gpu_queue_wait_s, pd_inflight_bytes, pd_bw_bps, pd_stall_s=0.0):
         if (not math.isfinite(gpu_queue_wait_s) or gpu_queue_wait_s < 0
                 or not math.isfinite(pd_inflight_bytes) or pd_inflight_bytes < 0
-                or not pd_bw_bps > 0):
+                or not pd_bw_bps > 0 or not math.isfinite(pd_stall_s) or pd_stall_s < 0):
             raise ValueError("invalid runtime signals")
         signals = self.signals
         if (abs(gpu_queue_wait_s - signals.gpu_queue_wait_s) > 1e-4
                 or pd_inflight_bytes != signals.pd_inflight_bytes
-                or pd_bw_bps != signals.pd_bw_bps):
+                or pd_bw_bps != signals.pd_bw_bps or pd_stall_s != signals.pd_stall_s):
             object.__setattr__(signals, "gpu_queue_wait_s", gpu_queue_wait_s)
             object.__setattr__(signals, "pd_inflight_bytes", pd_inflight_bytes)
             object.__setattr__(signals, "pd_bw_bps", pd_bw_bps)
+            object.__setattr__(signals, "pd_stall_s", pd_stall_s)
             self._signals_version += 1
 
     def evaluate_batch(self, candidates, storage: StorageRuntimeMetrics, *, now: float = 0.0):
@@ -352,7 +364,9 @@ class RECSPrefetchAdvisor:
             if candidate.query_pending and target == cached:
                 rem_q = candidate.query_elapsed_s - query_p90_val
                 query_s = rem_q if rem_q > query_p90_val else query_p90_val
-                fetch_compute = 0.0 if simple_prefill else prefill_s_fn(total, total)
+                query_end = candidate.query_end_tokens
+                fetch_compute = (0.0 if query_end is None or query_end >= total
+                                 else prefill_s_fn(total, max(cached, query_end)))
             if pd_scale:
                 min_pd = nbytes if nbytes < pd_inflight else pd_inflight
                 pd_s = min_pd * pd_scale
@@ -374,6 +388,10 @@ class RECSPrefetchAdvisor:
                 elif stall_s > expected_chunk_s + knee_pad:
                     risk = max(risk, 1.5 * (stall_s - expected_chunk_s))
             risk_s = risk_weight * risk
+            if nbytes and pd_inflight and signals.pd_stall_s:
+                # Shared-link backlog is already priced by bytes/rate. Charge
+                # the observed stall for both full and partial reads.
+                risk_s += signals.shared_nic_contention_weight * signals.pd_stall_s
             h2d_fetch_s = h2d_local_s + nbytes * inv_h2d
             fixed_s = fetch_compute + pd_s + risk_s + safety_margin_s
             read_bytes = ahead + nbytes if nbytes else 0

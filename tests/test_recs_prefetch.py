@@ -44,6 +44,40 @@ def test_storage_outliers_do_not_change_either_bandwidth_and_faults_decay():
     assert tracker.stall_ewma == tracker.metrics().tail_excess_s == 0.0
 
 
+def test_sustained_fast_completions_recover_without_intermediate_samples():
+    tracker = RobustStorageBandwidthTracker()
+    def complete(rate, **kwargs):
+        tracker.record_chunk(40_000_000, 40_000_000 / rate,
+                             committed_bytes=40_000_000, **kwargs)
+    for _ in range(8):
+        complete(2e9)
+    initial = tracker.bw_eff_bps
+    complete(25e9)
+    complete(25e9, read_failed=True)
+    complete(25e9)
+    assert tracker.bw_eff_bps == initial
+    for _ in range(64):
+        complete(25e9)
+    assert tracker.bw_eff_bps == pytest.approx(25e9, rel=0.05)
+
+
+def test_stalled_shared_pd_cannot_turn_recompute_into_a_wait():
+    advisor = RECSPrefetchAdvisor(prefill_throughput_tps=80000, h2d_bw_bps=24e9,
+                                  safety_margin_s=0, enable_partial_fetch=True)
+    candidate = RECSPrefetchCandidate(32000, 0, 32000, 800_000_000)
+    metrics = StorageRuntimeMetrics(bw_eff_bps=4e9)
+    def decision(debt, stall):
+        advisor.update_runtime_signals(gpu_queue_wait_s=0, pd_inflight_bytes=debt,
+                                       pd_bw_bps=4e9, pd_stall_s=stall)
+        return advisor.evaluate_batch([candidate], metrics)[0]
+    assert decision(0, 0).should_wait
+    healthy, stalled = decision(800_000_000, 0), decision(800_000_000, 2.1)
+    assert healthy.etc_recompute_s == pytest.approx(0.4)
+    assert healthy.etc_fetch_s == pytest.approx(0.433333333)
+    assert not healthy.should_wait and not stalled.should_wait
+    assert stalled.etc_fetch_s == pytest.approx(healthy.etc_fetch_s + 2.1)
+
+
 def test_cold_storage_does_not_learn_from_first_timeout():
     tracker = RobustStorageBandwidthTracker()
     tracker.record_chunk(4_000_000, 9.5, committed_bytes=4_000_000)
@@ -553,6 +587,35 @@ def test_poll_cache_invalidates_for_inputs_and_never_hides_unapplied_delta(monke
     visible.append((2, "other"))
     submitted.add(2)
     assert leader.queued_prefetch_delta(queued.state, visible, submitted)["pending"] == {"other": 2}
+
+
+def test_truncated_query_prices_unavoidable_suffix_and_uses_scheduler_arrival(monkeypatch):
+    backend, clock, coordinator, queued = setup_queue()
+    backend.metadata_ready = False
+    queued.submit([request(1)], ()).result()
+    coordinator.tick()
+    queued.publish()
+    leader = connector(True, queued=queued)
+    monkeypatch.setattr(time, "monotonic", lambda: clock.now)
+    advisor = leader._recs_advisor
+    evaluate = advisor.evaluate_batch
+    captured = []
+    def observe(candidates, storage, now):
+        candidates = list(candidates)
+        decisions = evaluate(candidates, storage, now=now)
+        captured.append((candidates[0], decisions[0]))
+        return decisions
+    monkeypatch.setattr(advisor, "evaluate_batch", observe)
+    start = clock.now - 2.0
+    leader.queued_prefetch_delta(queued.state, [(1, "1", 1000, start)], ())
+    candidate, decision = captured[-1]
+    assert (candidate.total_tokens, candidate.query_end_tokens, candidate.request_age_s) == (1000, 100, 2)
+    assert decision.etc_recompute_s == pytest.approx(10)
+    assert 9 <= decision.etc_fetch_s < 10
+    assert candidate.query_elapsed_s < 0.1
+    leader.queued_prefetch_delta(queued.state, [(1, "1")], ())
+    candidate, old = captured[-1]
+    assert candidate.total_tokens == 100 and old.etc_fetch_s < 1
 
 
 def test_cold_start_publishes_all_pending_jobs_without_latency_history():

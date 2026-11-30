@@ -175,7 +175,12 @@ leader and keeps this timeout as a hard safety deadline. The scheduler may call
 The prefill model also accepts `(linear, attention)` cost coefficients or a
 callable `estimate_prefill_s(total_tokens, cached_tokens)` in seconds. Without
 signals, RECS uses a linear prior of 80k tokens/s, a 4 GB/s storage prior, and no
-H2D or P→D penalty. Unresolved metadata does not advertise an L3 target.
+H2D or P→D penalty. The scheduler can pass the backlog, bandwidth and
+`pd_stall_s` of P→D transfers sharing the L3 network device. Both full and
+partial reads pay the observed stall cost. The request's scheduler arrival
+starts its TTFT budget. If the query covers a capacity-limited prefix, the
+advisor includes prefill of the remaining input in its fetch estimate.
+Unresolved metadata does not advertise an L3 target.
 
 `enable_partial_fetch` permits proactive selection of a reusable prefix when
 fetching it and recomputing the suffix is preferable to a full fetch or full
