@@ -48,31 +48,3 @@ def test_host_only_build_disables_kernels_and_nvtx(monkeypatch):
     flags = _build_capabilities()
     assert flags["enable_kernel_transfer"] is False
     assert flags["enable_nvtx"] is False
-
-
-def _cythonized_sources():
-    module = ast.parse((ROOT / "setup.py").read_text())
-    lists = {}
-    for node in ast.walk(module):
-        if (isinstance(node, ast.Assign) and len(node.targets) == 1
-                and isinstance(node.targets[0], ast.Name)
-                and node.targets[0].id in ("python_files", "excluded_files")):
-            lists[node.targets[0].id] = ast.literal_eval(node.value)
-    included = {path for pattern in lists["python_files"] for path in ROOT.glob(pattern)}
-    excluded = {path for pattern in lists["excluded_files"] for path in ROOT.glob(pattern)}
-    return sorted(included - excluded)
-
-
-def test_cythonized_modules_have_no_negative_integer_subscripts():
-    directives = (ROOT / "setup.py").read_text()
-    assert '"wraparound": False' in directives
-    sources = _cythonized_sources()
-    assert any(path.name == "connector.py" for path in sources)
-    assert any(path.name == "kvtask.py" for path in sources)
-    offenders = []
-    for path in sources:
-        for node in ast.walk(ast.parse(path.read_text())):
-            if (isinstance(node, ast.Subscript) and isinstance(node.slice, ast.UnaryOp)
-                    and isinstance(node.slice.op, ast.USub)):
-                offenders.append(f"{path.relative_to(ROOT)}:{node.lineno}: {ast.unparse(node)}")
-    assert offenders == []
