@@ -7,7 +7,8 @@ from typing import Tuple, Union, List, Optional, Any, Dict, TYPE_CHECKING
 
 import torch
 
-from flexkv.common.memory_handle import TensorSharedHandle
+if TYPE_CHECKING:
+    from flexkv.common.memory_handle import TensorSharedHandle
 
 if TYPE_CHECKING:
     from flexkv.common.config import LayerGroupSpec
@@ -313,13 +314,13 @@ class StorageHandle:
     numa_regions: Tuple[Tuple[int, int, int], ...] = ()
 
     def get_tensor_list(self) -> List[torch.Tensor]:
-        assert isinstance(self.data, list) and \
-                (all(isinstance(x, torch.Tensor) for x in self.data) or \
-                all(isinstance(x, TensorSharedHandle) for x in self.data)), \
-                "handle data must be List[Tensor] or List[TensorWrapper]"
+        assert isinstance(self.data, list), "handle data must be List[Tensor] or List[TensorWrapper]"
         if self.handle_type == AccessHandleType.TENSOR:
+            assert all(isinstance(tensor, torch.Tensor) for tensor in self.data)
             return self.data  # type: ignore
         elif self.handle_type == AccessHandleType.TENSOR_HANDLE:
+            from flexkv.common.memory_handle import TensorSharedHandle
+
             assert all(isinstance(x, TensorSharedHandle) for x in self.data), \
                 "All elements must be TensorSharedHandle for TENSOR_HANDLE type"
             return [x.get_tensor() for x in self.data]  # type: ignore
@@ -346,6 +347,8 @@ class StorageHandle:
             raise ValueError(f"Invalid handle type: {self.handle_type}, expected FILE")
 
     def get_tensor_handle_list(self) -> List[TensorSharedHandle]:
+        from flexkv.common.memory_handle import TensorSharedHandle
+
         assert isinstance(self.data, list) and \
                 (all(isinstance(x, torch.Tensor) for x in self.data) or \
                 all(isinstance(x, TensorSharedHandle) for x in self.data)), \

@@ -1,7 +1,9 @@
+from __future__ import annotations
+
 import time
 import os
 import shutil
-from typing import List, Dict, Tuple, Optional, Union
+from typing import List, Dict, Tuple, Optional, Union, TYPE_CHECKING
 from multiprocessing import Process, Pipe, Queue
 import pickle
 import multiprocessing as mp
@@ -10,7 +12,8 @@ import torch
 
 from flexkv.common.config import ModelConfig, CacheConfig
 from flexkv.common.storage import KVCacheLayout, KVCacheLayoutType
-from flexkv.common.memory_handle import TensorSharedHandle
+if TYPE_CHECKING:
+    from flexkv.common.memory_handle import TensorSharedHandle
 
 
 # Default configurations
@@ -156,6 +159,8 @@ class GPUKVCacheVerifier:
                  tokens_per_block: int,
                  dtype: torch.dtype,
                  gpu_layout_type: int)->None:
+        from flexkv.common.memory_handle import TensorSharedHandle
+
         self.gpu_kv_layout = gpu_kv_layout
         self.num_layers = gpu_kv_layout.num_layer
         self.gpu_layout_type = gpu_layout_type
@@ -424,6 +429,8 @@ class GPUKVCacheVerifier:
 
 def gpu_blocks_worker_process(conn, model_config, cache_config, gpu_kv_layout):
     try:
+        from flexkv.common.memory_handle import TensorSharedHandle
+
         print(f"[Worker Process {os.getpid()}] Starting to create GPU blocks...")
 
         # Create GPU blocks in subprocess

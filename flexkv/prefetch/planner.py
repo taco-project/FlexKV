@@ -4,22 +4,22 @@ Only detached CPU staging is allocated, lazily per window. Full sequence hashes
 are constructed once. Completion and publication are deliberately separate.
 """
 
+from __future__ import annotations
+
 from concurrent.futures import Future, ThreadPoolExecutor
 from copy import copy
 from dataclasses import dataclass, field, replace
 import threading
-from typing import Any, Optional, Tuple
+from typing import Any, Optional, Tuple, TYPE_CHECKING
 
 import numpy as np
 
-from flexkv.cache.cache_engine import (
-    DeferredCacheInsert,
-    DeferredPublishResult,
-    MooncakeLoadResult,
-)
 from flexkv.common.block import SequenceMeta, as_immutable_int64_tokens
 from flexkv.common.transfer import DeviceType, TransferOp, TransferOpGraph, TransferType
 from flexkv.prefetch.types import PrefetchCapacityExhausted
+
+if TYPE_CHECKING:
+    from flexkv.cache.cache_engine import DeferredCacheInsert
 
 
 @dataclass
@@ -85,10 +85,17 @@ class MooncakeChunkPlanner:
             max_workers=1, thread_name_prefix="flexkv-prefetch-query"
         )
         self._query_client = None
+        import os
+        self._bootstrap_workers = int(os.getenv("FLEXKV_PREFETCH_BOOTSTRAP_QUERY_WORKERS", "1"))
+        if not 1 <= self._bootstrap_workers <= 8:
+            raise ValueError("FLEXKV_PREFETCH_BOOTSTRAP_QUERY_WORKERS must be in [1, 8]")
         self._bootstrap_executor = ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="flexkv-bootstrap-query"
+            max_workers=self._bootstrap_workers, thread_name_prefix="flexkv-bootstrap-query"
         )
         self._bootstrap_query_client = None
+        self._bootstrap_client_local = threading.local()
+        self._bootstrap_clients = []
+        self._bootstrap_clients_lock = threading.Lock()
 
     def begin(self, tokens, namespace, client_id, options, *, prepared_prefix=None,
               bootstrap_query=None):
@@ -214,13 +221,20 @@ class MooncakeChunkPlanner:
             )
         if sequence is None:
             sequence = SequenceMeta(context.tokens, self.block_size, context.namespace)
-        client = self._bootstrap_query_client if context.bootstrap else self._query_client
+        parallel_bootstrap = context.bootstrap and self._bootstrap_workers > 1
+        client = (getattr(self._bootstrap_client_local, "client", None)
+                  if parallel_bootstrap else
+                  self._bootstrap_query_client if context.bootstrap else self._query_client)
         if client is None:
             config = MooncakeStoreConfig.from_file(
                 self.engine.cache_config, override_global_segment_size=0
             )
             client = MooncakeStoreClient(config, query_only=True)
-            if context.bootstrap:
+            if parallel_bootstrap:
+                with self._bootstrap_clients_lock:
+                    self._bootstrap_clients.append(client)
+                self._bootstrap_client_local.client = client
+            elif context.bootstrap:
                 self._bootstrap_query_client = client
             else:
                 self._query_client = client
@@ -362,6 +376,8 @@ class MooncakeChunkPlanner:
             return start
 
     def reserve(self, context, begin, target, options, available_bytes):
+        from flexkv.cache.cache_engine import DeferredCacheInsert, DeferredPublishResult, MooncakeLoadResult
+
         block_bytes = self.block_bytes
         # Reserve enough pin budget for *all* detached buffers too: multiple
         # inflight chunks must not collectively exceed the future pin budget.

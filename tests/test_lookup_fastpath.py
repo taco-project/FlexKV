@@ -618,17 +618,18 @@ def test_count_only_input_validation_and_early_return_guards(monkeypatch):
 
 def test_main_thread_uses_nogil_hash_for_long_sequences(monkeypatch):
     """M3: main thread must also take _gen_hashes_nogil when token_ids.size >= 4096."""
+    from flexkv import c_ext
     from flexkv.common import hash_utils
 
     assert threading.current_thread() is threading.main_thread()
     called = []
-    orig = hash_utils.c_ext.gen_hashes
+    orig = c_ext.gen_hashes
 
     def _fake_nogil(hasher, t_in, tpb, out):
         called.append(int(t_in.numel()))
         orig(hasher, t_in, tpb, out)
 
-    monkeypatch.setattr(hash_utils, "_gen_hashes_nogil", _fake_nogil)
+    monkeypatch.setattr(hash_utils, "_gen_hashes_nogil", lambda: _fake_nogil)
     tokens = np.arange(4096, dtype=np.int64)
     hashes = hash_utils.gen_hashes(tokens, 16)
     assert called == [4096]

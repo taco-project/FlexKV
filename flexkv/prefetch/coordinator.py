@@ -8,18 +8,34 @@ completion. Transport-accepted work is never cancelled or forgotten.
 
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field, replace
+from hashlib import blake2b
+import json
 import logging
+import math
+import os
+import sys
 import time
 import uuid
 from typing import Any, Dict, Optional
 
 from .policy import freeze_policies, get_policy
+from .recs import DEFAULT_STORAGE_BW_BPS, RobustStorageBandwidthTracker
 from .types import (
     PrefetchCapacityExhausted,
     PrefetchHandle,
     PrefetchOptions,
     PrefetchSnapshot,
 )
+
+
+@dataclass
+class ChunkRead:
+    submitted_at: float
+    expected_s: float
+    stall_at: float
+    stalled: bool = False
+    simulated_ready_at: float = 0.0
+    completed_at: Optional[float] = None
 
 
 @dataclass
@@ -30,6 +46,8 @@ class Session:
     deadline: Optional[float]
     context: Any
     target: Optional[int] = None
+    target_capped: bool = False
+    query_settled: bool = False
     start: int = 0
     cursor: int = 0
     committed: int = 0
@@ -46,6 +64,9 @@ class Session:
     sealed_at: Optional[float] = None
     read_started_at: Optional[float] = None
     bootstrap_query: Any = None
+    fallback: bool = False
+    stall_injection_s: float = 0.0
+    stalled_chunks: int = 0
 
 
 class PrefetchCoordinator:
@@ -61,6 +82,14 @@ class PrefetchCoordinator:
         max_data_sessions=0,
         epoch=None,
     ):
+        if os.getenv("FLEXKV_PREFETCH_SESSION_TRACE") == "1":
+            trace_logger = logging.getLogger(__name__)
+            trace_logger.setLevel(logging.INFO)
+            if not any(getattr(h, "_flexkv_session_trace", False) for h in trace_logger.handlers):
+                handler = logging.StreamHandler(sys.stdout)
+                handler._flexkv_session_trace = True
+                trace_logger.addHandler(handler)
+            trace_logger.propagate = False
         if (
             max_sessions <= 0
             or max_reserved_bytes <= 0
@@ -91,9 +120,33 @@ class PrefetchCoordinator:
         self.accepting = True
         self._retained_results = None
         self._active_sessions = 0
+        self._open_dynamic_sessions = 0
         self.session_revision = 0
+        self.full_fetch_sessions = 0
+        self.partial_fetch_sessions = 0
+        self.partial_fetch_saved_tokens = 0
+        self.fallback_sessions = 0
+        self.deadline_sessions = 0
         self.query_latency = deque(maxlen=64)
         self.read_latency = deque(maxlen=64)
+        self._sim_bw_bps = float(os.getenv("FLEXKV_TEST_SIM_L3_BW_GBPS", "0")) * 1e9
+        self._sim_stall_prob = float(os.getenv("FLEXKV_TEST_L3_STALL_PROB", "0"))
+        self._sim_stall_s = float(os.getenv("FLEXKV_TEST_L3_STALL_MS", "0")) / 1000
+        if not (
+            math.isfinite(self._sim_bw_bps) and self._sim_bw_bps >= 0
+            and 0 <= self._sim_stall_prob <= 1
+            and math.isfinite(self._sim_stall_s) and self._sim_stall_s >= 0
+        ):
+            raise ValueError("invalid FlexKV L3 fault injection settings")
+        self._simulate_io = bool(self._sim_bw_bps or (self._sim_stall_prob and self._sim_stall_s))
+        self._knobs_file = os.getenv("FLEXKV_TEST_KNOBS_FILE", "").strip()
+        self._knobs_mtime_ns = -1
+        self._sim_bw_ready_at = None
+        self._delayed_completions = {}
+        self.storage = RobustStorageBandwidthTracker(initial_bw_bps=self._sim_bw_bps or DEFAULT_STORAGE_BW_BPS)
+        self.chunk_reads: Dict[int, ChunkRead] = {}
+        self._next_stall_at = math.inf
+        self.stalled_chunks = 0
         freeze_policies()
 
     def separate_result_budget(self):
@@ -112,8 +165,35 @@ class PrefetchCoordinator:
         )
         return max(0, self.max_sessions - occupied)
 
+    def _refresh_test_knobs(self) -> None:
+        if not self._knobs_file:
+            return
+        try:
+            st = os.stat(self._knobs_file)
+            if st.st_mtime_ns == self._knobs_mtime_ns:
+                return
+            with open(self._knobs_file, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            bw_bps = float(data.get("bw_gbps", 0.0)) * 1e9
+            stall_prob = float(data.get("stall_prob", 0.0))
+            stall_s = float(data.get("stall_ms", 0.0)) / 1000.0
+            if (math.isfinite(bw_bps) and bw_bps >= 0.0
+                    and math.isfinite(stall_prob) and 0.0 <= stall_prob <= 1.0
+                    and math.isfinite(stall_s) and stall_s >= 0.0):
+                self._sim_bw_bps = bw_bps
+                self._sim_stall_prob = stall_prob
+                self._sim_stall_s = stall_s
+                self._simulate_io = bool(bw_bps or (stall_prob and stall_s))
+                if not bw_bps:
+                    self._sim_bw_ready_at = None
+                self._knobs_mtime_ns = st.st_mtime_ns
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+
     def start(self, tokens, options=None, namespace=None, client_id=0, *,
               prepared_prefix=None, bootstrap_query=None, query_context=None):
+        if self._knobs_file:
+            self._refresh_test_knobs()
         options = options or PrefetchOptions()
         options.validate()
         if not self.accepting:
@@ -132,12 +212,19 @@ class PrefetchCoordinator:
                 **({"bootstrap_query": bootstrap_query} if bootstrap_query is not None else {}),
             )
         n = max(0, len(tokens) - options.candidate_start_token)
-        deadline = now + options.budget(n) if options.policy == "timeout" else None
-        self.sessions[handle] = Session(
+        deadline = now + options.budget(n) if options.policy in ("timeout", "dynamic_etc") else None
+        session = Session(
             handle, options, now, deadline, context,
             bootstrap_query=bootstrap_query,
         )
+        if self._sim_stall_prob and self._sim_stall_s:
+            key = f"{handle.epoch}:{handle.session_id}".encode()
+            if int.from_bytes(blake2b(key, digest_size=8).digest(), "big") < self._sim_stall_prob * (1 << 64):
+                session.stall_injection_s = self._sim_stall_s
+        self.sessions[handle] = session
         self._active_sessions += 1
+        if options.policy == "dynamic_etc":
+            self._open_dynamic_sessions += 1
         self.session_revision += 1
         return handle
 
@@ -148,11 +235,74 @@ class PrefetchCoordinator:
 
     def seal(self, session, reason):
         if session.reason is None:
+            if session.options.policy == "dynamic_etc":
+                self._open_dynamic_sessions -= 1
+            if reason == "deadline":
+                self.deadline_sessions += 1
             session.reason = reason
             session.sealed_at = self.clock()
             session.sealed_seq = session.submitted
             session.version += 1
+            self.session_revision += 1
             self.backend.cancel_query(session.context)
+
+    def cap_target(self, handle, cap_end_token: int) -> None:
+        session = self.sessions.get(handle)
+        if (session is None or session.terminal_at is not None or session.released
+                or session.reason is not None or session.target is None
+                or cap_end_token >= session.target):
+            return
+        cap = max(session.cursor, cap_end_token)
+        if getattr(session.context, "swa_aware", False):
+            from bisect import bisect_left
+            context = session.context
+            lock = getattr(context, "query_lock", None)
+            if lock is not None:
+                with lock:
+                    checkpoints = tuple(context.checkpoints)
+            else:
+                checkpoints = tuple(getattr(context, "checkpoints", ()))
+            index = bisect_left(checkpoints, cap)
+            if index == len(checkpoints):
+                return
+            cap = checkpoints[index]
+        else:
+            block = getattr(self.backend, "block_size", 1)
+            minimum = max(session.cursor, session.start + block)
+            aligned = (cap // block) * block
+            cap = aligned if aligned >= minimum else ((minimum + block - 1) // block) * block
+        if cap >= session.target:
+            return
+        self.partial_fetch_saved_tokens += session.target - cap
+        if not session.target_capped:
+            self.partial_fetch_sessions += 1
+        session.target = cap
+        session.target_capped = True
+        session.version += 1
+        self.session_revision += 1
+        if session.cursor >= cap:
+            self.seal(session, "complete")
+            self._commit_ready(session)
+            self._finalize(session)
+
+    def seal_fallback(self, handle, reason="recs_fallback"):
+        session = self.sessions.get(handle)
+        if session is None or session.terminal_at is not None or session.released or session.fallback:
+            return
+        session.fallback = True
+        if reason != "deadline":
+            self.fallback_sessions += 1
+        elif session.reason is not None and session.reason != "deadline":
+            self.deadline_sessions += 1
+        if session.reason is None:
+            self.seal(session, reason)
+        else:
+            session.reason = reason
+            session.sealed_at = self.clock()
+            session.version += 1
+            self.session_revision += 1
+        self._commit_ready(session)
+        self._finalize(session)
 
     def stop(self, handle, reason="request_abort"):
         if handle in self.expired:
@@ -173,58 +323,159 @@ class PrefetchCoordinator:
                 "demand", self.clock(), session.deadline
             )
             if reason:
-                self.seal(session, reason)
+                if session.options.policy == "dynamic_etc" and session.reason in (None, "complete"):
+                    self.seal_fallback(handle, reason)
+                else:
+                    self.seal(session, reason)
 
     def tick(self):
         if getattr(self, "fatal_error", None) is not None:
             raise RuntimeError(
                 "Prefetch coordinator halted after publication failure"
             ) from self.fatal_error
+        now = self.clock()
+        if self._delayed_completions:
+            for graph_id, (ready_at, completion) in tuple(self._delayed_completions.items()):
+                if now >= ready_at:
+                    del self._delayed_completions[graph_id]
+                    self._complete(completion)
+        if now > self._next_stall_at:
+            self._update_stalls(now)
         batch = []
         self._yielded_to_caller = False
-        runtime = getattr(getattr(self.backend, 'engine', None), '_runtime', None)
+        runtime = getattr(getattr(self.backend, "engine", None), "_runtime", None)
         checked = 0
-        # Rotate active requests for fair bounded admission.
-        for handle in list(self.sessions):
-            session = self.sessions[handle]
+        use_srpt = self._open_dynamic_sessions > 0
+        sessions = self.sessions.values()
+        if use_srpt:
+            runnable, dynamic = [], []
+        else:
+            # Keep legacy commit, claim and rotation order.
+            sessions = list(sessions)
+        for session in sessions:
             if session.terminal_at is not None:
                 continue
             reason = get_policy(session.options.policy)(
                 "tick", self.clock(), session.deadline
             )
             if reason:
-                self.seal(session, reason)
+                if session.options.policy == "dynamic_etc" and session.reason in (None, "complete"):
+                    self.seal_fallback(session.handle, reason)
+                else:
+                    self.seal(session, reason)
             self._commit_ready(session)
             self._finalize(session)
             if session.reason is not None:
                 continue
-            if len(batch) >= self.max_batch_graphs:
-                break
-            if checked > 0 and runtime is not None and (
-                runtime._callers_waiting > 0 or not runtime.commands.empty()
-            ):
-                self._yielded_to_caller = True
-                break
-            checked += 1
-            try:
-                chunk = self._plan_and_claim(session)
-                if chunk is not None:
-                    batch.append(chunk)
-            except PrefetchCapacityExhausted:
-                self.seal(session, "capacity")
-                self._finalize(session)
-            except Exception as exc:
-                session.error = f"{type(exc).__name__}: {exc}"
-                self.seal(session, "backend_error")
-                self._finalize(session)
-            self.sessions.move_to_end(handle)
+            if use_srpt:
+                if (session.options.policy == "dynamic_etc"
+                        and len(session.chunks) < session.options.max_inflight_chunks):
+                    # Only these slots are reordered. A full session can still
+                    # advance its metadata without taking a slot from its peers.
+                    runnable.append(None)
+                    dynamic.append(session)
+                else:
+                    runnable.append(session)
+            else:
+                if len(batch) >= self.max_batch_graphs or (
+                    checked and self._yield_for_foreground(runtime)
+                ):
+                    break
+                checked += 1
+                self._claim_for_batch(session, batch)
+                self.sessions.move_to_end(session.handle)
+        if use_srpt:
+            self._schedule_runnable(runnable, dynamic, now, batch, runtime)
         if batch:
+            submitted_at = self.clock()
+            for chunk in batch:
+                self._track_submission(chunk, submitted_at)
             # The backend must either accept all descriptors into its bounded
             # outbox or report a known-not-submitted failure. Ambiguous transport
             # failures keep resources retained and make the runtime unhealthy.
             self.backend.submit_batch(batch)
         self.reap()
         return len(batch)
+
+    def _yield_for_foreground(self, runtime):
+        if runtime is not None and (
+            runtime._callers_waiting > 0 or not runtime.commands.empty()
+        ):
+            self._yielded_to_caller = True
+            return True
+        return False
+
+    def _schedule_runnable(self, runnable, dynamic, now, batch, runtime):
+        if len(dynamic) > 1:
+            dynamic.sort(key=lambda session: self._srpt_priority(session, now))
+        ordered_dynamic = iter(dynamic)
+        for index, session in enumerate(runnable):
+            # Keep one plan attempt per maintenance tick under foreground load.
+            if len(batch) >= self.max_batch_graphs or (
+                index > 0 and self._yield_for_foreground(runtime)
+            ):
+                return
+            # Reorder only the dynamic slots in the round-robin sequence.
+            if session is None:
+                session = next(ordered_dynamic)
+            self._claim_for_batch(session, batch)
+            self.sessions.move_to_end(session.handle)
+        if not dynamic or len(batch) >= self.max_batch_graphs:
+            return
+
+        # A first claim may have resolved metadata or advanced by a different
+        # chunk size. Re-rank only the sessions that can pipeline another read.
+        dynamic.clear()
+        for chunk in batch:
+            session = self.graphs[chunk.graph.graph_id]
+            if (session.options.policy == "dynamic_etc" and session.reason is None
+                    and session.cursor < session.target
+                    and len(session.chunks) < session.options.max_inflight_chunks):
+                dynamic.append(session)
+        if len(dynamic) > 1:
+            dynamic.sort(key=lambda session: self._srpt_priority(session, now))
+        for session in dynamic:
+            while (session.reason is None and session.cursor < session.target
+                   and len(session.chunks) < session.options.max_inflight_chunks
+                   and len(batch) < self.max_batch_graphs):
+                if self._yield_for_foreground(runtime):
+                    return
+                if not self._claim_for_batch(session, batch):
+                    break
+            if len(batch) >= self.max_batch_graphs:
+                break
+
+    def _srpt_priority(self, session, now):
+        stalled = bool(session.stalled_chunks)
+        age = max(0.0, now - session.created)
+        if age >= 0.5:
+            return stalled, 0, session.created
+        if session.target is None:
+            bootstrap = session.bootstrap_query
+            if not ((bootstrap is not None and bootstrap.matched_tokens is not None)
+                    or self._remote_query_settled(session)):
+                return stalled, 2, session.created
+            remaining = 0
+        else:
+            remaining = max(0, session.target - session.cursor) + (
+                (session.cursor - session.committed) >> 2
+            )
+        return stalled, 1, remaining - int(age * 65536.0)
+
+    def _claim_for_batch(self, session, batch):
+        try:
+            chunk = self._plan_and_claim(session)
+            if chunk is not None:
+                batch.append(chunk)
+                return True
+        except PrefetchCapacityExhausted:
+            self.seal(session, "capacity")
+            self._finalize(session)
+        except Exception as exc:
+            session.error = f"{type(exc).__name__}: {exc}"
+            self.seal(session, "backend_error")
+            self._finalize(session)
+        return False
 
     def _plan_and_claim(self, session):
         """Reserve one chunk and record ownership before handing it to IPC."""
@@ -245,7 +496,7 @@ class PrefetchCoordinator:
                     # planner can grow the target. Normal bookkeeping retires it.
                     early.no_load_needed = True
                     self.seal(session, "complete")
-                elif session.options.policy == "timeout":
+                elif session.options.policy in ("timeout", "dynamic_etc"):
                     session.deadline = self.clock() + early.read_budget_s
             elif bounds[0] == bounds[1]:
                 # A streaming planner can publish its next window between
@@ -272,7 +523,7 @@ class PrefetchCoordinator:
             # A still-running exists scan can extend target after the first
             # confirmed window. When the future finishes between the earlier
             # extend and this check, read the final length before sealing.
-            if not self._remote_query_settled(session):
+            if not session.target_capped and not self._remote_query_settled(session):
                 return None
             self._extend_remote_target(session)
             if session.cursor >= session.target:
@@ -344,16 +595,51 @@ class PrefetchCoordinator:
         session.cursor = chunk.end
         session.submitted += 1
         session.version += 1
-        if self._remote_query_settled(session):
+        self.session_revision += 1
+        if session.target_capped or self._remote_query_settled(session):
             self._extend_remote_target(session)
             if session.cursor >= session.target:
                 self.seal(session, "complete")
-                self.session_revision += 1
         return chunk
+
+    def _track_submission(self, chunk, now):
+        graph_id = chunk.graph.graph_id
+        expected_s = chunk.nbytes / self.storage.bw_eff_bps
+        stall_at = now + self.storage.stall_limit(expected_s)
+        read = ChunkRead(now, expected_s, stall_at)
+        self.chunk_reads[graph_id] = read
+        self._next_stall_at = min(self._next_stall_at, stall_at)
+        if self._simulate_io:
+            ready_at = now
+            if self._sim_bw_bps:
+                ready_at = max(now, self._sim_bw_ready_at or now) + chunk.nbytes / self._sim_bw_bps
+                self._sim_bw_ready_at = ready_at
+            session = self.graphs[graph_id]
+            read.simulated_ready_at = ready_at + session.stall_injection_s
+            session.stall_injection_s = 0.0
+
+    def _update_stalls(self, now):
+        self._next_stall_at = math.inf
+        for graph_id, read in self.chunk_reads.items():
+            session = self.graphs[graph_id]
+            if read.stalled or session.chunks[graph_id].done:
+                continue
+            if now > read.stall_at:
+                read.stalled = True
+                session.stalled_chunks += 1
+                self.stalled_chunks += 1
+                self.storage.note_stall()
+                self.session_revision += 1
+            else:
+                self._next_stall_at = min(self._next_stall_at, read.stall_at)
 
     def _extend_remote_target(self, session) -> None:
         """Grow the readable prefix as later exists windows confirm."""
-        if session.target is None or session.reason is not None:
+        if not session.query_settled and self._remote_query_settled(session):
+            session.query_settled = True
+            session.version += 1
+            self.session_revision += 1
+        if session.target is None or session.reason is not None or session.target_capped:
             return
         grow = getattr(self.backend, "remote_match_tokens", None)
         if grow is None:
@@ -366,6 +652,7 @@ class PrefetchCoordinator:
         ):
             session.target = tokens
             session.version += 1
+            self.session_revision += 1
 
     @staticmethod
     def _remote_query_settled(session) -> bool:
@@ -373,12 +660,30 @@ class PrefetchCoordinator:
         return future is None or future.done()
 
     def on_completion(self, completion):
+        if completion.graph_id not in self.graphs:
+            return False
+        if self._simulate_io and completion.op_id == -1:
+            ready_at = self.chunk_reads[completion.graph_id].simulated_ready_at
+            if self.clock() < ready_at:
+                self._delayed_completions[completion.graph_id] = (ready_at, completion)
+                return True
+        return self._complete(completion)
+
+    def _complete(self, completion):
         session = self.graphs.get(completion.graph_id)
         if session is None:
             return False
         chunk = session.chunks[completion.graph_id]
         self.backend.complete(chunk, completion)
         session.version += 1
+        if chunk.done:
+            read = self.chunk_reads[completion.graph_id]
+            if read.completed_at is None:
+                read.completed_at = self.clock()
+                if read.stalled:
+                    self.stalled_chunks -= 1
+                    session.stalled_chunks -= 1
+            self.session_revision += 1
         return True
 
     def _commit_ready(self, session):
@@ -390,7 +695,9 @@ class PrefetchCoordinator:
             graph_id, chunk = next(iter(session.chunks.items()))
             if not chunk.done:
                 break
-            if session.discard_result or chunk.begin != session.committed:
+            end = chunk.begin
+            discard = session.fallback or session.discard_result or chunk.begin != session.committed
+            if discard:
                 self.backend.discard(session.context, chunk)
             else:
                 try:
@@ -412,14 +719,39 @@ class PrefetchCoordinator:
                     self._add_span(session, chunk.begin, end)
                 session.committed = end
                 if end != chunk.end and session.reason in (None, "complete"):
-                    session.reason = "partial_read"
-                    session.sealed_seq = session.submitted
-                    if session.sealed_at is None:
-                        session.sealed_at = self.clock()
+                    if session.reason is None:
+                        self.seal(session, "partial_read")
+                    else:
+                        session.reason = "partial_read"
+            read = self.chunk_reads.pop(graph_id)
+            if end == chunk.end:
+                committed_bytes = chunk.nbytes
+            elif end == chunk.begin:
+                committed_bytes = 0
+            else:
+                block_size = getattr(self.backend, "block_size", 1)
+                block_bytes = getattr(self.backend, "block_bytes", None)
+                committed_bytes = (
+                    (end - chunk.begin) // block_size * block_bytes if block_bytes is not None
+                    else chunk.nbytes * (end - chunk.begin) // (chunk.end - chunk.begin)
+                )
+            result = getattr(chunk, "completion", None)
+            bitmap = getattr(result, "block_results", None)
+            read_failed = getattr(chunk, "failed", False) or (bitmap is not None and not all(bitmap))
+            if not discard and end < chunk.end:
+                read_failed = True
+            visible_at = self.clock() if committed_bytes else read.completed_at
+            self.storage.record_chunk(
+                chunk.nbytes, visible_at - read.submitted_at, committed_bytes=committed_bytes,
+                expected_s=read.expected_s, native_bw_bps=getattr(result, "native_bw_bps", 0.0),
+                read_failed=read_failed, timed_out=session.reason == "deadline",
+                stall_observed=read.stalled,
+            )
             self.reserved_bytes -= chunk.nbytes
             del session.chunks[graph_id]
             self.graphs.pop(graph_id, None)
             session.version += 1
+            self.session_revision += 1
 
     @staticmethod
     def _add_span(session, begin, end):
@@ -433,7 +765,7 @@ class PrefetchCoordinator:
         if session.reason is None or session.chunks or session.terminal_at is not None:
             return
         session.terminal_at = self.clock()
-        if session.read_started_at is not None and session.reason == "complete":
+        if session.read_started_at is not None and session.reason in ("complete", "deadline", "partial_read"):
             self.read_latency.append(session.terminal_at - session.read_started_at)
         # No submitted graph remains here; releasing a data slot does not
         # release the separately retained CPU result/pin lease.
@@ -442,6 +774,9 @@ class PrefetchCoordinator:
         self.session_revision += 1
         session.version += 1
         snapshot = self.snapshot(session.handle)
+        if (session.reason == "complete" and not session.target_capped
+                and not session.fallback and snapshot.loaded_tokens > 0):
+            self.full_fetch_sessions += 1
         logging.getLogger(__name__).info(
             "[FlexKV-Prefetch] epoch=%s session_id=%d policy=%s reason=%s "
             "submitted_chunks=%d sealed_submit_seq=%d loaded_tokens=%d "
