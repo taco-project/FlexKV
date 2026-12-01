@@ -209,7 +209,9 @@ class KVManager:
                   namespace: Optional[List[str]] = None,
                   swa_aware: bool = False,
                   prepared_prefix=None,
-                  ) -> Tuple[int, np.ndarray]:
+                  *,
+                  count_only: bool = False,
+                  ) -> Tuple[int, Union[np.ndarray, int]]:
         """Match a prefix and build the load graph; return (task_id, mask).
 
         ``swa_aware=True`` clamps the Full-KV transfer to the reusable SWA window
@@ -228,13 +230,35 @@ class KVManager:
                                                      namespace=namespace,
                                                      swa_aware=swa_aware)
         else:
+            prepared_seq = None
+            runtime = getattr(self.kv_task_engine, '_runtime', None)
+            can_inline = getattr(runtime, 'can_run_inline', None)
+            if (
+                prepared_prefix is not None
+                and runtime is not None
+                and can_inline is not None
+                and not runtime.is_owner
+                and not can_inline()
+            ):
+                prepared_seq = prepared_prefix.match(
+                    token_ids, self.kv_task_engine.cache_config.tokens_per_block, namespace
+                )
+                if prepared_seq is not None:
+                    prepared_prefix = None
+            extra = {}
+            if prepared_prefix is not None:
+                extra['prepared_prefix'] = prepared_prefix
+            if count_only:
+                extra['count_only'] = True
+            if prepared_seq is not None:
+                extra['prepared_sequence'] = prepared_seq
             task_id, mask = self.kv_task_engine.get_match(
                 token_ids=token_ids,
                 token_mask=token_mask,
                 cpu_only=cpu_only,
                 namespace=namespace,
                 swa_aware=swa_aware,
-                **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
+                **extra,
             )
         return task_id, mask
 

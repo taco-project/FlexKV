@@ -398,13 +398,13 @@ class FlexKVConnector:
             pp_group=pp_group,
             attn_tp_group=attn_tp_group,
             attn_cp_group=attn_cp_group,
+            enable_collective_sync=GLOBAL_CONFIG_FROM_ENV.enable_collective_sync,
         )
         # Master switch: FLEXKV_ENABLE_COLLECTIVE_SYNC=0 disables all
         # cross-rank scatter/barrier/all_reduce. Every rank then acts
         # independently (TP-only deployments that share one FlexKV
         # instance per rank do not need collective sync).
         if not GLOBAL_CONFIG_FROM_ENV.enable_collective_sync:
-            self._sync_ctx.needs_sync = False
             logger.info(
                 "[FlexKV] Collective sync disabled "
                 "(FLEXKV_ENABLE_COLLECTIVE_SYNC=0): "
@@ -913,12 +913,17 @@ class FlexKVConnector:
                 # A DSv4 prefix is reusable only when the same host node also
                 # owns its SWA window and compress-state sidecars.
                 prepared = self._prepared_prefix_for(rid)
+                count_only = getattr(self, "_lookup_count_only", None)
+                if count_only is None:
+                    count_only = os.getenv("FLEXKV_LOOKUP_COUNT_ONLY", "1") != "0"
+                    self._lookup_count_only = count_only
                 res = self.kv_manager.get_match(
                     token_ids=tids_np,
                     token_mask=mask_np,
                     cpu_only=cpu_only or getattr(self, "_chunked_prefetch", False),
                     swa_aware=self._swa_kv_pool is not None,
                     namespace=namespace,
+                    count_only=count_only,
                     **({"prepared_prefix": prepared} if prepared is not None else {}),
                 )
             except Exception as exc:  # noqa: BLE001
@@ -929,14 +934,45 @@ class FlexKVConnector:
                 hit_length = 0
             else:
                 fkv_task_id, matched_mask = res
-                hit_length = int(_l2_mask_count(matched_mask)) if matched_mask is not None else 0
+                hit_length = (
+                    matched_mask
+                    if type(matched_mask) is int
+                    else (int(_l2_mask_count(matched_mask)) if matched_mask is not None else 0)
+                )
 
         if self._sync_ctx.needs_sync:
-            payload = self._sync_ctx.scatter(
-                torch.tensor([fkv_task_id, hit_length], dtype=torch.int64, device="cpu"),
-                channel=FlexKVScatterChannel.LOOKUP_RESULT,
-            )
-            fkv_task_id, hit_length = payload.tolist()
+            local_lookup = getattr(self._sync_ctx, "local_lookup", None)
+            if local_lookup is not None:
+                from flexkv.integration.sglang.local_lookup import LocalLookupFallbackError
+
+                n_tok = len(token_ids)
+                check_tag = (
+                    (n_tok << 32)
+                    ^ (((int(token_ids[0]) & 0xFFFF) << 16) if n_tok > 0 else 0)
+                    ^ ((int(token_ids[n_tok - 1]) & 0xFFFF) if n_tok > 0 else 0)
+                )
+                try:
+                    fkv_task_id, hit_length = local_lookup.share(
+                        fkv_task_id, hit_length, check_tag=check_tag
+                    )
+                except LocalLookupFallbackError as exc:
+                    disable_fn = getattr(self._sync_ctx, "disable_local_lookup", None)
+                    if disable_fn is not None:
+                        disable_fn(failed_seq=local_lookup.seq, reason=str(exc))
+                    else:
+                        self._sync_ctx.local_lookup = None
+                        local_lookup.close()
+                    payload = self._sync_ctx.scatter(
+                        torch.tensor([fkv_task_id, hit_length], dtype=torch.int64, device="cpu"),
+                        channel=FlexKVScatterChannel.LOOKUP_RESULT,
+                    )
+                    fkv_task_id, hit_length = payload.tolist()
+            else:
+                payload = self._sync_ctx.scatter(
+                    torch.tensor([fkv_task_id, hit_length], dtype=torch.int64, device="cpu"),
+                    channel=FlexKVScatterChannel.LOOKUP_RESULT,
+                )
+                fkv_task_id, hit_length = payload.tolist()
 
         # Page-align: FlexKV transfers whole pages.
         if hit_length > 0 and self.page_size > 1:
@@ -2400,9 +2436,13 @@ class FlexKVConnector:
 
     def prepare_tokenizer_prefix(self, tokens, namespace):
         """Create an unregistered key. An orphan hint cannot replace a live RID."""
+        import threading
         from flexkv.common.block import PreparedPrefix
 
-        return PreparedPrefix(tokens, self.page_size, namespace, cache_remote=True)
+        prefix = PreparedPrefix(tokens, self.page_size, namespace, cache_remote=True)
+        if threading.current_thread() is not threading.main_thread():
+            prefix.sequence()
+        return prefix
 
     def bind_tokenizer_prefix(self, rid, prefix):
         with getattr(self, "_prepared_prefix_lock", None) or nullcontext():
@@ -3458,6 +3498,12 @@ class FlexKVConnector:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("[FlexKV] remote process shutdown: %s", exc)
             self._remote_process = None
+        local_lookup = getattr(self._sync_ctx, "local_lookup", None)
+        if local_lookup is not None:
+            local_lookup.close()
+        close_reaper = getattr(self._sync_ctx, "shutdown_reaper", None)
+        if close_reaper is not None:
+            close_reaper()
         logger.info("[FlexKV] connector shutdown done %s", self._label)
 
     # ------------------------------------------------------------------
@@ -4071,10 +4117,12 @@ class FlexKVConnector:
 
     @staticmethod
     def _as_numpy_mask(mask) -> np.ndarray:
+        if type(mask) is np.ndarray:
+            return mask
         if mask is None:
             return None
         if isinstance(mask, torch.Tensor):
-            return mask.detach().cpu().numpy()
+            return mask.numpy() if not mask.is_cuda else mask.detach().cpu().numpy()
         return np.asarray(mask)
 
     @staticmethod

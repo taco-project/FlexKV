@@ -329,6 +329,10 @@ class PrefetchCoordinator:
                     self.seal(session, reason)
 
     def tick(self):
+        if getattr(self, "fatal_error", None) is not None:
+            raise RuntimeError(
+                "Prefetch coordinator halted after publication failure"
+            ) from self.fatal_error
         now = self.clock()
         if self._delayed_completions:
             for graph_id, (ready_at, completion) in tuple(self._delayed_completions.items()):
@@ -338,6 +342,9 @@ class PrefetchCoordinator:
         if now > self._next_stall_at:
             self._update_stalls(now)
         batch = []
+        self._yielded_to_caller = False
+        runtime = getattr(getattr(self.backend, "engine", None), "_runtime", None)
+        checked = 0
         use_srpt = self._open_dynamic_sessions > 0
         sessions = self.sessions.values()
         if use_srpt:
@@ -370,12 +377,15 @@ class PrefetchCoordinator:
                 else:
                     runnable.append(session)
             else:
-                if len(batch) >= self.max_batch_graphs:
+                if len(batch) >= self.max_batch_graphs or (
+                    checked and self._yield_for_foreground(runtime)
+                ):
                     break
+                checked += 1
                 self._claim_for_batch(session, batch)
                 self.sessions.move_to_end(session.handle)
         if use_srpt:
-            self._schedule_runnable(runnable, dynamic, now, batch)
+            self._schedule_runnable(runnable, dynamic, now, batch, runtime)
         if batch:
             submitted_at = self.clock()
             for chunk in batch:
@@ -387,12 +397,23 @@ class PrefetchCoordinator:
         self.reap()
         return len(batch)
 
-    def _schedule_runnable(self, runnable, dynamic, now, batch):
+    def _yield_for_foreground(self, runtime):
+        if runtime is not None and (
+            runtime._callers_waiting > 0 or not runtime.commands.empty()
+        ):
+            self._yielded_to_caller = True
+            return True
+        return False
+
+    def _schedule_runnable(self, runnable, dynamic, now, batch, runtime):
         if len(dynamic) > 1:
             dynamic.sort(key=lambda session: self._srpt_priority(session, now))
-        ordered_dynamic = iter(dynamic) if dynamic else None
-        for session in runnable:
-            if len(batch) >= self.max_batch_graphs:
+        ordered_dynamic = iter(dynamic)
+        for index, session in enumerate(runnable):
+            # Keep one plan attempt per maintenance tick under foreground load.
+            if len(batch) >= self.max_batch_graphs or (
+                index > 0 and self._yield_for_foreground(runtime)
+            ):
                 return
             # Reorder only the dynamic slots in the round-robin sequence.
             if session is None:
@@ -417,6 +438,8 @@ class PrefetchCoordinator:
             while (session.reason is None and session.cursor < session.target
                    and len(session.chunks) < session.options.max_inflight_chunks
                    and len(batch) < self.max_batch_graphs):
+                if self._yield_for_foreground(runtime):
+                    return
                 if not self._claim_for_batch(session, batch):
                     break
             if len(batch) >= self.max_batch_graphs:
@@ -664,6 +687,10 @@ class PrefetchCoordinator:
         return True
 
     def _commit_ready(self, session):
+        if getattr(self, "fatal_error", None) is not None:
+            raise RuntimeError(
+                "Prefetch coordinator halted after publication failure"
+            ) from self.fatal_error
         while session.chunks:
             graph_id, chunk = next(iter(session.chunks.items()))
             if not chunk.done:
@@ -675,13 +702,19 @@ class PrefetchCoordinator:
             else:
                 try:
                     end = self.backend.commit(session.context, chunk)
-                except Exception as exc:
-                    # A cache mutation failure has ambiguous ownership; stop the
-                    # runtime instead of double-freeing partially inserted data.
+                except BaseException as exc:
+                    # A cache mutation failure has ambiguous ownership; latch
+                    # fatal_error and stop the runtime instead of retrying or
+                    # double-freeing partially inserted data.
+                    self.fatal_error = exc
+                    self.accepting = False
                     session.error = f"publication failure: {exc}"
                     raise
                 if not chunk.begin <= end <= chunk.end:
-                    raise RuntimeError("invalid published prefetch prefix")
+                    err = RuntimeError("invalid published prefetch prefix")
+                    self.fatal_error = err
+                    self.accepting = False
+                    raise err
                 if end > chunk.begin:
                     self._add_span(session, chunk.begin, end)
                 session.committed = end

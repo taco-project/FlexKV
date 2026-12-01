@@ -1,6 +1,7 @@
 """Deterministic policy/ownership tests; no GPU, native extension, or sleeps."""
 
 from dataclasses import replace
+from queue import Queue
 import random
 from types import SimpleNamespace as NS
 
@@ -153,6 +154,25 @@ def test_dynamic_srpt_pipelines_top_session_after_first_pass():
     assert [coordinator.graphs[chunk.graph.graph_id].handle for chunk in backend.sent] == [
         first, second, first, first,
     ]
+
+
+def test_dynamic_srpt_yields_to_foreground_after_one_plan():
+    runtime = NS(_callers_waiting=0, commands=Queue())
+    backend = Backend(target=16)
+    backend.engine = NS(_runtime=runtime)
+    coordinator = PrefetchCoordinator(backend, max_batch_graphs=4)
+    options = PrefetchOptions(policy="dynamic_etc", chunk_max_blocks=4, max_inflight_chunks=3)
+    first, second = (coordinator.start(range(16), options) for _ in range(2))
+
+    runtime.commands.put(object())
+    assert coordinator.tick() == 1
+    assert coordinator._yielded_to_caller
+    assert coordinator.graphs[backend.sent[0].graph.graph_id].handle == first
+
+    runtime.commands.get_nowait()
+    assert coordinator.tick() == 4
+    assert not coordinator._yielded_to_caller
+    assert second in [coordinator.graphs[chunk.graph.graph_id].handle for chunk in backend.sent[1:]]
 
 
 def test_peer_io_holding_all_credits_is_not_a_permanent_cache_miss():

@@ -69,13 +69,30 @@ def hash_array_with_prefix(array: np.ndarray, prefix: int) -> HashType:
     hasher.update(array)
     return hasher.digest()
 
+@lru_cache(maxsize=1)
+def _gen_hashes_nogil():
+    try:
+        from flexkv.c_ext import gen_hashes_nogil
+    except ImportError:
+        try:
+            from flexkv._control_wait import gen_hashes_nogil
+        except ImportError:
+            from flexkv.c_ext import gen_hashes as gen_hashes_nogil
+    return gen_hashes_nogil
+
 def gen_hashes(token_ids: np.ndarray, tokens_per_block: int, hasher: Optional[Hasher] = None) -> np.ndarray:
     from flexkv import c_ext
 
     block_hashes = np.zeros(token_ids.size // tokens_per_block, dtype=np.uint64)
     if hasher is None:
         hasher = Hasher()
-    c_ext.gen_hashes(hasher.hasher, _as_c_tensor_no_warn(token_ids), tokens_per_block, torch.from_numpy(block_hashes))
+    t_in = _as_c_tensor_no_warn(token_ids)
+    hash_blocks = (
+        _gen_hashes_nogil()
+        if token_ids.size >= 4096 and hasher is not _shared_hasher()
+        else c_ext.gen_hashes
+    )
+    hash_blocks(hasher.hasher, t_in, tokens_per_block, torch.from_numpy(block_hashes))
     return block_hashes
 
 if __name__ == "__main__":

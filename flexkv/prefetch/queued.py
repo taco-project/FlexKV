@@ -4,6 +4,7 @@ from dataclasses import dataclass, field, replace
 import logging
 import os
 from queue import Full
+import threading
 from threading import Lock
 import time
 from types import MappingProxyType
@@ -118,15 +119,30 @@ class QueuedPrefetch:
 
     def submit(self, requests, releases, *, seal_jobs=(), cap_targets=()):
         """Enqueue one batch, or return None when the task inbox is full."""
-        requests, releases, seal_jobs, cap_targets = tuple(requests), tuple(releases), tuple(seal_jobs), tuple(cap_targets)
+        generation = self._generation
+        inbox = getattr(self._runtime, "commands", None)
+        if inbox is not None and inbox.full():
+            return None
+        requests, releases = tuple(requests), tuple(releases)
+        seal_jobs, cap_targets = tuple(seal_jobs), tuple(cap_targets)
+        if threading.current_thread() is not threading.main_thread():
+            for req in requests:
+                prefix = req.prepared_prefix
+                if prefix is not None and hasattr(prefix, 'sequence'):
+                    prefix.sequence()
         try:
             if any(req.bootstrap_query is not None for req in requests):
-                return self._submit_bootstrap(requests, releases, seal_jobs, cap_targets)
-            return self._runtime.submit(self._apply, requests, releases, None, seal_jobs, cap_targets)
+                return self._submit_bootstrap(
+                    requests, releases, seal_jobs, cap_targets, generation
+                )
+            submit_bg = getattr(self._runtime, "submit_background", self._runtime.submit)
+            return submit_bg(
+                self._apply, requests, releases, None, seal_jobs, cap_targets, generation
+            )
         except Full:
             return None
 
-    def _submit_bootstrap(self, requests, releases, seal_jobs, cap_targets):
+    def _submit_bootstrap(self, requests, releases, seal_jobs, cap_targets, generation):
         # Start exists from the submitting thread. An earlier L2 command may
         # still own the runtime; the result is visible even before _apply runs.
         backend = self._coordinator.backend
@@ -164,8 +180,11 @@ class QueuedPrefetch:
             with self._dispatch_lock:
                 self._dispatching.difference_update(claimed_ids)
 
-        future = self._runtime.submit_with_setup(
-            dispatch, self._apply, requests, releases, contexts, seal_jobs, cap_targets
+        submit_setup = getattr(
+            self._runtime, "submit_background_with_setup", self._runtime.submit_with_setup
+        )
+        future = submit_setup(
+            dispatch, self._apply, requests, releases, contexts, seal_jobs, cap_targets, generation
         )
         future.add_done_callback(discard_unclaimed)
         return future
@@ -177,8 +196,11 @@ class QueuedPrefetch:
         self._generation += 1
         self._apply((), tuple(self._handles))
 
-    def _apply(self, requests, releases, contexts=None, seal_jobs=(), cap_targets=()):
+    def _apply(self, requests, releases, contexts=None, seal_jobs=(), cap_targets=(), generation=None):
         # Runs only on the TaskRuntime owner, like tick and the DMA callbacks.
+        # Foreground reset can overtake queued prefetch commands.
+        if generation is not None and generation != self._generation:
+            return frozenset()
         coordinator = self._coordinator
         for job_id, cap in cap_targets:
             entry = self._handles.get(job_id)
