@@ -38,7 +38,11 @@ struct GTensorHandler {
 
 // Contract every specialization must keep: for fixed layer_idx/kv_idx the
 // result is non-decreasing in block_idx. The pointer table may be indexed by
-// layer and kv, never by block.
+// layer and kv, never by block. The GDR batch conflict envelope
+// (csrc/gdr/runtime.cpp) relies on this to bracket a whole request with the
+// addresses of its smallest and largest block ID; a per-block pointer table
+// would make that envelope miss real overlaps and break RAW/WAR ordering
+// between requests dispatched to different QPs.
 template <BackendType Type>
 FLEXKV_HOST_DEVICE inline int64_t *ptr_at(const GTensorHandler &handler,
                                            int64_t layer_idx, int64_t kv_idx,
