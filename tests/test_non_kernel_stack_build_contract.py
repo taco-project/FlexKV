@@ -34,7 +34,8 @@ def _build_capabilities():
 
 
 def test_default_build_keeps_native_capabilities(monkeypatch):
-    for name in ("FLEXKV_ENABLE_KERNEL_TRANSFER", "FLEXKV_ENABLE_NVTX"):
+    for name in ("FLEXKV_ENABLE_KERNEL_TRANSFER", "FLEXKV_ENABLE_NVTX",
+                 "FLEXKV_ENABLE_GDR", "FLEXKV_GDR_BACKEND"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("PATH", "")
     flags = _build_capabilities()
@@ -44,7 +45,8 @@ def test_default_build_keeps_native_capabilities(monkeypatch):
 
 def test_host_only_build_disables_kernels_and_nvtx(monkeypatch):
     monkeypatch.setenv("FLEXKV_ENABLE_KERNEL_TRANSFER", "0")
-    monkeypatch.delenv("FLEXKV_ENABLE_NVTX", raising=False)
+    for name in ("FLEXKV_ENABLE_NVTX", "FLEXKV_ENABLE_GDR", "FLEXKV_GDR_BACKEND"):
+        monkeypatch.delenv(name, raising=False)
     flags = _build_capabilities()
     assert flags["enable_kernel_transfer"] is False
     assert flags["enable_nvtx"] is False
