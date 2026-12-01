@@ -32,6 +32,8 @@ def gdr_modules(monkeypatch):
     native.gdr_compiled = lambda: False
     debug = install("flexkv.common.debug", ModuleType("flexkv.common.debug"))
     debug.flexkv_logger = logging.getLogger("flexkv-gdr-contract")
+    put_trace = install("flexkv.transfer.put_trace", ModuleType("flexkv.transfer.put_trace"))
+    put_trace.mark = Mock()
     loaded = {}
     for name in ("flexkv.common.platform", "flexkv.common.gdr_config",
                  "flexkv.transfer.gdr_owner", "flexkv.transfer.gdr_runtime"):
