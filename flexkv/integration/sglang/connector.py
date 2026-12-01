@@ -414,9 +414,7 @@ class FlexKVConnector:
         self._register_with_retry(kv_caches, indexer_group)
 
         # 8. Layerwise transfer plumbing.
-        self.enable_layerwise = bool(
-            int(os.environ.get("FLEXKV_ENABLE_LAYERWISE_TRANSFER", "0"))
-        )
+        self.enable_layerwise = bool(GLOBAL_CONFIG_FROM_ENV.enable_layerwise_transfer)
         self._profile_store_stages = os.getenv(
             "FLEXKV_PROFILE_STORE_STAGES", "0"
         ).strip().lower() in {"1", "true", "yes", "on"}

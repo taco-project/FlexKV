@@ -1413,12 +1413,29 @@ def update_default_config_from_user_config(rank_info: RankInfo,
     if user_config.node_ttl_seconds is not None:
         cache_config.node_ttl_seconds = user_config.node_ttl_seconds
 
+    # Layerwise is env-only so the connector and spawned engine agree.
+    # Region batching still permits a config-file default, published to spawn.
+    env_synced_switches = {
+        'enable_layerwise_transfer': (
+            'FLEXKV_ENABLE_LAYERWISE_TRANSFER', lambda raw: bool(int(raw))),
+        'region_batch': (
+            'FLEXKV_REGION_BATCH', lambda raw: raw not in ('0', 'false', 'False')),
+    }
+
     global_config_attrs = set(vars(GLOBAL_CONFIG_FROM_ENV).keys())
     for attr_name in dir(user_config):
         if attr_name.startswith('override_'):
             global_attr_name = attr_name[9:]  # len('override_') = 9
             if global_attr_name in global_config_attrs:
                 attr_value = getattr(user_config, attr_name)
+                if global_attr_name == 'enable_layerwise_transfer':
+                    env_name, parse_env = env_synced_switches[global_attr_name]
+                    env_value = parse_env(os.environ.get(env_name, '0'))
+                    setattr(GLOBAL_CONFIG_FROM_ENV, global_attr_name, env_value)
+                    flexkv_logger.info(
+                        f"Ignoring config-file value for '{global_attr_name}' "
+                        f"({attr_value!r}); controlled solely by {env_name} (={env_value!r}).")
+                    continue
                 original_value = getattr(GLOBAL_CONFIG_FROM_ENV, global_attr_name)
 
                 original_type = type(original_value)
@@ -1439,6 +1456,20 @@ def update_default_config_from_user_config(rank_info: RankInfo,
                 except (ValueError, TypeError) as e:
                     raise ValueError(f"Cannot convert config value '{attr_value}' to type {original_type.__name__} "
                                     f"for config '{global_attr_name}': {e}") from e
+
+                if global_attr_name in env_synced_switches:
+                    env_name, parse_env = env_synced_switches[global_attr_name]
+                    env_raw = os.environ.get(env_name)
+                    if env_raw is not None:
+                        env_value = parse_env(env_raw)
+                        setattr(GLOBAL_CONFIG_FROM_ENV, global_attr_name, env_value)
+                        if env_value != attr_value:
+                            flexkv_logger.warning(
+                                f"Config file sets '{global_attr_name}'={attr_value!r} but "
+                                f"{env_name}={env_raw!r} is explicitly set; using the "
+                                f"environment value {env_value!r}.")
+                        continue
+                    os.environ[env_name] = '1' if attr_value else '0'
 
                 setattr(GLOBAL_CONFIG_FROM_ENV, global_attr_name, attr_value)
                 flexkv_logger.info(f"Override environment variable: {'FLEXKV_' + global_attr_name.upper()} "
