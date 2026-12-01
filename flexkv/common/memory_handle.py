@@ -890,6 +890,12 @@ class TensorSharedHandle:
         raise ValueError(f"Unsupported tensor dtype: {dtype}")
 
     def get_tensor(self) -> torch.Tensor:
+        tensor = self._get_tensor_impl()
+        if hasattr(self, "gdr_target"):
+            tensor._flexkv_gdr = self.gdr_target
+        return tensor
+
+    def _get_tensor_impl(self) -> torch.Tensor:
         if self.handle_type == "vmm_fabric":
             return self._import_vmm_handle(
                 self.ipc_handle,
