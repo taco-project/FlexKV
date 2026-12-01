@@ -24,6 +24,7 @@ def load_method(path, owner, name, **values):
     method = next(node for node in nodes if isinstance(node, ast.FunctionDef) and node.name == name)
     method.decorator_list = []
     namespace = dict(time=time, replace=replace, np=np, logger=logging.getLogger(__name__),
+                     put_trace=Mock(ENABLED=False),
                      flexkv_logger=logging.getLogger(__name__), _SGLANG_REQ_ID_UNSET=object())
     namespace.update(values)
     exec(compile(ast.Module(body=[method], type_ignores=[]), path, "exec",
