@@ -1321,9 +1321,9 @@ class GPUCPUTransferWorker(TransferWorkerBase):
         }
         start = int(layer_id or 0)
         if layer_granularity is None or int(layer_granularity) < 0:
-            end = self.num_layers
+            end = self._num_original_layers
         else:
-            end = min(start + int(layer_granularity), self.num_layers)
+            end = min(start + int(layer_granularity), self._num_original_layers)
         requests = []
         # strict: the two lists are built in lockstep, and a silent truncation
         # here would drop requests and hang the consumer on an unposted fd.
