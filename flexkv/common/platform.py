@@ -1,4 +1,4 @@
-"""Runtime policy for host-only builds."""
+"""Runtime policy for host-only builds; GDR backend configuration is independent."""
 
 import importlib.util
 import logging

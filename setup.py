@@ -320,9 +320,22 @@ def _build_bool(name, default):
 
 enable_kernel_transfer = _build_bool("FLEXKV_ENABLE_KERNEL_TRANSFER", True)
 enable_nvtx = _build_bool("FLEXKV_ENABLE_NVTX", enable_kernel_transfer)
+enable_gdr = _build_bool("FLEXKV_ENABLE_GDR", False)
+gdr_backend = os.environ.get("FLEXKV_GDR_BACKEND", "auto").strip().lower()
+if gdr_backend == "auto":
+    # Resolve from the explicit build capability, never from an installed
+    # runtime: host-only builds use mapped GDR, kernel builds use native GDR.
+    gdr_backend = "native" if enable_kernel_transfer else "mapped"
+if gdr_backend not in ("native", "mapped"):
+    raise ValueError("FLEXKV_GDR_BACKEND must be auto, native or mapped")
+if enable_gdr and not enable_kernel_transfer and gdr_backend != "mapped":
+    raise RuntimeError("Host-only GDR builds require FLEXKV_GDR_BACKEND=mapped")
+if enable_gdr and gdr_backend == "mapped" and enable_kernel_transfer:
+    raise RuntimeError("Mapped GDR requires FLEXKV_ENABLE_KERNEL_TRANSFER=0")
 if not enable_kernel_transfer and (enable_gds or enable_nvcomp):
     raise RuntimeError("GDS/nvcomp require FLEXKV_ENABLE_KERNEL_TRANSFER=1")
-print(f"FLEXKV build: kernel_transfer={enable_kernel_transfer}, nvtx={enable_nvtx}")
+print(f"FLEXKV build: kernel_transfer={enable_kernel_transfer}, nvtx={enable_nvtx}, "
+      f"gdr={enable_gdr}, gdr_backend={gdr_backend}")
 
 # Define C++ extensions (base: no dist/Redis)
 cpp_sources = [
@@ -336,6 +349,8 @@ cpp_sources = [
     "csrc/device_thread_pool.cpp",
     "csrc/transfer_backend.cpp",
     "csrc/region_batch.cpp",
+    "csrc/gdr/runtime.cpp",
+    "csrc/gdr/transport.cpp",
     "csrc/layer_notify.cpp",
     "csrc/transfer_ssd.cpp",
     "csrc/radix_tree.cpp",
@@ -344,6 +359,8 @@ cpp_sources = [
 ]
 
 hpp_sources = [
+    "csrc/gdr/config.h", "csrc/gdr/runtime.h",
+    "csrc/gdr/transport.h", "csrc/gdr/topology.h",
     "csrc/flexkv_nvtx.h",
     "csrc/gtensor_handler.cuh",
     "csrc/transfer.cuh",
@@ -458,6 +475,16 @@ capability_flags = [
     f"-DFLEXKV_ENABLE_KERNEL_TRANSFER={int(enable_kernel_transfer)}",
     f"-DFLEXKV_ENABLE_NVTX={int(enable_nvtx)}",
 ]
+if enable_gdr:
+    capability_flags.append("-DFLEXKV_ENABLE_GDR")
+    if _build_bool("FLEXKV_GDR_WR_API", True):
+        capability_flags.append("-DFLEXKV_GDR_WR_API")
+    extra_link_args.append("-libverbs")
+    if gdr_backend == "mapped":
+        capability_flags.append("-DFLEXKV_GDR_MAPPED")
+    elif "-lcuda" not in extra_link_args:
+        extra_link_args.append("-lcuda")
+hpp_sources.append("csrc/gdr/bindings.h")
 extra_compile_args.extend(capability_flags)
 nvcc_compile_args.extend(capability_flags)
 

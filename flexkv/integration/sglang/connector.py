@@ -26,6 +26,7 @@ Modes:
 from __future__ import annotations
 
 import atexit
+import hashlib
 import json
 import logging
 import math
@@ -260,6 +261,8 @@ class FlexKVConnector:
 
         # 1. Resolve FlexKV config from env + sglang server args.
         self.flexkv_config = FlexKVConfig.from_env()
+        from flexkv.common.gdr_config import publish_gdr_config
+        gdr_config = publish_gdr_config(self.flexkv_config.user_config.gdr)
         self.rank_info = self.flexkv_config.post_init_from_sglang_config(
             sglang_config=sgl_model_config,
             server_args=server_args,
@@ -314,6 +317,8 @@ class FlexKVConnector:
                 "(FLEXKV_ENABLE_COLLECTIVE_SYNC=0): "
                 "scatter/barrier/all_reduce are skipped."
             )
+
+        self._agree_cache_geometry(gdr_config, "GDR configuration")
 
         # 3. Align block counts across all ranks (MIN reduce) so each
         # rank's KVManager registers compatible sizes.
@@ -423,6 +428,8 @@ class FlexKVConnector:
             pp_rank=self.rank_info.pp_rank,
             intra_client_id=self.rank_info.intra_client_id,
             device_id=self.rank_info.local_rank,
+            gdr_local_rank=(self.rank_info.intra_client_id
+                            % self.model_config.effective_tp_size_per_node),
         )
         self._register_with_retry(kv_caches, indexer_group)
 
@@ -2196,6 +2203,9 @@ class FlexKVConnector:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("[FlexKV] remote process shutdown: %s", exc)
             self._remote_process = None
+        tp_client = getattr(self, "tp_client", None)
+        if tp_client is not None:
+            tp_client.retire_gdr_owners()
         logger.info("[FlexKV] connector shutdown done %s", self._label)
 
     # ------------------------------------------------------------------
@@ -2794,6 +2804,17 @@ class FlexKVConnector:
         if tensor.is_cuda:
             tensor = tensor.cpu()
         return tensor.to(torch.int64)
+
+    def _agree_cache_geometry(self, geometry: Any, label: str) -> str:
+        fingerprint = hashlib.sha256(
+            json.dumps(geometry, sort_keys=True, ensure_ascii=True).encode("utf-8")
+        ).hexdigest()
+        value = int(fingerprint[:15], 16)
+        low = self._sync_ctx.all_reduce_min(value)
+        high = -self._sync_ctx.all_reduce_min(-value)
+        if low != high:
+            raise ValueError(f"FlexKV {label} differs across cache ranks")
+        return fingerprint
 
     def _store_profile_scope(self, name: str):
         if not getattr(self, "_profile_store_stages", False):
