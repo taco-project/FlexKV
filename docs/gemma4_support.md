@@ -79,7 +79,6 @@ class LayerGroupSpec:
 - `_compute_kv_shape()` → `[num_block, elements_per_block]`，其中 `elements_per_block = sum(每组的 num_layers × kv_dim × tpb × num_kv_heads × head_size)`
 - `get_block_stride()` 正常工作（返回总 elements per block）
 - `get_layer_stride()` / `get_kv_stride()` / `get_chunk_size()` 抛出 ValueError（多组无单一值）
-- 新增 `get_group_strides()` 返回每组的 (offset, layer_stride, kv_stride, chunk_size)
 
 CPU block 内存布局示意（单个 block 内）：
 
@@ -344,7 +343,7 @@ H2D transfer request: N finished transfer data size: X GB
 | 文件 | 修改内容 |
 |------|---------|
 | `flexkv/common/config.py` | 新增 `LayerGroupSpec`；`ModelConfig.layer_groups`；`token_size_in_bytes` 按组求和；`CacheConfig._user_*_cache_gb` |
-| `flexkv/common/storage.py` | `KVCacheLayout.layer_groups`；多组 shape 计算；`get_group_strides()` |
+| `flexkv/common/storage.py` | `KVCacheLayout.layer_groups`；多组 shape 计算 |
 | `flexkv/integration/vllm/vllm_v1_adapter.py` | KV tensor 去重、分组探测、多组注册 |
 | `flexkv/server/request.py` | `RegisterTPClientRequest` 多组字段 |
 | `flexkv/server/client.py` | `register_to_server()` 多组参数 |

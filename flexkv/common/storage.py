@@ -259,45 +259,6 @@ class KVCacheLayout:
         else:
             raise ValueError(f"Invalid KVCacheLayoutType: {self.type}")
 
-    def get_group_strides(self) -> List[Dict[str, int]]:
-        """Compute per-group stride info for multi-group BLOCKFIRST layout.
-
-        Returns a list of dicts, one per group, each containing:
-            - num_layers: number of layers in this group
-            - offset_elements: element offset of this group within a block
-            - layer_stride: elements per layer (kv_dim * tpb_g * num_kv_heads * head_size)
-            - kv_stride: elements per KV half (tpb_g * num_kv_heads * head_size)
-            - chunk_size: elements per K or V chunk (tpb_g * num_kv_heads * head_size)
-
-        ``tpb_g = tokens_per_block // g.compress_ratio`` — compressed groups
-        store only ``1/compress_ratio`` tokens per block in this group's region.
-        """
-        if self.layer_groups is None:
-            raise ValueError("get_group_strides() requires layer_groups to be set")
-        if self.type != KVCacheLayoutType.BLOCKFIRST:
-            raise ValueError("get_group_strides() only supports BLOCKFIRST layout")
-
-        result = []
-        offset = 0
-        for g in self.layer_groups:
-            tpb_g = self.tokens_per_block // g.compress_ratio
-            chunk = tpb_g * g.num_kv_heads * g.head_size
-            kv_stride = chunk  # tpb_g * num_kv_heads * head_size
-            layer_stride = self.kv_dim * kv_stride
-            group_elements = g.num_layers * layer_stride
-            result.append({
-                'num_layers': g.num_layers,
-                'num_kv_heads': g.num_kv_heads,
-                'head_size': g.head_size,
-                'layer_indices': g.layer_indices,
-                'offset_elements': offset,
-                'layer_stride': layer_stride,
-                'kv_stride': kv_stride,
-                'chunk_size': chunk,
-            })
-            offset += group_elements
-        return result
-
     def get_total_elements(self) -> int:
         return self.kv_shape.numel()
 
