@@ -8,6 +8,9 @@ import torch
 from flexkv.common.hash_utils import HashType, Hasher, gen_hashes, get_hash_size
 
 
+_NAMESPACE_MARKER = np.array([-1], dtype=np.int64)
+
+
 def _get_namespace_hash_key(namespace: Optional[List[str]]) -> Optional[np.ndarray]:
     if not namespace or len(namespace) == 0:
         return None
@@ -18,7 +21,10 @@ def _get_namespace_hash_key(namespace: Optional[List[str]]) -> Optional[np.ndarr
         len(part).to_bytes(4, "little") + part
         for part in (str(component).encode("utf-8") for component in namespace))
     namespace_array = np.frombuffer(namespace_bytes, dtype=np.uint8).astype(np.int64)
-    return namespace_array
+    # Namespace bytes and token ids share one hash stream. Lead with a value no
+    # token id can take, so a request without a namespace cannot send token ids
+    # that spell out a namespace and land on its block hashes.
+    return np.concatenate([_NAMESPACE_MARKER, namespace_array])
 
 
 def hash_token(token_ids: np.ndarray, namespace: Optional[List[str]]) -> HashType:

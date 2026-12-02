@@ -186,6 +186,34 @@ def test_namespace_component_boundaries_are_unambiguous():
     assert not np.array_equal(_hashes(["ab", ""]), _hashes(["a", "b"]))
 
 
+def test_lora_salt_and_user_namespace_never_coincide():
+    from flexkv.integration.namespace import build_namespace
+    adapter = build_namespace(lora="X")
+    salted = build_namespace(salt="X")
+    user = build_namespace(user=["X"])
+    assert len({tuple(adapter), tuple(salted), tuple(user)}) == 3
+    assert not np.array_equal(_hashes(adapter), _hashes(salted))
+    assert not np.array_equal(_hashes(adapter), _hashes(user))
+    assert not np.array_equal(_hashes(salted), _hashes(user))
+    assert build_namespace() is None
+
+
+def test_unscoped_tokens_cannot_spell_out_a_namespace():
+    """A request without a namespace that sends the namespace's encoded bytes
+    as token ids must not land on that namespace's block hashes."""
+    tokens_per_block = 4
+    namespace = ["salt:abc"]  # 4-byte length + 8 bytes: a whole number of blocks
+    encoded = len(namespace[0]).to_bytes(4, "little") + namespace[0].encode()
+    assert len(encoded) % tokens_per_block == 0
+    victim_tokens = np.arange(100, 108, dtype=np.int64)
+    victim = SequenceMeta(victim_tokens, tokens_per_block, namespace).block_hashes
+    spoof_tokens = np.concatenate(
+        [np.frombuffer(encoded, dtype=np.uint8).astype(np.int64), victim_tokens])
+    spoof = SequenceMeta(spoof_tokens, tokens_per_block, None).block_hashes
+    skip = len(encoded) // tokens_per_block
+    assert not np.array_equal(spoof[skip:], victim)
+
+
 def _vllm_request(lora_name=None, cache_salt=None, namespace_info=None):
     from types import SimpleNamespace
     lora = SimpleNamespace(lora_name=lora_name) if lora_name is not None else None

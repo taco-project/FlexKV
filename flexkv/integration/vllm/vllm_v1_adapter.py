@@ -16,6 +16,7 @@ from flexkv.common.request import KVResponseStatus
 from flexkv.common.debug import flexkv_logger
 from flexkv.integration.stats import FlexKVStats
 from flexkv.integration.config import FlexKVConfig
+from flexkv.integration.namespace import build_namespace
 from flexkv.integration.dynamo.collector import KVEventCollector
 from flexkv.integration.vllm.layerwise_sync import (
     LayerwiseCounterPool,
@@ -391,20 +392,17 @@ class FlexKVSchedulerConnector:
         if lora_req is None and cache_salt is None and user_namespace is None:
             return None
 
-        namespace_info: List[str] = []
-        if lora_req is not None:
-            lora_id = lora_req.lora_name
-            if lora_id is not None:
-                namespace_info.append(f"lora:{lora_id}")
-        if cache_salt is not None:
-            namespace_info.append(f"salt:{cache_salt}")
-        if user_namespace is not None:
-            if isinstance(user_namespace, list):
-                namespace_info.extend(f"ns:{item}" for item in user_namespace)
-            else:
-                namespace_info.append(f"ns:{user_namespace}")
-
-        return namespace_info if namespace_info else None
+        if user_namespace is None:
+            user = ()
+        elif isinstance(user_namespace, list):
+            user = user_namespace
+        else:
+            user = (user_namespace,)
+        return build_namespace(
+            lora=lora_req.lora_name if lora_req is not None else None,
+            salt=cache_salt,
+            user=user,
+        )
 
     def _get_match(
         self,
