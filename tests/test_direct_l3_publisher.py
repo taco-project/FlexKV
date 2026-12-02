@@ -690,6 +690,113 @@ class TestDirectL3Publisher(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         self.assertLess(sub_elapsed, 2.0)
 
+    def test_coalesced_batch_synchronizes_middle_slot_event_and_swa_publish(self):
+        clients = []
+
+        def factory(cfg, query_only=False):
+            c = _FakeMooncakeClient(cfg, query_only=query_only)
+            clients.append(c)
+            return c
+
+        pub = mod.DirectL3Publisher(
+            store_cfg=SimpleNamespace(),
+            device=torch.device("cpu"),
+            page_size=256,
+            full_page_bytes=16,
+            swa_page_bytes=32,
+            capacity=128,
+            slots=4,
+            store_batch=4,
+            client_factory=factory,
+            start_worker=True,
+        )
+        try:
+            gate = threading.Event()
+            first_entered = threading.Event()
+            middle_synced = threading.Event()
+
+            class _FirstEvent:
+                def query(self):
+                    return False
+
+                def synchronize(self):
+                    first_entered.set()
+                    assert gate.wait(timeout=2.0)
+
+            class _MiddleEvent:
+                def __init__(self, slot_idx):
+                    self.slot_idx = slot_idx
+                    self.done = False
+
+                def query(self):
+                    return self.done
+
+                def synchronize(self):
+                    # Simulate D2H completing only when synchronize() runs.
+                    pub.valid_pages[self.slot_idx, 0] = 1
+                    self.done = True
+                    middle_synced.set()
+
+            class _ReadyEvent:
+                def query(self):
+                    return True
+
+                def synchronize(self):
+                    raise AssertionError("already-ready event should not synchronize")
+
+            s0 = pub.try_borrow_slot()
+            s1 = pub.try_borrow_slot()
+            s2 = pub.try_borrow_slot()
+            pub.valid_pages[s0, 0] = 1
+            pub.valid_pages[s1, 0] = 0  # becomes 1 ONLY when _MiddleEvent.synchronize() runs
+            pub.valid_pages[s2, 0] = 1
+            pub.valid_pages[s2, 1] = 1
+            pub.events[s0] = _FirstEvent()
+            pub.events[s1] = _MiddleEvent(s1)
+            pub.events[s2] = _ReadyEvent()
+
+            p0 = mod.PrefixState(["ns-0"])
+            p1 = mod.PrefixState(["ns-1"])
+            p2 = mod.PrefixState(["ns-2"])
+
+            self.assertTrue(
+                pub.submit_chunk(
+                    s0,
+                    [mod.PublishedItem(p0, array("q", range(256)), 1, False, 0, -1, 0, -1)],
+                )
+            )
+            self.assertTrue(first_entered.wait(timeout=2.0))
+            # Enqueue middle and last jobs while worker is blocked on job 0's event,
+            # guaranteeing all 3 jobs coalesce into a single store batch.
+            self.assertTrue(
+                pub.submit_chunk(
+                    s1,
+                    [mod.PublishedItem(p1, array("q", range(256, 512)), 1, False, 0, -1, 0, -1)],
+                )
+            )
+            self.assertTrue(
+                pub.submit_chunk(
+                    s2,
+                    [mod.PublishedItem(p2, array("q", range(512, 768)), 1, True, 0, 16, 0, 1)],
+                )
+            )
+            gate.set()
+            deadline = time.monotonic() + 2.0
+            while pub.stats["pending"] > 0 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(middle_synced.is_set())
+            self.assertIsNone(pub.error)
+            self.assertEqual(pub.stats["store_batches"], 1)
+            self.assertEqual(pub.stats["full_pages"], 3)
+            self.assertEqual(pub.stats["swa_pages"], 1)
+            self.assertEqual(pub.stats["invalid_page_skips"], 0)
+            self.assertEqual(pub.stats["pending"], 0)
+            self.assertFalse(p0.broken)
+            self.assertFalse(p1.broken)
+            self.assertFalse(p2.broken)
+        finally:
+            pub.close()
+
 
 if __name__ == "__main__":
     unittest.main()

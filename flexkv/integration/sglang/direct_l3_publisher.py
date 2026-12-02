@@ -902,7 +902,7 @@ class DirectL3Publisher:
                     swa_obj = None
                     if item.swa and item.swa_off >= 0 and swa_size > 0:
                         swa_obj = (
-                            build_mooncake_key(int(hashes[-1]), PoolKind.SWA),
+                            build_mooncake_key(int(hashes[len(hashes) - 1]), PoolKind.SWA),
                             base + item.swa_off,
                             swa_size,
                         )
@@ -1006,10 +1006,10 @@ class DirectL3Publisher:
                         closing = True
                         break
                     in_flight_jobs.append(job)
-                if len(in_flight_jobs) > 1:
-                    last_ev = self.events[in_flight_jobs[-1].slot]
-                    if last_ev is not None and not last_ev.query():
-                        last_ev.synchronize()
+                for idx in range(1, len(in_flight_jobs)):
+                    ev = self.events[in_flight_jobs[idx].slot]
+                    if ev is not None and not ev.query():
+                        ev.synchronize()
                 jobs_to_publish = in_flight_jobs
                 in_flight_jobs = []
                 self._publish(jobs_to_publish)
