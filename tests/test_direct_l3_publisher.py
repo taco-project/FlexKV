@@ -130,6 +130,7 @@ class TestDirectL3Publisher(unittest.TestCase):
             prefix=prefix,
             tokens=array("q", range(256)),
             pages=1,
+            swa=True,
             full_off=0,
             swa_off=64,
             valid_off=0,

@@ -244,6 +244,7 @@ class PublishedItem:
     prefix: PrefixState
     tokens: array
     pages: int
+    swa: bool
     full_off: int
     swa_off: int
     valid_off: int
