@@ -373,6 +373,10 @@ class FlexKVConnector:
                 "policy",
                 getattr(server_args, "hicache_storage_prefetch_policy", "wait_complete"),
             )
+            # The scheduler can recompute while the coordinator keeps the
+            # in-flight destination pages reserved until RDMA completion.
+            if opts["policy"] in ("timeout", "dynamic_etc"):
+                opts["fallback_on_timeout"] = True
             self._chunked_prefetch_options = PrefetchOptions(**opts)
             self._chunked_prefetch_options.validate()
             self.cache_config.prefetch_options = opts
@@ -2847,7 +2851,14 @@ class FlexKVConnector:
         delta = {}
         if recs_enabled:
             delta.update(self._recs_prefetch_delta(state, pending, ready, now, request_context))
-        elif getattr(self, "_queued_prefetch_wait_ms", 0):
+        else:
+            fallbacks = {
+                rid: job_id for rid, job_id in pending.items()
+                if (progress := state.jobs_progress.get(job_id)) is not None and progress.fallback
+            }
+            if fallbacks != getattr(self, "_queued_prefetch_fallback_jobs", {}):
+                delta["fallback_jobs"] = fallbacks
+        if not recs_enabled and getattr(self, "_queued_prefetch_wait_ms", 0):
             now = time.monotonic()
             deadlines = self._queued_prefetch_wait_deadlines
             for rid in deadlines.keys() - pending.keys():
@@ -3200,7 +3211,7 @@ class FlexKVConnector:
             # Do not let any rank compute with a stale/incomplete prefix.
             raise RuntimeError("FlexKV prefetch progress failed: " + payload["error"])
         snapshot = payload["snapshot"]
-        if not snapshot.terminal:
+        if not (snapshot.terminal or snapshot.fallback):
             return False
         self._prefetch_sessions.pop(rid)
         self._prefetch_result_sessions[rid] = handle

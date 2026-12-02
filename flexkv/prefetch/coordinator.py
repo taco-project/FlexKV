@@ -323,10 +323,16 @@ class PrefetchCoordinator:
                 "demand", self.clock(), session.deadline
             )
             if reason:
-                if session.options.policy == "dynamic_etc" and session.reason in (None, "complete"):
-                    self.seal_fallback(handle, reason)
-                else:
-                    self.seal(session, reason)
+                self._seal_for_policy(session, reason)
+
+    def _seal_for_policy(self, session, reason):
+        if reason == "deadline" and (
+            (session.options.fallback_on_timeout and session.reason in (None, "complete", "partial_read"))
+            or (session.options.policy == "dynamic_etc" and session.reason in (None, "complete"))
+        ):
+            self.seal_fallback(session.handle, reason)
+        else:
+            self.seal(session, reason)
 
     def tick(self):
         if getattr(self, "fatal_error", None) is not None:
@@ -359,10 +365,7 @@ class PrefetchCoordinator:
                 "tick", self.clock(), session.deadline
             )
             if reason:
-                if session.options.policy == "dynamic_etc" and session.reason in (None, "complete"):
-                    self.seal_fallback(session.handle, reason)
-                else:
-                    self.seal(session, reason)
+                self._seal_for_policy(session, reason)
             self._commit_ready(session)
             self._finalize(session)
             if session.reason is not None:
@@ -573,7 +576,7 @@ class PrefetchCoordinator:
         )
         if reason:
             self.backend.discard(session.context, chunk)
-            self.seal(session, reason)
+            self._seal_for_policy(session, reason)
             self._finalize(session)
             return None
         if (
@@ -867,6 +870,7 @@ class PrefetchCoordinator:
             session.sealed_seq,
             not session.released and not session.discard_result,
             session.error,
+            session.fallback,
         )
 
     def next_wakeup(self, poll_s):

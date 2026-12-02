@@ -75,6 +75,7 @@ class QueuedJobProgress:
     cursor_tokens: int = 0
     swa_aware: bool = False
     ahead_inflight_bytes: Optional[int] = None
+    fallback: bool = False
 
 
 @dataclass(frozen=True)
@@ -327,7 +328,7 @@ class QueuedPrefetch:
                     session.reason not in (None, "complete"),
                     candidate_start, local_h2d_bytes, inflight_started_at, inflight_chunk_bytes,
                     checkpoints, block_size, session.options.min_load_tokens, session.cursor,
-                    getattr(context, "swa_aware", False), ahead,
+                    getattr(context, "swa_aware", False), ahead, session.fallback,
                 )
                 if session.fallback and committed > start:
                     ready[job_id] = QueuedPrefetchResult(queried_tokens, 0, ((start, committed),))
