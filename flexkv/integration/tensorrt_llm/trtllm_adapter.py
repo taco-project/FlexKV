@@ -15,6 +15,7 @@ from flexkv.common.request import KVResponseStatus
 from flexkv.common.debug import flexkv_logger
 from flexkv.integration.stats import FlexKVStats
 from flexkv.integration.config import FlexKVConfig
+from flexkv.integration.namespace import build_namespace
 from flexkv.integration.tensorrt_llm.meta import(
     FlexKVResponse, FlexKVTask, FlexKVGetTask, FlexKVPutTask, FlexKVConnectorMetadata)
 from flexkv.transfer_manager import TransferManagerOnRemote
@@ -125,32 +126,17 @@ class FlexKVSchedulerConnector(KvCacheConnectorScheduler):
             Each component is tagged with its source, so a cache_salt_id equal
             to a LoRA task id cannot reach that adapter's blocks.
         """
-        namespace_info = []
-
-        if hasattr(_request, 'lora_task_id'):
-            lora_task_id = getattr(_request, 'lora_task_id', None)
-            if lora_task_id is not None:
-                namespace_info.append(f"lora:{lora_task_id}")
-
-        if hasattr(_request, 'cache_salt_id') and _request.cache_salt_id is not None:
-            cache_salt_id = _request.cache_salt_id
-            if cache_salt_id is not None:
-                namespace_info.append(f"salt:{cache_salt_id}")
-
-        if hasattr(_request, 'namespace_info') and _request.namespace_info is not None:
-            user_namespace = _request.namespace_info
-            # namespace_info in TensorRT-LLM is a string, potentially with "|" separator
-            if isinstance(user_namespace, str):
-                # Split by "|" to support hierarchical namespaces like "tenant_A|user_1"
-                namespace_components = user_namespace.split('|')
-                namespace_info.extend([f"ns:{comp.strip()}" for comp in namespace_components if comp.strip()])
-            else:
-                namespace_info.append(f"ns:{user_namespace}")
-        
-        if len(namespace_info) == 0:
-            return None
-        
-        return namespace_info
+        lora_task_id = getattr(_request, 'lora_task_id', None)
+        cache_salt_id = getattr(_request, 'cache_salt_id', None)
+        user_namespace = getattr(_request, 'namespace_info', None)
+        if user_namespace is None:
+            user = []
+        elif isinstance(user_namespace, str):
+            # "tenant_A|user_1" is a hierarchical namespace.
+            user = [comp.strip() for comp in user_namespace.split('|') if comp.strip()]
+        else:
+            user = [user_namespace]
+        return build_namespace(lora=lora_task_id, salt=cache_salt_id, user=user)
 
     def _get_match(
         self,
