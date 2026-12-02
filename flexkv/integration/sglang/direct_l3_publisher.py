@@ -370,39 +370,75 @@ class DirectL3Publisher:
         return hasher
 
     def _batch_put(self, keys, ptrs, sizes):
-        with self._client_lock:
+        lock = getattr(self, "_client_lock", None)
+        if lock is None:
+            return self.client.batch_put(keys, ptrs, sizes)
+        with lock:
             return self.client.batch_put(keys, ptrs, sizes)
 
-    def _batch_exists(self, keys):
-        probe_client = self.probe_client
-        if probe_client is not None:
-            with self._probe_client_lock:
-                return probe_client.batch_exists(keys)
-        with self._client_lock:
-            return self.client.batch_exists(keys)
+    def _batch_exists(self, keys: list[str]) -> list[int]:
+        probe_client = getattr(self, "probe_client", None) or self.client
+        lock = getattr(self, "_probe_client_lock", None) or getattr(
+            self, "_client_lock", None
+        )
+        fn = getattr(probe_client, "batch_exists_impl", None) or probe_client.batch_exists
+        if lock is None:
+            return fn(keys)
+        with lock:
+            return fn(keys)
 
     def try_borrow_slot(
         self,
         *,
+        allow_wait: bool = False,
         wait_budget_s: float | None = None,
         block: bool | None = None,
+        default_wait_s: float = 5.0,
     ) -> int | None:
         """Borrow a pinned host slot; returns None on non-blocking exhaustion."""
+        if self.error:
+            if self.strict:
+                raise RuntimeError(f"Direct L3 write failed: {self.error}")
+            return None
         try:
             return self.free.get_nowait()
         except queue.Empty:
             pass
-        should_block = self.block_on_backpressure if block is None else bool(block)
-        if not should_block:
-            if wait_budget_s is not None and wait_budget_s > 0.0:
-                try:
-                    return self.free.get(timeout=wait_budget_s)
-                except queue.Empty:
-                    return None
+        should_block = (
+            allow_wait
+            or (self.block_on_backpressure if block is None else bool(block))
+        )
+        if should_block:
+            budget = default_wait_s if wait_budget_s is None else wait_budget_s
+        elif wait_budget_s is not None and wait_budget_s > 0.0:
+            budget = wait_budget_s
+        else:
             return None
+
+        started = time.monotonic()
+        deadline = started + budget
+        stop_event = getattr(self, "_stop_event", None)
+        while time.monotonic() < deadline and (
+            stop_event is None or not stop_event.is_set()
+        ):
+            if self.error:
+                if self.strict:
+                    raise RuntimeError(f"Direct L3 write failed: {self.error}")
+                return None
+            try:
+                slot = self.free.get(
+                    timeout=min(0.02, max(0.001, deadline - time.monotonic()))
+                )
+            except queue.Empty:
+                continue
+            with self.lock:
+                self.stats["backpressure_events"] += 1
+                self.stats["backpressure_ms"] += (time.monotonic() - started) * 1000
+            return slot
         with self.lock:
-            self.stats["backpressure"] += 1
-        return self.free.get()
+            self.stats["backpressure_events"] += 1
+            self.stats["backpressure_ms"] += (time.monotonic() - started) * 1000
+        return None
 
     def return_slot(self, slot: int) -> None:
         self.free.put(slot)
@@ -451,7 +487,13 @@ class DirectL3Publisher:
         prefix.probe_deadline = time.monotonic() + self.probe_timeout_s
         return True
 
-    def poll_prompt_probe(self, prefix: PrefixState, *, req_finished: bool) -> bool:
+    def poll_prompt_probe(
+        self,
+        prefix: PrefixState,
+        *,
+        req_finished: bool,
+        crossed_prompt: bool = True,
+    ) -> bool:
         """Return True if ready to emit pages, False to defer one step while probing."""
         if prefix.probed:
             return True
@@ -464,6 +506,8 @@ class DirectL3Publisher:
             prefix.probe = None
             try:
                 prefix.pages, prefix.hasher = probe.result()
+                with self.lock:
+                    self.stats["prompt_pages_already_in_l3"] += prefix.pages
             except Exception:
                 logger.exception(
                     "Decode L3 prompt probe failed; falling back to backfill"
@@ -471,10 +515,12 @@ class DirectL3Publisher:
                 with self.lock:
                     self.stats["probe_errors"] += 1
             return True
+        if not crossed_prompt:
+            return False
         if (
             not req_finished
             and prefix.probe_defers < 1
-            and time.monotonic() < prefix.probe_deadline
+            and (prefix.probe_deadline <= 0.0 or time.monotonic() < prefix.probe_deadline)
         ):
             prefix.probe_defers += 1
             with self.lock:
@@ -487,25 +533,23 @@ class DirectL3Publisher:
         return True
 
     def _probe(self, namespace: list[str], tokens: array):
+        if getattr(self, "_stop_event", None) is not None and self._stop_event.is_set():
+            return 0, None
+        ids = np.asarray(tokens, dtype=np.int64)
         hasher = self.make_hasher(namespace)
-        hashes = gen_hashes(
-            np.frombuffer(tokens, dtype=np.int64), self.page_size, hasher
-        )
+        hashes = gen_hashes(ids, self.page_size, hasher)
         keys = [build_mooncake_key(int(h), PoolKind.KV) for h in hashes]
-        present = self._batch_exists(keys)
-        existing = 0
-        for ok in present:
-            if not ok:
-                break
-            existing += 1
+        statuses = self._batch_exists(keys)
+        if len(statuses) != len(keys):
+            return 0, None
+        existing = next(
+            (i for i, status in enumerate(statuses) if status != 1), len(keys)
+        )
+        if existing == 0:
+            return 0, None
         if existing < len(hashes):
             hasher = self.make_hasher(namespace)
-            if existing:
-                gen_hashes(
-                    np.frombuffer(tokens, dtype=np.int64, count=existing * self.page_size),
-                    self.page_size,
-                    hasher,
-                )
+            hasher.update(ids[: existing * self.page_size])
         return existing, hasher
 
     def _ensure_hasher(self, state: PrefixState) -> Hasher:
@@ -578,22 +622,65 @@ class DirectL3Publisher:
         for job in jobs:
             slots_to_release.append(job.slot)
             base = self.host[job.slot].data_ptr()
-            valid_row = self.valid_pages[job.slot]
-            for item in job.items:
-                state = item.prefix
+            if isinstance(job, ChunkPublishJob):
+                valid_row = self.valid_pages[job.slot]
+                for item in job.items:
+                    state = item.prefix
+                    if state.broken:
+                        continue
+                    pages_ok = bool(
+                        valid_row[item.valid_off : item.valid_off + item.pages]
+                        .all()
+                        .item()
+                    )
+                    if pages_ok and item.swa_valid_idx >= 0:
+                        pages_ok = bool(valid_row[item.swa_valid_idx].item())
+                    if not pages_ok:
+                        state.broken = True
+                        logger.error(
+                            "Skipping Direct L3 ChunkItem(slot=%d) with unbound physical page",
+                            job.slot,
+                        )
+                        with self.lock:
+                            self.stats["invalid_page_skips"] += 1
+                        if self.strict:
+                            raise RuntimeError(
+                                "Refusing to publish an unbound physical page"
+                            )
+                        continue
+                    hasher = self._ensure_hasher(state)
+                    hashes = gen_hashes(
+                        np.frombuffer(item.tokens, dtype=np.int64),
+                        self.page_size,
+                        hasher,
+                    )
+                    full_objs = [
+                        (
+                            build_mooncake_key(int(h), PoolKind.KV),
+                            base + item.full_off + i * self.full_page_bytes,
+                            self.full_page_bytes,
+                        )
+                        for i, h in enumerate(hashes)
+                    ]
+                    for obj in full_objs:
+                        full.setdefault(obj[0], obj)
+                    swa_obj = None
+                    if item.swa and item.swa_off >= 0 and swa_size > 0:
+                        swa_obj = (
+                            build_mooncake_key(int(hashes[-1]), PoolKind.SWA),
+                            base + item.swa_off,
+                            swa_size,
+                        )
+                        swa.setdefault(swa_obj[0], swa_obj)
+                    receipts.append((state, full_objs, swa_obj, item.expected, job.enqueued))
+            else:
+                state = job.prefix
                 if state.broken:
                     continue
-                pages_ok = bool(
-                    valid_row[item.valid_off : item.valid_off + item.pages]
-                    .all()
-                    .item()
-                )
-                if pages_ok and item.swa_valid_idx >= 0:
-                    pages_ok = bool(valid_row[item.swa_valid_idx].item())
-                if not pages_ok:
+                if hasattr(self, "valid") and not self.valid[job.slot, 0].item():
                     state.broken = True
                     logger.error(
-                        "Skipping Direct L3 ChunkItem(slot=%d) with unbound physical page",
+                        "Skipping Direct L3 Transfer(slot=%d) with unbound physical page",
                         job.slot,
                     )
                     with self.lock:
@@ -605,14 +692,14 @@ class DirectL3Publisher:
                     continue
                 hasher = self._ensure_hasher(state)
                 hashes = gen_hashes(
-                    np.frombuffer(item.tokens, dtype=np.int64),
+                    np.frombuffer(job.tokens, dtype=np.int64),
                     self.page_size,
                     hasher,
                 )
                 full_objs = [
                     (
                         build_mooncake_key(int(h), PoolKind.KV),
-                        base + item.full_off + i * self.full_page_bytes,
+                        base + i * self.full_page_bytes,
                         self.full_page_bytes,
                     )
                     for i, h in enumerate(hashes)
@@ -620,17 +707,28 @@ class DirectL3Publisher:
                 for obj in full_objs:
                     full.setdefault(obj[0], obj)
                 swa_obj = None
-                if item.swa_off >= 0 and swa_size > 0:
+                if job.swa and swa_size > 0:
                     swa_obj = (
                         build_mooncake_key(int(hashes[-1]), PoolKind.SWA),
-                        base + item.swa_off,
+                        base + len(hashes) * self.full_page_bytes,
                         swa_size,
                     )
                     swa.setdefault(swa_obj[0], swa_obj)
-                receipts.append((state, full_objs, swa_obj, item.expected, job.enqueued))
+                receipts.append((state, full_objs, swa_obj, job.expected, job.enqueued))
+
+        if not receipts:
+            with self.lock:
+                self.stats["pending"] = max(
+                    0, self.stats["pending"] - len(slots_to_release)
+                )
+            for slot in slots_to_release:
+                self.free.put(slot)
+            return
 
         # Publish FULL pages before SWA so P never sees a dangling SWA entry.
         acked_full = self._put(list(full.values())) if full else set()
+        if acked_full is None:
+            acked_full = set(full)
         if full and len(acked_full) < len(full):
             for state, full_objs, _, _, _ in receipts:
                 if any(obj[0] not in acked_full for obj in full_objs):
@@ -644,6 +742,8 @@ class DirectL3Publisher:
             ):
                 swa_to_put.setdefault(swa_obj[0], swa_obj)
         acked_swa = self._put(list(swa_to_put.values())) if swa_to_put else set()
+        if acked_swa is None:
+            acked_swa = set(swa_to_put)
 
         now = time.monotonic()
         total_full = 0
