@@ -225,11 +225,12 @@ class TestDirectL3Publisher(unittest.TestCase):
         pub.client.put_fn = lambda keys: [False, True] if len(keys) == 2 else [False] * len(keys)
         pub.valid_pages[:, :4] = 1
         shared = mod.PrefixState(["ns"])
+        s2 = pub.try_borrow_slot()
         with patch.object(pub._stop_event, "wait", return_value=False):
             pub._publish(
                 [
                     mod.ChunkPublishJob(
-                        0,
+                        s2,
                         [
                             mod.PublishedItem(shared, array("q", range(256)), 1, False, 0, -1, 0, -1),
                             mod.PublishedItem(shared, array("q", range(256, 512)), 1, True, 16, 32, 1, 2),
@@ -241,6 +242,58 @@ class TestDirectL3Publisher(unittest.TestCase):
         self.assertTrue(shared.broken)
         self.assertEqual(pub.stats["swa_pages"], 0)
         self.assertEqual(pub.stats["dropped_objects"], 1)
+
+        # 3. Out-of-bounds valid_off/capacity and strict unbound-page errors release slots & pending.
+        pub.client.puts.clear()
+        pub.client.put_fn = None
+        oob_slot = pub.try_borrow_slot()
+        with pub.lock:
+            pub.stats["pending"] = 1
+        oob_prefix = mod.PrefixState(["ns"])
+        with self.assertRaisesRegex(RuntimeError, "exceeds slot/valid-flag bounds"):
+            pub._publish(
+                [
+                    mod.ChunkPublishJob(
+                        oob_slot,
+                        [
+                            mod.PublishedItem(
+                                oob_prefix,
+                                array("q", range(256)),
+                                1,
+                                False,
+                                0,
+                                -1,
+                                pub.max_valid_flags,  # empty slice in PyTorch if unguarded
+                                -1,
+                            )
+                        ],
+                        0.0,
+                    )
+                ]
+            )
+        self.assertTrue(oob_prefix.broken)
+        self.assertEqual(len(pub.client.puts), 0)
+        self.assertEqual(pub.stats["pending"], 0)
+        self.assertEqual(pub.free.qsize(), 3)
+
+        pub.strict = True
+        strict_slot = pub.try_borrow_slot()
+        pub.valid_pages[strict_slot, 0] = 0
+        with pub.lock:
+            pub.stats["pending"] = 1
+        with self.assertRaisesRegex(RuntimeError, "unbound physical page"):
+            pub._publish(
+                [
+                    mod.ChunkPublishJob(
+                        strict_slot,
+                        [mod.PublishedItem(mod.PrefixState(["ns"]), array("q", range(256)), 1, False, 0, -1, 0, -1)],
+                        0.0,
+                    )
+                ]
+            )
+        self.assertEqual(pub.stats["pending"], 0)
+        self.assertEqual(pub.free.qsize(), 3)
+        pub.strict = False
         pub.close()
 
     def test_prompt_probe_hole_resume_and_slot_contention_retry(self):
@@ -333,16 +386,25 @@ class TestDirectL3Publisher(unittest.TestCase):
         self.assertEqual(len(pub.client.unregistered), 1)
         self.assertFalse(pub.set_enabled(True))
 
-        # 4. Slow PUT exceeding close_timeout_s raises in strict mode, skips unsafe
-        #    mid-flight unregister, then unregisters automatically once worker exits.
+        # 4. Slow PUT exceeding close_timeout_s raises in strict mode, tears down an idle
+        #    probe_client immediately, skips unsafe mid-flight main-buffer unregister, and
+        #    still commits the page + unregisters once the worker finishes.
         put_entered = threading.Event()
         release_put = threading.Event()
         slow_pub = self._publisher(
-            slots=1, start_worker=True, strict=True, close_timeout_s=0.05
+            slots=1,
+            backfill_prompt=True,
+            start_worker=True,
+            strict=True,
+            close_timeout_s=0.05,
         )
-        slow_pub.client.put_fn = lambda keys: (
-            put_entered.set() or release_put.wait(timeout=5.0) or [True] * len(keys)
-        )
+
+        def slow_put(keys):
+            put_entered.set()
+            release_put.wait(timeout=5.0)
+            return [True] * len(keys)
+
+        slow_pub.client.put_fn = slow_put
         slot = slow_pub.try_borrow_slot()
         slow_pub.valid_pages[slot, 0] = 1
         slow_pub.submit_chunk(
@@ -353,14 +415,43 @@ class TestDirectL3Publisher(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "drain timed out"):
             slow_pub.close()
         self.assertEqual(len(slow_pub.client.unregistered), 0)
+        self.assertTrue(slow_pub.probe_client.shutdown_called)
 
         release_put.set()
         slow_pub.thread.join(timeout=2.0)
         self.assertEqual(len(slow_pub.client.unregistered), 1)
+        self.assertEqual(slow_pub.stats["full_pages"], 1)
+        self.assertEqual(slow_pub.stats["dropped_objects"], 0)
         slow_pub.close()  # idempotent second close
         self.assertEqual(len(slow_pub.client.unregistered), 1)
 
-        # 5. Subprocess normal exit is NOT delayed by an in-flight daemon probe RPC.
+        # 5. Transient unregister_buffer failure does not permanently latch teardown;
+        #    a subsequent close() retries and completes cleanup.
+        flaky_pub = self._publisher(slots=1)
+        attempts = 0
+        orig_unregister = flaky_pub.client.unregister_buffer
+
+        def flaky_unregister(buf):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("transient rdma unregister error")
+            orig_unregister(buf)
+
+        flaky_pub.client.unregister_buffer = flaky_unregister
+        with self.assertLogs(mod.logger, level="ERROR"):
+            flaky_pub.close()
+        self.assertEqual(len(flaky_pub.client.unregistered), 0)
+        self.assertFalse(flaky_pub.client.shutdown_called)
+
+        flaky_pub.close()
+        self.assertEqual(attempts, 2)
+        self.assertEqual(len(flaky_pub.client.unregistered), 1)
+        self.assertTrue(flaky_pub.client.shutdown_called)
+        flaky_pub.close()
+        self.assertEqual(attempts, 2)
+
+        # 6. Subprocess normal exit is NOT delayed by an in-flight daemon probe RPC.
         import subprocess
         import sys
 

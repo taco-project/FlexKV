@@ -375,7 +375,7 @@ class _DaemonProbeWorker:
                 continue
             try:
                 fut.set_result(fn(*args))
-            except BaseException as exc:
+            except Exception as exc:
                 fut.set_exception(exc)
 
 
@@ -758,137 +758,156 @@ class DirectL3Publisher:
         full: dict[str, tuple[str, int, int]] = {}
         swa: dict[str, tuple[str, int, int]] = {}
         receipts = []
-        slots_to_release: list[int] = []
+        slots_to_release = [job.slot for job in jobs]
         swa_size = self.swa_page_bytes
-        for job in jobs:
-            slots_to_release.append(job.slot)
-            base = self.host[job.slot].data_ptr()
-            valid_row = self.valid_pages[job.slot]
-            for item in job.items:
-                state = item.prefix
-                if state.broken:
-                    continue
-                pages_ok = bool(
-                    valid_row[item.valid_off : item.valid_off + item.pages]
-                    .all()
-                    .item()
-                )
-                if pages_ok and item.swa_valid_idx >= 0:
-                    pages_ok = bool(valid_row[item.swa_valid_idx].item())
-                if not pages_ok:
-                    state.broken = True
-                    logger.error(
-                        "Skipping Direct L3 ChunkItem(slot=%d) with unbound physical page",
-                        job.slot,
-                    )
-                    with self.lock:
-                        self.stats["invalid_page_skips"] += 1
-                    if self.strict:
-                        raise RuntimeError(
-                            "Refusing to publish an unbound physical page"
+        try:
+            for job in jobs:
+                base = self.host[job.slot].data_ptr()
+                valid_row = self.valid_pages[job.slot]
+                for item in job.items:
+                    state = item.prefix
+                    if state.broken:
+                        continue
+                    if (
+                        item.pages < 0
+                        or item.valid_off < 0
+                        or item.valid_off + item.pages > self.max_valid_flags
+                        or item.swa_valid_idx >= self.max_valid_flags
+                        or item.full_off < 0
+                        or item.full_off + item.pages * self.full_page_bytes > self.capacity
+                        or (
+                            item.swa
+                            and item.swa_off >= 0
+                            and swa_size > 0
+                            and item.swa_off + swa_size > self.capacity
                         )
-                    continue
-                hasher = self._ensure_hasher(state)
-                hashes = gen_hashes(
-                    np.frombuffer(item.tokens, dtype=np.int64),
-                    self.page_size,
-                    hasher,
-                )
-                full_objs = [
-                    (
-                        build_mooncake_key(int(h), PoolKind.KV),
-                        base + item.full_off + i * self.full_page_bytes,
-                        self.full_page_bytes,
+                    ):
+                        state.broken = True
+                        raise RuntimeError(
+                            f"ChunkItem(slot={job.slot}) exceeds slot/valid-flag bounds: "
+                            f"valid={item.valid_off}+{item.pages}/{self.max_valid_flags}, "
+                            f"swa_valid_idx={item.swa_valid_idx}, "
+                            f"full_off={item.full_off}, swa_off={item.swa_off}, "
+                            f"capacity={self.capacity}"
+                        )
+                    pages_ok = bool(
+                        valid_row[item.valid_off : item.valid_off + item.pages]
+                        .all()
+                        .item()
                     )
-                    for i, h in enumerate(hashes)
-                ]
-                for obj in full_objs:
-                    full.setdefault(obj[0], obj)
-                swa_obj = None
-                if item.swa and item.swa_off >= 0 and swa_size > 0:
-                    swa_obj = (
-                        build_mooncake_key(int(hashes[-1]), PoolKind.SWA),
-                        base + item.swa_off,
-                        swa_size,
+                    if pages_ok and item.swa_valid_idx >= 0:
+                        pages_ok = bool(valid_row[item.swa_valid_idx].item())
+                    if not pages_ok:
+                        state.broken = True
+                        logger.error(
+                            "Skipping Direct L3 ChunkItem(slot=%d) with unbound physical page",
+                            job.slot,
+                        )
+                        with self.lock:
+                            self.stats["invalid_page_skips"] += 1
+                        if self.strict:
+                            raise RuntimeError(
+                                "Refusing to publish an unbound physical page"
+                            )
+                        continue
+                    hasher = self._ensure_hasher(state)
+                    hashes = gen_hashes(
+                        np.frombuffer(item.tokens, dtype=np.int64),
+                        self.page_size,
+                        hasher,
                     )
-                    swa.setdefault(swa_obj[0], swa_obj)
-                receipts.append((state, full_objs, swa_obj, item.expected, job.enqueued))
+                    full_objs = [
+                        (
+                            build_mooncake_key(int(h), PoolKind.KV),
+                            base + item.full_off + i * self.full_page_bytes,
+                            self.full_page_bytes,
+                        )
+                        for i, h in enumerate(hashes)
+                    ]
+                    for obj in full_objs:
+                        full.setdefault(obj[0], obj)
+                    swa_obj = None
+                    if item.swa and item.swa_off >= 0 and swa_size > 0:
+                        swa_obj = (
+                            build_mooncake_key(int(hashes[-1]), PoolKind.SWA),
+                            base + item.swa_off,
+                            swa_size,
+                        )
+                        swa.setdefault(swa_obj[0], swa_obj)
+                    receipts.append((state, full_objs, swa_obj, item.expected, job.enqueued))
 
-        if not receipts:
+            if not receipts:
+                return
+
+            # Publish FULL pages before SWA so P never sees a dangling SWA entry.
+            acked_full = self._put(list(full.values())) if full else set()
+            if acked_full is None:
+                acked_full = set(full)
+            if full and len(acked_full) < len(full):
+                for state, full_objs, _, _, _ in receipts:
+                    if any(obj[0] not in acked_full for obj in full_objs):
+                        state.broken = True
+            swa_to_put: dict[str, tuple[str, int, int]] = {}
+            for state, full_objs, swa_obj, _, _ in receipts:
+                if (
+                    swa_obj is not None
+                    and not state.broken
+                    and all(obj[0] in acked_full for obj in full_objs)
+                ):
+                    swa_to_put.setdefault(swa_obj[0], swa_obj)
+            acked_swa = self._put(list(swa_to_put.values())) if swa_to_put else set()
+            if acked_swa is None:
+                acked_swa = set(swa_to_put)
+
+            now = time.monotonic()
+            total_full = 0
+            total_swa = 0
+            total_bytes = 0
+            max_ack = 0.0
+            for state, full_objs, swa_obj, expected, enqueued in receipts:
+                acked_full_cnt = sum(1 for obj in full_objs if obj[0] in acked_full)
+                acked_swa_cnt = (
+                    1 if (swa_obj is not None and swa_obj[0] in acked_swa) else 0
+                )
+                objects = full_objs + ([swa_obj] if swa_obj is not None else [])
+                intact = (
+                    acked_full_cnt == len(full_objs)
+                    and (swa_obj is None or acked_swa_cnt == 1)
+                )
+                acked_bytes = acked_full_cnt * self.full_page_bytes + (
+                    acked_swa_cnt * swa_size if swa_obj is not None else 0
+                )
+                total_full += acked_full_cnt
+                total_swa += acked_swa_cnt
+                total_bytes += acked_bytes
+                ack_ms = round(1000 * (now - enqueued), 2)
+                if ack_ms > max_ack:
+                    max_ack = ack_ms
+                if expected is not None and intact and self.audit is not None:
+                    with self.audit.open("a") as f:
+                        for (key, _, size), digest in zip(objects, expected, strict=True):
+                            if key in acked_full or key in acked_swa:
+                                print(
+                                    json.dumps(dict(key=key, size=size, sha256=digest)),
+                                    file=f,
+                                )
+            with self.lock:
+                self.stats["full_pages"] += total_full
+                self.stats["swa_pages"] += total_swa
+                self.stats["ack_bytes"] += total_bytes
+                self.stats["max_ack_ms"] = max(self.stats["max_ack_ms"], max_ack)
+                self.stats["store_batches"] += 1
+                self.stats["max_store_batch_jobs"] = max(
+                    self.stats["max_store_batch_jobs"], len(receipts)
+                )
+        finally:
             with self.lock:
                 self.stats["pending"] = max(
                     0, self.stats["pending"] - len(slots_to_release)
                 )
-            for slot in slots_to_release:
-                self.free.put(slot)
-            return
-
-        # Publish FULL pages before SWA so P never sees a dangling SWA entry.
-        acked_full = self._put(list(full.values())) if full else set()
-        if acked_full is None:
-            acked_full = set(full)
-        if full and len(acked_full) < len(full):
-            for state, full_objs, _, _, _ in receipts:
-                if any(obj[0] not in acked_full for obj in full_objs):
-                    state.broken = True
-        swa_to_put: dict[str, tuple[str, int, int]] = {}
-        for state, full_objs, swa_obj, _, _ in receipts:
-            if (
-                swa_obj is not None
-                and not state.broken
-                and all(obj[0] in acked_full for obj in full_objs)
-            ):
-                swa_to_put.setdefault(swa_obj[0], swa_obj)
-        acked_swa = self._put(list(swa_to_put.values())) if swa_to_put else set()
-        if acked_swa is None:
-            acked_swa = set(swa_to_put)
-
-        now = time.monotonic()
-        total_full = 0
-        total_swa = 0
-        total_bytes = 0
-        max_ack = 0.0
-        for state, full_objs, swa_obj, expected, enqueued in receipts:
-            acked_full_cnt = sum(1 for obj in full_objs if obj[0] in acked_full)
-            acked_swa_cnt = (
-                1 if (swa_obj is not None and swa_obj[0] in acked_swa) else 0
-            )
-            objects = full_objs + ([swa_obj] if swa_obj is not None else [])
-            intact = (
-                acked_full_cnt == len(full_objs)
-                and (swa_obj is None or acked_swa_cnt == 1)
-            )
-            acked_bytes = acked_full_cnt * self.full_page_bytes + (
-                acked_swa_cnt * swa_size if swa_obj is not None else 0
-            )
-            total_full += acked_full_cnt
-            total_swa += acked_swa_cnt
-            total_bytes += acked_bytes
-            ack_ms = round(1000 * (now - enqueued), 2)
-            if ack_ms > max_ack:
-                max_ack = ack_ms
-            if expected is not None and intact and self.audit is not None:
-                with self.audit.open("a") as f:
-                    for (key, _, size), digest in zip(objects, expected, strict=True):
-                        if key in acked_full or key in acked_swa:
-                            print(
-                                json.dumps(dict(key=key, size=size, sha256=digest)),
-                                file=f,
-                            )
-        with self.lock:
-            self.stats["full_pages"] += total_full
-            self.stats["swa_pages"] += total_swa
-            self.stats["ack_bytes"] += total_bytes
-            self.stats["max_ack_ms"] = max(self.stats["max_ack_ms"], max_ack)
-            self.stats["pending"] = max(
-                0, self.stats["pending"] - len(slots_to_release)
-            )
-            self.stats["store_batches"] += 1
-            self.stats["max_store_batch_jobs"] = max(
-                self.stats["max_store_batch_jobs"], len(receipts)
-            )
-        for slot in slots_to_release:
-            self.free.put(slot)
+            if self.free is not None:
+                for slot in slots_to_release:
+                    self.free.put(slot)
 
     def _write_loop(self) -> None:
         try:
@@ -985,19 +1004,24 @@ class DirectL3Publisher:
         with self._teardown_lock:
             if self._main_client_torn_down:
                 return
-            self._main_client_torn_down = True
-        try:
-            with self._client_lock:
-                if getattr(self, "_buffer_registered", False):
-                    self.client.unregister_buffer(self.host_storage)
-                    self._buffer_registered = False
-                self.client.shutdown_get_workers()
-        except Exception:
-            logger.exception("Direct L3 client teardown failed during close")
+            try:
+                with self._client_lock:
+                    if getattr(self, "_buffer_registered", False):
+                        self.client.unregister_buffer(self.host_storage)
+                        self._buffer_registered = False
+                    if not getattr(self, "_main_workers_shutdown", False):
+                        self.client.shutdown_get_workers()
+                        self._main_workers_shutdown = True
+                self._main_client_torn_down = True
+            except Exception:
+                logger.exception("Direct L3 client teardown failed during close")
 
     def _teardown_probe_client(self, *, wait_lock: bool = True) -> None:
         if self.probe_client is None:
             return
+        with self._teardown_lock:
+            if self._probe_client_torn_down:
+                return
         timeout = max(0.05, min(0.5, self.probe_timeout_s)) if wait_lock else 0.0
         acquired = (
             self._probe_client_lock.acquire(timeout=timeout)
@@ -1016,10 +1040,10 @@ class DirectL3Publisher:
             with self._teardown_lock:
                 if self._probe_client_torn_down:
                     return
+                shutdown_fn = getattr(self.probe_client, "shutdown_get_workers", None)
+                if callable(shutdown_fn):
+                    shutdown_fn()
                 self._probe_client_torn_down = True
-            shutdown_fn = getattr(self.probe_client, "shutdown_get_workers", None)
-            if callable(shutdown_fn):
-                shutdown_fn()
         except Exception:
             logger.exception("Direct L3 probe client teardown failed during close")
         finally:
@@ -1058,4 +1082,4 @@ class DirectL3Publisher:
             )
             if not thread_alive:
                 self._teardown_main_client()
-                self._teardown_probe_client(wait_lock=first_close)
+            self._teardown_probe_client(wait_lock=True)
