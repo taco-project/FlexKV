@@ -1817,6 +1817,26 @@ class FlexKVConnector:
             getattr(self._sync_ctx, "is_pp_active", True) is False
         )
 
+    def poll_store_events(self, ready_rids: List[str]) -> Tuple[List[str], List[str]]:
+        """Poll ordinary store completions and readiness in one fan-out."""
+        if self._async_store_ledger is not None:
+            raise RuntimeError("Async store ledger requires its own completion protocol")
+        self._drain_store_tails()
+        if not self._inflight_stores and self.skip_empty_store_completion_polls:
+            return [], self.sync_ready_store_rids(ready_rids, require_all_ranks=True)
+        completed, responses = self._collect_completed_stores()
+        ready = list(ready_rids) if self._sync_ctx.is_sync_leader else []
+        if self._sync_ctx.needs_sync:
+            frame = self._sync_ctx.scatter(
+                {"completed_rids": completed, "ready_rids": ready},
+                channel=FlexKVScatterChannel.STORE_EVENTS,
+            )
+            completed = frame["completed_rids"]
+            ready = frame["ready_rids"]
+        self._apply_completed_stores(completed, responses)
+        ready = self._agree_ready_store_rids(ready, ready_rids, require_all_ranks=True)
+        return completed, ready
+
     def sync_ready_store_rids(
         self, ready_rids: List[str], *, require_all_ranks: bool = False
     ) -> List[str]:
@@ -1827,6 +1847,13 @@ class FlexKVConnector:
                 payload,
                 channel=FlexKVScatterChannel.STORE_READY,
             )
+        return self._agree_ready_store_rids(
+            payload, ready_rids, require_all_ranks=require_all_ranks
+        )
+
+    def _agree_ready_store_rids(
+        self, payload: List[str], ready_rids: List[str], *, require_all_ranks: bool
+    ) -> List[str]:
         if require_all_ranks and payload and self._sync_ctx.needs_sync:
             ready = set(ready_rids)
             count = 0
@@ -2273,6 +2300,16 @@ class FlexKVConnector:
         self._drain_store_tails()
         if not self._inflight_stores and self.skip_empty_store_completion_polls:
             return []
+        completed_rids, completed_by_rid = self._collect_completed_stores()
+        if self._sync_ctx.needs_sync:
+            completed_rids = self._sync_ctx.scatter(
+                completed_rids,
+                channel=FlexKVScatterChannel.STORE_COMPLETION,
+            )
+        self._apply_completed_stores(completed_rids, completed_by_rid)
+        return completed_rids
+
+    def _collect_completed_stores(self) -> Tuple[List[str], Dict[str, Any]]:
         completed_rids: List[str] = []
         completed_by_rid: Dict[str, Any] = {}
 
@@ -2309,12 +2346,11 @@ class FlexKVConnector:
                 rid = fk_to_rid[fk_tid]
                 completed_rids.append(rid)
                 completed_by_rid[rid] = response
+        return completed_rids, completed_by_rid
 
-        if self._sync_ctx.needs_sync:
-            completed_rids = self._sync_ctx.scatter(
-                completed_rids,
-                channel=FlexKVScatterChannel.STORE_COMPLETION,
-            )
+    def _apply_completed_stores(
+        self, completed_rids: List[str], completed_by_rid: Dict[str, Any]
+    ) -> None:
         for rid in completed_rids:
             fk_tid = self._inflight_stores.pop(rid, None)
             if fk_tid is None:
@@ -2335,7 +2371,6 @@ class FlexKVConnector:
                 )
             else:
                 getattr(self, "_inflight_store_contexts", {}).pop(rid, None)
-        return completed_rids
 
     def wait_store(self, rid: str, timeout: float = 30.0) -> bool:
         """Wait for GPU source safety; the collective sweep releases ownership.

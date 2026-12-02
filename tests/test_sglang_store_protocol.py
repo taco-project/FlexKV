@@ -107,6 +107,7 @@ def _follower_connector(payload):
     )
     connector._inflight_stores = {}
     connector._inflight_store_contexts = {}
+    connector._async_store_ledger = None
     connector._new_op_context = MagicMock(
         return_value=SimpleNamespace(task_id=-1)
     )
@@ -361,6 +362,141 @@ def test_store_completion_clears_nonleader_tracking():
     connector._sync_ctx.scatter.assert_called_once_with(
         [], channel=FlexKVScatterChannel.STORE_COMPLETION
     )
+
+
+@pytest.mark.parametrize(
+    "local_ready, minimum", [([], 0), (["first"], 1), (["first", "second"], 1)]
+)
+def test_combined_store_events_uses_one_frame_and_all_rank_ready_prefix(
+    local_ready, minimum
+):
+    frame = {
+        "completed_rids": ["request"],
+        "ready_rids": ["first", "second"],
+    }
+    connector = _follower_connector(frame)
+    connector._inflight_stores = {"request": 17}
+    connector._inflight_store_contexts = {"request": object()}
+    connector._sync_ctx.all_reduce_min = MagicMock(return_value=minimum)
+
+    assert connector.poll_store_events(local_ready) == (
+        ["request"], ["first", "second"][:minimum]
+    )
+    assert connector._inflight_stores == {}
+    assert connector._inflight_store_contexts == {}
+    connector._sync_ctx.scatter.assert_called_once_with(
+        {"completed_rids": [], "ready_rids": []},
+        channel=FlexKVScatterChannel.STORE_EVENTS,
+    )
+    connector._sync_ctx.all_reduce_min.assert_called_once_with(len(local_ready))
+
+
+@pytest.mark.parametrize("completed, ready", [([], []), (["request"], [])])
+def test_combined_store_events_without_ready_does_not_vote(completed, ready):
+    connector = _follower_connector(
+        {"completed_rids": completed, "ready_rids": ready}
+    )
+    connector._inflight_stores = {"request": 17}
+    connector._inflight_store_contexts = {"request": object()}
+    connector._sync_ctx.all_reduce_min = MagicMock()
+    assert connector.poll_store_events([]) == (completed, ready)
+    connector._sync_ctx.scatter.assert_called_once()
+    connector._sync_ctx.all_reduce_min.assert_not_called()
+    assert bool(connector._inflight_stores) is (not completed)
+
+
+@pytest.mark.parametrize("needs_sync", [False, True])
+def test_combined_store_events_leader_preserves_source_completion_and_tails(needs_sync):
+    connector = _follower_connector(None)
+    connector._sync_ctx.is_sync_leader = True
+    connector._sync_ctx.needs_sync = needs_sync
+    connector._sync_ctx.scatter.side_effect = lambda frame, **_: frame
+    connector._sync_ctx.all_reduce_min = MagicMock(return_value=1)
+    connector.kv_manager = MagicMock()
+    response = SimpleNamespace(status=KVResponseStatus.SUCCESS)
+    connector.kv_manager.wait.return_value = {17: response}
+    connector._inflight_stores = {"request": 17, "running": 18}
+    connector._inflight_store_contexts = {
+        "request": SimpleNamespace(task_id=17), "running": SimpleNamespace(task_id=18)
+    }
+    connector._track_store_tail = MagicMock()
+
+    assert connector.poll_store_events(["first"]) == (
+        ["request"], ["first"]
+    )
+    connector.kv_manager.wait.assert_called_once_with(
+        [17, 18], timeout=0.0, completely=False
+    )
+    assert connector._inflight_stores == {"running": 18}
+    connector._track_store_tail.assert_called_once()
+    assert connector._track_store_tail.call_args.args[0] == 17
+    assert connector._sync_ctx.scatter.call_count == int(needs_sync)
+    assert connector._sync_ctx.all_reduce_min.call_count == int(needs_sync)
+
+
+def test_combined_store_events_keeps_empty_completion_skip_and_ready_protocol(monkeypatch):
+    monkeypatch.setenv("FLEXKV_SKIP_EMPTY_STORE_POLLS", "1")
+    connector = _follower_connector(["request"])
+    connector._sync_ctx.is_pp_active = False
+    connector._sync_ctx.all_reduce_min = MagicMock(return_value=0)
+    assert connector.poll_store_events([]) == ([], [])
+    connector._sync_ctx.scatter.assert_called_once_with(
+        [], channel=FlexKVScatterChannel.STORE_READY
+    )
+    connector._sync_ctx.all_reduce_min.assert_called_once_with(0)
+
+
+def test_combined_store_events_rejects_existing_async_ledger():
+    connector = _follower_connector(None)
+    connector._async_store_ledger = SimpleNamespace(poll=MagicMock())
+    with pytest.raises(RuntimeError, match="Async store ledger"):
+        connector.poll_store_events([])
+    connector._sync_ctx.scatter.assert_not_called()
+    connector._async_store_ledger.poll.assert_not_called()
+
+
+@pytest.mark.parametrize("source", ["local", "received"])
+@pytest.mark.parametrize(
+    "frame",
+    [
+        {},
+        {"completed_rids": []},
+        {"ready_rids": []},
+        {"completed_rids": "request", "ready_rids": []},
+        {"completed_rids": [], "ready_rids": "request"},
+    ],
+)
+def test_combined_store_event_frame_rejects_malformed_payload(frame, source):
+    comm = FlexKVComm.__new__(FlexKVComm)
+    comm.world_rank = 0
+    with pytest.raises(TypeError, match="invalid store event frame"):
+        comm._validate_scatter_payload(
+            frame, FlexKVScatterChannel.STORE_EVENTS, source=source
+        )
+
+
+def test_combined_store_event_frame_accepts_valid_payload_and_isolates_tags():
+    comm = FlexKVComm.__new__(FlexKVComm)
+    comm.world_rank = 0
+    frame = {"completed_rids": ["done"], "ready_rids": ["ready"]}
+    comm._validate_scatter_payload(frame, FlexKVScatterChannel.STORE_EVENTS, source="local")
+    tags = {comm._scatter_tag(comm._TAG_TP, channel) for channel in FlexKVScatterChannel}
+    assert len(tags) == len(FlexKVScatterChannel)
+
+
+def test_combined_store_event_validation_does_not_scan_ids():
+    class UnscannableList(list):
+        def __iter__(self):
+            raise AssertionError("validation must not scan IDs")
+
+    comm = FlexKVComm.__new__(FlexKVComm)
+    comm.world_rank = 0
+    frame = {
+        "completed_rids": UnscannableList(["done"]),
+        "ready_rids": UnscannableList(["ready"]),
+        "unused": True,
+    }
+    comm._validate_scatter_payload(frame, FlexKVScatterChannel.STORE_EVENTS, source="local")
 
 
 def test_store_ready_uses_leader_payload_and_dedicated_channel():
