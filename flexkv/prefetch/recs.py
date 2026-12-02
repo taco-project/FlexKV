@@ -317,6 +317,7 @@ class RECSPrefetchAdvisor:
         init_query_s = signals.initial_query_s
         tail_excess_s = storage.tail_excess_s
         stall_ewma = storage.stall_ewma
+        stalled_chunks = storage.stalled_chunks
         base_ewma_risk = DEFAULT_STALL_THRESHOLD_S * stall_ewma if stall_ewma >= 0.05 else 0.0
         base_risk = base_ewma_risk if base_ewma_risk > tail_excess_s else tail_excess_s
         knee_pad = 1.5 * tail_excess_s
@@ -387,6 +388,15 @@ class RECSPrefetchAdvisor:
                         risk = scaled_stall
                 elif stall_s > expected_chunk_s + knee_pad:
                     risk = max(risk, 1.5 * (stall_s - expected_chunk_s))
+            elif stalled_chunks > 0 and not candidate.is_inflight and (
+                ahead > 0 or reserved_bytes > 0 or candidate.query_pending
+            ):
+                hazard = True
+                channel_stall_risk = 2.5 * DEFAULT_STALL_THRESHOLD_S * stalled_chunks
+                if channel_stall_risk < DEFAULT_STALL_THRESHOLD_S:
+                    channel_stall_risk = DEFAULT_STALL_THRESHOLD_S
+                if channel_stall_risk > risk:
+                    risk = channel_stall_risk
             risk_s = risk_weight * risk
             if nbytes and pd_inflight and signals.pd_stall_s:
                 # Shared-link backlog is already priced by bytes/rate. Charge

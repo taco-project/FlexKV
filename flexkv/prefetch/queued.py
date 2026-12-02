@@ -154,6 +154,11 @@ class QueuedPrefetch:
             for req in requests:
                 if req.bootstrap_query is None or req.deadline <= time.monotonic():
                     continue
+                if (
+                    (req.options.fallback_on_timeout or req.options.policy == "dynamic_etc")
+                    and getattr(self._coordinator, "is_circuit_open", lambda: False)()
+                ):
+                    continue
                 with self._dispatch_lock:
                     state = self._state
                     if (

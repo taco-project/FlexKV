@@ -165,6 +165,30 @@ class MooncakeChunkPlanner:
             context.future = self._bootstrap_executor.submit(query_and_publish)
         return context
 
+    def begin_bypass(self, tokens, namespace, client_id, options, *, bootstrap_query=None):
+        """Construct an immediately settled empty context without issuing remote RPCs."""
+        if not isinstance(tokens, np.ndarray):
+            tokens = np.asarray(tokens)
+        if tokens.ndim != 1 or tokens.dtype != np.int64:
+            raise ValueError("prefetch token_ids must be a one-dimensional int64 array")
+        if options.candidate_start_token > len(tokens):
+            raise ValueError("candidate_start_token exceeds request length")
+        tokens = as_immutable_int64_tokens(tokens)
+        future: Future = Future()
+        future.set_result((None, 0))
+        if bootstrap_query is not None:
+            bootstrap_query.matched_tokens = 0
+            bootstrap_query.no_load_needed = True
+        return PrefetchContext(
+            tokens,
+            list(namespace) if namespace else None,
+            client_id,
+            future=future,
+            swa_aware=options.swa_aware,
+            min_load_tokens=options.min_load_tokens,
+            bootstrap=bootstrap_query is not None,
+        )
+
     def _publish_query(
         self,
         context: PrefetchContext,
