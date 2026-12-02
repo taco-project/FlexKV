@@ -505,8 +505,7 @@ class FlexKVConnector:
             and self._swa_kv_pool is None
         ):
             from flexkv.integration.sglang.direct_l3_publisher import (
-                full_cache_format_namespace,
-                full_layout_fingerprint,
+                try_compute_full_cache_namespace,
             )
 
             raw_sa_dtype = getattr(server_args, "kv_cache_dtype", None)
@@ -517,20 +516,21 @@ class FlexKVConnector:
                 or raw_sa_dtype
                 or getattr(self.model_config, "dtype", None)
             )
-            fp = full_layout_fingerprint(
-                self._dsv4_layer_groups,
+            full_ns = try_compute_full_cache_namespace(
+                kvcache,
                 resolved_dtype,
+                server_args,
                 page_size=self.page_size,
-                model_path=getattr(server_args, "model_path", None),
-                revision=getattr(server_args, "revision", None),
+                allow_request_window=True,
             )
-            self.cache_format_namespace = full_cache_format_namespace(fp)
-            logger.info(
-                "[FlexKV] FULL-only DSv4 cache format=%s (dtype=%s groups=%d)",
-                self.cache_format_namespace,
-                resolved_dtype,
-                len(self._dsv4_layer_groups),
-            )
+            if full_ns is not None:
+                self.cache_format_namespace = full_ns
+                logger.info(
+                    "[FlexKV] FULL-only DSv4 cache format=%s (dtype=%s groups=%d)",
+                    self.cache_format_namespace,
+                    resolved_dtype,
+                    len(self._dsv4_layer_groups),
+                )
         if self._swa_kv_pool is not None and self.cache_config.swa is not None:
             buffers = self._swa_kv_pool.kv_buffer
             snapshot_bytes = sum(
