@@ -512,7 +512,8 @@ class FlexKVConnector:
             if raw_sa_dtype in (None, "", "auto"):
                 raw_sa_dtype = None
             resolved_dtype = (
-                getattr(sgl_model_config, "kv_cache_dtype", None)
+                getattr(kvcache, "dtype", None)
+                or getattr(sgl_model_config, "kv_cache_dtype", None)
                 or raw_sa_dtype
                 or getattr(self.model_config, "dtype", None)
             )
