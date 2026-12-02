@@ -509,10 +509,13 @@ class FlexKVConnector:
                 full_layout_fingerprint,
             )
 
+            raw_sa_dtype = getattr(server_args, "kv_cache_dtype", None)
+            if raw_sa_dtype in (None, "", "auto"):
+                raw_sa_dtype = None
             resolved_dtype = (
                 getattr(sgl_model_config, "kv_cache_dtype", None)
+                or raw_sa_dtype
                 or getattr(self.model_config, "dtype", None)
-                or getattr(server_args, "kv_cache_dtype", None)
             )
             fp = full_layout_fingerprint(
                 self._dsv4_layer_groups,
@@ -523,8 +526,9 @@ class FlexKVConnector:
             )
             self.cache_format_namespace = full_cache_format_namespace(fp)
             logger.info(
-                "[FlexKV] FULL-only DSv4 cache format=%s (groups=%d)",
+                "[FlexKV] FULL-only DSv4 cache format=%s (dtype=%s groups=%d)",
                 self.cache_format_namespace,
+                resolved_dtype,
                 len(self._dsv4_layer_groups),
             )
         if self._swa_kv_pool is not None and self.cache_config.swa is not None:
