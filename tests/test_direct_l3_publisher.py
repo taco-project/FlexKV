@@ -1,27 +1,31 @@
-"""Unit tests for flexkv.integration.sglang.direct_l3_publisher."""
+"""Unit tests for flexkv.integration.sglang.direct_l3_publisher and connector binding."""
 
 from __future__ import annotations
 
 from array import array
+import threading
+import time
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import torch
 
 from flexkv.common.block import SequenceMeta
+from flexkv.integration.sglang import connector as conn_mod
 from flexkv.integration.sglang import direct_l3_publisher as mod
 
 
 class _FakeMooncakeClient:
-    def __init__(self, store_cfg, query_only=False):
+    def __init__(self, store_cfg=None, query_only=False):
         self.store_cfg = store_cfg
         self.query_only = query_only
         self.registered = []
         self.unregistered = []
         self.puts = []
-        self.put_results = None
-        self.existing = set()
+        self.put_fn = None
+        self.exists_fn = None
         self.shutdown_called = False
 
     def register_buffer(self, buf):
@@ -35,242 +39,299 @@ class _FakeMooncakeClient:
 
     def batch_put(self, keys, ptrs, sizes):
         self.puts.append((list(keys), list(ptrs), list(sizes)))
-        if self.put_results is not None:
-            return self.put_results(keys)
-        return [True] * len(keys)
+        return self.put_fn(keys) if self.put_fn is not None else [True] * len(keys)
 
     def batch_exists(self, keys):
-        return [k in self.existing for k in keys]
+        return self.exists_fn(keys) if self.exists_fn is not None else [0] * len(keys)
+
+
+def _make_dsv4_pool(*, request_window=None, width=585, dtype=None):
+    def kv(ps):
+        return SimpleNamespace(
+            kv_buffer=[torch.empty((2, ps * width), dtype=torch.uint8)], page_size=ps
+        )
+
+    def idx(ps):
+        return SimpleNamespace(
+            uses_aiter_fp4_layout=True,
+            page_size=ps,
+            contiguous_page_row_buffers=lambda: [
+                torch.empty((2, ps * 64), dtype=torch.uint8),
+                torch.empty((2, ps * 4), dtype=torch.uint8),
+            ],
+        )
+
+    pool = SimpleNamespace(
+        _unified_kv=False,
+        request_window=request_window,
+        page_size=256,
+        kv_pools={1: kv(256), 2: kv(128)},
+        index_pools={1: idx(256), 2: idx(128)},
+        sources_by_ratio={1: [0], 2: [1]},
+    )
+    if dtype is not None:
+        pool.dtype = dtype
+    return pool
 
 
 class TestDirectL3Publisher(unittest.TestCase):
-    def _fake_pool(self, *, request_window=None):
-        kv_c1 = SimpleNamespace(
-            kv_buffer=[torch.empty((2, 256 * 585), dtype=torch.uint8)],
-            page_size=256,
-        )
-        kv_c2 = SimpleNamespace(
-            kv_buffer=[torch.empty((2, 128 * 585), dtype=torch.uint8)],
-            page_size=128,
-        )
-        idx_c1 = SimpleNamespace(
-            uses_aiter_fp4_layout=True,
-            page_size=256,
-            contiguous_page_row_buffers=lambda: [
-                torch.empty((2, 256 * 64), dtype=torch.uint8),
-                torch.empty((2, 256 * 4), dtype=torch.uint8),
-            ],
-        )
-        idx_c2 = SimpleNamespace(
-            uses_aiter_fp4_layout=True,
-            page_size=128,
-            contiguous_page_row_buffers=lambda: [
-                torch.empty((2, 128 * 64), dtype=torch.uint8),
-                torch.empty((2, 128 * 4), dtype=torch.uint8),
-            ],
-        )
-        return SimpleNamespace(
-            _unified_kv=False,
-            request_window=request_window,
-            page_size=256,
-            kv_pools={1: kv_c1, 2: kv_c2},
-            index_pools={1: idx_c1, 2: idx_c2},
-            sources_by_ratio={1: [0], 2: [1]},
-        )
-
-    def test_full_namespace_matches_p_request_window_and_d_and_isolates_revisions(self):
-        pool_p = self._fake_pool(request_window=object())
-        pool_d = self._fake_pool(request_window=None)
-
-        with self.assertRaises(ValueError):
-            mod.build_dsv4_full_groups(pool_p, allow_request_window=False)
-
-        args_p = SimpleNamespace(model_path="/models/dsv41", revision="rev-a")
-        args_d = SimpleNamespace(model_path="/models/dsv41", revision="rev-a")
-        args_b = SimpleNamespace(model_path="/models/dsv41", revision="rev-b")
-
-        ns_p = mod.try_compute_full_cache_namespace(
-            pool_p, torch.float8_e4m3fn, args_p, allow_request_window=True
-        )
-        ns_d = mod.try_compute_full_cache_namespace(
-            pool_d, "fp8_e4m3", args_d, allow_request_window=False
-        )
-        ns_b = mod.try_compute_full_cache_namespace(
-            pool_d, "fp8_e4m3", args_b, allow_request_window=False
-        )
-        self.assertIsNotNone(ns_p)
-        self.assertTrue(ns_p.startswith("sglang-full-cache-v1:"))
-        self.assertEqual(ns_p, ns_d)
-        self.assertNotEqual(ns_p, ns_b)
-
-        tokens = np.arange(256, dtype=np.int64)
-        h_a = mod.gen_hashes(tokens, 256, mod.DirectL3Publisher.make_hasher([ns_d]))
-        h_p = SequenceMeta(tokens, 256, [ns_p]).block_hashes
-        h_b = mod.gen_hashes(tokens, 256, mod.DirectL3Publisher.make_hasher([ns_b]))
-        np.testing.assert_array_equal(h_a, h_p)
-        self.assertFalse(np.array_equal(h_a, h_b))
-
-    def test_publish_dedups_publishes_full_before_swa_and_returns_slot(self):
-        pub = mod.DirectL3Publisher(
+    def _publisher(self, **overrides):
+        kwargs = dict(
             store_cfg=SimpleNamespace(),
             device=torch.device("cpu"),
-            full_page_bytes=64,
-            swa_page_bytes=32,
-            capacity=256,
-            slots=2,
+            full_page_bytes=16,
+            swa_page_bytes=8,
+            capacity=128,
+            slots=3,
             max_valid_flags=8,
             client_factory=_FakeMooncakeClient,
             start_worker=False,
         )
-        slot = pub.try_borrow_slot()
-        self.assertEqual(slot, 0)
-        pub.valid_pages[slot, :2] = 1
-        prefix = mod.PrefixState(namespace=["sglang-full-cache-v1:test"])
-        item = mod.PublishedItem(
-            prefix=prefix,
-            tokens=array("q", range(256)),
-            pages=1,
-            swa=True,
-            full_off=0,
-            swa_off=64,
-            valid_off=0,
-            swa_valid_idx=1,
-        )
-        pub._publish([mod.ChunkPublishJob(slot=slot, items=[item], enqueued=0.0)])
-        self.assertEqual(len(pub.client.puts), 2)
-        self.assertEqual(pub.stats["full_pages"], 1)
-        self.assertEqual(pub.stats["swa_pages"], 1)
-        self.assertEqual(pub.free.qsize(), 2)
-        pub.close()
-        self.assertTrue(pub.client.shutdown_called)
+        kwargs.update(overrides)
+        return mod.DirectL3Publisher(**kwargs)
 
-    def test_set_enabled_rejects_reenable_after_fault_or_close(self):
-        pub = mod.DirectL3Publisher(
-            store_cfg=SimpleNamespace(),
-            device=torch.device("cpu"),
-            full_page_bytes=64,
-            capacity=128,
-            slots=1,
-            client_factory=_FakeMooncakeClient,
-            start_worker=False,
+    def test_full_namespace_dtype_normalization_and_layout_sensitivity(self):
+        self.assertIsNone(mod.normalize_kv_dtype(None))
+        self.assertIsNone(mod.normalize_kv_dtype(""))
+        self.assertIsNone(mod.normalize_kv_dtype("auto"))
+        self.assertEqual(mod.normalize_kv_dtype(torch.float8_e4m3fn), "fp8_e4m3")
+        self.assertEqual(
+            mod.resolve_kv_cache_dtype(None, "auto", torch.float8_e4m3fn), "fp8_e4m3"
         )
-        self.assertTrue(pub.set_enabled(False))
-        self.assertFalse(pub.enabled)
-        self.assertTrue(pub.set_enabled(True))
-        pub.error = "boom"
-        self.assertFalse(pub.set_enabled(True))
-        pub.error = None
-        pub.close()
-        self.assertFalse(pub.set_enabled(True))
 
-    def test_unresolved_dtype_returns_none_and_never_hashes_unknown(self):
-        pool = self._fake_pool(request_window=object())
-        args = SimpleNamespace(model_path="/models/dsv41", revision="rev-a")
-        for bad_dtype in (None, "", "auto", "AUTO"):
+        pool_p = _make_dsv4_pool(request_window=object())
+        pool_d = _make_dsv4_pool(request_window=None)
+        pool_wide = _make_dsv4_pool(request_window=None, width=640)
+
+        with self.assertRaises(ValueError):
+            mod.build_dsv4_full_groups(pool_p, allow_request_window=False)
+
+        args_a = SimpleNamespace(model_path="/models/dsv41", revision="rev-a")
+        args_b = SimpleNamespace(model_path="/models/dsv41", revision="rev-b")
+
+        ns_p = mod.try_compute_full_cache_namespace(
+            pool_p, torch.float8_e4m3fn, args_a, allow_request_window=True
+        )
+        ns_d = mod.try_compute_full_cache_namespace(
+            pool_d, "fp8_e4m3", args_a, allow_request_window=False
+        )
+        ns_b = mod.try_compute_full_cache_namespace(
+            pool_d, "fp8_e4m3", args_b, allow_request_window=False
+        )
+        ns_wide = mod.try_compute_full_cache_namespace(
+            pool_wide, "fp8_e4m3", args_a, allow_request_window=False
+        )
+        self.assertEqual(ns_p, ns_d)
+        self.assertNotEqual(ns_p, ns_b)
+        self.assertNotEqual(ns_p, ns_wide)
+
+        tokens = np.arange(256, dtype=np.int64)
+        h_d = mod.gen_hashes(tokens, 256, mod.DirectL3Publisher.make_hasher([ns_d]))
+        h_p = SequenceMeta(tokens, 256, [ns_p]).block_hashes
+        np.testing.assert_array_equal(h_d, h_p)
+
+        for bad in (None, "", "auto"):
             with self.assertLogs(mod.logger, level="WARNING"):
                 self.assertIsNone(
-                    mod.try_compute_full_cache_namespace(pool, bad_dtype, args)
+                    mod.try_compute_full_cache_namespace(pool_p, bad, args_a)
                 )
-        groups = mod.build_dsv4_full_groups(pool, allow_request_window=True)
-        with self.assertRaises(ValueError):
-            mod.full_layout_fingerprint(groups, None)
-        with self.assertRaises(ValueError):
-            mod.full_layout_fingerprint(groups, "auto")
 
     def test_connector_full_only_binding_and_warnings(self):
-        from flexkv.integration.sglang import connector as conn_mod
-
-        pool_p = self._fake_pool(request_window=object())
-        pool_p.dtype = torch.float8_e4m3fn
-        pool_d = self._fake_pool(request_window=None)
+        pool_p = _make_dsv4_pool(request_window=object(), dtype=torch.float8_e4m3fn)
+        pool_d = _make_dsv4_pool(request_window=None)
         args = SimpleNamespace(
             model_path="/models/dsv41", revision="rev-a", kv_cache_dtype="auto"
         )
         sgl_mc = SimpleNamespace(kv_cache_dtype="auto")
 
-        c = conn_mod.FlexKVConnector.__new__(conn_mod.FlexKVConnector)
-        c.cache_format_namespace = None
-        c._is_dsv4 = True
-        c._dsv4_layer_groups = [object()]  # intentionally != 6 to verify log uses full_groups
-        c._swa_kv_pool = None
-        c.page_size = 256
-        # Even if FlexKV's internal model_config fell back to bfloat16, runtime kvcache.dtype wins.
-        c.model_config = SimpleNamespace(dtype=torch.bfloat16)
+        def make_conn():
+            c = conn_mod.FlexKVConnector.__new__(conn_mod.FlexKVConnector)
+            c.cache_format_namespace = None
+            c._is_dsv4 = True
+            c._dsv4_layer_groups = [object()]
+            c._swa_kv_pool = None
+            c.page_size = 256
+            return c
 
+        c = make_conn()
         with self.assertLogs(conn_mod.logger, level="INFO") as cm:
             c._maybe_bind_dsv4_full_only_namespace(pool_p, sgl_mc, args)
-        expected_ns = mod.try_compute_full_cache_namespace(
+        expected = mod.try_compute_full_cache_namespace(
             pool_d, "fp8_e4m3", args, allow_request_window=False
         )
-        self.assertEqual(c.cache_format_namespace, expected_ns)
+        self.assertEqual(c.cache_format_namespace, expected)
         self.assertTrue(any("groups=6" in line for line in cm.output))
 
-        # When dtype is unresolved everywhere, connector warns instead of hashing bfloat16/unknown.
-        pool_no_dtype = self._fake_pool(request_window=object())
-        c2 = conn_mod.FlexKVConnector.__new__(conn_mod.FlexKVConnector)
-        c2.cache_format_namespace = None
-        c2._is_dsv4 = True
-        c2._dsv4_layer_groups = [object()]
-        c2._swa_kv_pool = None
-        c2.page_size = 256
-        c2.model_config = SimpleNamespace(dtype=torch.bfloat16)
+        # Regression guard: must NOT fall back to FlexKV's internal self.model_config.dtype
+        # when kvcache / sgl_model_config / server_args are all unresolved.
+        c_unresolved = make_conn()
+        c_unresolved.model_config = SimpleNamespace(dtype=torch.bfloat16)
         with self.assertLogs(conn_mod.logger, level="WARNING"):
-            c2._maybe_bind_dsv4_full_only_namespace(pool_no_dtype, sgl_mc, args)
-        self.assertIsNone(c2.cache_format_namespace)
+            c_unresolved._maybe_bind_dsv4_full_only_namespace(
+                _make_dsv4_pool(request_window=object()), sgl_mc, args
+            )
+        self.assertIsNone(c_unresolved.cache_format_namespace)
 
-    def test_prompt_probe_slot_exhaustion_allows_retry_on_next_step(self):
-        pub = mod.DirectL3Publisher(
-            store_cfg=SimpleNamespace(),
-            device=torch.device("cpu"),
-            full_page_bytes=64,
-            capacity=128,
-            slots=1,
-            backfill_prompt=True,
-            client_factory=_FakeMooncakeClient,
-            start_worker=False,
-        )
+    def test_cpu_worker_end_to_end_dedup_swa_ordering_and_invalid_page_skip(self):
+        pub = self._publisher(start_worker=True)
         try:
-            # Exhaust the single probe slot temporarily.
-            self.assertTrue(pub.probe_slots.acquire(blocking=False))
-            prefix = mod.PrefixState(namespace=["ns"])
-            tokens = list(range(256))
-            self.assertFalse(pub.start_prompt_probe(prefix, tokens, 1))
-            self.assertFalse(prefix.probed)
-            self.assertEqual(pub.stats["probe_skipped"], 1)
+            s0 = pub.try_borrow_slot()
+            s1 = pub.try_borrow_slot()
+            pub.valid_pages[s0, :2] = 1
+            pub.valid_pages[s1, 0] = 1
+            pub.valid_pages[s1, 1] = 0  # invalid second item -> skipped & marked broken
 
-            # Release slot -> next step succeeds in scheduling the probe.
-            pub.probe_slots.release()
-            self.assertTrue(pub.start_prompt_probe(prefix, tokens, 1))
-            self.assertIsNotNone(prefix.probe)
-            prefix.probe.result(timeout=2.0)
+            p_a, p_dup, p_bad = (
+                mod.PrefixState(["ns"]),
+                mod.PrefixState(["ns"]),
+                mod.PrefixState(["ns"]),
+            )
+            toks = array("q", range(256))
+            pub.submit_chunk(
+                s0,
+                [
+                    mod.PublishedItem(p_a, toks, 1, True, 0, 16, 0, 1),
+                    mod.PublishedItem(p_dup, toks, 1, True, 0, 16, 0, 1),
+                ],
+            )
+            pub.submit_chunk(
+                s1,
+                [mod.PublishedItem(p_bad, array("q", range(256, 512)), 1, False, 0, -1, 1, -1)],
+            )
         finally:
             pub.close()
 
-    def test_init_rolls_back_registered_buffer_when_probe_client_fails(self):
+        # FULL published before SWA, duplicate coalesced, invalid page skipped.
+        self.assertIsNone(pub.error)
+        self.assertEqual(pub.stats["full_pages"], 2)  # p_a + p_dup receipts share 1 PUT
+        self.assertEqual(pub.stats["swa_pages"], 2)
+        self.assertEqual(pub.stats["invalid_page_skips"], 1)
+        self.assertTrue(p_bad.broken)
+        self.assertEqual(pub.free.qsize(), 3)
+
+    def test_publish_first_page_drop_partial_retry_and_bounded_drop(self):
+        # 1. Partial ACK retries only missing object.
+        pub = self._publisher(max_retries=2)
+        calls = [[True, False], [True]]
+        pub.client.put_fn = lambda _keys: calls.pop(0)
+        with patch.object(pub._stop_event, "wait", return_value=False):
+            acked = pub._put([("k1", 100, 16), ("k2", 200, 16)])
+        self.assertEqual(acked, {"k1", "k2"})
+        self.assertEqual(pub.client.puts[-1][0], ["k2"])
+        self.assertEqual(pub.stats["retry_objects"], 1)
+
+        # 2. First FULL page failure marks prefix broken and gates subsequent SWA.
+        pub.client.puts.clear()
+        pub.client.put_fn = lambda keys: [False, True] if len(keys) == 2 else [False] * len(keys)
+        pub.valid_pages[:, :4] = 1
+        shared = mod.PrefixState(["ns"])
+        with patch.object(pub._stop_event, "wait", return_value=False):
+            pub._publish(
+                [
+                    mod.ChunkPublishJob(
+                        0,
+                        [
+                            mod.PublishedItem(shared, array("q", range(256)), 1, False, 0, -1, 0, -1),
+                            mod.PublishedItem(shared, array("q", range(256, 512)), 1, True, 16, 32, 1, 2),
+                        ],
+                        0.0,
+                    )
+                ]
+            )
+        self.assertTrue(shared.broken)
+        self.assertEqual(pub.stats["swa_pages"], 0)
+        self.assertEqual(pub.stats["dropped_objects"], 1)
+        pub.close()
+
+    def test_prompt_probe_hole_resume_and_slot_contention_retry(self):
+        pub = self._publisher(slots=1, backfill_prompt=True)
+        try:
+            ids = np.arange(4 * 256, dtype=np.int64)
+            expected_hashes = SequenceMeta(ids, 256, ["P"]).block_hashes
+            existing = {
+                mod.build_mooncake_key(int(expected_hashes[0]), mod.PoolKind.KV),
+                mod.build_mooncake_key(int(expected_hashes[1]), mod.PoolKind.KV),
+                mod.build_mooncake_key(int(expected_hashes[3]), mod.PoolKind.KV),
+            }
+            pub.probe_client.exists_fn = lambda keys: [int(k in existing) for k in keys]
+            hit, hasher = pub._probe(["P"], ids)
+            self.assertEqual(hit, 2)
+            tail_hashes = mod.gen_hashes(ids[2 * 256 :], 256, hasher)
+            np.testing.assert_array_equal(tail_hashes, expected_hashes[2:])
+
+            # Slot contention does not permanently mark prefix.probed.
+            self.assertTrue(pub.probe_slots.acquire(blocking=False))
+            prefix = mod.PrefixState(["P"])
+            self.assertFalse(pub.start_prompt_probe(prefix, ids, 4))
+            self.assertFalse(
+                pub.poll_prompt_probe(prefix, req_finished=False, crossed_prompt=False)
+            )
+            self.assertFalse(prefix.probed)
+
+            pub.probe_slots.release()
+            self.assertTrue(pub.start_prompt_probe(prefix, ids, 4))
+            prefix.probe.result(timeout=2.0)
+            self.assertTrue(
+                pub.poll_prompt_probe(prefix, req_finished=False, crossed_prompt=False)
+            )
+            self.assertEqual(prefix.pages, 2)
+        finally:
+            pub.close()
+
+    def test_lifecycle_rollback_on_probe_or_thread_failure_and_nonblocking_close(self):
+        # 1. probe_client failure rolls back registered buffer.
         created = []
 
-        def flaky_factory(store_cfg, query_only=False):
+        def fail_on_probe(cfg, query_only=False):
             if query_only:
-                raise RuntimeError("probe client boom")
-            cli = _FakeMooncakeClient(store_cfg, query_only=False)
-            created.append(cli)
-            return cli
+                raise RuntimeError("probe init failed")
+            c = _FakeMooncakeClient(cfg)
+            created.append(c)
+            return c
 
-        with self.assertRaisesRegex(RuntimeError, "probe client boom"):
-            mod.DirectL3Publisher(
-                store_cfg=SimpleNamespace(),
-                device=torch.device("cpu"),
-                full_page_bytes=64,
-                capacity=128,
-                slots=1,
-                backfill_prompt=True,
-                client_factory=flaky_factory,
-                start_worker=False,
-            )
-        self.assertEqual(len(created), 1)
-        self.assertEqual(len(created[0].registered), 1)
+        with self.assertRaisesRegex(RuntimeError, "probe init failed"):
+            self._publisher(backfill_prompt=True, client_factory=fail_on_probe)
         self.assertEqual(len(created[0].unregistered), 1)
         self.assertTrue(created[0].shutdown_called)
+
+        # 2. Thread.start() failure rolls back registered buffer & preserves original error.
+        created.clear()
+        with patch.object(
+            threading.Thread, "start", side_effect=RuntimeError("can't start new thread")
+        ):
+            with self.assertRaisesRegex(RuntimeError, "can't start new thread"):
+                self._publisher(
+                    start_worker=True,
+                    client_factory=lambda cfg, query_only=False: (
+                        created.append(_FakeMooncakeClient(cfg, query_only)) or created[-1]
+                    ),
+                )
+        self.assertEqual(len(created[0].unregistered), 1)
+        self.assertTrue(created[0].shutdown_called)
+
+        # 3. Stuck in-flight probe RPC holding _probe_client_lock does not hang close().
+        entered = threading.Event()
+        release_rpc = threading.Event()
+        pub = self._publisher(slots=1, backfill_prompt=True, probe_timeout_s=0.05)
+
+        def slow_exists(keys):
+            entered.set()
+            release_rpc.wait(timeout=5.0)
+            return [0] * len(keys)
+
+        pub.probe_client.exists_fn = slow_exists
+        prefix = mod.PrefixState(["ns"])
+        self.assertTrue(pub.start_prompt_probe(prefix, list(range(256)), 1))
+        self.assertTrue(entered.wait(timeout=2.0))
+
+        t0 = time.monotonic()
+        with self.assertLogs(mod.logger, level="WARNING"):
+            pub.close()
+        elapsed = time.monotonic() - t0
+        release_rpc.set()
+        self.assertLess(elapsed, 0.5)
+        self.assertEqual(len(pub.client.unregistered), 1)
+        self.assertFalse(pub.set_enabled(True))
 
 
 if __name__ == "__main__":

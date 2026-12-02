@@ -44,13 +44,13 @@ STORE_BATCH = 8
 FULL_CACHE_NAMESPACE_PREFIX = "sglang-full-cache-v1:"
 
 
-def normalize_kv_dtype(dtype: Any) -> str:
-    """Canonicalize torch.dtype or string KV cache dtypes across P and D."""
+def normalize_kv_dtype(dtype: Any) -> str | None:
+    """Canonicalize torch.dtype or string KV cache dtypes; return None if unresolved."""
     if dtype is None:
-        return "unknown"
+        return None
     raw = str(dtype).strip().lower()
     if not raw or raw == "auto":
-        return "unknown"
+        return None
     if raw.startswith("torch."):
         raw = raw[len("torch.") :]
     if raw in ("fp8_e4m3", "fp8_e4m3fn", "float8_e4m3fn", "float8_e4m3fnuz"):
@@ -70,7 +70,7 @@ def resolve_kv_cache_dtype(*candidates: Any) -> str | None:
     """Return the first concrete canonical KV cache dtype, skipping None/'auto'."""
     for candidate in candidates:
         norm = normalize_kv_dtype(candidate)
-        if norm != "unknown":
+        if norm is not None:
             return norm
     return None
 
@@ -426,10 +426,11 @@ class DirectL3Publisher:
                 self.probe_slots = threading.BoundedSemaphore(self.slots)
 
             if start_worker:
-                self.thread = threading.Thread(
+                worker = threading.Thread(
                     target=self._write_loop, daemon=True, name="decode-flexkv-l3"
                 )
-                self.thread.start()
+                worker.start()
+                self.thread = worker
         except Exception:
             self.close()
             raise
@@ -831,12 +832,15 @@ class DirectL3Publisher:
 
     def _write_loop(self) -> None:
         try:
-            torch.cuda.set_device(self.device)
+            if self.device.type == "cuda" and torch.cuda.is_available():
+                torch.cuda.set_device(self.device)
             while True:
                 first = self.pending.get()
                 if first is None:
                     return
-                self.events[first.slot].synchronize()
+                first_ev = self.events[first.slot]
+                if first_ev is not None:
+                    first_ev.synchronize()
                 jobs = [first]
                 closing = False
                 for _ in range(self.store_batch - 1):
@@ -848,8 +852,10 @@ class DirectL3Publisher:
                         closing = True
                         break
                     jobs.append(job)
-                if len(jobs) > 1 and not self.events[jobs[-1].slot].query():
-                    self.events[jobs[-1].slot].synchronize()
+                if len(jobs) > 1:
+                    last_ev = self.events[jobs[-1].slot]
+                    if last_ev is not None and not last_ev.query():
+                        last_ev.synchronize()
                 self._publish(jobs)
                 if closing:
                     return
@@ -920,9 +926,9 @@ class DirectL3Publisher:
         if self.probes is not None:
             self.probes.shutdown(wait=False, cancel_futures=True)
         self.pending.put(None)
-        if self.thread is not None:
-            self.thread.join(timeout=10.0)
         try:
+            if self.thread is not None and self.thread.ident is not None:
+                self.thread.join(timeout=10.0)
             if self.strict and self.error:
                 raise RuntimeError(f"Direct L3 drain failed: {self.error}")
         finally:
@@ -931,7 +937,12 @@ class DirectL3Publisher:
                     stream.synchronize()
                 except Exception:
                     logger.exception("Direct L3 stream sync failed during close")
-            if self.thread is None or not self.thread.is_alive():
+            thread_alive = (
+                self.thread is not None
+                and self.thread.ident is not None
+                and self.thread.is_alive()
+            )
+            if not thread_alive:
                 if self.client is not None:
                     try:
                         with self._client_lock:
@@ -942,14 +953,23 @@ class DirectL3Publisher:
                     except Exception:
                         logger.exception("Direct L3 client teardown failed during close")
                 if self.probe_client is not None:
-                    try:
-                        with self._probe_client_lock:
+                    probe_lock_timeout = max(0.05, min(0.5, self.probe_timeout_s))
+                    if self._probe_client_lock.acquire(timeout=probe_lock_timeout):
+                        try:
                             shutdown_fn = getattr(
                                 self.probe_client, "shutdown_get_workers", None
                             )
                             if callable(shutdown_fn):
                                 shutdown_fn()
-                    except Exception:
-                        logger.exception(
-                            "Direct L3 probe client teardown failed during close"
+                        except Exception:
+                            logger.exception(
+                                "Direct L3 probe client teardown failed during close"
+                            )
+                        finally:
+                            self._probe_client_lock.release()
+                    else:
+                        logger.warning(
+                            "Skipping Direct L3 probe client teardown: "
+                            "probe RPC still in flight after %.3fs",
+                            probe_lock_timeout,
                         )
