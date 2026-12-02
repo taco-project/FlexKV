@@ -209,7 +209,9 @@ def flush_batched_mappings(connector: FlexKVConnector, request_ids: List[str]) -
             else:
                 counter.register_task_with_explicit_counter_id(task_id, producer_id)
             counter.set_consumer(task_id)
-            registered[-1] = (task_id, True)
+            # Release Cython builds use wraparound=False: a negative index
+            # would write to ob_item[-1] and DECREF a dangling PyObject*.
+            registered[index] = (task_id, True)
             if counter.events[producer_id].pending_transfers() != index + 1:
                 raise RuntimeError("Layerwise counter changed during registration")
         if members:
