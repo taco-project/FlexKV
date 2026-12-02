@@ -45,7 +45,13 @@ FULL_CACHE_NAMESPACE_PREFIX = "sglang-full-cache-v1:"
 
 
 def normalize_kv_dtype(dtype: Any) -> str | None:
-    """Canonicalize torch.dtype or string KV cache dtypes; return None if unresolved."""
+    """Canonicalize torch.dtype or string KV cache dtypes; return None if unresolved.
+
+    IEEE FP8 (``float8_e4m3fn`` / ``float8_e5m2``) and AMD CDNA3 FNUZ FP8
+    (``float8_e4m3fnuz`` / ``float8_e5m2fnuz``) keep distinct canonical names
+    because physical KV buffers are stored as raw ``uint8`` bytes with incompatible
+    exponent bias / NaN encodings (e.g. ``0x38`` decodes to ``1.0`` vs ``0.5``).
+    """
     if dtype is None:
         return None
     raw = str(dtype).strip().lower()
@@ -53,9 +59,13 @@ def normalize_kv_dtype(dtype: Any) -> str | None:
         return None
     if raw.startswith("torch."):
         raw = raw[len("torch.") :]
-    if raw in ("fp8_e4m3", "fp8_e4m3fn", "float8_e4m3fn", "float8_e4m3fnuz"):
+    if raw in ("fp8_e4m3fnuz", "float8_e4m3fnuz"):
+        return "fp8_e4m3fnuz"
+    if raw in ("fp8_e4m3", "fp8_e4m3fn", "float8_e4m3fn"):
         return "fp8_e4m3"
-    if raw in ("fp8_e5m2", "float8_e5m2", "float8_e5m2fnuz"):
+    if raw in ("fp8_e5m2fnuz", "float8_e5m2fnuz"):
+        return "fp8_e5m2fnuz"
+    if raw in ("fp8_e5m2", "fp8_e5m2fn", "float8_e5m2"):
         return "fp8_e5m2"
     if raw in ("bf16", "bfloat16"):
         return "bfloat16"
@@ -64,6 +74,20 @@ def normalize_kv_dtype(dtype: Any) -> str | None:
     if raw in ("fp32", "float32", "float"):
         return "float32"
     return raw
+
+
+def extract_pool_kv_dtype(target: Any) -> str | None:
+    """Extract the concrete canonical KV dtype from a pool or its split sub-pools."""
+    norm = normalize_kv_dtype(getattr(target, "dtype", None))
+    if norm is not None:
+        return norm
+    kv_pools = getattr(target, "kv_pools", None)
+    if isinstance(kv_pools, dict):
+        for sub in kv_pools.values():
+            sub_norm = normalize_kv_dtype(getattr(sub, "dtype", None))
+            if sub_norm is not None:
+                return sub_norm
+    return None
 
 
 def resolve_kv_cache_dtype(*candidates: Any) -> str | None:
@@ -222,7 +246,10 @@ def try_compute_full_cache_namespace(
     allow_request_window: bool = True,
 ) -> str | None:
     """Compute the shared versioned FULL-only namespace, or None if unsupported."""
-    canon_dtype = resolve_kv_cache_dtype(resolved_dtype)
+    pool_dtype = extract_pool_kv_dtype(target)
+    canon_dtype = resolve_kv_cache_dtype(resolved_dtype, pool_dtype)
+    if canon_dtype in ("fp8_e4m3", "fp8_e5m2") and pool_dtype == f"{canon_dtype}fnuz":
+        canon_dtype = pool_dtype
     if canon_dtype is None:
         logger.warning(
             "Skipping FULL-only DSv4 cache namespace: unresolved kv_cache_dtype=%r",
@@ -528,13 +555,19 @@ class DirectL3Publisher:
         block: bool | None = None,
         default_wait_s: float = 5.0,
     ) -> int | None:
-        """Borrow a pinned host slot; returns None on non-blocking exhaustion."""
+        """Borrow a pinned host slot; returns None if closed, faulted, or exhausted."""
+        if getattr(self, "_closed", False):
+            return None
         if self.error:
             if self.strict:
                 raise RuntimeError(f"Direct L3 write failed: {self.error}")
             return None
         try:
-            return self.free.get_nowait()
+            slot = self.free.get_nowait()
+            if getattr(self, "_closed", False):
+                self.free.put(slot)
+                return None
+            return slot
         except queue.Empty:
             pass
         should_block = (
@@ -556,6 +589,8 @@ class DirectL3Publisher:
         while time.monotonic() < deadline and (
             stop_event is None or not stop_event.is_set()
         ):
+            if getattr(self, "_closed", False):
+                return None
             if self.error:
                 if self.strict:
                     raise RuntimeError(f"Direct L3 write failed: {self.error}")
@@ -566,6 +601,14 @@ class DirectL3Publisher:
                 )
             except queue.Empty:
                 continue
+            if getattr(self, "_closed", False):
+                self.free.put(slot)
+                return None
+            if self.error:
+                self.free.put(slot)
+                if self.strict:
+                    raise RuntimeError(f"Direct L3 write failed: {self.error}")
+                return None
             with self.lock:
                 self.stats["backpressure_events"] += 1
                 self.stats["backpressure_ms"] += (time.monotonic() - started) * 1000
@@ -583,9 +626,22 @@ class DirectL3Publisher:
         slot: int,
         items: list[PublishedItem],
         enqueued_at: float | None = None,
-    ) -> None:
+    ) -> bool:
+        """Hand off ``slot`` to the background publisher.
+
+        Always takes ownership of ``slot``. If the publisher is already closed
+        or faulted, marks each item's prefix broken, returns ``slot`` to
+        ``self.free`` immediately, leaves ``stats['pending']`` unchanged, and
+        returns ``False`` (callers must not call ``return_slot`` again).
+        """
         now = time.monotonic() if enqueued_at is None else enqueued_at
         with self.lock:
+            if self._closed or self.error is not None:
+                for item in items:
+                    item.prefix.broken = True
+                if self.free is not None:
+                    self.free.put(slot)
+                return False
             self.stats["submitted"] += len(items)
             self.stats["pending"] += 1
             if len(items) > 1:
@@ -593,7 +649,8 @@ class DirectL3Publisher:
             self.stats["high_water_slots"] = max(
                 self.stats["high_water_slots"], self.stats["pending"]
             )
-        self.pending.put(ChunkPublishJob(slot, items, now))
+            self.pending.put(ChunkPublishJob(slot, items, now))
+            return True
 
     def start_prompt_probe(
         self,
@@ -768,8 +825,17 @@ class DirectL3Publisher:
                     state = item.prefix
                     if state.broken:
                         continue
+                    try:
+                        token_arr = np.frombuffer(item.tokens, dtype=np.int64)
+                    except (TypeError, ValueError) as exc:
+                        state.broken = True
+                        raise RuntimeError(
+                            f"ChunkItem(slot={job.slot}) has invalid int64 token buffer"
+                        ) from exc
+                    expected_tokens = item.pages * self.page_size
                     if (
-                        item.pages < 0
+                        item.pages <= 0
+                        or token_arr.size != expected_tokens
                         or item.valid_off < 0
                         or item.valid_off + item.pages > self.max_valid_flags
                         or item.swa_valid_idx >= self.max_valid_flags
@@ -784,7 +850,8 @@ class DirectL3Publisher:
                     ):
                         state.broken = True
                         raise RuntimeError(
-                            f"ChunkItem(slot={job.slot}) exceeds slot/valid-flag bounds: "
+                            f"ChunkItem(slot={job.slot}) exceeds slot/valid-flag/token bounds: "
+                            f"pages={item.pages}, tokens={token_arr.size} (expected {expected_tokens}), "
                             f"valid={item.valid_off}+{item.pages}/{self.max_valid_flags}, "
                             f"swa_valid_idx={item.swa_valid_idx}, "
                             f"full_off={item.full_off}, swa_off={item.swa_off}, "
@@ -812,10 +879,15 @@ class DirectL3Publisher:
                         continue
                     hasher = self._ensure_hasher(state)
                     hashes = gen_hashes(
-                        np.frombuffer(item.tokens, dtype=np.int64),
+                        token_arr,
                         self.page_size,
                         hasher,
                     )
+                    if len(hashes) != item.pages:
+                        state.broken = True
+                        raise RuntimeError(
+                            f"ChunkItem(slot={job.slot}) produced {len(hashes)} hashes for {item.pages} pages"
+                        )
                     full_objs = [
                         (
                             build_mooncake_key(int(h), PoolKind.KV),
@@ -1054,11 +1126,11 @@ class DirectL3Publisher:
             first_close = not self._closed
             self._closed = True
             self.enabled = False
-        if first_close:
-            self._stop_event.set()
-            if self.probes is not None:
-                self.probes.shutdown(wait=False, cancel_futures=True)
-            self.pending.put(None)
+            if first_close:
+                self._stop_event.set()
+                self.pending.put(None)
+        if first_close and self.probes is not None:
+            self.probes.shutdown(wait=False, cancel_futures=True)
         thread_alive = False
         try:
             if self.thread is not None and self.thread.ident is not None:

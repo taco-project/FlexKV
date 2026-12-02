@@ -95,12 +95,19 @@ class TestDirectL3Publisher(unittest.TestCase):
         self.assertIsNone(mod.normalize_kv_dtype(""))
         self.assertIsNone(mod.normalize_kv_dtype("auto"))
         self.assertEqual(mod.normalize_kv_dtype(torch.float8_e4m3fn), "fp8_e4m3")
+        self.assertEqual(mod.normalize_kv_dtype(torch.float8_e4m3fnuz), "fp8_e4m3fnuz")
+        self.assertEqual(mod.normalize_kv_dtype(torch.float8_e5m2), "fp8_e5m2")
+        self.assertEqual(mod.normalize_kv_dtype(torch.float8_e5m2fnuz), "fp8_e5m2fnuz")
         self.assertEqual(
             mod.resolve_kv_cache_dtype(None, "auto", torch.float8_e4m3fn), "fp8_e4m3"
+        )
+        self.assertEqual(
+            mod.resolve_kv_cache_dtype(None, "auto", torch.float8_e4m3fnuz), "fp8_e4m3fnuz"
         )
 
         pool_p = _make_dsv4_pool(request_window=object())
         pool_d = _make_dsv4_pool(request_window=None)
+        pool_fnuz = _make_dsv4_pool(request_window=None, dtype=torch.float8_e4m3fnuz)
         pool_wide = _make_dsv4_pool(request_window=None, width=640)
 
         with self.assertRaises(ValueError):
@@ -115,6 +122,18 @@ class TestDirectL3Publisher(unittest.TestCase):
         ns_d = mod.try_compute_full_cache_namespace(
             pool_d, "fp8_e4m3", args_a, allow_request_window=False
         )
+        ns_e4m3_fnuz = mod.try_compute_full_cache_namespace(
+            pool_d, torch.float8_e4m3fnuz, args_a, allow_request_window=False
+        )
+        ns_e4m3_fnuz_via_cli = mod.try_compute_full_cache_namespace(
+            pool_fnuz, "fp8_e4m3", args_a, allow_request_window=False
+        )
+        ns_e5m2 = mod.try_compute_full_cache_namespace(
+            pool_d, torch.float8_e5m2, args_a, allow_request_window=False
+        )
+        ns_e5m2_fnuz = mod.try_compute_full_cache_namespace(
+            pool_d, torch.float8_e5m2fnuz, args_a, allow_request_window=False
+        )
         ns_b = mod.try_compute_full_cache_namespace(
             pool_d, "fp8_e4m3", args_b, allow_request_window=False
         )
@@ -122,6 +141,10 @@ class TestDirectL3Publisher(unittest.TestCase):
             pool_wide, "fp8_e4m3", args_a, allow_request_window=False
         )
         self.assertEqual(ns_p, ns_d)
+        self.assertNotEqual(ns_p, ns_e4m3_fnuz)
+        self.assertEqual(ns_e4m3_fnuz, ns_e4m3_fnuz_via_cli)
+        self.assertNotEqual(ns_e5m2, ns_e5m2_fnuz)
+        self.assertNotEqual(ns_p, ns_e5m2)
         self.assertNotEqual(ns_p, ns_b)
         self.assertNotEqual(ns_p, ns_wide)
 
@@ -250,7 +273,7 @@ class TestDirectL3Publisher(unittest.TestCase):
         with pub.lock:
             pub.stats["pending"] = 1
         oob_prefix = mod.PrefixState(["ns"])
-        with self.assertRaisesRegex(RuntimeError, "exceeds slot/valid-flag bounds"):
+        with self.assertRaisesRegex(RuntimeError, "exceeds slot/valid-flag/token bounds"):
             pub._publish(
                 [
                     mod.ChunkPublishJob(
@@ -272,9 +295,45 @@ class TestDirectL3Publisher(unittest.TestCase):
                 ]
             )
         self.assertTrue(oob_prefix.broken)
+        self.assertIsNone(oob_prefix.hasher)
         self.assertEqual(len(pub.client.puts), 0)
         self.assertEqual(pub.stats["pending"], 0)
         self.assertEqual(pub.free.qsize(), 3)
+
+        # 4. Token-count vs item.pages mismatch (e.g. pages=1 with 512 tokens, or pages=0)
+        #    fails before _ensure_hasher mutates prefix.hasher and never invokes batch_put.
+        for bad_pages, bad_tok_len in ((1, 512), (0, 0)):
+            mismatch_slot = pub.try_borrow_slot()
+            pub.valid_pages[mismatch_slot, :] = 1
+            with pub.lock:
+                pub.stats["pending"] = 1
+            mismatch_prefix = mod.PrefixState(["ns"])
+            with self.assertRaisesRegex(RuntimeError, "exceeds slot/valid-flag/token bounds"):
+                pub._publish(
+                    [
+                        mod.ChunkPublishJob(
+                            mismatch_slot,
+                            [
+                                mod.PublishedItem(
+                                    mismatch_prefix,
+                                    array("q", range(bad_tok_len)),
+                                    bad_pages,
+                                    False,
+                                    0,
+                                    -1,
+                                    0,
+                                    -1,
+                                )
+                            ],
+                            0.0,
+                        )
+                    ]
+                )
+            self.assertTrue(mismatch_prefix.broken)
+            self.assertIsNone(mismatch_prefix.hasher)
+            self.assertEqual(len(pub.client.puts), 0)
+            self.assertEqual(pub.stats["pending"], 0)
+            self.assertEqual(pub.free.qsize(), 3)
 
         pub.strict = True
         strict_slot = pub.try_borrow_slot()
@@ -451,7 +510,25 @@ class TestDirectL3Publisher(unittest.TestCase):
         flaky_pub.close()
         self.assertEqual(attempts, 2)
 
-        # 6. Subprocess normal exit is NOT delayed by an in-flight daemon probe RPC.
+        # 6. Borrow -> close() -> submit_chunk race rejects late submit cleanly:
+        #    returns slot to free, leaves pending==0, marks prefix broken, and
+        #    try_borrow_slot() after close() returns None without depleting free.
+        race_pub = self._publisher(slots=2, start_worker=True)
+        borrowed_before_close = race_pub.try_borrow_slot()
+        self.assertIsNotNone(borrowed_before_close)
+        race_pub.close()
+        self.assertIsNone(race_pub.try_borrow_slot())
+        late_prefix = mod.PrefixState(["ns"])
+        accepted = race_pub.submit_chunk(
+            borrowed_before_close,
+            [mod.PublishedItem(late_prefix, array("q", range(256)), 1, False, 0, -1, 0, -1)],
+        )
+        self.assertFalse(accepted)
+        self.assertTrue(late_prefix.broken)
+        self.assertEqual(race_pub.stats["pending"], 0)
+        self.assertEqual(race_pub.free.qsize(), 2)
+
+        # 7. Subprocess normal exit is NOT delayed by an in-flight daemon probe RPC.
         import subprocess
         import sys
 

@@ -659,13 +659,14 @@ class FlexKVConnector:
             return
         from flexkv.integration.sglang.direct_l3_publisher import (
             build_dsv4_full_groups,
+            extract_pool_kv_dtype,
             full_cache_format_namespace,
             full_layout_fingerprint,
             resolve_kv_cache_dtype,
         )
 
         resolved_dtype = resolve_kv_cache_dtype(
-            getattr(kvcache, "dtype", None),
+            extract_pool_kv_dtype(kvcache),
             getattr(sgl_model_config, "kv_cache_dtype", None),
             getattr(server_args, "kv_cache_dtype", None),
         )
