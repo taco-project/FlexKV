@@ -1130,6 +1130,7 @@ class FlexKVConnector:
                     prepared.task_id, prepared.producer_id, transfer_added=True
                 )
             del self._prepared_layerwise_loads[rid]
+            self._release_prefetch_result(rid)
             self._log_cache_op(prepared.context, "complete", "cancelled",
                                reason="prepared_layerwise_cancel")
         fkv_task_id = self._pending_lookups.pop(rid, -1)
@@ -1504,6 +1505,7 @@ class FlexKVConnector:
                 producer_id=producer_id,
                 error=local_error or "another rank rejected the pre-launch state",
             )
+            self._release_prefetch_result(rid)
             return 0, -1
 
         self._log_cache_op(
@@ -2948,10 +2950,11 @@ class FlexKVConnector:
             self._queued_prefetch_fallback_jobs = payload["fallback_jobs"]
         if "recs_metrics" in payload:
             self._queued_prefetch_recs_metrics = payload["recs_metrics"]
+        job_updates: list[tuple[str, int, bool]] = []
         for rid in payload.get("retired", ()):
             old_ready = self._queued_prefetch_ready.pop(rid, None)
             if old_ready is not None and self._sync_ctx.is_sync_leader:
-                self._remember_queued_prefetch_job(rid, old_ready[0], retained=True)
+                job_updates.append((rid, old_ready[0], True))
             self._prefetch_loaded_tokens.pop(rid, None)
             self._prefetch_loaded_spans.pop(rid, None)
         for rid, record in payload.get("ready", {}).items():
@@ -2960,14 +2963,21 @@ class FlexKVConnector:
             self._prefetch_loaded_tokens[rid] = sum(end - start for start, end in spans)
             self._prefetch_loaded_spans[rid] = spans
             if self._sync_ctx.is_sync_leader:
-                self._remember_queued_prefetch_job(rid, record[0], retained=True)
+                job_updates.append((rid, record[0], True))
         if self._sync_ctx.is_sync_leader:
-            for rid, job_id in getattr(self, "_queued_prefetch_fallback_jobs", {}).items():
-                self._remember_queued_prefetch_job(rid, job_id, retained=True)
-            for rid, job_id in getattr(self, "_queued_prefetch_pending", {}).items():
-                self._remember_queued_prefetch_job(rid, job_id, retained=False)
+            if "fallback_jobs" in payload:
+                for rid, job_id in payload["fallback_jobs"].items():
+                    job_updates.append((rid, job_id, True))
+            if "pending" in payload:
+                for rid, job_id in payload["pending"].items():
+                    job_updates.append((rid, job_id, False))
+            if job_updates:
+                self._remember_queued_prefetch_jobs(job_updates)
 
     def _remember_queued_prefetch_job(self, rid: str, job_id: int, *, retained: bool) -> None:
+        self._remember_queued_prefetch_jobs(((rid, job_id, retained),))
+
+    def _remember_queued_prefetch_jobs(self, updates) -> None:
         max_sessions = int(
             getattr(
                 getattr(getattr(self, "_queued_prefetch", None), "_coordinator", None),
@@ -2979,30 +2989,31 @@ class FlexKVConnector:
         cap = max(2048, max_sessions * 4)
         with getattr(self, "_queued_prefetch_cmd_lock", None) or nullcontext():
             known = self.__dict__.setdefault("_queued_prefetch_known_jobs", OrderedDict())
-            known[rid] = job_id
-            known.move_to_end(rid)
+            retained_map = self.__dict__.setdefault("_queued_prefetch_retained_jobs", OrderedDict())
+            for rid, job_id, retained in updates:
+                known[rid] = job_id
+                known.move_to_end(rid)
+                if retained:
+                    old_job = retained_map.get(rid)
+                    if old_job is not None and old_job != job_id:
+                        self._queued_prefetch_releases.add(old_job)
+                    retained_map[rid] = job_id
+                    retained_map.move_to_end(rid)
             while len(known) > cap:
                 known.popitem(last=False)
-            if retained:
-                retained_map = self.__dict__.setdefault("_queued_prefetch_retained_jobs", OrderedDict())
-                old_job = retained_map.get(rid)
-                if old_job is not None and old_job != job_id:
-                    self._queued_prefetch_releases.add(old_job)
-                retained_map[rid] = job_id
-                retained_map.move_to_end(rid)
-                while len(retained_map) > cap:
-                    evicted_rid, evicted_job = retained_map.popitem(last=False)
-                    self._queued_prefetch_releases.add(evicted_job)
-                    self._queued_prefetch_evicted_leases = (
-                        getattr(self, "_queued_prefetch_evicted_leases", 0) + 1
-                    )
-                    logger.warning(
-                        "[FlexKV] queued prefetch retained-lease map overflow (cap=%d); "
-                        "auto-releasing oldest rid=%s job_id=%d",
-                        cap,
-                        evicted_rid,
-                        evicted_job,
-                    )
+            while len(retained_map) > cap:
+                evicted_rid, evicted_job = retained_map.popitem(last=False)
+                self._queued_prefetch_releases.add(evicted_job)
+                self._queued_prefetch_evicted_leases = (
+                    getattr(self, "_queued_prefetch_evicted_leases", 0) + 1
+                )
+                logger.warning(
+                    "[FlexKV] queued prefetch retained-lease map overflow (cap=%d); "
+                    "auto-releasing oldest rid=%s job_id=%d",
+                    cap,
+                    evicted_rid,
+                    evicted_job,
+                )
 
     def queued_prefetch_prefix_end(self, rid: str, query_tokens: int) -> int:
         """Return a replicated planning hint for a fully queried admission key."""

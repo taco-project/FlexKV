@@ -604,6 +604,7 @@ class TransferEngine:
                 pool_kind=PoolKind.KV,
             )
             self.mooncake_store_worker = self.mooncake_store_write_worker
+            self._worker_map[TransferType.H2REMOTE] = self.mooncake_store_write_worker
             if isolate_rw:
                 # Pure-client reader (global_segment_size=0) registers CPU MRs
                 # without duplicating this node's contributed store segment.
@@ -617,10 +618,10 @@ class TransferEngine:
                     cache_config=self.cache_config,
                     pool_kind=PoolKind.KV,
                     override_global_segment_size=0,
+                    read_only=True,
                 )
             else:
                 self.mooncake_store_read_worker = self.mooncake_store_write_worker
-            self._worker_map[TransferType.H2REMOTE] = self.mooncake_store_write_worker
             self._worker_map[TransferType.REMOTE2H] = self.mooncake_store_read_worker
             flexkv_logger.info(
                 "[TransferEngine] mooncake-store workers created for H2REMOTE/REMOTE2H "
@@ -915,6 +916,7 @@ class TransferEngine:
                         override_global_segment_size=0,
                     ))
                 self.swa_mooncake_store_worker = self.swa_mooncake_store_write_worker
+                self._swa_worker_map[TransferType.H2REMOTE] = self.swa_mooncake_store_write_worker
                 if isolate_swa_rw:
                     self.swa_mooncake_store_read_worker: WorkerHandle = (
                         MooncakeStoreTransferWorker.create_worker(
@@ -927,11 +929,11 @@ class TransferEngine:
                             cache_config=self.cache_config,
                             pool_kind=PoolKind.SWA,
                             override_global_segment_size=0,
+                            read_only=True,
                         ))
                 else:
                     self.swa_mooncake_store_read_worker = self.swa_mooncake_store_write_worker
                 self._swa_worker_map[TransferType.REMOTE2H] = self.swa_mooncake_store_read_worker
-                self._swa_worker_map[TransferType.H2REMOTE] = self.swa_mooncake_store_write_worker
                 flexkv_logger.info(
                     "TransferEngine: swa mooncake-store workers initialized "
                     f"(isolated_rw={isolate_swa_rw})")

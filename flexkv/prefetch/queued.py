@@ -268,14 +268,18 @@ class QueuedPrefetch:
     def publish(self):
         """Publish an immutable view when the owner changes session state."""
         coordinator = self._coordinator
+        now = coordinator.clock()
+        circuit_open = bool(
+            not getattr(coordinator, "_breaker_shadow", False)
+            and getattr(coordinator, "is_circuit_open", lambda _now=None: False)(now)
+        )
         epoch = (coordinator.epoch, self._generation)
-        revision = (epoch, coordinator.session_revision)
+        revision = (epoch, coordinator.session_revision, circuit_open)
         if revision == self._published_revision:
             return
         pending, ready, reading, jobs_progress = set(), {}, {}, {}
         formal_queries = 0
         read_p90 = self._p90(coordinator.read_latency)
-        now = coordinator.clock()
         block_size = getattr(coordinator.backend, "block_size", 1)
         block_bytes = getattr(coordinator.backend, "block_bytes", block_size)
         submitted_bytes = 0
@@ -376,11 +380,9 @@ class QueuedPrefetch:
                 partial_fetch_saved_tokens=coordinator.partial_fetch_saved_tokens,
                 fallback_sessions=coordinator.fallback_sessions,
                 deadline_sessions=coordinator.deadline_sessions,
+                max_reserved_bytes=coordinator.max_reserved_bytes,
             ),
-            bool(
-                not getattr(coordinator, "_breaker_shadow", False)
-                and getattr(coordinator, "is_circuit_open", lambda _now=None: False)(now)
-            ),
+            circuit_open,
         )
         self._published_revision = revision
 

@@ -1275,6 +1275,18 @@ class KVTaskEngine(KVTaskManager):
         length = (len(token_ids) // block_size) * block_size
         aligned = token_ids if length == len(token_ids) else token_ids[:length]
         sequence = SequenceMeta(np.asarray(aligned, dtype=np.int64), block_size, namespace)
+        can_admit = getattr(self.cache_engine, "_can_admit_mooncake_remote_put", None)
+        if callable(can_admit) and not can_admit(sequence.num_blocks):
+            from flexkv.common.type import MatchResultAccel
+
+            match = MatchResultAccel(
+                matched_pos=getattr(remote, "MATCHED_POS", "global"),
+                remote_unavailable=True,
+            )
+            if validate_slots is None:
+                return match
+            validate_slots()
+            return PreparedStoreMatch(sequence, match)
         if self._store_lookup_client is None:
             config = MooncakeStoreConfig.from_file(self.cache_config, override_global_segment_size=0)
             if config is None:

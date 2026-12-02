@@ -268,16 +268,33 @@ def _default_metadata_timeout_s() -> float:
 
 
 class _ClientMetadataRPCLane:
-    """Per-client single-flight metadata RPC guard with busy-bypass."""
+    """Per-client single-flight metadata RPC guard on a daemon worker thread."""
 
-    __slots__ = ("lock", "executor", "inflight", "closing", "bypasses")
+    __slots__ = ("cond", "thread", "task", "inflight_done", "closing", "bypasses")
 
     def __init__(self) -> None:
-        self.lock = threading.Lock()
-        self.executor: Optional[ThreadPoolExecutor] = None
-        self.inflight: Optional[Any] = None
+        self.cond = threading.Condition(threading.Lock())
+        self.thread: Optional[threading.Thread] = None
+        self.task: Optional[Tuple[Any, Tuple[Any, ...], threading.Event, List[Any]]] = None
+        self.inflight_done: Optional[threading.Event] = None
         self.closing = False
         self.bypasses = 0
+
+    def _worker_loop(self) -> None:
+        while True:
+            with self.cond:
+                while not self.closing and self.task is None:
+                    self.cond.wait()
+                if self.task is None:
+                    return
+                fn, args, done_ev, box = self.task
+                self.task = None
+            try:
+                box.append((True, fn(*args)))
+            except BaseException as exc:
+                box.append((False, exc))
+            finally:
+                done_ev.set()
 
 
 _METADATA_LANE_INIT_LOCK = threading.Lock()
@@ -288,10 +305,10 @@ def run_client_bounded_metadata_rpc(
 ) -> Tuple[bool, Any]:
     """Run one metadata RPC on ``client`` with a hard timeout and 0ms busy-bypass.
 
-    In normal healthy operation this reuses a single warm worker thread per
-    client without creating threads per call. When an RPC hangs in native C++
-    (e.g. Mooncake Master STW), the first caller times out at ``timeout_s`` and
-    subsequent callers bypass in 0ms until the hung native call drains.
+    Uses a single reusable daemon thread per client rather than
+    ``ThreadPoolExecutor`` so a native C++ RPC wedged on a hung Mooncake Master
+    cannot block Python interpreter shutdown (``atexit``) and works identically
+    across Python 3.10+.
     """
     if timeout_s is None:
         timeout_s = getattr(client, "_metadata_timeout_s", None)
@@ -309,27 +326,29 @@ def run_client_bounded_metadata_rpc(
                 with suppress(Exception):
                     client._bounded_rpc_lane = lane
 
-    with lane.lock:
+    done_ev = threading.Event()
+    box: List[Any] = []
+    with lane.cond:
         if lane.closing:
             return False, None
-        if lane.inflight is not None:
-            if not lane.inflight.done():
+        if lane.inflight_done is not None:
+            if not lane.inflight_done.is_set():
                 lane.bypasses += 1
                 return False, None
-            with suppress(BaseException):
-                lane.inflight.result()
-            lane.inflight = None
-        if lane.executor is None:
-            lane.executor = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="flexkv-mooncake-meta"
+            lane.inflight_done = None
+        lane.task = (fn, args, done_ev, box)
+        lane.inflight_done = done_ev
+        if lane.thread is None or not lane.thread.is_alive():
+            lane.thread = threading.Thread(
+                target=lane._worker_loop,
+                name="flexkv-mooncake-meta",
+                daemon=True,
             )
-        future = lane.executor.submit(fn, *args)
-        lane.inflight = future
+            lane.thread.start()
+        lane.cond.notify()
 
-    try:
-        result = future.result(timeout=timeout_s)
-    except TimeoutError:
-        with lane.lock:
+    if not done_ev.wait(timeout=timeout_s):
+        with lane.cond:
             lane.bypasses += 1
         flexkv_logger.warning(
             "[MooncakeStoreClient] metadata RPC timed out after %.1f ms; "
@@ -337,37 +356,35 @@ def run_client_bounded_metadata_rpc(
             timeout_s * 1000.0,
         )
         return False, None
-    except Exception as exc:
-        with lane.lock:
-            if lane.inflight is future:
-                lane.inflight = None
-        flexkv_logger.warning(
-            "[MooncakeStoreClient] metadata RPC failed (%s); bypassing remote tier",
-            exc,
-        )
-        return False, None
 
-    with lane.lock:
-        if lane.inflight is future:
-            lane.inflight = None
-    return True, result
+    with lane.cond:
+        if lane.inflight_done is done_ev:
+            lane.inflight_done = None
+    ok_call, outcome = box[0]
+    if not ok_call:
+        if isinstance(outcome, Exception):
+            flexkv_logger.warning(
+                "[MooncakeStoreClient] metadata RPC failed (%s); bypassing remote tier",
+                outcome,
+            )
+            return False, None
+        raise outcome
+    return True, outcome
 
 
 def close_client_bounded_metadata_rpc(client: Any) -> None:
     lane: Optional[_ClientMetadataRPCLane] = getattr(client, "_bounded_rpc_lane", None)
     if lane is None:
         return
-    with lane.lock:
+    with lane.cond:
         lane.closing = True
-        executor = lane.executor
-        inflight = lane.inflight
-        lane.executor = None
-        lane.inflight = None
-    if executor is not None:
-        executor.shutdown(
-            wait=(inflight is None or inflight.done()),
-            cancel_futures=True,
-        )
+        thread = lane.thread
+        inflight_done = lane.inflight_done
+        lane.task = None
+        lane.inflight_done = None
+        lane.cond.notify_all()
+    if thread is not None and (inflight_done is None or inflight_done.is_set()):
+        thread.join(timeout=0.5)
 
 
 def _normalize_peer_id(endpoint: str) -> str:
@@ -439,11 +456,16 @@ class MooncakeStoreClient:
         self._get_cond = threading.Condition(self._get_lock)
         self._get_closed = False
         self._inflight_get_calls = 0
+        self._escaped_get_calls = 0
         self._inflight_get_bytes = 0
+        self._active_outer_gets = 0
+        self._escaped_outer_gets = 0
+        self._next_outer_get_id = 0
+        self._outer_get_calls: dict[int, List[Any]] = {}
         self._next_get_call_id = 0
         self._active_get_calls: dict[int, List[Any]] = {}
         self._quarantined_peers: dict[str, int] = {}
-        self._suspect_peers: set[str] = set()
+        self._suspect_peers: dict[str, int] = {}
         read_lanes = int(os.getenv("FLEXKV_MOONCAKE_READ_LANES", "4"))
         if read_lanes < 1:
             raise ValueError("FLEXKV_MOONCAKE_READ_LANES must be >= 1")
@@ -837,32 +859,95 @@ class MooncakeStoreClient:
                 lock = self._get_lock = threading.Lock()
             cond = self._get_cond = threading.Condition(lock)
             self._inflight_get_calls = 0
+            self._escaped_get_calls = 0
             self._inflight_get_bytes = 0
+            self._active_outer_gets = 0
+            self._escaped_outer_gets = 0
+            self._next_outer_get_id = 0
+            self._outer_get_calls = {}
             self._next_get_call_id = 0
             self._active_get_calls = {}
             self._quarantined_peers = {}
-            self._suspect_peers = set()
+            self._suspect_peers = {}
             self._max_outer_get_lanes = max(4, int(getattr(self, "_get_concurrency", 1)))
             self._peer_suspect_ns = 50_000_000
             self._peer_quarantine_ns = 10_000_000_000
         return cond
 
+    def _prune_peer_ttl_locked(self, now_ns: int) -> None:
+        if self._quarantined_peers:
+            expired = [
+                p for p, exp_ns in self._quarantined_peers.items() if now_ns >= exp_ns
+            ]
+            for p in expired:
+                self._quarantined_peers.pop(p, None)
+                if self._peer_quarantine_ns > 0:
+                    self._suspect_peers[p] = now_ns + self._peer_quarantine_ns
+        if self._suspect_peers:
+            expired_s = [
+                p for p, exp_ns in self._suspect_peers.items() if now_ns >= exp_ns
+            ]
+            for p in expired_s:
+                self._suspect_peers.pop(p, None)
+
+    def _promote_stuck_calls_locked(self, now_ns: int) -> Optional[int]:
+        """Mark calls exceeding ``_peer_suspect_ns`` as escaped; return next suspect deadline ns."""
+        suspect_ns = self._peer_suspect_ns
+        if suspect_ns <= 0:
+            return None
+        earliest_due: Optional[int] = None
+        for rec in self._active_get_calls.values():
+            if rec[3]:
+                continue
+            due_ns = rec[0] + suspect_ns
+            if now_ns >= due_ns:
+                rec[3] = True
+                self._escaped_get_calls += 1
+                outer_id = rec[4]
+                outer_rec = self._outer_get_calls.get(outer_id)
+                if outer_rec is not None and not outer_rec[1]:
+                    outer_rec[1] = True
+                    self._escaped_outer_gets += 1
+            elif earliest_due is None or due_ns < earliest_due:
+                earliest_due = due_ns
+        return earliest_due
+
     def has_peer_fault_state(self) -> bool:
-        if getattr(self, "_quarantined_peers", None) or getattr(self, "_suspect_peers", None):
-            return True
-        active = getattr(self, "_active_get_calls", None)
-        if not active:
+        cond = getattr(self, "_get_cond", None)
+        if cond is None:
             return False
-        suspect_ns = getattr(self, "_peer_suspect_ns", 50_000_000)
+        if (
+            not self._quarantined_peers
+            and not self._suspect_peers
+            and not self._active_get_calls
+        ):
+            return False
         now_ns = time.perf_counter_ns()
-        with self._get_lock:
-            return any(now_ns - rec[0] >= suspect_ns for rec in active.values())
+        suspect_ns = self._peer_suspect_ns
+        with cond:
+            self._prune_peer_ttl_locked(now_ns)
+            if self._quarantined_peers or self._suspect_peers:
+                return True
+            return bool(
+                suspect_ns > 0
+                and any((now_ns - rec[0]) >= suspect_ns for rec in self._active_get_calls.values())
+            )
+
+    def all_read_lanes_wedged(self, max_lanes: int) -> bool:
+        cond = getattr(self, "_get_cond", None)
+        if cond is None:
+            return False
+        now_ns = time.perf_counter_ns()
+        with cond:
+            self._promote_stuck_calls_locked(now_ns)
+            return self._escaped_get_calls >= max(1, int(max_lanes))
 
     def shutdown_get_workers(self) -> None:
         """Drain all SDK calls before the worker unregisters destination MRs."""
         cond = self._ensure_get_state()
         with cond:
             self._get_closed = True
+            cond.notify_all()
             while self._inflight_get_calls > 0:
                 cond.wait(timeout=0.05)
             executor = self._get_executor
@@ -893,33 +978,42 @@ class MooncakeStoreClient:
         cond = self._ensure_get_state()
         stuck_batches: List[Tuple[int, Tuple[str, ...]]] = []
         suspect_ns = self._peer_suspect_ns
+        retry_backoff_ns = min(max(suspect_ns, 10_000_000), 200_000_000)
         with cond:
-            if self._quarantined_peers:
-                expired = [
-                    p for p, exp_ns in self._quarantined_peers.items() if now_ns >= exp_ns
-                ]
-                for p in expired:
-                    self._quarantined_peers.pop(p, None)
-                    self._suspect_peers.add(p)
-            for cid, rec in self._active_get_calls.items():
-                if not rec[2] and (now_ns - rec[0]) >= suspect_ns:
-                    rec[2] = True
-                    stuck_batches.append((cid, rec[1]))
-            has_fault = bool(self._quarantined_peers or self._suspect_peers)
-        for _cid, stuck_keys in stuck_batches:
+            self._prune_peer_ttl_locked(now_ns)
+            self._promote_stuck_calls_locked(now_ns)
+            if suspect_ns > 0:
+                for cid, rec in self._active_get_calls.items():
+                    if (now_ns - rec[0]) >= suspect_ns and now_ns >= rec[2]:
+                        rec[2] = now_ns + retry_backoff_ns
+                        stuck_batches.append((cid, rec[1]))
+            has_fault = bool(
+                self._quarantined_peers
+                or self._suspect_peers
+                or self._escaped_get_calls > 0
+            )
+        for cid, stuck_keys in stuck_batches:
             peer_map = self._lookup_key_peers(list(stuck_keys))
             if not peer_map:
                 continue
             involved = {p for peers in peer_map.values() for p in peers if p}
             if not involved:
                 continue
+            commit_ns = time.perf_counter_ns()
             with cond:
+                # Re-verify the call is STILL stuck in C++ before quarantining:
+                # if it finished while replica descriptors were fetched, do not blame the peer.
+                if cid not in self._active_get_calls:
+                    continue
+                self._active_get_calls[cid][2] = 1 << 62
                 if len(involved) == 1 and self._peer_quarantine_ns > 0:
                     sole_peer = next(iter(involved))
-                    self._quarantined_peers[sole_peer] = now_ns + self._peer_quarantine_ns
-                    self._suspect_peers.discard(sole_peer)
-                else:
-                    self._suspect_peers.update(involved)
+                    self._quarantined_peers[sole_peer] = commit_ns + self._peer_quarantine_ns
+                    self._suspect_peers.pop(sole_peer, None)
+                elif self._peer_quarantine_ns > 0:
+                    exp_ns = commit_ns + self._peer_quarantine_ns
+                    for p in involved:
+                        self._suspect_peers[p] = exp_ns
                 has_fault = True
         return has_fault
 
@@ -929,31 +1023,60 @@ class MooncakeStoreClient:
         sub_ptrs: List[int],
         sub_sizes: List[int],
         batch_cost: int,
+        outer_id: int = 0,
+        enforce_budget: bool = False,
     ) -> List[int]:
         cond = self._ensure_get_state()
         max_bytes = int(getattr(self, "_get_max_inflight_bytes", 0) or 0)
+        max_concurrency = max(1, int(getattr(self, "_get_concurrency", 1) or 1))
         max_lanes = max(
             int(getattr(self, "_max_outer_get_lanes", 4) or 4),
-            int(getattr(self, "_get_concurrency", 1) or 1),
+            max_concurrency,
         )
+        suspect_ns = self._peer_suspect_ns
         with cond:
-            while not self._get_closed and self._inflight_get_calls > 0 and (
-                self._inflight_get_calls >= max_lanes
-                or (max_bytes > 0 and self._inflight_get_bytes + batch_cost > max_bytes)
-            ):
-                cond.wait()
+            while not self._get_closed:
+                now_ns = time.perf_counter_ns() if (suspect_ns > 0 and self._inflight_get_calls > 0) else 0
+                earliest_due = (
+                    self._promote_stuck_calls_locked(now_ns)
+                    if now_ns
+                    else None
+                )
+                healthy_active = self._inflight_get_calls - self._escaped_get_calls
+                bytes_blocked = (
+                    enforce_budget
+                    and max_bytes > 0
+                    and self._inflight_get_calls > 0
+                    and (self._inflight_get_bytes + batch_cost > max_bytes)
+                )
+                lanes_blocked = self._inflight_get_calls >= max_lanes
+                conc_blocked = healthy_active >= max_concurrency
+                if not (bytes_blocked or lanes_blocked or conc_blocked):
+                    break
+                # If every in-flight call is already wedged (escaped) and holds the
+                # remaining lane or byte budget, fail open rather than hanging forever.
+                if healthy_active == 0 and (lanes_blocked or bytes_blocked):
+                    return [-1] * len(sub_keys)
+                if earliest_due is not None and now_ns:
+                    wait_s = max(0.0005, (earliest_due - now_ns) / 1e9)
+                    cond.wait(timeout=wait_s)
+                else:
+                    cond.wait()
             if self._get_closed:
                 raise RuntimeError("Mooncake Get workers are closed")
+            start_ns = time.perf_counter_ns() if suspect_ns > 0 else 0
             self._inflight_get_calls += 1
             self._inflight_get_bytes += batch_cost
             call_id = self._next_get_call_id
             self._next_get_call_id += 1
-            self._active_get_calls[call_id] = [time.perf_counter_ns(), tuple(sub_keys), False]
+            self._active_get_calls[call_id] = [start_ns, tuple(sub_keys), 0, False, outer_id]
         try:
             return self.zero_copy_get_impl(sub_keys, sub_ptrs, sub_sizes)
         finally:
             with cond:
-                self._active_get_calls.pop(call_id, None)
+                rec = self._active_get_calls.pop(call_id, None)
+                if rec is not None and rec[3]:
+                    self._escaped_get_calls = max(0, self._escaped_get_calls - 1)
                 self._inflight_get_calls -= 1
                 self._inflight_get_bytes -= batch_cost
                 cond.notify_all()
@@ -999,39 +1122,95 @@ class MooncakeStoreClient:
             raise ValueError("Mooncake Get sizes must be positive")
         if limit and any(cost > limit for cost in costs):
             raise ValueError("A Mooncake Get object exceeds max_get_batch_bytes")
+        max_bytes = int(getattr(self, "_get_max_inflight_bytes", 0) or 0)
+        if self._get_concurrency > 1 and max_bytes > 0 and any(cost > max_bytes for cost in costs):
+            raise ValueError("A Mooncake Get object exceeds the aggregate padded-byte budget")
 
-        now_ns = time.perf_counter_ns()
-        if self._refresh_peer_fault_state(now_ns):
-            isolated = self._batch_get_peer_isolated(
-                key_strs, buffer_ptrs, buffer_sizes, costs, limit, now_ns
+        # Serialize healthy outer callers so normal operation preserves exact
+        # FLEXKV_MOONCAKE_GET_CONCURRENCY and cannot stampede all read lanes into
+        # a newly dead peer before _peer_suspect_ns elapses. Once an outer call
+        # exceeds _peer_suspect_ns, it escapes its healthy outer slot so waiting
+        # callers wake up, attribute/quarantine the dead peer, and proceed.
+        suspect_ns = self._peer_suspect_ns
+        max_outer = max(1, int(getattr(self, "_max_outer_get_lanes", 4) or 4))
+        with cond:
+            while not self._get_closed:
+                healthy_outer = self._active_outer_gets - self._escaped_outer_gets
+                if healthy_outer == 0:
+                    break
+                if self._active_outer_gets >= max_outer and self._escaped_outer_gets >= max_outer:
+                    return [False] * len(key_strs)
+                now_ns = time.perf_counter_ns() if suspect_ns > 0 else 0
+                earliest_due = self._promote_stuck_calls_locked(now_ns) if now_ns else None
+                if (self._active_outer_gets - self._escaped_outer_gets) == 0:
+                    break
+                if earliest_due is not None and now_ns:
+                    cond.wait(timeout=max(0.0005, (earliest_due - now_ns) / 1e9))
+                else:
+                    cond.wait()
+            if self._get_closed:
+                raise RuntimeError("Mooncake Get workers are closed")
+            outer_id = self._next_outer_get_id + 1
+            self._next_outer_get_id = outer_id
+            self._active_outer_gets += 1
+            self._outer_get_calls[outer_id] = [outer_id, False]
+            need_fault_check = bool(
+                self._quarantined_peers
+                or self._suspect_peers
+                or self._escaped_get_calls > 0
             )
-            if isolated is not None:
-                return isolated
 
-        if self._get_executor is not None:
-            return self._parallel_get(key_strs, buffer_ptrs, buffer_sizes, costs, limit)
-        batches = []
-        start = 0
-        while start < len(key_strs):
-            end, cost = start, 0
-            while end < len(key_strs) and (not limit or cost + costs[end] <= limit):
-                cost += costs[end]
-                end += 1
-            batches.append((start, end, cost))
-            start = end
-        results = []
-        for begin, end, batch_cost in batches:
-            raw = self._invoke_sdk_get(
-                key_strs[begin:end],
-                buffer_ptrs[begin:end],
-                buffer_sizes[begin:end],
-                batch_cost,
+        try:
+            if need_fault_check:
+                now_ns = time.perf_counter_ns()
+                if self._refresh_peer_fault_state(now_ns):
+                    return self._batch_get_peer_isolated(
+                        key_strs, buffer_ptrs, buffer_sizes, costs, limit, now_ns, outer_id
+                    )
+
+            if self._get_executor is not None:
+                return self._parallel_get(key_strs, buffer_ptrs, buffer_sizes, costs, limit, outer_id)
+            enforce_budget = self._escaped_get_calls > 0
+            eff_limit = (
+                (min(limit, max_bytes) if limit else max_bytes)
+                if (enforce_budget and max_bytes > 0)
+                else limit
             )
-            if len(raw) != end - begin:
-                raise RuntimeError("Mooncake Get result count does not match request")
-            results.extend(actual == expected for actual, expected in
-                           zip(raw, buffer_sizes[begin:end], strict=True))
-        return results
+            batches = []
+            start = 0
+            while start < len(key_strs):
+                end, cost = start, 0
+                while end < len(key_strs) and (not eff_limit or cost + costs[end] <= eff_limit):
+                    cost += costs[end]
+                    end += 1
+                if end == start:
+                    return [False] * len(key_strs)
+                batches.append((start, end, cost))
+                start = end
+            results = []
+            for begin, end, batch_cost in batches:
+                raw = self._invoke_sdk_get(
+                    key_strs[begin:end],
+                    buffer_ptrs[begin:end],
+                    buffer_sizes[begin:end],
+                    batch_cost,
+                    outer_id,
+                    enforce_budget,
+                )
+                if len(raw) != end - begin:
+                    raise RuntimeError("Mooncake Get result count does not match request")
+                results.extend(
+                    actual == expected
+                    for actual, expected in zip(raw, buffer_sizes[begin:end], strict=True)
+                )
+            return results
+        finally:
+            with cond:
+                outer_rec = self._outer_get_calls.pop(outer_id, None)
+                if outer_rec is not None and outer_rec[1]:
+                    self._escaped_outer_gets = max(0, self._escaped_outer_gets - 1)
+                self._active_outer_gets = max(0, self._active_outer_gets - 1)
+                cond.notify_all()
 
     def _batch_get_peer_isolated(
         self,
@@ -1041,25 +1220,31 @@ class MooncakeStoreClient:
         costs: List[int],
         limit: int,
         now_ns: int,
-    ) -> Optional[List[bool]]:
+        outer_id: int,
+    ) -> List[bool]:
         peer_map = self._lookup_key_peers(keys)
         if peer_map is None:
-            return None
+            # Fault state is active and Master replica metadata is unreachable:
+            # fail open so callers never enter blind C++ Get on a dead peer/Master.
+            return [False] * len(keys)
         cond = self._ensure_get_state()
         with cond:
-            quarantined = {
-                p for p, exp_ns in self._quarantined_peers.items() if now_ns < exp_ns
-            }
+            self._prune_peer_ttl_locked(now_ns)
+            quarantined = set(self._quarantined_peers)
             suspect = set(self._suspect_peers)
 
+        max_bytes = int(getattr(self, "_get_max_inflight_bytes", 0) or 0)
+        eff_limit = (min(limit, max_bytes) if limit else max_bytes) if max_bytes > 0 else limit
         results = [False] * len(keys)
         peer_groups: dict[str, List[int]] = {}
         for idx, key in enumerate(keys):
             peers = peer_map.get(key) or ()
-            if peers and all(p in quarantined for p in peers):
+            # Skip missing/unattributed keys and any key touching a quarantined
+            # replica (the SDK selects replicas internally and could pick the dead one).
+            if not peers or any(p in quarantined for p in peers):
                 continue
-            chosen = next((p for p in peers if p not in quarantined), "")
-            peer_groups.setdefault(chosen, []).append(idx)
+            group_key = peers[0] if len(peers) == 1 else ""
+            peer_groups.setdefault(group_key, []).append(idx)
 
         for peer, indices in peer_groups.items():
             pos = 0
@@ -1067,10 +1252,14 @@ class MooncakeStoreClient:
                 end_pos = pos
                 batch_cost = 0
                 while end_pos < len(indices) and (
-                    not limit or batch_cost + costs[indices[end_pos]] <= limit
+                    not eff_limit or batch_cost + costs[indices[end_pos]] <= eff_limit
                 ):
                     batch_cost += costs[indices[end_pos]]
                     end_pos += 1
+                if end_pos == pos:
+                    # Single object exceeds eff_limit under fault budget: skip safely.
+                    pos += 1
+                    continue
                 sub_idx = indices[pos:end_pos]
                 pos = end_pos
                 sub_keys = [keys[i] for i in sub_idx]
@@ -1082,6 +1271,8 @@ class MooncakeStoreClient:
                         sub_ptrs,
                         sub_sizes,
                         batch_cost,
+                        outer_id,
+                        True,
                     )
                 except Exception:
                     if peer and self._peer_quarantine_ns > 0:
@@ -1089,7 +1280,7 @@ class MooncakeStoreClient:
                             self._quarantined_peers[peer] = (
                                 time.perf_counter_ns() + self._peer_quarantine_ns
                             )
-                            self._suspect_peers.discard(peer)
+                            self._suspect_peers.pop(peer, None)
                     raise
                 if len(raw) != len(sub_idx):
                     raise RuntimeError("Mooncake Get result count does not match request")
@@ -1102,16 +1293,16 @@ class MooncakeStoreClient:
                 if peer:
                     with cond:
                         if all(sub_ok):
-                            self._suspect_peers.discard(peer)
+                            self._suspect_peers.pop(peer, None)
                             self._quarantined_peers.pop(peer, None)
                         elif peer in suspect and self._peer_quarantine_ns > 0:
                             self._quarantined_peers[peer] = (
                                 time.perf_counter_ns() + self._peer_quarantine_ns
                             )
-                            self._suspect_peers.discard(peer)
+                            self._suspect_peers.pop(peer, None)
         return results
 
-    def _parallel_get(self, keys, pointers, sizes, costs, limit):
+    def _parallel_get(self, keys, pointers, sizes, costs, limit, outer_id=0):
         if not keys:
             return []
         largest = max(costs)
@@ -1150,6 +1341,8 @@ class MooncakeStoreClient:
                         pointers[begin:end],
                         sizes[begin:end],
                         batch_cost,
+                        outer_id,
+                        True,
                     )
                     pending[future] = (begin, end)
                     offset += 1

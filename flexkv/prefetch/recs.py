@@ -26,6 +26,7 @@ class StorageRuntimeMetrics:
     partial_fetch_saved_tokens: int = 0
     fallback_sessions: int = 0
     deadline_sessions: int = 0
+    max_reserved_bytes: int = 0
 
     @property
     def scheduler_visible_bw_bps(self) -> float:
@@ -296,6 +297,7 @@ class RECSPrefetchAdvisor:
         inv_bw = 1.0 / bandwidth
         virt_gpu_queue_s = signals.gpu_queue_wait_s
         reserved_bytes = storage.reserved_bytes
+        max_reserved_bytes = storage.max_reserved_bytes
         added_l3_bytes = 0
         est_fn = signals.estimate_prefill_s
         coeffs = signals.prefill_cost_coeffs
@@ -391,10 +393,18 @@ class RECSPrefetchAdvisor:
             elif stalled_chunks > 0 and not candidate.is_inflight and (
                 ahead > 0 or reserved_bytes > 0 or candidate.query_pending
             ):
-                hazard = True
-                channel_stall_risk = 2.5 * DEFAULT_STALL_THRESHOLD_S * stalled_chunks
-                if channel_stall_risk < DEFAULT_STALL_THRESHOLD_S:
-                    channel_stall_risk = DEFAULT_STALL_THRESHOLD_S
+                # Price single-peer / transient stalls as latency risk so healthy
+                # peers with free read lanes and byte capacity can still proceed;
+                # only force hazard=True when multiple lanes stall or byte budget is full.
+                capacity_exhausted = bool(
+                    max_reserved_bytes > 0
+                    and (max_reserved_bytes - reserved_bytes) < max(1, nbytes)
+                )
+                if stalled_chunks >= 4 or capacity_exhausted:
+                    hazard = True
+                channel_stall_risk = DEFAULT_STALL_THRESHOLD_S * stalled_chunks
+                if hazard and channel_stall_risk < 2.5 * DEFAULT_STALL_THRESHOLD_S:
+                    channel_stall_risk = 2.5 * DEFAULT_STALL_THRESHOLD_S
                 if channel_stall_risk > risk:
                     risk = channel_stall_risk
             risk_s = risk_weight * risk

@@ -45,6 +45,7 @@ class PrefetchContext:
     # query_published distinguishes that publication from a prepared hash that
     # begin() stored before any exists window returned.
     confirmed_blocks: int = 0
+    confirmed_cover_tokens: Optional[int] = None
     query_published: bool = False
     prefix_pinned: bool = False
     query_lock: threading.Lock = field(default_factory=threading.Lock)
@@ -150,11 +151,18 @@ class MooncakeChunkPlanner:
             def query_and_publish():
                 sequence, blocks = self._query(context)
                 if sequence is not None and not context.cancel_query.is_set():
-                    if getattr(prepared_prefix, "cache_remote", False) and prepared_prefix.covers(
-                        tokens, self.block_size, namespace
+                    covered_tokens = (
+                        len(tokens)
+                        if context.confirmed_cover_tokens is None
+                        else int(context.confirmed_cover_tokens)
+                    )
+                    if (
+                        covered_tokens > 0
+                        and getattr(prepared_prefix, "cache_remote", False)
+                        and prepared_prefix.covers(tokens, self.block_size, namespace)
                     ):
                         prepared_prefix.remote_observation = (
-                            len(tokens),
+                            covered_tokens,
                             options.swa_aware,
                             blocks,
                             tuple(context.checkpoints),
@@ -245,6 +253,10 @@ class MooncakeChunkPlanner:
             )
         if sequence is None:
             sequence = SequenceMeta(context.tokens, self.block_size, context.namespace)
+        remote = self.cache.remote_cache_engine
+        from flexkv.external.mooncake_store_utils import run_client_bounded_metadata_rpc
+
+        rpc_timeout_s = getattr(remote, "_metadata_timeout_s", None)
         parallel_bootstrap = context.bootstrap and self._bootstrap_workers > 1
         client = (getattr(self._bootstrap_client_local, "client", None)
                   if parallel_bootstrap else
@@ -253,7 +265,29 @@ class MooncakeChunkPlanner:
             config = MooncakeStoreConfig.from_file(
                 self.engine.cache_config, override_global_segment_size=0
             )
-            client = MooncakeStoreClient(config, query_only=True)
+            setup_guards = getattr(self, "_client_setup_guards", None)
+            if setup_guards is None:
+                setup_guards = self._client_setup_guards = {}
+            guard_key = (
+                ("boot_tls", threading.get_ident())
+                if parallel_bootstrap
+                else ("boot" if context.bootstrap else "query")
+            )
+            with self._bootstrap_clients_lock:
+                setup_guard = setup_guards.get(guard_key)
+                if setup_guard is None:
+                    setup_guard = type("_SetupGuard", (), {})()
+                    setup_guards[guard_key] = setup_guard
+            ok_init, created = run_client_bounded_metadata_rpc(
+                setup_guard,
+                lambda: MooncakeStoreClient(config, query_only=True),
+                timeout_s=rpc_timeout_s,
+            )
+            if not ok_init or created is None:
+                context.confirmed_cover_tokens = 0
+                context.checkpoints = ()
+                return sequence, 0
+            client = created
             if parallel_bootstrap:
                 with self._bootstrap_clients_lock:
                     self._bootstrap_clients.append(client)
@@ -262,17 +296,18 @@ class MooncakeChunkPlanner:
                 self._bootstrap_query_client = client
             else:
                 self._query_client = client
-        remote = self.cache.remote_cache_engine
-        from flexkv.external.mooncake_store_utils import run_client_bounded_metadata_rpc
-
-        rpc_timeout_s = getattr(remote, "_metadata_timeout_s", None)
         matched = 0
         checkpoints = []
+        complete_cover = True
+        safe_cover_blocks = 0
         for begin in range(0, sequence.num_blocks, 256):
             if context.cancel_query.is_set():
+                complete_cover = False
                 break
             hashes = sequence.block_hashes[begin : begin + 256]
             keys = [remote._build_pool_key(str(h), PoolKind.KV) for h in hashes]
+            stop_status = 1
+            swa_err_idx = None
             if context.swa_aware:
                 swa_keys = [
                     remote._build_pool_key(str(h), PoolKind.SWA) for h in hashes
@@ -281,6 +316,7 @@ class MooncakeChunkPlanner:
                     client, client.batch_exists_impl, keys + swa_keys, timeout_s=rpc_timeout_s
                 )
                 if not ok or exists is None:
+                    complete_cover = False
                     break
                 if len(exists) != 2 * len(keys):
                     raise RuntimeError("invalid Mooncake checkpoint metadata result")
@@ -288,9 +324,16 @@ class MooncakeChunkPlanner:
                     (i for i, found in enumerate(exists[: len(keys)]) if found != 1),
                     len(keys),
                 )
+                if count < len(keys):
+                    stop_status = int(exists[count])
+                swa_slice = exists[len(keys) : len(keys) + count]
+                swa_err_idx = next(
+                    (i for i, found in enumerate(swa_slice) if found not in (0, 1)),
+                    None,
+                )
                 checkpoints.extend(
                     (begin + i + 1) * self.block_size
-                    for i, found in enumerate(exists[len(keys) : len(keys) + count])
+                    for i, found in enumerate(swa_slice)
                     if found == 1
                 )
             else:
@@ -299,6 +342,7 @@ class MooncakeChunkPlanner:
                         client, client.batch_exists_impl, keys, timeout_s=rpc_timeout_s
                     )
                     if not ok or exists is None:
+                        complete_cover = False
                         break
                     if len(exists) != len(keys):
                         raise RuntimeError("invalid Mooncake metadata result")
@@ -306,16 +350,29 @@ class MooncakeChunkPlanner:
                         (i for i, found in enumerate(exists) if found != 1),
                         len(keys),
                     )
+                    if count < len(keys):
+                        stop_status = int(exists[count])
                 else:
                     ok, count_raw = run_client_bounded_metadata_rpc(
                         client, client.batch_exists, keys, timeout_s=rpc_timeout_s
                     )
                     if not ok or count_raw is None:
+                        complete_cover = False
                         break
                     count = int(count_raw)
+                    if count < len(keys):
+                        stop_status = 0
             if not 0 <= count <= len(keys):
                 raise RuntimeError("invalid Mooncake metadata result")
             matched += count
+            if swa_err_idx is not None:
+                complete_cover = False
+                safe_cover_blocks = begin + swa_err_idx
+            elif count < len(keys) and stop_status != 0:
+                complete_cover = False
+                safe_cover_blocks = matched
+            else:
+                safe_cover_blocks = matched
             usable = matched
             if context.swa_aware:
                 usable = (
@@ -326,6 +383,11 @@ class MooncakeChunkPlanner:
             self._publish_query(context, sequence, usable, checkpoints)
             if count != len(keys):
                 break
+        context.confirmed_cover_tokens = (
+            len(context.tokens)
+            if complete_cover
+            else safe_cover_blocks * self.block_size
+        )
         context.checkpoints = tuple(checkpoints)
         if context.swa_aware:
             matched = checkpoints[len(checkpoints) - 1] // self.block_size if checkpoints else 0
@@ -620,6 +682,11 @@ class MooncakeChunkPlanner:
         with self._bootstrap_clients_lock:
             bootstrap_clients = list(self._bootstrap_clients)
             self._bootstrap_clients.clear()
+            setup_guards = list(getattr(self, "_client_setup_guards", {}).values())
+            if hasattr(self, "_client_setup_guards"):
+                self._client_setup_guards.clear()
+        for guard in setup_guards:
+            close_client_bounded_metadata_rpc(guard)
         for client in bootstrap_clients:
             close_client_bounded_metadata_rpc(client)
         self._bootstrap_executor.shutdown(wait=True, cancel_futures=True)

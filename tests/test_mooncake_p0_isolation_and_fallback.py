@@ -389,20 +389,22 @@ def test_dead_peer_a_hang_does_not_block_healthy_peer_b_on_same_read_worker(monk
     worker.mooncake_client = client
     worker._bytes_per_block = 64
     worker.kv_dim = 2
+    worker._read_lanes = 4
     worker._read_lane_lock = threading.Lock()
+    worker._read_lane_cond = threading.Condition(worker._read_lane_lock)
     worker._inflight_read_items = 0
     worker._read_lane_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="test-mc-lane")
     worker._mooncake_registered_regions = []
     worker._cuda_device_ids = ()
     worker._preprocess_kv = lambda op: ([100] * len(op.src_block_ids), [64] * len(op.src_block_ids), list(op.keys))
 
-    def _op(op_id: int, keys: list[str]):
+    def _op(op_id: int, keys: list[str], ttype=TransferType.REMOTE2H):
         return SimpleNamespace(
             transfer_op_id=op_id,
             transfer_graph_id=op_id,
-            transfer_type=TransferType.REMOTE2H,
-            src_block_ids=list(range(len(keys))),
-            dst_block_ids=list(range(len(keys))),
+            transfer_type=ttype,
+            src_block_ids=np.arange(len(keys), dtype=np.int64),
+            dst_block_ids=np.arange(len(keys), dtype=np.int64),
             valid_block_num=len(keys),
             mooncake_store_block_hashes=keys,
             mooncake_store_swa_block_hashes=None,
@@ -412,30 +414,110 @@ def test_dead_peer_a_hang_does_not_block_healthy_peer_b_on_same_read_worker(monk
     loop_thread = threading.Thread(target=worker.run, daemon=True)
     loop_thread.start()
     try:
-        # 1. Send Op 1 targeting dead Peer A -> blocks inside batch_get_into!
+        # 1. Send 4 separate GET items targeting dead Peer A within suspect_ms (20ms) (Codex R1 #2):
+        # Op 1 enters SDK and hangs; Ops 2..4 arrive as separate worker items, wait until 20ms,
+        # quarantine Peer A, and fail open in 0ms WITHOUT wedging lanes 2..4!
         parent_conn.send(_op(1, ["peerA_k1"]))
         assert peer_a_entered.wait(timeout=1.0)
+        for op_id in (2, 3, 4):
+            parent_conn.send(_op(op_id, [f"peerA_k{op_id}"]))
+            time.sleep(0.002)
 
-        # 2. While Op 1 is STILL blocked on Peer A, send Op 2 targeting healthy Peer B!
-        parent_conn.send(_op(2, ["peerB_k1"]))
-        res_b, ok_b, _ = finished_q.get(timeout=1.0)
-        assert ok_b is True
-        assert res_b.transfer_op_id == 2
-        assert res_b.block_results == (True,)
+        # 2. While Op 1 is STILL blocked on Peer A, send Op 5 targeting healthy Peer B!
+        parent_conn.send(_op(5, ["peerB_k1"]))
+        completed_by_id = {}
+        deadline = time.monotonic() + 1.5
+        while 5 not in completed_by_id and time.monotonic() < deadline:
+            res_item, ok_item, _ = finished_q.get(timeout=1.0)
+            assert ok_item is True
+            completed_by_id[res_item.transfer_op_id] = res_item.block_results
+        assert completed_by_id[5] == (True,)
+        # Ops 2, 3, 4 also failed open cleanly without blocking on Peer A!
+        for fast_fail_id in (2, 3, 4):
+            if fast_fail_id not in completed_by_id:
+                res_item, ok_item, _ = finished_q.get(timeout=1.0)
+                completed_by_id[res_item.transfer_op_id] = res_item.block_results
+            assert completed_by_id[fast_fail_id] == (False,)
 
-        # 3. After Peer A exceeds suspect_ms (20ms), Peer A is quarantined at segment/peer level:
-        # a mixed batch [peerA_k2, peerB_k2] immediately skips peerA_k2 (False) and reads peerB_k2 (True)!
-        time.sleep(0.03)
-        parent_conn.send(_op(3, ["peerA_k2", "peerB_k2"]))
+        # 3. Mixed batch [peerA_k9, peerB_k9] skips peerA_k9 (False) and reads peerB_k9 (True)!
+        parent_conn.send(_op(6, ["peerA_k9", "peerB_k9"]))
         res_mixed, ok_mixed, _ = finished_q.get(timeout=1.0)
         assert ok_mixed is True
-        assert res_mixed.transfer_op_id == 3
+        assert res_mixed.transfer_op_id == 6
         assert res_mixed.block_results == (False, True)
         assert replica_rpc_calls >= 1
     finally:
         release_peer_a.set()
         parent_conn.send(None)
         loop_thread.join(timeout=2.0)
+        worker.shutdown()
+
+
+def test_shared_rw_worker_preserves_get_before_put_block_order():
+    """Codex R1 #1 (P0): When isolate_rw=0 (shared worker), GET(dst=7) finishes before PUT(src=7)."""
+    page = {"val": "stale"}
+    observed_put_vals = []
+
+    parent_conn, child_conn = mp.Pipe()
+    finished_q: queue.Queue = queue.Queue()
+    worker = object.__new__(worker_mod.MooncakeStoreTransferWorker)
+    worker.worker_id = 8
+    worker.transfer_conn = child_conn
+    worker.finished_ops_queue = finished_q
+    worker.pool_kind = PoolKind.KV
+    worker.mooncake_client = None
+    worker._bytes_per_block = 64
+    worker.kv_dim = 2
+    worker._read_lanes = 1
+    worker._read_lane_executor = None
+    worker._mooncake_registered_regions = []
+    worker._cuda_device_ids = ()
+    worker._preprocess_kv = lambda op: ([700], [64], ["k7"])
+
+    def _transfer_impl(ptrs, sizes, keys, ttype):
+        del ptrs, sizes, keys
+        if ttype == TransferType.REMOTE2H:
+            time.sleep(0.02)
+            page["val"] = "loaded"
+            return [True]
+        observed_put_vals.append(page["val"])
+        return [True]
+
+    worker._transfer_impl = _transfer_impl
+
+    get_op = SimpleNamespace(
+        transfer_op_id=10,
+        transfer_graph_id=10,
+        transfer_type=TransferType.REMOTE2H,
+        src_block_ids=np.asarray([0], dtype=np.int64),
+        dst_block_ids=np.asarray([7], dtype=np.int64),
+        valid_block_num=1,
+        mooncake_store_block_hashes=["k7"],
+        mooncake_store_swa_block_hashes=None,
+    )
+    put_op = SimpleNamespace(
+        transfer_op_id=11,
+        transfer_graph_id=11,
+        transfer_type=TransferType.H2REMOTE,
+        src_block_ids=np.asarray([7], dtype=np.int64),
+        dst_block_ids=np.asarray([0], dtype=np.int64),
+        valid_block_num=1,
+        mooncake_store_block_hashes=["k7"],
+        mooncake_store_swa_block_hashes=None,
+    )
+
+    t = threading.Thread(target=worker.run, daemon=True)
+    t.start()
+    try:
+        parent_conn.send(get_op)
+        parent_conn.send(put_op)
+        r1 = finished_q.get(timeout=1.0)
+        r2 = finished_q.get(timeout=1.0)
+        assert r1[1] is True and r2[1] is True
+        assert observed_put_vals == ["loaded"]
+    finally:
+        parent_conn.send(None)
+        t.join(timeout=2.0)
         worker.shutdown()
 
 
@@ -539,27 +621,49 @@ def test_first_oversized_put_respects_cpu_block_budget_and_reset_epoch():
         == 80
     )
 
-    # A 30-block PUT fits cap=50 -> admitted to H2REMOTE; reset() bumps epoch so late abort cannot underflow!
+    # A 30-block PUT fits cap=50 -> admitted to H2REMOTE; reset() MUST reject while in flight!
     g_fit, _, cb_fit, _, _ = _put(manager, 2, list(range(100, 130)), gpu_start=2000)
     assert len(_ops_of_type(g_fit, TransferType.H2REMOTE)) == 1
     assert manager._inflight_mooncake_put_ops == 1
     assert manager._inflight_mooncake_put_cpu_blocks == 30
+    with pytest.raises(RuntimeError, match="drain"):
+        manager.reset()
 
-    manager.reset()
+    # Once drained (via abort), reset() succeeds and stale pre-reset callbacks become no-ops!
+    cb_fit.abort()
     assert manager._inflight_mooncake_put_ops == 0
+    manager.reset()
+    free_before_stale = manager.cpu_cache_engine.mempool.num_free_blocks
 
     g_post, _, cb_post, _, _ = _put(manager, 3, list(range(200, 210)), gpu_start=3000)
     assert len(_ops_of_type(g_post, TransferType.H2REMOTE)) == 1
     assert manager._inflight_mooncake_put_ops == 1
     assert manager._inflight_mooncake_put_cpu_blocks == 10
+    assert manager.cpu_cache_engine.mempool.num_free_blocks == free_before_stale - 10
 
-    # Late pre-reset credit release must NOT decrement post-reset counters!
+    # Stale pre-reset callback/credit release MUST NOT recycle g_post's blocks or decrement counters!
+    cb_fit.abort()
     manager._release_remote_put_credit([0, 30])
+    assert manager.cpu_cache_engine.mempool.num_free_blocks == free_before_stale - 10
     assert manager._inflight_mooncake_put_ops == 1
     assert manager._inflight_mooncake_put_cpu_blocks == 10
     cb_post()
     assert manager._inflight_mooncake_put_ops == 0
     assert manager._inflight_mooncake_put_cpu_blocks == 0
+
+    # Compressed 90-block CPU radix node split on 1-block PUT (Codex R1 #10):
+    # Stage 90 blocks into L2 without remote, then PUT 1 block to remote -> 89 trailing blocks stay evictable!
+    manager2 = _make_manager(num_cpu_blocks=100, max_inflight_put_ops=16, max_inflight_put_cpu_ratio=0.2)
+    g_seed, _, cb_seed, _, _ = _put(manager2, 10, list(range(90)), gpu_start=4000)
+    assert len(_ops_of_type(g_seed, TransferType.H2REMOTE)) == 0
+    cb_seed()
+    g_1blk, _, cb_1blk, _, _ = _put(manager2, 11, [0], gpu_start=5000)
+    assert len(_ops_of_type(g_1blk, TransferType.H2REMOTE)) == 1
+    # While g_1blk's H2REMOTE is still in flight, an 80-block local D2H PUT can STILL evict from [1..89]!
+    g_evict, _, cb_evict, _, _ = _put(manager2, 12, list(range(500, 580)), gpu_start=6000)
+    assert len(_ops_of_type(g_evict, TransferType.D2H)) == 1
+    cb_evict()
+    cb_1blk()
 
 
 # ---------------------------------------------------------------------------
@@ -620,32 +724,33 @@ def test_chunk_planner_query_bounds_hung_metadata_rpc_and_recovers(bootstrap, sw
         # freeing the 1-thread query pool immediately!
         t0 = time.monotonic()
         bq1 = BootstrapQuery(1.0) if bootstrap else None
-        pp1 = PreparedPrefix(tokens, 1, None) if bootstrap else None
-        ctx1 = planner.begin(tokens, None, 0, opts, prepared_prefix=pp1, bootstrap_query=bq1)
+        shared_pp = PreparedPrefix(tokens, 1, None, cache_remote=True) if bootstrap else None
+        ctx1 = planner.begin(tokens, None, 0, opts, prepared_prefix=shared_pp, bootstrap_query=bq1)
         _, matched1 = ctx1.future.result(timeout=0.5)
         assert entered.is_set()
         assert matched1 == 0
         assert (time.monotonic() - t0) < 0.4
         assert calls == 1
+        if shared_pp is not None:
+            # Timeout MUST NOT poison PreparedPrefix.remote_observation with a 0-block full-prefix miss!
+            assert getattr(shared_pp, "remote_observation", None) is None
 
         # 2. Second query while 1st RPC is STILL hung returns in ~0ms on the same 1-thread pool!
         t1 = time.monotonic()
         bq2 = BootstrapQuery(1.0) if bootstrap else None
-        pp2 = PreparedPrefix(tokens, 1, None) if bootstrap else None
-        ctx2 = planner.begin(tokens, None, 0, opts, prepared_prefix=pp2, bootstrap_query=bq2)
+        ctx2 = planner.begin(tokens, None, 0, opts, prepared_prefix=shared_pp, bootstrap_query=bq2)
         _, matched2 = ctx2.future.result(timeout=0.2)
         assert matched2 == 0
         assert (time.monotonic() - t1) < 0.05
         assert calls == 1
 
-        # 3. Release STW -> once the hung RPC drains, subsequent queries hit L3 again!
+        # 3. Release STW -> reusing the SAME PreparedPrefix queries Master again and hits all 3 blocks!
         release_stw.set()
         recovered = 0
         deadline = time.monotonic() + 1.0
         while time.monotonic() < deadline:
             bq3 = BootstrapQuery(1.0) if bootstrap else None
-            pp3 = PreparedPrefix(tokens, 1, None) if bootstrap else None
-            ctx3 = planner.begin(tokens, None, 0, opts, prepared_prefix=pp3, bootstrap_query=bq3)
+            ctx3 = planner.begin(tokens, None, 0, opts, prepared_prefix=shared_pp, bootstrap_query=bq3)
             _, matched3 = ctx3.future.result(timeout=0.5)
             if matched3 == 3:
                 recovered = matched3

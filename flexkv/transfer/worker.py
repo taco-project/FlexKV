@@ -4345,15 +4345,29 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
     def _iter_transfer_items(self, batch_ops):
         merge_kv = self.pool_kind == PoolKind.KV
         if merge_kv:
-            with getattr(self, "_read_lane_lock", contextlib.nullcontext()):
-                busy = getattr(self, "_inflight_read_items", 0) > 0
             client = getattr(self, "mooncake_client", None)
-            if busy or (
-                client is not None
-                and getattr(client, "has_peer_fault_state", lambda: False)()
-            ):
+            if client is not None and getattr(client, "has_peer_fault_state", lambda: False)():
                 merge_kv = False
         return iter_mooncake_transfer_items(batch_ops, merge_kv=merge_kv)
+
+    def _emit_immediate_read_fallback(self, item) -> None:
+        transfer_start_ns = time.perf_counter_ns()
+        ops = item if isinstance(item, list) else [item]
+        for op in ops:
+            src_ids = getattr(op, "src_block_ids", None)
+            block_count = (
+                len(src_ids)
+                if src_ids is not None
+                else int(getattr(op, "valid_block_num", 0) or 0)
+            )
+            self._emit_transfer_result(
+                op,
+                WorkerTransferResult(
+                    transfer_op_id=op.transfer_op_id,
+                    block_results=(False,) * block_count,
+                ),
+                transfer_start_ns,
+            )
 
     def _run_read_item_on_lane(self, item) -> None:
         try:
@@ -4361,15 +4375,35 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
                 self._run_merged_mooncake_kv(item)
             else:
                 self._execute_single_transfer_op(item)
+        except BaseException as exc:
+            self._stop_with_unknown_dma(f"Mooncake read lane crashed: {exc}")
         finally:
-            lock = getattr(self, "_read_lane_lock", None)
-            if lock is not None:
-                with lock:
+            cond = getattr(self, "_read_lane_cond", None)
+            if cond is not None:
+                with cond:
                     self._inflight_read_items = max(0, self._inflight_read_items - 1)
+                    cond.notify_all()
+            else:
+                lock = getattr(self, "_read_lane_lock", None)
+                if lock is not None:
+                    with lock:
+                        self._inflight_read_items = max(0, self._inflight_read_items - 1)
 
     def _dispatch_transfer_item(self, item) -> None:
         executor = getattr(self, "_read_lane_executor", None)
         if executor is not None:
+            cond = getattr(self, "_read_lane_cond", None)
+            if cond is None:
+                lock = getattr(self, "_read_lane_lock", None) or threading.Lock()
+                self._read_lane_lock = lock
+                cond = self._read_lane_cond = threading.Condition(lock)
+            max_lanes = int(getattr(self, "_read_lanes", 4) or 4)
+            if isinstance(item, dict) and item.get("type") == "control":
+                with cond:
+                    while self._inflight_read_items > 0:
+                        cond.wait(timeout=0.05)
+                super()._dispatch_transfer_item(item)
+                return
             is_read = (
                 isinstance(item, list)
                 and bool(item)
@@ -4379,8 +4413,21 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
                 and getattr(item, "transfer_type", None) == TransferType.REMOTE2H
             )
             if is_read:
-                with self._read_lane_lock:
-                    self._inflight_read_items += 1
+                client = getattr(self, "mooncake_client", None)
+                shed_now = False
+                with cond:
+                    while self._inflight_read_items >= max_lanes:
+                        if client is not None and getattr(
+                            client, "all_read_lanes_wedged", lambda _n: False
+                        )(max_lanes):
+                            shed_now = True
+                            break
+                        cond.wait(timeout=0.01)
+                    if not shed_now:
+                        self._inflight_read_items += 1
+                if shed_now:
+                    self._emit_immediate_read_fallback(item)
+                    return
                 executor.submit(self._run_read_item_on_lane, item)
                 return
         super()._dispatch_transfer_item(item)
@@ -4448,7 +4495,12 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
         for op in ops:
             if id(op) in reported:
                 continue
-            block_count = len(getattr(op, "src_block_ids", ()) or ())
+            src_ids = getattr(op, "src_block_ids", None)
+            block_count = (
+                len(src_ids)
+                if src_ids is not None
+                else int(getattr(op, "valid_block_num", 0) or 0)
+            )
             self._emit_transfer_result(
                 op,
                 WorkerTransferResult(
@@ -4470,6 +4522,7 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
         cache_config: "CacheConfig",
         pool_kind: PoolKind = PoolKind.KV,
         override_global_segment_size: Optional[int] = None,
+        read_only: bool = False,
     ) -> None:
         super().__init__(worker_id, transfer_conn, finished_ops_queue, op_buffer_tensor)
         self.pp_rank = int(getattr(cache_config, 'mooncake_store_pp_rank', 0) or 0)
@@ -4515,10 +4568,15 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
             override_global_segment_size=override_global_segment_size,
         )
         self.mooncake_client = MooncakeStoreClient(store_config)
-        read_lanes = int(os.getenv("FLEXKV_MOONCAKE_READ_LANES", "4"))
-        if read_lanes < 1:
+        cfg_lanes = int(os.getenv("FLEXKV_MOONCAKE_READ_LANES", "4"))
+        if cfg_lanes < 1:
             raise ValueError("FLEXKV_MOONCAKE_READ_LANES must be >= 1")
+        # Shared R/W workers (isolate_rw=False) and write workers stay synchronous
+        # so H2REMOTE can never overtake an earlier REMOTE2H on the same CPU block.
+        read_lanes = cfg_lanes if read_only else 1
+        self._read_lanes = read_lanes
         self._read_lane_lock = threading.Lock()
+        self._read_lane_cond = threading.Condition(self._read_lane_lock)
         self._inflight_read_items = 0
         self._read_lane_executor = (
             ThreadPoolExecutor(

@@ -333,7 +333,12 @@ def test_conservative_circuit_breaker_ignores_single_slow_chunk_and_bootstrap_st
 
 
 def test_recs_prices_channel_stall_for_unstarted_candidates_under_high_gpu_queue():
-    advisor = RECSPrefetchAdvisor(
+    advisor_no_risk = RECSPrefetchAdvisor(
+        gpu_queue_wait_s=5.0,
+        prefill_throughput_tps=8_000.0,
+        risk_weight=0.0,
+    )
+    advisor_high_risk = RECSPrefetchAdvisor(
         gpu_queue_wait_s=5.0,
         prefill_throughput_tps=8_000.0,
     )
@@ -346,11 +351,21 @@ def test_recs_prices_channel_stall_for_unstarted_candidates_under_high_gpu_queue
         query_pending=False,
         inflight_bytes=0,
     )
-    healthy_metrics = StorageRuntimeMetrics(bw_eff_bps=8e9, reserved_bytes=64_000_000, stalled_chunks=0)
-    stalled_metrics = StorageRuntimeMetrics(bw_eff_bps=8e9, reserved_bytes=64_000_000, stalled_chunks=1)
+    healthy_metrics = StorageRuntimeMetrics(
+        bw_eff_bps=8e9, reserved_bytes=64_000_000, max_reserved_bytes=512_000_000, stalled_chunks=0
+    )
+    single_stall_metrics = StorageRuntimeMetrics(
+        bw_eff_bps=8e9, reserved_bytes=64_000_000, max_reserved_bytes=512_000_000, stalled_chunks=1
+    )
+    saturated_stall_metrics = StorageRuntimeMetrics(
+        bw_eff_bps=8e9, reserved_bytes=256_000_000, max_reserved_bytes=512_000_000, stalled_chunks=4
+    )
 
-    assert advisor.evaluate_batch([candidate], healthy_metrics)[0].should_wait is True
-    stalled_decision = advisor.evaluate_batch([candidate], stalled_metrics)[0]
+    assert advisor_high_risk.evaluate_batch([candidate], healthy_metrics)[0].should_wait is True
+    # Single slow peer chunk with free lanes & capacity does NOT force hazard=True when risk_weight=0!
+    assert advisor_no_risk.evaluate_batch([candidate], single_stall_metrics)[0].should_wait is True
+    # Saturated channel (stalled_chunks >= 4) forces hazard=True -> recompute fallback!
+    stalled_decision = advisor_high_risk.evaluate_batch([candidate], saturated_stall_metrics)[0]
     assert stalled_decision.should_wait is False
     assert stalled_decision.should_seal_fallback is True
 
