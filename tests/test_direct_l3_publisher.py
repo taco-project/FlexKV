@@ -333,6 +333,64 @@ class TestDirectL3Publisher(unittest.TestCase):
         self.assertEqual(len(pub.client.unregistered), 1)
         self.assertFalse(pub.set_enabled(True))
 
+        # 4. Slow PUT exceeding close_timeout_s raises in strict mode, skips unsafe
+        #    mid-flight unregister, then unregisters automatically once worker exits.
+        put_entered = threading.Event()
+        release_put = threading.Event()
+        slow_pub = self._publisher(
+            slots=1, start_worker=True, strict=True, close_timeout_s=0.05
+        )
+        slow_pub.client.put_fn = lambda keys: (
+            put_entered.set() or release_put.wait(timeout=5.0) or [True] * len(keys)
+        )
+        slot = slow_pub.try_borrow_slot()
+        slow_pub.valid_pages[slot, 0] = 1
+        slow_pub.submit_chunk(
+            slot,
+            [mod.PublishedItem(mod.PrefixState(["ns"]), array("q", range(256)), 1, False, 0, -1, 0, -1)],
+        )
+        self.assertTrue(put_entered.wait(timeout=2.0))
+        with self.assertRaisesRegex(RuntimeError, "drain timed out"):
+            slow_pub.close()
+        self.assertEqual(len(slow_pub.client.unregistered), 0)
+
+        release_put.set()
+        slow_pub.thread.join(timeout=2.0)
+        self.assertEqual(len(slow_pub.client.unregistered), 1)
+        slow_pub.close()  # idempotent second close
+        self.assertEqual(len(slow_pub.client.unregistered), 1)
+
+        # 5. Subprocess normal exit is NOT delayed by an in-flight daemon probe RPC.
+        import subprocess
+        import sys
+
+        code = (
+            "import threading, time, torch\n"
+            "from types import SimpleNamespace\n"
+            "from flexkv.integration.sglang import direct_l3_publisher as mod\n"
+            "entered = threading.Event()\n"
+            "class C:\n"
+            "  def __init__(self, cfg, query_only=False): pass\n"
+            "  def register_buffer(self, b): pass\n"
+            "  def unregister_buffer(self, b): pass\n"
+            "  def shutdown_get_workers(self): pass\n"
+            "  def batch_exists(self, keys):\n"
+            "    entered.set()\n"
+            "    time.sleep(3.0)\n"
+            "    return [0]*len(keys)\n"
+            "pub = mod.DirectL3Publisher(store_cfg=SimpleNamespace(), device=torch.device('cpu'), "
+            "full_page_bytes=16, capacity=64, slots=1, backfill_prompt=True, probe_timeout_s=0.05, "
+            "client_factory=C, start_worker=False)\n"
+            "pub.start_prompt_probe(mod.PrefixState(['ns']), list(range(256)), 1)\n"
+            "assert entered.wait(timeout=2.0)\n"
+            "pub.close()\n"
+        )
+        sub_t0 = time.monotonic()
+        proc = subprocess.run([sys.executable, "-c", code], check=True, timeout=5.0)
+        sub_elapsed = time.monotonic() - sub_t0
+        self.assertEqual(proc.returncode, 0)
+        self.assertLess(sub_elapsed, 2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

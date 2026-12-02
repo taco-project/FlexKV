@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from array import array
 from collections import Counter
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
 from dataclasses import dataclass
 import hashlib
 import json
@@ -328,6 +328,57 @@ def _align_up(value: int, alignment: int = 256) -> int:
     return ((value + alignment - 1) // alignment) * alignment
 
 
+class _DaemonProbeWorker:
+    """Single-daemon-thread executor without ThreadPoolExecutor's blocking atexit join."""
+
+    def __init__(self, name: str = "decode-l3-prefix") -> None:
+        self._queue: queue.Queue[
+            tuple[Future, Callable[..., Any], tuple[Any, ...]] | None
+        ] = queue.Queue()
+        self._lock = threading.Lock()
+        self._closed = False
+        self._thread = threading.Thread(target=self._run, daemon=True, name=name)
+        self._thread.start()
+
+    def submit(self, fn: Callable[..., Any], *args: Any) -> Future:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("cannot schedule new futures after shutdown")
+            fut: Future = Future()
+            self._queue.put((fut, fn, args))
+            return fut
+
+    def shutdown(self, wait: bool = False, cancel_futures: bool = True) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        if cancel_futures:
+            while True:
+                try:
+                    item = self._queue.get_nowait()
+                except queue.Empty:
+                    break
+                if item is not None:
+                    item[0].cancel()
+        self._queue.put(None)
+        if wait and self._thread.ident is not None:
+            self._thread.join()
+
+    def _run(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is None:
+                return
+            fut, fn, args = item
+            if not fut.set_running_or_notify_cancel():
+                continue
+            try:
+                fut.set_result(fn(*args))
+            except BaseException as exc:
+                fut.set_exception(exc)
+
+
 class DirectL3Publisher:
     """Host pinned ring-buffer + async Mooncake L3 publisher for packed KV pages.
 
@@ -357,6 +408,7 @@ class DirectL3Publisher:
         strict: bool = False,
         audit_path: Path | None = None,
         store_batch: int = STORE_BATCH,
+        close_timeout_s: float = 10.0,
         client_factory: Callable[..., Any] = MooncakeStoreClient,
         start_worker: bool = True,
     ):
@@ -371,6 +423,7 @@ class DirectL3Publisher:
         self.max_valid_flags = int(max_valid_flags)
         self.max_retries = max(0, int(max_retries))
         self.probe_timeout_s = max(0.0, float(probe_timeout_s))
+        self.close_timeout_s = max(0.0, float(close_timeout_s))
         self.backfill_prompt = bool(backfill_prompt)
         self.block_on_backpressure = bool(block_on_backpressure)
         self.strict = bool(strict)
@@ -401,14 +454,17 @@ class DirectL3Publisher:
         self.lock = threading.Lock()
         self._client_lock = threading.Lock()
         self._probe_client_lock = threading.Lock()
+        self._teardown_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._closed = False
         self._buffer_registered = False
+        self._main_client_torn_down = False
+        self._probe_client_torn_down = False
         self.error: str | None = None
         self.enabled = True
         self.client: Any = None
         self.probe_client: Any = None
-        self.probes: ThreadPoolExecutor | None = None
+        self.probes: _DaemonProbeWorker | None = None
         self.probe_slots: threading.BoundedSemaphore | None = None
         self.thread: threading.Thread | None = None
 
@@ -420,9 +476,7 @@ class DirectL3Publisher:
 
             if self.backfill_prompt:
                 self.probe_client = client_factory(store_cfg, query_only=True)
-                self.probes = ThreadPoolExecutor(
-                    max_workers=1, thread_name_prefix="decode-l3-prefix"
-                )
+                self.probes = _DaemonProbeWorker(name="decode-l3-prefix")
                 self.probe_slots = threading.BoundedSemaphore(self.slots)
 
             if start_worker:
@@ -457,10 +511,14 @@ class DirectL3Publisher:
             self, "_client_lock", None
         )
         fn = getattr(probe_client, "batch_exists_impl", None) or probe_client.batch_exists
-        if lock is None:
-            return fn(keys)
-        with lock:
-            return fn(keys)
+        try:
+            if lock is None:
+                return fn(keys)
+            with lock:
+                return fn(keys)
+        finally:
+            if getattr(self, "_closed", False) and getattr(self, "probe_client", None) is not None:
+                self._teardown_probe_client(wait_lock=False)
 
     def try_borrow_slot(
         self,
@@ -488,6 +546,8 @@ class DirectL3Publisher:
         elif wait_budget_s is not None and wait_budget_s > 0.0:
             budget = wait_budget_s
         else:
+            return None
+        if budget <= 0.0:
             return None
 
         started = time.monotonic()
@@ -873,6 +933,9 @@ class DirectL3Publisher:
                     with self.lock:
                         self.stats["pending"] = max(0, self.stats["pending"] - 1)
                     self.free.put(job.slot)
+        finally:
+            if self._closed:
+                self._teardown_main_client()
 
     def set_enabled(self, enabled: bool) -> bool:
         """Toggle publishing at runtime; refuse re-enabling a faulted/closed publisher."""
@@ -916,21 +979,72 @@ class DirectL3Publisher:
                 buffer_slots=self.slots,
             )
 
+    def _teardown_main_client(self) -> None:
+        if self.client is None:
+            return
+        with self._teardown_lock:
+            if self._main_client_torn_down:
+                return
+            self._main_client_torn_down = True
+        try:
+            with self._client_lock:
+                if getattr(self, "_buffer_registered", False):
+                    self.client.unregister_buffer(self.host_storage)
+                    self._buffer_registered = False
+                self.client.shutdown_get_workers()
+        except Exception:
+            logger.exception("Direct L3 client teardown failed during close")
+
+    def _teardown_probe_client(self, *, wait_lock: bool = True) -> None:
+        if self.probe_client is None:
+            return
+        timeout = max(0.05, min(0.5, self.probe_timeout_s)) if wait_lock else 0.0
+        acquired = (
+            self._probe_client_lock.acquire(timeout=timeout)
+            if wait_lock
+            else self._probe_client_lock.acquire(blocking=False)
+        )
+        if not acquired:
+            if wait_lock:
+                logger.warning(
+                    "Skipping Direct L3 probe client teardown: "
+                    "probe RPC still in flight after %.3fs",
+                    timeout,
+                )
+            return
+        try:
+            with self._teardown_lock:
+                if self._probe_client_torn_down:
+                    return
+                self._probe_client_torn_down = True
+            shutdown_fn = getattr(self.probe_client, "shutdown_get_workers", None)
+            if callable(shutdown_fn):
+                shutdown_fn()
+        except Exception:
+            logger.exception("Direct L3 probe client teardown failed during close")
+        finally:
+            self._probe_client_lock.release()
+
     def close(self, *, extra_streams: Sequence[Any] = ()) -> None:
         with self.lock:
-            if self._closed:
-                return
+            first_close = not self._closed
             self._closed = True
             self.enabled = False
-        self._stop_event.set()
-        if self.probes is not None:
-            self.probes.shutdown(wait=False, cancel_futures=True)
-        self.pending.put(None)
+        if first_close:
+            self._stop_event.set()
+            if self.probes is not None:
+                self.probes.shutdown(wait=False, cancel_futures=True)
+            self.pending.put(None)
+        thread_alive = False
         try:
             if self.thread is not None and self.thread.ident is not None:
-                self.thread.join(timeout=10.0)
+                if self.thread.is_alive():
+                    self.thread.join(timeout=self.close_timeout_s)
+                thread_alive = self.thread.is_alive()
             if self.strict and self.error:
                 raise RuntimeError(f"Direct L3 drain failed: {self.error}")
+            if self.strict and thread_alive:
+                raise RuntimeError("Direct L3 drain timed out with worker still active")
         finally:
             for stream in extra_streams:
                 try:
@@ -943,33 +1057,5 @@ class DirectL3Publisher:
                 and self.thread.is_alive()
             )
             if not thread_alive:
-                if self.client is not None:
-                    try:
-                        with self._client_lock:
-                            if getattr(self, "_buffer_registered", False):
-                                self.client.unregister_buffer(self.host_storage)
-                                self._buffer_registered = False
-                            self.client.shutdown_get_workers()
-                    except Exception:
-                        logger.exception("Direct L3 client teardown failed during close")
-                if self.probe_client is not None:
-                    probe_lock_timeout = max(0.05, min(0.5, self.probe_timeout_s))
-                    if self._probe_client_lock.acquire(timeout=probe_lock_timeout):
-                        try:
-                            shutdown_fn = getattr(
-                                self.probe_client, "shutdown_get_workers", None
-                            )
-                            if callable(shutdown_fn):
-                                shutdown_fn()
-                        except Exception:
-                            logger.exception(
-                                "Direct L3 probe client teardown failed during close"
-                            )
-                        finally:
-                            self._probe_client_lock.release()
-                    else:
-                        logger.warning(
-                            "Skipping Direct L3 probe client teardown: "
-                            "probe RPC still in flight after %.3fs",
-                            probe_lock_timeout,
-                        )
+                self._teardown_main_client()
+                self._teardown_probe_client(wait_lock=first_close)
