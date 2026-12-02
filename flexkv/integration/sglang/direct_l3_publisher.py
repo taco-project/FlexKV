@@ -49,6 +49,8 @@ def normalize_kv_dtype(dtype: Any) -> str:
     if dtype is None:
         return "unknown"
     raw = str(dtype).strip().lower()
+    if not raw or raw == "auto":
+        return "unknown"
     if raw.startswith("torch."):
         raw = raw[len("torch.") :]
     if raw in ("fp8_e4m3", "fp8_e4m3fn", "float8_e4m3fn", "float8_e4m3fnuz"):
@@ -64,6 +66,59 @@ def normalize_kv_dtype(dtype: Any) -> str:
     return raw
 
 
+def resolve_kv_cache_dtype(*candidates: Any) -> str | None:
+    """Return the first concrete canonical KV cache dtype, skipping None/'auto'."""
+    for candidate in candidates:
+        norm = normalize_kv_dtype(candidate)
+        if norm != "unknown":
+            return norm
+    return None
+
+
+def pack_dsv4_indexer_full_pages(
+    buffers: Sequence[torch.Tensor],
+    *,
+    full_page_size: int,
+    compress_ratio: int,
+    physical_page_size: int,
+) -> tuple[list[torch.Tensor], int]:
+    """View indexer rows so one GPU row corresponds to one FlexKV full page."""
+    if compress_ratio < 1 or full_page_size % compress_ratio != 0:
+        raise RuntimeError(
+            f"FlexKV DSv4 indexer compress_ratio={compress_ratio} does not "
+            f"divide page_size={full_page_size}"
+        )
+    slots_per_full_page = full_page_size // compress_ratio
+    if physical_page_size < 1 or slots_per_full_page % physical_page_size != 0:
+        raise RuntimeError(
+            f"FlexKV DSv4 ratio-{compress_ratio} indexer page_size="
+            f"{physical_page_size} does not tile a full page of "
+            f"{slots_per_full_page} slots"
+        )
+    pages_per = slots_per_full_page // physical_page_size
+    if pages_per <= 1:
+        return list(buffers), slots_per_full_page
+    packed: list[torch.Tensor] = []
+    for buf in buffers:
+        if buf.ndim != 2:
+            raise RuntimeError(
+                "FlexKV DSv4 indexer buffers must be 2D page rows, "
+                f"got shape={tuple(buf.shape)}"
+            )
+        usable_rows = (buf.shape[0] // pages_per) * pages_per
+        if usable_rows == 0:
+            raise RuntimeError(
+                "FlexKV DSv4 indexer is shorter than one full page: "
+                f"rows={buf.shape[0]}, pages_per_full_page={pages_per}"
+            )
+        packed.append(
+            buf[:usable_rows].reshape(
+                usable_rows // pages_per, pages_per * buf.shape[1]
+            )
+        )
+    return packed, slots_per_full_page
+
+
 def build_dsv4_full_groups(
     target: Any,
     *,
@@ -71,8 +126,6 @@ def build_dsv4_full_groups(
     allow_request_window: bool = False,
 ) -> list[dict[str, Any]]:
     """Build FlexKV FULL-only physical group descriptors for Flash-1017 split C1/C2 pools."""
-    from flexkv.integration.sglang.connector import _pack_dsv4_indexer_full_pages
-
     if (
         getattr(target, "_unified_kv", False)
         or (not allow_request_window and getattr(target, "request_window", None) is not None)
@@ -102,7 +155,7 @@ def build_dsv4_full_groups(
             ("payload", rows[: len(layers)]),
             ("scale", rows[len(layers) :]),
         ):
-            packed, subpage = _pack_dsv4_indexer_full_pages(
+            packed, subpage = pack_dsv4_indexer_full_pages(
                 buffers,
                 full_page_size=page_size,
                 compress_ratio=ratio,
@@ -123,9 +176,14 @@ def full_layout_fingerprint(
     revision: str | None = None,
 ) -> str:
     """Compute a deterministic 16-hex digest covering model identity and physical FULL layout."""
+    canon_dtype = resolve_kv_cache_dtype(resolved_dtype)
+    if canon_dtype is None:
+        raise ValueError(
+            f"Concrete KV cache dtype required for FULL cache fingerprint, got {resolved_dtype!r}"
+        )
     payload = {
         "page_size": int(page_size),
-        "resolved_kv_cache_dtype": normalize_kv_dtype(resolved_dtype),
+        "resolved_kv_cache_dtype": canon_dtype,
         "model_path": model_path,
         "revision": revision,
         "groups": [
@@ -164,6 +222,13 @@ def try_compute_full_cache_namespace(
     allow_request_window: bool = True,
 ) -> str | None:
     """Compute the shared versioned FULL-only namespace, or None if unsupported."""
+    canon_dtype = resolve_kv_cache_dtype(resolved_dtype)
+    if canon_dtype is None:
+        logger.warning(
+            "Skipping FULL-only DSv4 cache namespace: unresolved kv_cache_dtype=%r",
+            resolved_dtype,
+        )
+        return None
     try:
         full_groups = build_dsv4_full_groups(
             target,
@@ -172,12 +237,12 @@ def try_compute_full_cache_namespace(
         )
         fp = full_layout_fingerprint(
             full_groups,
-            resolved_dtype,
+            canon_dtype,
             page_size=page_size,
             model_path=getattr(args, "model_path", None),
             revision=getattr(args, "revision", None),
         )
-    except (AttributeError, KeyError, TypeError, ValueError):
+    except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
         return None
     return full_cache_format_namespace(fp)
 
@@ -312,15 +377,20 @@ class DirectL3Publisher:
         self.audit = audit_path
         self.store_batch = max(1, int(store_batch))
 
+        use_cuda = self.device.type == "cuda" and torch.cuda.is_available()
         self.header_bytes = _align_up(self.max_valid_flags, 256)
         self.slot_bytes = _align_up(self.header_bytes + self.capacity, 256)
         self.host_storage = torch.empty(
-            (self.slots, self.slot_bytes), dtype=torch.uint8, pin_memory=True
+            (self.slots, self.slot_bytes), dtype=torch.uint8, pin_memory=use_cuda
         )
         payload = slice(self.header_bytes, self.header_bytes + self.capacity)
         self.host = self.host_storage[:, payload]
         self.valid_pages = self.host_storage[:, : self.max_valid_flags]
-        self.events = [torch.cuda.Event() for _ in range(self.slots)]
+        self.events = (
+            [torch.cuda.Event() for _ in range(self.slots)]
+            if use_cuda
+            else [None for _ in range(self.slots)]
+        )
 
         self.free: queue.Queue[int] = queue.Queue()
         self.pending: queue.Queue[ChunkPublishJob | None] = queue.Queue()
@@ -333,32 +403,36 @@ class DirectL3Publisher:
         self._probe_client_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._closed = False
+        self._buffer_registered = False
         self.error: str | None = None
         self.enabled = True
-
-        self.client = client_factory(store_cfg)
-        with self._client_lock:
-            self.client.register_buffer(self.host_storage)
-
-        if self.backfill_prompt:
-            self.probe_client = client_factory(store_cfg, query_only=True)
-            self.probes: ThreadPoolExecutor | None = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="decode-l3-prefix"
-            )
-            self.probe_slots: threading.BoundedSemaphore | None = (
-                threading.BoundedSemaphore(self.slots)
-            )
-        else:
-            self.probe_client = None
-            self.probes = None
-            self.probe_slots = None
-
+        self.client: Any = None
+        self.probe_client: Any = None
+        self.probes: ThreadPoolExecutor | None = None
+        self.probe_slots: threading.BoundedSemaphore | None = None
         self.thread: threading.Thread | None = None
-        if start_worker:
-            self.thread = threading.Thread(
-                target=self._write_loop, daemon=True, name="decode-flexkv-l3"
-            )
-            self.thread.start()
+
+        try:
+            self.client = client_factory(store_cfg)
+            with self._client_lock:
+                self.client.register_buffer(self.host_storage)
+                self._buffer_registered = True
+
+            if self.backfill_prompt:
+                self.probe_client = client_factory(store_cfg, query_only=True)
+                self.probes = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="decode-l3-prefix"
+                )
+                self.probe_slots = threading.BoundedSemaphore(self.slots)
+
+            if start_worker:
+                self.thread = threading.Thread(
+                    target=self._write_loop, daemon=True, name="decode-flexkv-l3"
+                )
+                self.thread.start()
+        except Exception:
+            self.close()
+            raise
 
     @staticmethod
     def make_hasher(namespace: list[str]) -> Hasher:
@@ -471,7 +545,6 @@ class DirectL3Publisher:
             prefix.probed = True
             return False
         if not self.probe_slots.acquire(blocking=False):
-            prefix.probed = True
             with self.lock:
                 self.stats["probe_skipped"] += 1
             return False
@@ -499,6 +572,13 @@ class DirectL3Publisher:
             return True
         probe = prefix.probe
         if probe is None:
+            if (
+                not crossed_prompt
+                and not req_finished
+                and self.probes is not None
+                and self.probe_slots is not None
+            ):
+                return False
             prefix.probed = True
             return True
         if probe.done():
@@ -622,65 +702,22 @@ class DirectL3Publisher:
         for job in jobs:
             slots_to_release.append(job.slot)
             base = self.host[job.slot].data_ptr()
-            if isinstance(job, ChunkPublishJob):
-                valid_row = self.valid_pages[job.slot]
-                for item in job.items:
-                    state = item.prefix
-                    if state.broken:
-                        continue
-                    pages_ok = bool(
-                        valid_row[item.valid_off : item.valid_off + item.pages]
-                        .all()
-                        .item()
-                    )
-                    if pages_ok and item.swa_valid_idx >= 0:
-                        pages_ok = bool(valid_row[item.swa_valid_idx].item())
-                    if not pages_ok:
-                        state.broken = True
-                        logger.error(
-                            "Skipping Direct L3 ChunkItem(slot=%d) with unbound physical page",
-                            job.slot,
-                        )
-                        with self.lock:
-                            self.stats["invalid_page_skips"] += 1
-                        if self.strict:
-                            raise RuntimeError(
-                                "Refusing to publish an unbound physical page"
-                            )
-                        continue
-                    hasher = self._ensure_hasher(state)
-                    hashes = gen_hashes(
-                        np.frombuffer(item.tokens, dtype=np.int64),
-                        self.page_size,
-                        hasher,
-                    )
-                    full_objs = [
-                        (
-                            build_mooncake_key(int(h), PoolKind.KV),
-                            base + item.full_off + i * self.full_page_bytes,
-                            self.full_page_bytes,
-                        )
-                        for i, h in enumerate(hashes)
-                    ]
-                    for obj in full_objs:
-                        full.setdefault(obj[0], obj)
-                    swa_obj = None
-                    if item.swa and item.swa_off >= 0 and swa_size > 0:
-                        swa_obj = (
-                            build_mooncake_key(int(hashes[-1]), PoolKind.SWA),
-                            base + item.swa_off,
-                            swa_size,
-                        )
-                        swa.setdefault(swa_obj[0], swa_obj)
-                    receipts.append((state, full_objs, swa_obj, item.expected, job.enqueued))
-            else:
-                state = job.prefix
+            valid_row = self.valid_pages[job.slot]
+            for item in job.items:
+                state = item.prefix
                 if state.broken:
                     continue
-                if hasattr(self, "valid") and not self.valid[job.slot, 0].item():
+                pages_ok = bool(
+                    valid_row[item.valid_off : item.valid_off + item.pages]
+                    .all()
+                    .item()
+                )
+                if pages_ok and item.swa_valid_idx >= 0:
+                    pages_ok = bool(valid_row[item.swa_valid_idx].item())
+                if not pages_ok:
                     state.broken = True
                     logger.error(
-                        "Skipping Direct L3 Transfer(slot=%d) with unbound physical page",
+                        "Skipping Direct L3 ChunkItem(slot=%d) with unbound physical page",
                         job.slot,
                     )
                     with self.lock:
@@ -692,14 +729,14 @@ class DirectL3Publisher:
                     continue
                 hasher = self._ensure_hasher(state)
                 hashes = gen_hashes(
-                    np.frombuffer(job.tokens, dtype=np.int64),
+                    np.frombuffer(item.tokens, dtype=np.int64),
                     self.page_size,
                     hasher,
                 )
                 full_objs = [
                     (
                         build_mooncake_key(int(h), PoolKind.KV),
-                        base + i * self.full_page_bytes,
+                        base + item.full_off + i * self.full_page_bytes,
                         self.full_page_bytes,
                     )
                     for i, h in enumerate(hashes)
@@ -707,14 +744,14 @@ class DirectL3Publisher:
                 for obj in full_objs:
                     full.setdefault(obj[0], obj)
                 swa_obj = None
-                if job.swa and swa_size > 0:
+                if item.swa and item.swa_off >= 0 and swa_size > 0:
                     swa_obj = (
                         build_mooncake_key(int(hashes[-1]), PoolKind.SWA),
-                        base + len(hashes) * self.full_page_bytes,
+                        base + item.swa_off,
                         swa_size,
                     )
                     swa.setdefault(swa_obj[0], swa_obj)
-                receipts.append((state, full_objs, swa_obj, job.expected, job.enqueued))
+                receipts.append((state, full_objs, swa_obj, item.expected, job.enqueued))
 
         if not receipts:
             with self.lock:
@@ -847,15 +884,20 @@ class DirectL3Publisher:
 
     def disable_on_error(self, message: str, exc: BaseException | None = None) -> None:
         if exc is not None:
-            logger.exception("Disabling Direct L3 publisher after error: %s", message)
+            logger.exception("Decode L3 write failed; disabling publisher: %s", message)
         else:
-            logger.error("Disabling Direct L3 publisher after error: %s", message)
+            logger.error("Decode L3 write failed; disabling publisher: %s", message)
         with self.lock:
             self.error = message
             self.enabled = False
             self.stats["errors"] += 1
         if self.strict:
-            raise RuntimeError(message) from exc
+            err_msg = (
+                message
+                if message.startswith("Decode L3")
+                else f"Decode L3 write failed: {message}"
+            )
+            raise RuntimeError(err_msg) from exc
 
     def snapshot(self) -> dict[str, Any]:
         with self.lock:
@@ -890,9 +932,24 @@ class DirectL3Publisher:
                 except Exception:
                     logger.exception("Direct L3 stream sync failed during close")
             if self.thread is None or not self.thread.is_alive():
-                try:
-                    with self._client_lock:
-                        self.client.unregister_buffer(self.host_storage)
-                        self.client.shutdown_get_workers()
-                except Exception:
-                    logger.exception("Direct L3 client teardown failed during close")
+                if self.client is not None:
+                    try:
+                        with self._client_lock:
+                            if getattr(self, "_buffer_registered", False):
+                                self.client.unregister_buffer(self.host_storage)
+                                self._buffer_registered = False
+                            self.client.shutdown_get_workers()
+                    except Exception:
+                        logger.exception("Direct L3 client teardown failed during close")
+                if self.probe_client is not None:
+                    try:
+                        with self._probe_client_lock:
+                            shutdown_fn = getattr(
+                                self.probe_client, "shutdown_get_workers", None
+                            )
+                            if callable(shutdown_fn):
+                                shutdown_fn()
+                    except Exception:
+                        logger.exception(
+                            "Direct L3 probe client teardown failed during close"
+                        )

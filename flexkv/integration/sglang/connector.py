@@ -108,57 +108,9 @@ def _recs_trace_writer(path, records, status):
         logger.exception("RECS trace writer failed for %s", path)
 
 
-def _pack_dsv4_indexer_full_pages(
-    buffers: Sequence[torch.Tensor],
-    *,
-    full_page_size: int,
-    compress_ratio: int,
-    physical_page_size: int,
-) -> Tuple[List[torch.Tensor], int]:
-    """View indexer rows so one GPU row is one FlexKV (full) page.
-
-    V4.1 ratio-1/2 indexers page at 64 or 128 tokens, while FlexKV addresses
-    every main-KV group by the full ``page_size`` id. SGLang's PD path already
-    groups ``(full_page_size // ratio) / physical_page_size`` indexer rows
-    into one transfer item; this view lets the existing DSv4
-    ``LayerGroupSpec`` path do the same without a new transfer mode.
-
-    Returns ``(buffers, logical_tokens_per_full_page)``.
-    """
-    if compress_ratio < 1 or full_page_size % compress_ratio != 0:
-        raise RuntimeError(
-            f"FlexKV DSv4 indexer compress_ratio={compress_ratio} does not "
-            f"divide page_size={full_page_size}"
-        )
-    slots_per_full_page = full_page_size // compress_ratio
-    if physical_page_size < 1 or slots_per_full_page % physical_page_size != 0:
-        raise RuntimeError(
-            f"FlexKV DSv4 ratio-{compress_ratio} indexer page_size="
-            f"{physical_page_size} does not tile a full page of "
-            f"{slots_per_full_page} slots"
-        )
-    pages_per = slots_per_full_page // physical_page_size
-    if pages_per <= 1:
-        return list(buffers), slots_per_full_page
-    packed: List[torch.Tensor] = []
-    for buf in buffers:
-        if buf.ndim != 2:
-            raise RuntimeError(
-                "FlexKV DSv4 indexer buffers must be 2D page rows, "
-                f"got shape={tuple(buf.shape)}"
-            )
-        usable_rows = (buf.shape[0] // pages_per) * pages_per
-        if usable_rows == 0:
-            raise RuntimeError(
-                "FlexKV DSv4 indexer is shorter than one full page: "
-                f"rows={buf.shape[0]}, pages_per_full_page={pages_per}"
-            )
-        packed.append(
-            buf[:usable_rows].reshape(
-                usable_rows // pages_per, pages_per * buf.shape[1]
-            )
-        )
-    return packed, slots_per_full_page
+from flexkv.integration.sglang.direct_l3_publisher import (
+    pack_dsv4_indexer_full_pages as _pack_dsv4_indexer_full_pages,
+)
 
 
 @dataclass
@@ -497,41 +449,10 @@ class FlexKVConnector:
             logger.info("[FlexKV] draft cache modes=%s target_layers=%d transfer_layers=%d format=%s",
                         self._draft_cache_plan.modes, target_layers,
                         self._draft_cache_plan.transfer_layers, self.cache_format_namespace)
-        elif (
-            self.cache_format_namespace is None
-            and self._is_dsv4
-            and self._dsv4_layer_groups
-            and getattr(kvcache, "request_window", None) is not None
-            and self._swa_kv_pool is None
-        ):
-            from flexkv.integration.sglang.direct_l3_publisher import (
-                try_compute_full_cache_namespace,
+        else:
+            self._maybe_bind_dsv4_full_only_namespace(
+                kvcache, sgl_model_config, server_args
             )
-
-            raw_sa_dtype = getattr(server_args, "kv_cache_dtype", None)
-            if raw_sa_dtype in (None, "", "auto"):
-                raw_sa_dtype = None
-            resolved_dtype = (
-                getattr(kvcache, "dtype", None)
-                or getattr(sgl_model_config, "kv_cache_dtype", None)
-                or raw_sa_dtype
-                or getattr(self.model_config, "dtype", None)
-            )
-            full_ns = try_compute_full_cache_namespace(
-                kvcache,
-                resolved_dtype,
-                server_args,
-                page_size=self.page_size,
-                allow_request_window=True,
-            )
-            if full_ns is not None:
-                self.cache_format_namespace = full_ns
-                logger.info(
-                    "[FlexKV] FULL-only DSv4 cache format=%s (dtype=%s groups=%d)",
-                    self.cache_format_namespace,
-                    resolved_dtype,
-                    len(self._dsv4_layer_groups),
-                )
         if self._swa_kv_pool is not None and self.cache_config.swa is not None:
             buffers = self._swa_kv_pool.kv_buffer
             snapshot_bytes = sum(
@@ -720,6 +641,70 @@ class FlexKVConnector:
             self._label,
             self.enable_layerwise,
             self._prefetch_enabled,
+        )
+
+    def _maybe_bind_dsv4_full_only_namespace(
+        self,
+        kvcache: Any,
+        sgl_model_config: Any,
+        server_args: Any,
+    ) -> None:
+        if not (
+            self.cache_format_namespace is None
+            and self._is_dsv4
+            and self._dsv4_layer_groups
+            and getattr(kvcache, "request_window", None) is not None
+            and self._swa_kv_pool is None
+        ):
+            return
+        from flexkv.integration.sglang.direct_l3_publisher import (
+            build_dsv4_full_groups,
+            full_cache_format_namespace,
+            full_layout_fingerprint,
+            resolve_kv_cache_dtype,
+        )
+
+        resolved_dtype = resolve_kv_cache_dtype(
+            getattr(kvcache, "dtype", None),
+            getattr(sgl_model_config, "kv_cache_dtype", None),
+            getattr(server_args, "kv_cache_dtype", None),
+        )
+        if resolved_dtype is None:
+            logger.warning(
+                "[FlexKV] Cannot bind FULL-only DSv4 cache_format_namespace: "
+                "unresolved kv_cache_dtype (kvcache=%r, model_config=%r, server_args=%r)",
+                getattr(kvcache, "dtype", None),
+                getattr(sgl_model_config, "kv_cache_dtype", None),
+                getattr(server_args, "kv_cache_dtype", None),
+            )
+            return
+        try:
+            full_groups = build_dsv4_full_groups(
+                kvcache,
+                page_size=self.page_size,
+                allow_request_window=True,
+            )
+            fp = full_layout_fingerprint(
+                full_groups,
+                resolved_dtype,
+                page_size=self.page_size,
+                model_path=getattr(server_args, "model_path", None),
+                revision=getattr(server_args, "revision", None),
+            )
+        except (AttributeError, KeyError, RuntimeError, TypeError, ValueError) as exc:
+            logger.warning(
+                "[FlexKV] Failed to bind FULL-only DSv4 cache_format_namespace "
+                "(dtype=%s): %s",
+                resolved_dtype,
+                exc,
+            )
+            return
+        self.cache_format_namespace = full_cache_format_namespace(fp)
+        logger.info(
+            "[FlexKV] FULL-only DSv4 cache format=%s (dtype=%s groups=%d)",
+            self.cache_format_namespace,
+            resolved_dtype,
+            sum(1 for g in full_groups if g is not None),
         )
 
     def _new_op_context(
