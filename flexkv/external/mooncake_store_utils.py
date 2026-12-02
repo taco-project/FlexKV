@@ -886,6 +886,13 @@ class MooncakeStoreCacheEngine:
         )
         swa_cfg = getattr(cache_config, "swa", None)
         self._swa_enabled = swa_cfg is not None and getattr(swa_cfg, "enabled", False)
+        timeout_ms = float(os.getenv("FLEXKV_MOONCAKE_METADATA_TIMEOUT_MS", "200"))
+        if not math.isfinite(timeout_ms) or timeout_ms < 0:
+            raise ValueError("FLEXKV_MOONCAKE_METADATA_TIMEOUT_MS must be finite and nonnegative")
+        self._metadata_timeout_s = timeout_ms / 1000.0
+        self._meta_guard_lock = threading.Lock()
+        self._meta_lanes: dict[int, Tuple[ThreadPoolExecutor, Optional[ Any ]]] = {}
+        self._meta_closing = False
 
         mooncake_store_config = MooncakeStoreConfig.from_file(cache_config)
         if mooncake_store_config is None:
@@ -980,11 +987,92 @@ class MooncakeStoreCacheEngine:
                 break
         return joint_matched, kv_matched, joint_matched
 
-    def swa_tail_key_exists(self, tail_hash: str) -> bool:
+    def _run_bounded_metadata_rpc(
+        self, client: MooncakeStoreClient, fn, *args
+    ) -> Tuple[bool, Any]:
+        """Execute one metadata RPC per client with a hard timeout and busy-bypass.
+
+        While an earlier timed-out RPC is still blocked inside the native SDK
+        (e.g. Mooncake Master STW), subsequent calls return ``(False, None)``
+        immediately in 0ms instead of queueing or accessing the same client
+        concurrently. Normal operation resumes automatically once the hung RPC
+        drains.
+        """
+        timeout_s = getattr(self, "_metadata_timeout_s", None)
+        if timeout_s is None:
+            timeout_ms = float(os.getenv("FLEXKV_MOONCAKE_METADATA_TIMEOUT_MS", "200"))
+            if not math.isfinite(timeout_ms) or timeout_ms < 0:
+                raise ValueError("FLEXKV_MOONCAKE_METADATA_TIMEOUT_MS must be finite and nonnegative")
+            timeout_s = timeout_ms / 1000.0
+            self._metadata_timeout_s = timeout_s
+        if timeout_s <= 0:
+            return True, fn(*args)
+
+        lock = getattr(self, "_meta_guard_lock", None)
+        if lock is None:
+            lock = self._meta_guard_lock = threading.Lock()
+            self._meta_lanes = {}
+            self._meta_closing = False
+
+        lane_key = id(client)
+        with lock:
+            if getattr(self, "_meta_closing", False):
+                return False, None
+            lane = self._meta_lanes.get(lane_key)
+            if lane is not None:
+                executor, inflight = lane
+                if inflight is not None:
+                    if not inflight.done():
+                        return False, None
+                    with suppress(BaseException):
+                        inflight.result()
+            else:
+                executor = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="flexkv-mooncake-meta"
+                )
+            future = executor.submit(fn, *args)
+            self._meta_lanes[lane_key] = (executor, future)
+
+        try:
+            result = future.result(timeout=timeout_s)
+        except TimeoutError:
+            flexkv_logger.warning(
+                "[MooncakeStoreCacheEngine] metadata RPC timed out after %.1f ms; "
+                "bypassing remote tier until in-flight RPC drains",
+                timeout_s * 1000.0,
+            )
+            return False, None
+        except Exception as exc:
+            with lock:
+                cur = self._meta_lanes.get(lane_key)
+                if cur is not None and cur[1] is future:
+                    self._meta_lanes[lane_key] = (cur[0], None)
+            flexkv_logger.warning(
+                "[MooncakeStoreCacheEngine] metadata RPC failed (%s); bypassing remote tier",
+                exc,
+            )
+            return False, None
+
+        with lock:
+            cur = self._meta_lanes.get(lane_key)
+            if cur is not None and cur[1] is future:
+                self._meta_lanes[lane_key] = (cur[0], None)
+        return True, result
+
+    def swa_tail_key_status(self, tail_hash: str) -> Optional[bool]:
+        """Return True/False when known, or None when remote metadata is unavailable."""
         if not self._swa_enabled:
             return False
         key = self._build_pool_key(str(tail_hash), PoolKind.SWA)
-        return self.mooncake_store_client.batch_exists([key]) > 0
+        ok, matched = self._run_bounded_metadata_rpc(
+            self.mooncake_store_client, self.mooncake_store_client.batch_exists, [key]
+        )
+        if not ok:
+            return None
+        return int(matched) > 0
+
+    def swa_tail_key_exists(self, tail_hash: str) -> bool:
+        return bool(self.swa_tail_key_status(tail_hash))
 
     def match_swa_from_result(self, match_result, sequence_meta, upper_bound_blocks: int,
                               lock_for_load: bool = False):
@@ -1035,7 +1123,26 @@ class MooncakeStoreCacheEngine:
             )
 
         block_hashes = [str(sequence_meta.block_hashes[i]) for i in range(n_blocks)]
-        joint_matched, kv_matched, swa_hit = self._joint_match_length(block_hashes, query_client=query_client)
+        client = self.mooncake_store_client if query_client is None else query_client
+        ok, outcome = self._run_bounded_metadata_rpc(
+            client,
+            lambda hashes: self._joint_match_length(hashes, query_client=client),
+            block_hashes,
+        )
+        if not ok:
+            return MatchResultAccel(
+                num_ready_matched_blocks=0,
+                num_matched_blocks=0,
+                kv_matched_blocks=0,
+                swa_hit_blocks=0,
+                last_ready_node=None,
+                last_node=None,
+                last_node_matched_length=0,
+                physical_blocks=np.arange(0, dtype=np.int64),
+                matched_pos=self.MATCHED_POS,
+                remote_unavailable=True,
+            )
+        joint_matched, kv_matched, swa_hit = outcome
 
         return MatchResultAccel(
             num_ready_matched_blocks=joint_matched,
@@ -1069,8 +1176,19 @@ class MooncakeStoreCacheEngine:
         pass
 
     def stop(self) -> None:
-        """Stop the cache engine."""
-        pass
+        """Stop the cache engine without blocking on a hung remote RPC."""
+        lock = getattr(self, "_meta_guard_lock", None)
+        if lock is None:
+            return
+        with lock:
+            self._meta_closing = True
+            lanes = list(self._meta_lanes.values())
+            self._meta_lanes.clear()
+        for executor, inflight in lanes:
+            executor.shutdown(
+                wait=(inflight is None or inflight.done()),
+                cancel_futures=True,
+            )
 
     def lock_node(self, node: Any) -> None:
         pass

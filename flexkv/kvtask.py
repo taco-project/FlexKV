@@ -283,6 +283,10 @@ class KVTaskManager:
         self.shutdown()
 
     def shutdown(self) -> None:
+        cache_engine = getattr(self, "cache_engine", None)
+        remote_engine = getattr(cache_engine, "remote_cache_engine", None)
+        if remote_engine is not None and hasattr(remote_engine, "stop"):
+            remote_engine.stop()
         if hasattr(self, "transfer_handles") and self.transfer_handles is not None:
             for transfer_handle in self.transfer_handles:
                 transfer_handle.shutdown()

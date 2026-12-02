@@ -42,6 +42,9 @@ class MatchResultAccel:
     # the matched path.
     last_swa_node: Optional['CRadixNode'] = None
     swa_hit_blocks: int = 0
+    # True when a remote metadata lookup timed out or failed open so callers
+    # can preserve local L2 caching while shedding remote L3 operations.
+    remote_unavailable: bool = False
 
     def __post_init__(self) -> None:
         assert self.physical_blocks.ndim == 1
