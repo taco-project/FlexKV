@@ -1,0 +1,797 @@
+"""Lightweight direct-to-Mooncake L3 publisher and shared FULL-only cache contract.
+
+Decouples storage protocol, host pinned ring-buffer management, incremental prefix
+hashing, batch deduplication, and Mooncake Store I/O from SGLang's scheduler and
+GPU gather path. Does not depend on FlexKVConnector's L2 tree, TaskRuntime, or
+cross-rank collectives.
+"""
+
+from __future__ import annotations
+
+from array import array
+from collections import Counter
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
+import hashlib
+import json
+import logging
+import os
+from pathlib import Path
+import queue
+import threading
+import time
+from typing import Any, Callable, Sequence
+
+import numpy as np
+import torch
+
+from flexkv.common.block import _get_namespace_hash_key
+from flexkv.common.hash_utils import Hasher, gen_hashes
+from flexkv.external.mooncake_store_keys import (
+    PoolKind,
+    build_key as build_mooncake_key,
+)
+from flexkv.external.mooncake_store_utils import (
+    MooncakeStoreClient,
+    MooncakeStoreConfig,
+)
+from flexkv.integration.sglang.draft_cache import _group
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_PAGE_SIZE = 256
+STORE_BATCH = 8
+FULL_CACHE_NAMESPACE_PREFIX = "sglang-full-cache-v1:"
+
+
+def normalize_kv_dtype(dtype: Any) -> str:
+    """Canonicalize torch.dtype or string KV cache dtypes across P and D."""
+    if dtype is None:
+        return "unknown"
+    raw = str(dtype).strip().lower()
+    if raw.startswith("torch."):
+        raw = raw[len("torch.") :]
+    if raw in ("fp8_e4m3", "fp8_e4m3fn", "float8_e4m3fn", "float8_e4m3fnuz"):
+        return "fp8_e4m3"
+    if raw in ("fp8_e5m2", "float8_e5m2", "float8_e5m2fnuz"):
+        return "fp8_e5m2"
+    if raw in ("bf16", "bfloat16"):
+        return "bfloat16"
+    if raw in ("fp16", "float16", "half"):
+        return "float16"
+    if raw in ("fp32", "float32", "float"):
+        return "float32"
+    return raw
+
+
+def build_dsv4_full_groups(
+    target: Any,
+    *,
+    page_size: int = DEFAULT_PAGE_SIZE,
+    allow_request_window: bool = False,
+) -> list[dict[str, Any]]:
+    """Build FlexKV FULL-only physical group descriptors for Flash-1017 split C1/C2 pools."""
+    from flexkv.integration.sglang.connector import _pack_dsv4_indexer_full_pages
+
+    if (
+        getattr(target, "_unified_kv", False)
+        or (not allow_request_window and getattr(target, "request_window", None) is not None)
+        or getattr(target, "page_size", None) != page_size
+        or set(getattr(target, "kv_pools", {}) or ()) != {1, 2}
+    ):
+        raise ValueError("Direct L3 requires Flash-1017 split C1/C2 pools")
+    groups: list[dict[str, Any]] = []
+    for ratio in (1, 2):
+        pool = target.kv_pools[ratio]
+        groups.append(
+            _group(
+                f"c{ratio}",
+                pool.kv_buffer,
+                target.sources_by_ratio[ratio],
+                pool.page_size,
+                ratio,
+            )
+        )
+    for ratio in (1, 2):
+        indexer = target.index_pools[ratio]
+        layers = target.sources_by_ratio[ratio]
+        rows = indexer.contiguous_page_row_buffers()
+        if not indexer.uses_aiter_fp4_layout or len(rows) != 2 * len(layers):
+            raise ValueError("Expected AITER split FP4 indexer payload and scales")
+        for suffix, buffers in (
+            ("payload", rows[: len(layers)]),
+            ("scale", rows[len(layers) :]),
+        ):
+            packed, subpage = _pack_dsv4_indexer_full_pages(
+                buffers,
+                full_page_size=page_size,
+                compress_ratio=ratio,
+                physical_page_size=indexer.page_size,
+            )
+            groups.append(
+                _group(f"c{ratio}_indexer_{suffix}", packed, layers, subpage, ratio)
+            )
+    return groups
+
+
+def full_layout_fingerprint(
+    full_groups: Sequence[dict[str, Any] | None],
+    resolved_dtype: Any,
+    *,
+    page_size: int = DEFAULT_PAGE_SIZE,
+    model_path: str | None = None,
+    revision: str | None = None,
+) -> str:
+    """Compute a deterministic 16-hex digest covering model identity and physical FULL layout."""
+    payload = {
+        "page_size": int(page_size),
+        "resolved_kv_cache_dtype": normalize_kv_dtype(resolved_dtype),
+        "model_path": model_path,
+        "revision": revision,
+        "groups": [
+            {
+                "name": g["name"],
+                "layer_ids": list(g["layer_ids"]),
+                "sub_page_size": int(g["sub_page_size"]),
+                "ratio": int(g["ratio"]),
+                "bytes_per_token": int(g["bytes_per_token"]),
+                "buffers": [
+                    {
+                        "row_shape": [int(d) for d in b.shape[1:]],
+                        "dtype": str(b.dtype),
+                    }
+                    for b in g["buffers"]
+                ],
+            }
+            for g in full_groups
+            if g is not None
+        ],
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:16]
+
+
+def full_cache_format_namespace(fingerprint: str) -> str:
+    return FULL_CACHE_NAMESPACE_PREFIX + fingerprint
+
+
+def try_compute_full_cache_namespace(
+    target: Any,
+    resolved_dtype: Any,
+    args: Any,
+    *,
+    page_size: int = DEFAULT_PAGE_SIZE,
+    allow_request_window: bool = True,
+) -> str | None:
+    """Compute the shared versioned FULL-only namespace, or None if unsupported."""
+    try:
+        full_groups = build_dsv4_full_groups(
+            target,
+            page_size=page_size,
+            allow_request_window=allow_request_window,
+        )
+        fp = full_layout_fingerprint(
+            full_groups,
+            resolved_dtype,
+            page_size=page_size,
+            model_path=getattr(args, "model_path", None),
+            revision=getattr(args, "revision", None),
+        )
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+    return full_cache_format_namespace(fp)
+
+
+def load_mooncake_store_config_and_settings() -> tuple[MooncakeStoreConfig, dict]:
+    """Load Mooncake Store client config from file or standard MOONCAKE_* env vars."""
+    config_file = os.environ.get("FLEXKV_MOONCAKE_STORE_CONFIG_PATH")
+    if config_file:
+        settings = json.loads(Path(config_file).read_text())
+        store_cfg = MooncakeStoreConfig.from_file(None, override_global_segment_size=0)
+        return store_cfg, settings
+
+    master = os.environ.get("MOONCAKE_MASTER", "").strip()
+    if not master:
+        raise ValueError(
+            "Direct L3 requires either FLEXKV_MOONCAKE_STORE_CONFIG_PATH or MOONCAKE_MASTER"
+        )
+    master_host = master.rpartition(":")[0] if ":" in master else master
+    metadata_server = os.environ.get(
+        "MOONCAKE_TE_META_DATA_SERVER", f"http://{master_host}:8080/metadata"
+    )
+    protocol = os.environ.get("MOONCAKE_STORE_PROTOCOL", "rdma")
+    device_name = (
+        os.environ.get("MOONCAKE_DEVICE", "ionic_0") if protocol == "rdma" else ""
+    )
+    local_hostname = (
+        os.environ.get("MOONCAKE_LOCAL_HOSTNAME")
+        or os.environ.get("D_IP")
+        or os.environ.get("SGLANG_HOST_IP")
+        or master_host
+    )
+    metrics_port = int(os.environ.get("MOONCAKE_MASTER_METRICS_PORT", "9005"))
+    store_cfg = MooncakeStoreConfig(
+        master_addr=master,
+        cluster_id=os.environ.get("MC_STORE_CLUSTER_ID", ""),
+        metadata_server=metadata_server,
+        protocol=protocol,
+        device_name=device_name,
+        local_hostname=local_hostname,
+        global_segment_size=0,
+        enable_ssd_offload=False,
+        ssd_offload_path="",
+        master_metrics_port=metrics_port,
+    )
+    return store_cfg, {}
+
+
+@dataclass
+class PrefixState:
+    namespace: list[str]
+    pages: int = 0
+    probed: bool = False
+    broken: bool = False
+    probe: Future | None = None
+    probe_deadline: float = 0.0
+    probe_defers: int = 0
+    prompt_seed_src: object = None
+    prompt_seed_len: int = 0
+    hasher: Hasher | None = None  # Only the FIFO store worker mutates the hasher.
+
+
+@dataclass
+class PublishedItem:
+    prefix: PrefixState
+    tokens: array
+    pages: int
+    full_off: int
+    swa_off: int
+    valid_off: int
+    swa_valid_idx: int
+    expected: list[str] | None = None
+
+
+@dataclass
+class ChunkPublishJob:
+    slot: int
+    items: list[PublishedItem]
+    enqueued: float
+
+
+def _align_up(value: int, alignment: int = 256) -> int:
+    return ((value + alignment - 1) // alignment) * alignment
+
+
+class DirectL3Publisher:
+    """Host pinned ring-buffer + async Mooncake L3 publisher for packed KV pages.
+
+    Framework adapters (such as SGLang's DecodeL3Writer) borrow a pinned host
+    slot non-blockingly, D2H-copy packed GPU pages and per-page validity flags
+    into ``host_storage[slot]``, record ``events[slot]`` on the DMA stream, and
+    hand the slot off via ``submit_chunk``. The background writer thread waits
+    on the D2H event, computes chained FlexKV block hashes, deduplicates and
+    batches Mooncake PUTs, retries on transient errors, and returns the slot.
+    """
+
+    def __init__(
+        self,
+        *,
+        store_cfg: MooncakeStoreConfig,
+        device: torch.device,
+        page_size: int = DEFAULT_PAGE_SIZE,
+        full_page_bytes: int,
+        swa_page_bytes: int = 0,
+        capacity: int,
+        slots: int = 16,
+        max_valid_flags: int = 34,
+        max_retries: int = 3,
+        probe_timeout_s: float = 0.05,
+        backfill_prompt: bool = False,
+        block_on_backpressure: bool = False,
+        strict: bool = False,
+        audit_path: Path | None = None,
+        store_batch: int = STORE_BATCH,
+        client_factory: Callable[..., Any] = MooncakeStoreClient,
+        start_worker: bool = True,
+    ):
+        if slots < 1:
+            raise ValueError("DirectL3Publisher needs at least one host buffer slot")
+        self.device = device
+        self.page_size = int(page_size)
+        self.full_page_bytes = int(full_page_bytes)
+        self.swa_page_bytes = int(swa_page_bytes)
+        self.capacity = int(capacity)
+        self.slots = int(slots)
+        self.max_valid_flags = int(max_valid_flags)
+        self.max_retries = max(0, int(max_retries))
+        self.probe_timeout_s = max(0.0, float(probe_timeout_s))
+        self.backfill_prompt = bool(backfill_prompt)
+        self.block_on_backpressure = bool(block_on_backpressure)
+        self.strict = bool(strict)
+        self.audit = audit_path
+        self.store_batch = max(1, int(store_batch))
+
+        self.header_bytes = _align_up(self.max_valid_flags, 256)
+        self.slot_bytes = _align_up(self.header_bytes + self.capacity, 256)
+        self.host_storage = torch.empty(
+            (self.slots, self.slot_bytes), dtype=torch.uint8, pin_memory=True
+        )
+        payload = slice(self.header_bytes, self.header_bytes + self.capacity)
+        self.host = self.host_storage[:, payload]
+        self.valid_pages = self.host_storage[:, : self.max_valid_flags]
+        self.events = [torch.cuda.Event() for _ in range(self.slots)]
+
+        self.free: queue.Queue[int] = queue.Queue()
+        self.pending: queue.Queue[ChunkPublishJob | None] = queue.Queue()
+        for slot in range(self.slots):
+            self.free.put(slot)
+
+        self.stats: Counter = Counter()
+        self.lock = threading.Lock()
+        self._client_lock = threading.Lock()
+        self._probe_client_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._closed = False
+        self.error: str | None = None
+        self.enabled = True
+
+        self.client = client_factory(store_cfg)
+        with self._client_lock:
+            self.client.register_buffer(self.host_storage)
+
+        if self.backfill_prompt:
+            self.probe_client = client_factory(store_cfg, query_only=True)
+            self.probes: ThreadPoolExecutor | None = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="decode-l3-prefix"
+            )
+            self.probe_slots: threading.BoundedSemaphore | None = (
+                threading.BoundedSemaphore(self.slots)
+            )
+        else:
+            self.probe_client = None
+            self.probes = None
+            self.probe_slots = None
+
+        self.thread: threading.Thread | None = None
+        if start_worker:
+            self.thread = threading.Thread(
+                target=self._write_loop, daemon=True, name="decode-flexkv-l3"
+            )
+            self.thread.start()
+
+    @staticmethod
+    def make_hasher(namespace: list[str]) -> Hasher:
+        hasher = Hasher()
+        hasher.reset()
+        ns_key = _get_namespace_hash_key(namespace)
+        if ns_key is not None:
+            hasher.update(ns_key)
+        return hasher
+
+    def _batch_put(self, keys, ptrs, sizes):
+        with self._client_lock:
+            return self.client.batch_put(keys, ptrs, sizes)
+
+    def _batch_exists(self, keys):
+        probe_client = self.probe_client
+        if probe_client is not None:
+            with self._probe_client_lock:
+                return probe_client.batch_exists(keys)
+        with self._client_lock:
+            return self.client.batch_exists(keys)
+
+    def try_borrow_slot(
+        self,
+        *,
+        wait_budget_s: float | None = None,
+        block: bool | None = None,
+    ) -> int | None:
+        """Borrow a pinned host slot; returns None on non-blocking exhaustion."""
+        try:
+            return self.free.get_nowait()
+        except queue.Empty:
+            pass
+        should_block = self.block_on_backpressure if block is None else bool(block)
+        if not should_block:
+            if wait_budget_s is not None and wait_budget_s > 0.0:
+                try:
+                    return self.free.get(timeout=wait_budget_s)
+                except queue.Empty:
+                    return None
+            return None
+        with self.lock:
+            self.stats["backpressure"] += 1
+        return self.free.get()
+
+    def return_slot(self, slot: int) -> None:
+        self.free.put(slot)
+
+    def submit_chunk(
+        self,
+        slot: int,
+        items: list[PublishedItem],
+        enqueued_at: float | None = None,
+    ) -> None:
+        now = time.monotonic() if enqueued_at is None else enqueued_at
+        with self.lock:
+            self.stats["submitted"] += len(items)
+            self.stats["pending"] += 1
+            if len(items) > 1:
+                self.stats["coalesced_capture_chunks"] += 1
+            self.stats["high_water_slots"] = max(
+                self.stats["high_water_slots"], self.stats["pending"]
+            )
+        self.pending.put(ChunkPublishJob(slot, items, now))
+
+    def start_prompt_probe(
+        self,
+        prefix: PrefixState,
+        prompt_tokens: Sequence[int],
+        prompt_pages: int,
+    ) -> bool:
+        """Schedule an async L3 existence probe for cold prompt pages."""
+        if self.probes is None or self.probe_slots is None:
+            prefix.probed = True
+            return False
+        if not self.probe_slots.acquire(blocking=False):
+            prefix.probed = True
+            with self.lock:
+                self.stats["probe_skipped"] += 1
+            return False
+        tokens = array("q", prompt_tokens[: prompt_pages * self.page_size])
+        try:
+            fut = self.probes.submit(self._probe, prefix.namespace, tokens)
+            fut.add_done_callback(lambda _: self.probe_slots.release())
+        except Exception:
+            self.probe_slots.release()
+            prefix.probed = True
+            return False
+        prefix.probe = fut
+        prefix.probe_deadline = time.monotonic() + self.probe_timeout_s
+        return True
+
+    def poll_prompt_probe(self, prefix: PrefixState, *, req_finished: bool) -> bool:
+        """Return True if ready to emit pages, False to defer one step while probing."""
+        if prefix.probed:
+            return True
+        probe = prefix.probe
+        if probe is None:
+            prefix.probed = True
+            return True
+        if probe.done():
+            prefix.probed = True
+            prefix.probe = None
+            try:
+                prefix.pages, prefix.hasher = probe.result()
+            except Exception:
+                logger.exception(
+                    "Decode L3 prompt probe failed; falling back to backfill"
+                )
+                with self.lock:
+                    self.stats["probe_errors"] += 1
+            return True
+        if (
+            not req_finished
+            and prefix.probe_defers < 1
+            and time.monotonic() < prefix.probe_deadline
+        ):
+            prefix.probe_defers += 1
+            with self.lock:
+                self.stats["probe_defers"] += 1
+            return False
+        prefix.probed = True
+        prefix.probe = None
+        with self.lock:
+            self.stats["probe_timeouts"] += 1
+        return True
+
+    def _probe(self, namespace: list[str], tokens: array):
+        hasher = self.make_hasher(namespace)
+        hashes = gen_hashes(
+            np.frombuffer(tokens, dtype=np.int64), self.page_size, hasher
+        )
+        keys = [build_mooncake_key(int(h), PoolKind.KV) for h in hashes]
+        present = self._batch_exists(keys)
+        existing = 0
+        for ok in present:
+            if not ok:
+                break
+            existing += 1
+        if existing < len(hashes):
+            hasher = self.make_hasher(namespace)
+            if existing:
+                gen_hashes(
+                    np.frombuffer(tokens, dtype=np.int64, count=existing * self.page_size),
+                    self.page_size,
+                    hasher,
+                )
+        return existing, hasher
+
+    def _ensure_hasher(self, state: PrefixState) -> Hasher:
+        if state.hasher is None:
+            state.hasher = self.make_hasher(state.namespace)
+            if state.prompt_seed_src is not None and state.prompt_seed_len > 0:
+                src = state.prompt_seed_src
+                if isinstance(src, array) and src.typecode == "q":
+                    seed_arr = np.frombuffer(
+                        src, dtype=np.int64, count=state.prompt_seed_len
+                    )
+                else:
+                    seed_arr = np.asarray(src[: state.prompt_seed_len], dtype=np.int64)
+                state.hasher.update(seed_arr)
+                state.prompt_seed_src = None
+                state.prompt_seed_len = 0
+        return state.hasher
+
+    def _put(self, objects: Sequence[tuple[str, int, int]]) -> set[str]:
+        items = list(objects)
+        if not items:
+            return set()
+        all_keys = {obj[0] for obj in items}
+        pending = items
+        delay = 0.05
+        attempt = 0
+        while pending:
+            try:
+                keys, ptrs, sizes = zip(*pending)
+                result = self._batch_put(list(keys), list(ptrs), list(sizes))
+                pending = [
+                    obj for obj, ok in zip(pending, result, strict=True) if not ok
+                ]
+            except Exception:
+                logger.exception(
+                    "Direct L3 batch_put failed (attempt %d/%d, %d objects)",
+                    attempt + 1,
+                    self.max_retries + 1,
+                    len(pending),
+                )
+            if not pending:
+                return all_keys
+            if attempt >= self.max_retries or self._stop_event.is_set():
+                logger.warning(
+                    "Dropping %d Direct L3 cache objects after %d failed attempts",
+                    len(pending),
+                    attempt + 1,
+                )
+                with self.lock:
+                    self.stats["dropped_objects"] += len(pending)
+                failed = {obj[0] for obj in pending}
+                return all_keys - failed
+            attempt += 1
+            with self.lock:
+                self.stats["retry_objects"] += len(pending)
+            if self._stop_event.wait(delay):
+                with self.lock:
+                    self.stats["dropped_objects"] += len(pending)
+                failed = {obj[0] for obj in pending}
+                return all_keys - failed
+            delay = min(delay * 2, 2.0)
+        return all_keys
+
+    def _publish(self, jobs: list[ChunkPublishJob]) -> None:
+        full: dict[str, tuple[str, int, int]] = {}
+        swa: dict[str, tuple[str, int, int]] = {}
+        receipts = []
+        slots_to_release: list[int] = []
+        swa_size = self.swa_page_bytes
+        for job in jobs:
+            slots_to_release.append(job.slot)
+            base = self.host[job.slot].data_ptr()
+            valid_row = self.valid_pages[job.slot]
+            for item in job.items:
+                state = item.prefix
+                if state.broken:
+                    continue
+                pages_ok = bool(
+                    valid_row[item.valid_off : item.valid_off + item.pages]
+                    .all()
+                    .item()
+                )
+                if pages_ok and item.swa_valid_idx >= 0:
+                    pages_ok = bool(valid_row[item.swa_valid_idx].item())
+                if not pages_ok:
+                    state.broken = True
+                    logger.error(
+                        "Skipping Direct L3 ChunkItem(slot=%d) with unbound physical page",
+                        job.slot,
+                    )
+                    with self.lock:
+                        self.stats["invalid_page_skips"] += 1
+                    if self.strict:
+                        raise RuntimeError(
+                            "Refusing to publish an unbound physical page"
+                        )
+                    continue
+                hasher = self._ensure_hasher(state)
+                hashes = gen_hashes(
+                    np.frombuffer(item.tokens, dtype=np.int64),
+                    self.page_size,
+                    hasher,
+                )
+                full_objs = [
+                    (
+                        build_mooncake_key(int(h), PoolKind.KV),
+                        base + item.full_off + i * self.full_page_bytes,
+                        self.full_page_bytes,
+                    )
+                    for i, h in enumerate(hashes)
+                ]
+                for obj in full_objs:
+                    full.setdefault(obj[0], obj)
+                swa_obj = None
+                if item.swa_off >= 0 and swa_size > 0:
+                    swa_obj = (
+                        build_mooncake_key(int(hashes[-1]), PoolKind.SWA),
+                        base + item.swa_off,
+                        swa_size,
+                    )
+                    swa.setdefault(swa_obj[0], swa_obj)
+                receipts.append((state, full_objs, swa_obj, item.expected, job.enqueued))
+
+        # Publish FULL pages before SWA so P never sees a dangling SWA entry.
+        acked_full = self._put(list(full.values())) if full else set()
+        if full and len(acked_full) < len(full):
+            for state, full_objs, _, _, _ in receipts:
+                if any(obj[0] not in acked_full for obj in full_objs):
+                    state.broken = True
+        swa_to_put: dict[str, tuple[str, int, int]] = {}
+        for state, full_objs, swa_obj, _, _ in receipts:
+            if (
+                swa_obj is not None
+                and not state.broken
+                and all(obj[0] in acked_full for obj in full_objs)
+            ):
+                swa_to_put.setdefault(swa_obj[0], swa_obj)
+        acked_swa = self._put(list(swa_to_put.values())) if swa_to_put else set()
+
+        now = time.monotonic()
+        total_full = 0
+        total_swa = 0
+        total_bytes = 0
+        max_ack = 0.0
+        for state, full_objs, swa_obj, expected, enqueued in receipts:
+            acked_full_cnt = sum(1 for obj in full_objs if obj[0] in acked_full)
+            acked_swa_cnt = (
+                1 if (swa_obj is not None and swa_obj[0] in acked_swa) else 0
+            )
+            objects = full_objs + ([swa_obj] if swa_obj is not None else [])
+            intact = (
+                acked_full_cnt == len(full_objs)
+                and (swa_obj is None or acked_swa_cnt == 1)
+            )
+            acked_bytes = acked_full_cnt * self.full_page_bytes + (
+                acked_swa_cnt * swa_size if swa_obj is not None else 0
+            )
+            total_full += acked_full_cnt
+            total_swa += acked_swa_cnt
+            total_bytes += acked_bytes
+            ack_ms = round(1000 * (now - enqueued), 2)
+            if ack_ms > max_ack:
+                max_ack = ack_ms
+            if expected is not None and intact and self.audit is not None:
+                with self.audit.open("a") as f:
+                    for (key, _, size), digest in zip(objects, expected, strict=True):
+                        if key in acked_full or key in acked_swa:
+                            print(
+                                json.dumps(dict(key=key, size=size, sha256=digest)),
+                                file=f,
+                            )
+        with self.lock:
+            self.stats["full_pages"] += total_full
+            self.stats["swa_pages"] += total_swa
+            self.stats["ack_bytes"] += total_bytes
+            self.stats["max_ack_ms"] = max(self.stats["max_ack_ms"], max_ack)
+            self.stats["pending"] = max(
+                0, self.stats["pending"] - len(slots_to_release)
+            )
+            self.stats["store_batches"] += 1
+            self.stats["max_store_batch_jobs"] = max(
+                self.stats["max_store_batch_jobs"], len(receipts)
+            )
+        for slot in slots_to_release:
+            self.free.put(slot)
+
+    def _write_loop(self) -> None:
+        try:
+            torch.cuda.set_device(self.device)
+            while True:
+                first = self.pending.get()
+                if first is None:
+                    return
+                self.events[first.slot].synchronize()
+                jobs = [first]
+                closing = False
+                for _ in range(self.store_batch - 1):
+                    try:
+                        job = self.pending.get_nowait()
+                    except queue.Empty:
+                        break
+                    if job is None:
+                        closing = True
+                        break
+                    jobs.append(job)
+                if len(jobs) > 1 and not self.events[jobs[-1].slot].query():
+                    self.events[jobs[-1].slot].synchronize()
+                self._publish(jobs)
+                if closing:
+                    return
+        except Exception as exc:
+            logger.exception("Direct L3 publisher worker stopped")
+            with self.lock:
+                self.error = str(exc)
+                self.enabled = False
+            while True:
+                try:
+                    job = self.pending.get_nowait()
+                except queue.Empty:
+                    break
+                if job is not None:
+                    with self.lock:
+                        self.stats["pending"] = max(0, self.stats["pending"] - 1)
+                    self.free.put(job.slot)
+
+    def set_enabled(self, enabled: bool) -> bool:
+        """Toggle publishing at runtime; refuse re-enabling a faulted/closed publisher."""
+        desired = bool(enabled)
+        with self.lock:
+            if desired and (
+                self.error is not None
+                or self._closed
+                or (self.thread is not None and not self.thread.is_alive())
+            ):
+                self.enabled = False
+                return False
+            self.enabled = desired
+            return True
+
+    def disable_on_error(self, message: str, exc: BaseException | None = None) -> None:
+        if exc is not None:
+            logger.exception("Disabling Direct L3 publisher after error: %s", message)
+        else:
+            logger.error("Disabling Direct L3 publisher after error: %s", message)
+        with self.lock:
+            self.error = message
+            self.enabled = False
+            self.stats["errors"] += 1
+        if self.strict:
+            raise RuntimeError(message) from exc
+
+    def snapshot(self) -> dict[str, Any]:
+        with self.lock:
+            return dict(
+                self.stats,
+                error=self.error,
+                enabled=self.enabled,
+                backfill_prompt=self.backfill_prompt,
+                buffer_bytes=self.host_storage.nbytes,
+                buffer_slots=self.slots,
+            )
+
+    def close(self, *, extra_streams: Sequence[Any] = ()) -> None:
+        with self.lock:
+            if self._closed:
+                return
+            self._closed = True
+            self.enabled = False
+        self._stop_event.set()
+        if self.probes is not None:
+            self.probes.shutdown(wait=False, cancel_futures=True)
+        self.pending.put(None)
+        if self.thread is not None:
+            self.thread.join(timeout=10.0)
+        try:
+            if self.strict and self.error:
+                raise RuntimeError(f"Direct L3 drain failed: {self.error}")
+        finally:
+            for stream in extra_streams:
+                try:
+                    stream.synchronize()
+                except Exception:
+                    logger.exception("Direct L3 stream sync failed during close")
+            if self.thread is None or not self.thread.is_alive():
+                try:
+                    with self._client_lock:
+                        self.client.unregister_buffer(self.host_storage)
+                        self.client.shutdown_get_workers()
+                except Exception:
+                    logger.exception("Direct L3 client teardown failed during close")
