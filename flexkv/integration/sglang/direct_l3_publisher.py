@@ -1018,7 +1018,8 @@ class DirectL3Publisher:
         except Exception as exc:
             logger.exception("Direct L3 publisher worker stopped")
             with self.lock:
-                self.error = str(exc)
+                if self.error is None:
+                    self.error = str(exc)
                 self.enabled = False
             aborted = list(in_flight_jobs)
             in_flight_jobs = []
@@ -1070,7 +1071,8 @@ class DirectL3Publisher:
         else:
             logger.error("Decode L3 write failed; disabling publisher: %s", message)
         with self.lock:
-            self.error = message
+            if self.error is None:
+                self.error = message
             self.enabled = False
             self.stats["errors"] += 1
         if self.strict:
