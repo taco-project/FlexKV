@@ -335,6 +335,45 @@ class TestDirectL3Publisher(unittest.TestCase):
             self.assertEqual(pub.stats["pending"], 0)
             self.assertEqual(pub.free.qsize(), 3)
 
+        # 5. SWA with swa_valid_idx=-1 (or swa_off=-1) cannot bypass validity check;
+        #    negative/out-of-range slot indices are rejected immediately.
+        for bad_swa_off, bad_swa_valid in ((16, -1), (-1, 1)):
+            swa_bad_slot = pub.try_borrow_slot()
+            pub.valid_pages[swa_bad_slot, :] = 1
+            with pub.lock:
+                pub.stats["pending"] = 1
+            swa_bad_prefix = mod.PrefixState(["ns"])
+            with self.assertRaisesRegex(RuntimeError, "exceeds slot/valid-flag/token bounds"):
+                pub._publish(
+                    [
+                        mod.ChunkPublishJob(
+                            swa_bad_slot,
+                            [
+                                mod.PublishedItem(
+                                    swa_bad_prefix,
+                                    array("q", range(256)),
+                                    1,
+                                    True,
+                                    0,
+                                    bad_swa_off,
+                                    0,
+                                    bad_swa_valid,
+                                )
+                            ],
+                            0.0,
+                        )
+                    ]
+                )
+            self.assertEqual(len(pub.client.puts), 0)
+            self.assertEqual(pub.stats["pending"], 0)
+            self.assertEqual(pub.free.qsize(), 3)
+
+        for bad_slot in (-1, pub.slots, True):
+            with self.assertRaises(ValueError):
+                pub.return_slot(bad_slot)
+            with self.assertRaises(ValueError):
+                pub.submit_chunk(bad_slot, [])
+
         pub.strict = True
         strict_slot = pub.try_borrow_slot()
         pub.valid_pages[strict_slot, 0] = 0
@@ -528,7 +567,59 @@ class TestDirectL3Publisher(unittest.TestCase):
         self.assertEqual(race_pub.stats["pending"], 0)
         self.assertEqual(race_pub.free.qsize(), 2)
 
-        # 7. Subprocess normal exit is NOT delayed by an in-flight daemon probe RPC.
+        # 7. Worker-side slow unregister_buffer() does NOT block probe_client teardown in close().
+        det_unreg_entered = threading.Event()
+        det_release_unreg = threading.Event()
+        det_pub = self._publisher(slots=1, backfill_prompt=True, close_timeout_s=0.05)
+        orig_det_unreg = det_pub.client.unregister_buffer
+        det_pub.client.unregister_buffer = lambda buf: (
+            det_unreg_entered.set(),
+            det_release_unreg.wait(timeout=5.0),
+            orig_det_unreg(buf),
+        )[-1]
+        bg_unreg = threading.Thread(target=det_pub._teardown_main_client, daemon=True)
+        bg_unreg.start()
+        self.assertTrue(det_unreg_entered.wait(timeout=2.0))
+        det_pub.thread = bg_unreg
+        t_close0 = time.monotonic()
+        det_pub.close()
+        close_dt = time.monotonic() - t_close0
+        self.assertLess(close_dt, 0.2)
+        self.assertTrue(det_pub.probe_client.shutdown_called)
+        det_release_unreg.set()
+        bg_unreg.join(timeout=2.0)
+        self.assertEqual(len(det_pub.client.unregistered), 1)
+
+        # 8. GPU event.synchronize() failure after dequeue still decrements pending to 0,
+        #    returns the slot to free, and marks the prefix broken.
+        ev_pub = self._publisher(slots=2, start_worker=True)
+
+        class _BoomEvent:
+            def query(self):
+                return False
+
+            def synchronize(self):
+                raise RuntimeError("simulated hipEventSynchronize failure")
+
+        ev_slot = ev_pub.try_borrow_slot()
+        ev_pub.events[ev_slot] = _BoomEvent()
+        ev_prefix = mod.PrefixState(["ns"])
+        with self.assertLogs(mod.logger, level="ERROR"):
+            self.assertTrue(
+                ev_pub.submit_chunk(
+                    ev_slot,
+                    [mod.PublishedItem(ev_prefix, array("q", range(256)), 1, False, 0, -1, 0, -1)],
+                )
+            )
+            ev_pub.thread.join(timeout=2.0)
+        self.assertFalse(ev_pub.thread.is_alive())
+        self.assertIn("simulated hipEventSynchronize failure", ev_pub.error)
+        self.assertTrue(ev_prefix.broken)
+        self.assertEqual(ev_pub.stats["pending"], 0)
+        self.assertEqual(ev_pub.free.qsize(), 2)
+        ev_pub.close()
+
+        # 9. Subprocess normal exit is NOT delayed by an in-flight daemon probe RPC.
         import subprocess
         import sys
 

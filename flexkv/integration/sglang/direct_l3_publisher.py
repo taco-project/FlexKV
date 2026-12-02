@@ -380,15 +380,15 @@ class _DaemonProbeWorker:
             if self._closed:
                 return
             self._closed = True
-        if cancel_futures:
-            while True:
-                try:
-                    item = self._queue.get_nowait()
-                except queue.Empty:
-                    break
-                if item is not None:
-                    item[0].cancel()
-        self._queue.put(None)
+            if cancel_futures:
+                while True:
+                    try:
+                        item = self._queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if item is not None:
+                        item[0].cancel()
+            self._queue.put(None)
         if wait and self._thread.ident is not None:
             self._thread.join()
 
@@ -481,7 +481,7 @@ class DirectL3Publisher:
         self.lock = threading.Lock()
         self._client_lock = threading.Lock()
         self._probe_client_lock = threading.Lock()
-        self._teardown_lock = threading.Lock()
+        self._main_teardown_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._closed = False
         self._buffer_registered = False
@@ -618,7 +618,14 @@ class DirectL3Publisher:
             self.stats["backpressure_ms"] += (time.monotonic() - started) * 1000
         return None
 
+    def _validate_slot_index(self, slot: int) -> None:
+        if isinstance(slot, bool) or not isinstance(slot, int) or not (0 <= slot < self.slots):
+            raise ValueError(
+                f"Invalid DirectL3Publisher slot={slot!r}; expected 0 <= slot < {self.slots}"
+            )
+
     def return_slot(self, slot: int) -> None:
+        self._validate_slot_index(slot)
         self.free.put(slot)
 
     def submit_chunk(
@@ -634,6 +641,7 @@ class DirectL3Publisher:
         ``self.free`` immediately, leaves ``stats['pending']`` unchanged, and
         returns ``False`` (callers must not call ``return_slot`` again).
         """
+        self._validate_slot_index(slot)
         now = time.monotonic() if enqueued_at is None else enqueued_at
         with self.lock:
             if self._closed or self.error is not None:
@@ -819,6 +827,7 @@ class DirectL3Publisher:
         swa_size = self.swa_page_bytes
         try:
             for job in jobs:
+                self._validate_slot_index(job.slot)
                 base = self.host[job.slot].data_ptr()
                 valid_row = self.valid_pages[job.slot]
                 for item in job.items:
@@ -833,27 +842,31 @@ class DirectL3Publisher:
                             f"ChunkItem(slot={job.slot}) has invalid int64 token buffer"
                         ) from exc
                     expected_tokens = item.pages * self.page_size
+                    has_swa = bool(item.swa and swa_size > 0)
+                    swa_bounds_bad = (
+                        (
+                            item.swa_off < 0
+                            or item.swa_off + swa_size > self.capacity
+                            or not (0 <= item.swa_valid_idx < self.max_valid_flags)
+                        )
+                        if has_swa
+                        else not (-1 <= item.swa_valid_idx < self.max_valid_flags)
+                    )
                     if (
                         item.pages <= 0
                         or token_arr.size != expected_tokens
                         or item.valid_off < 0
                         or item.valid_off + item.pages > self.max_valid_flags
-                        or item.swa_valid_idx >= self.max_valid_flags
                         or item.full_off < 0
                         or item.full_off + item.pages * self.full_page_bytes > self.capacity
-                        or (
-                            item.swa
-                            and item.swa_off >= 0
-                            and swa_size > 0
-                            and item.swa_off + swa_size > self.capacity
-                        )
+                        or swa_bounds_bad
                     ):
                         state.broken = True
                         raise RuntimeError(
                             f"ChunkItem(slot={job.slot}) exceeds slot/valid-flag/token bounds: "
                             f"pages={item.pages}, tokens={token_arr.size} (expected {expected_tokens}), "
                             f"valid={item.valid_off}+{item.pages}/{self.max_valid_flags}, "
-                            f"swa_valid_idx={item.swa_valid_idx}, "
+                            f"swa={item.swa}, swa_valid_idx={item.swa_valid_idx}, "
                             f"full_off={item.full_off}, swa_off={item.swa_off}, "
                             f"capacity={self.capacity}"
                         )
@@ -979,9 +992,11 @@ class DirectL3Publisher:
                 )
             if self.free is not None:
                 for slot in slots_to_release:
-                    self.free.put(slot)
+                    if isinstance(slot, int) and not isinstance(slot, bool) and 0 <= slot < self.slots:
+                        self.free.put(slot)
 
     def _write_loop(self) -> None:
+        in_flight_jobs: list[ChunkPublishJob] = []
         try:
             if self.device.type == "cuda" and torch.cuda.is_available():
                 torch.cuda.set_device(self.device)
@@ -989,10 +1004,10 @@ class DirectL3Publisher:
                 first = self.pending.get()
                 if first is None:
                     return
+                in_flight_jobs = [first]
                 first_ev = self.events[first.slot]
                 if first_ev is not None:
                     first_ev.synchronize()
-                jobs = [first]
                 closing = False
                 for _ in range(self.store_batch - 1):
                     try:
@@ -1002,12 +1017,14 @@ class DirectL3Publisher:
                     if job is None:
                         closing = True
                         break
-                    jobs.append(job)
-                if len(jobs) > 1:
-                    last_ev = self.events[jobs[-1].slot]
+                    in_flight_jobs.append(job)
+                if len(in_flight_jobs) > 1:
+                    last_ev = self.events[in_flight_jobs[-1].slot]
                     if last_ev is not None and not last_ev.query():
                         last_ev.synchronize()
-                self._publish(jobs)
+                jobs_to_publish = in_flight_jobs
+                in_flight_jobs = []
+                self._publish(jobs_to_publish)
                 if closing:
                     return
         except Exception as exc:
@@ -1015,15 +1032,32 @@ class DirectL3Publisher:
             with self.lock:
                 self.error = str(exc)
                 self.enabled = False
+            aborted = list(in_flight_jobs)
+            in_flight_jobs = []
             while True:
                 try:
                     job = self.pending.get_nowait()
                 except queue.Empty:
                     break
                 if job is not None:
-                    with self.lock:
-                        self.stats["pending"] = max(0, self.stats["pending"] - 1)
-                    self.free.put(job.slot)
+                    aborted.append(job)
+            if aborted:
+                for job in aborted:
+                    for item in job.items:
+                        item.prefix.broken = True
+                    if 0 <= job.slot < len(self.events):
+                        ev = self.events[job.slot]
+                        if ev is not None:
+                            try:
+                                ev.synchronize()
+                            except Exception:
+                                pass
+                with self.lock:
+                    self.stats["pending"] = max(0, self.stats["pending"] - len(aborted))
+                if self.free is not None:
+                    for job in aborted:
+                        if isinstance(job.slot, int) and not isinstance(job.slot, bool) and 0 <= job.slot < self.slots:
+                            self.free.put(job.slot)
         finally:
             if self._closed:
                 self._teardown_main_client()
@@ -1073,7 +1107,7 @@ class DirectL3Publisher:
     def _teardown_main_client(self) -> None:
         if self.client is None:
             return
-        with self._teardown_lock:
+        with self._main_teardown_lock:
             if self._main_client_torn_down:
                 return
             try:
@@ -1089,11 +1123,8 @@ class DirectL3Publisher:
                 logger.exception("Direct L3 client teardown failed during close")
 
     def _teardown_probe_client(self, *, wait_lock: bool = True) -> None:
-        if self.probe_client is None:
+        if self.probe_client is None or self._probe_client_torn_down:
             return
-        with self._teardown_lock:
-            if self._probe_client_torn_down:
-                return
         timeout = max(0.05, min(0.5, self.probe_timeout_s)) if wait_lock else 0.0
         acquired = (
             self._probe_client_lock.acquire(timeout=timeout)
@@ -1101,7 +1132,7 @@ class DirectL3Publisher:
             else self._probe_client_lock.acquire(blocking=False)
         )
         if not acquired:
-            if wait_lock:
+            if wait_lock and not self._probe_client_torn_down:
                 logger.warning(
                     "Skipping Direct L3 probe client teardown: "
                     "probe RPC still in flight after %.3fs",
@@ -1109,13 +1140,12 @@ class DirectL3Publisher:
                 )
             return
         try:
-            with self._teardown_lock:
-                if self._probe_client_torn_down:
-                    return
-                shutdown_fn = getattr(self.probe_client, "shutdown_get_workers", None)
-                if callable(shutdown_fn):
-                    shutdown_fn()
-                self._probe_client_torn_down = True
+            if self._probe_client_torn_down:
+                return
+            shutdown_fn = getattr(self.probe_client, "shutdown_get_workers", None)
+            if callable(shutdown_fn):
+                shutdown_fn()
+            self._probe_client_torn_down = True
         except Exception:
             logger.exception("Direct L3 probe client teardown failed during close")
         finally:
