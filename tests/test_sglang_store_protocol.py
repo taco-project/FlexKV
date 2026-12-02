@@ -11,6 +11,7 @@ from tests.flexkv_cpu_test_support import load_control_plane
 # Gloo rank processes use spawn and do not inherit the pytest plugin.
 load_control_plane()
 
+from flexkv.integration.sglang.async_store import StoreLedger
 from flexkv.integration.sglang.comm import FlexKVComm, FlexKVScatterChannel
 from flexkv.integration.sglang.connector import FlexKVConnector
 from flexkv.common.request import KVResponseStatus
@@ -130,7 +131,8 @@ def test_async_store_slot_mapping_support_is_topology_driven():
     assert connector.supports_async_store_slot_mapping is False
 
 
-def test_store_start_tracks_task_on_nonleader_rank():
+@pytest.mark.parametrize("token_ids", [[1, 2, 3, 4], array("q", [1, 2, 3, 4])], ids=["list", "array"])
+def test_store_start_tracks_task_on_nonleader_rank(token_ids):
     payload = {
         "rid": "request",
         "task_id": 17,
@@ -143,7 +145,7 @@ def test_store_start_tracks_task_on_nonleader_rank():
     connector = _follower_connector(payload)
 
     task_id = connector.store_kv(
-        "request", [1, 2, 3, 4], torch.arange(4, dtype=torch.int64)
+        "request", token_ids, torch.arange(4, dtype=torch.int64)
     )
 
     assert task_id == 17
@@ -163,7 +165,17 @@ def test_store_start_tracks_task_on_nonleader_rank():
 
 
 @pytest.mark.parametrize("match", [None, MatchResultAccel(num_matched_blocks=2)], ids=["ordinary", "prepared"])
-def test_store_leader_accepts_pinned_sideband_cpu_mapping(match):
+@pytest.mark.parametrize("use_ledger", [False, True], ids=["direct", "ledger"])
+@pytest.mark.parametrize(
+    "token_ids",
+    [
+        [1, 2, 3, 4],
+        array("q", [1, 2, 3, 4]),
+        array("q", [(1 << 32) | 2, (2 << 32) | 3, (3 << 32) | 4, (4 << 32) | 5]),
+    ],
+    ids=["list", "array", "bigram-array"],
+)
+def test_store_leader_accepts_pinned_sideband_cpu_mapping(match, use_ledger, token_ids):
     connector = FlexKVConnector.__new__(FlexKVConnector)
     connector.page_size = 1
     connector._swa_kv_pool = None
@@ -187,11 +199,31 @@ def test_store_leader_accepts_pinned_sideband_cpu_mapping(match):
     connector._log_cache_op = MagicMock()
     cpu_mapping = torch.tensor([4, 5, 8, 9], dtype=torch.int64)
 
-    assert connector.store_kv(
-        "request", [1, 2, 3, 4], cpu_mapping, namespace=["tenant"], prepared_remote_match=match
-    ) == 17
+    if use_ledger:
+        ledger = StoreLedger(
+            connector, type(connector).store_kv, type(connector)._check_completed_stores
+        )
+        pending = SimpleNamespace(
+            store_key="request",
+            token_ids=token_ids,
+            cpu_indices=cpu_mapping,
+            swa_indices=None,
+            sglang_req_id="request",
+            namespace=["tenant"],
+        )
+        assert ledger._execute(pending, prepared_remote_match=match) == 17
+        owner = ledger.shadow
+        assert pending.token_ids is token_ids
+    else:
+        assert connector.store_kv(
+            "request", token_ids, cpu_mapping, namespace=["tenant"], prepared_remote_match=match
+        ) == 17
+        owner = connector
+    assert owner._inflight_stores == {"request": 17}
     match_args = connector.kv_manager.put_match.call_args.kwargs
     assert match_args["namespace"] == ["tenant"]
+    assert match_args["token_ids"].dtype == np.int64
+    np.testing.assert_array_equal(match_args["token_ids"], np.asarray(token_ids, dtype=np.int64))
     if match is None:
         assert "prepared_remote_match" not in match_args
     else:
