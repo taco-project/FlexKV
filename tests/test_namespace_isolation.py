@@ -234,3 +234,22 @@ def test_vllm_cache_salt_cannot_reach_a_lora_adapters_blocks():
     assert not np.array_equal(_hashes(adapter), _hashes(user))
     assert not np.array_equal(_hashes(salted), _hashes(user))
     assert connector._extract_namespace(_vllm_request()) is None
+
+
+def test_negative_leading_token_cannot_reach_a_namespace():
+    """If an engine passes negative token ids through, a request without a
+    namespace must still not reproduce a namespaced hash stream."""
+    from flexkv.common.block import hash_token
+    namespace = ["salt:abc"]
+    encoded = len(namespace[0]).to_bytes(4, "little") + namespace[0].encode()
+    victim_tokens = np.arange(100, 108, dtype=np.int64)
+    spoof_tokens = np.concatenate([
+        [-1], np.frombuffer(encoded, dtype=np.uint8).astype(np.int64), victim_tokens])
+    assert hash_token(spoof_tokens, None) != hash_token(victim_tokens, namespace)
+
+
+def test_non_negative_unscoped_hashes_are_unchanged():
+    tokens = np.arange(1, 9, dtype=np.int64)
+    meta = SequenceMeta(tokens, 4, None)
+    from flexkv.common.hash_utils import Hasher, gen_hashes
+    assert np.array_equal(meta.block_hashes, gen_hashes(tokens, 4, Hasher()))
