@@ -339,12 +339,23 @@ def run_client_bounded_metadata_rpc(
         lane.task = (fn, args, done_ev, box)
         lane.inflight_done = done_ev
         if lane.thread is None or not lane.thread.is_alive():
-            lane.thread = threading.Thread(
+            worker_thread = threading.Thread(
                 target=lane._worker_loop,
                 name="flexkv-mooncake-meta",
                 daemon=True,
             )
-            lane.thread.start()
+            try:
+                worker_thread.start()
+            except BaseException as exc:
+                lane.task = None
+                lane.inflight_done = None
+                lane.thread = None
+                flexkv_logger.warning(
+                    "[MooncakeStoreClient] failed to start metadata RPC thread (%s); bypassing remote tier",
+                    exc,
+                )
+                return False, None
+            lane.thread = worker_thread
         lane.cond.notify()
 
     if not done_ev.wait(timeout=timeout_s):
@@ -466,6 +477,8 @@ class MooncakeStoreClient:
         self._active_get_calls: dict[int, List[Any]] = {}
         self._quarantined_peers: dict[str, int] = {}
         self._suspect_peers: dict[str, int] = {}
+        self._call_attributed_peers: dict[int, set[str]] = {}
+        self._peer_wedged_calls: dict[str, set[int]] = {}
         read_lanes = int(os.getenv("FLEXKV_MOONCAKE_READ_LANES", "4"))
         if read_lanes < 1:
             raise ValueError("FLEXKV_MOONCAKE_READ_LANES must be >= 1")
@@ -869,15 +882,20 @@ class MooncakeStoreClient:
             self._active_get_calls = {}
             self._quarantined_peers = {}
             self._suspect_peers = {}
+            self._call_attributed_peers = {}
+            self._peer_wedged_calls = {}
             self._max_outer_get_lanes = max(4, int(getattr(self, "_get_concurrency", 1)))
             self._peer_suspect_ns = 50_000_000
             self._peer_quarantine_ns = 10_000_000_000
         return cond
 
     def _prune_peer_ttl_locked(self, now_ns: int) -> None:
+        wedged_map = getattr(self, "_peer_wedged_calls", None) or {}
         if self._quarantined_peers:
             expired = [
-                p for p, exp_ns in self._quarantined_peers.items() if now_ns >= exp_ns
+                p
+                for p, exp_ns in self._quarantined_peers.items()
+                if now_ns >= exp_ns and not wedged_map.get(p)
             ]
             for p in expired:
                 self._quarantined_peers.pop(p, None)
@@ -885,7 +903,9 @@ class MooncakeStoreClient:
                     self._suspect_peers[p] = now_ns + self._peer_quarantine_ns
         if self._suspect_peers:
             expired_s = [
-                p for p, exp_ns in self._suspect_peers.items() if now_ns >= exp_ns
+                p
+                for p, exp_ns in self._suspect_peers.items()
+                if now_ns >= exp_ns and not wedged_map.get(p)
             ]
             for p in expired_s:
                 self._suspect_peers.pop(p, None)
@@ -910,6 +930,15 @@ class MooncakeStoreClient:
                     self._escaped_outer_gets += 1
             elif earliest_due is None or due_ns < earliest_due:
                 earliest_due = due_ns
+        for outer_rec in self._outer_get_calls.values():
+            if outer_rec[1] or outer_rec[0] <= 0:
+                continue
+            outer_due_ns = outer_rec[0] + suspect_ns
+            if now_ns >= outer_due_ns:
+                outer_rec[1] = True
+                self._escaped_outer_gets += 1
+            elif earliest_due is None or outer_due_ns < earliest_due:
+                earliest_due = outer_due_ns
         return earliest_due
 
     def has_peer_fault_state(self) -> bool:
@@ -1006,6 +1035,15 @@ class MooncakeStoreClient:
                 if cid not in self._active_get_calls:
                     continue
                 self._active_get_calls[cid][2] = 1 << 62
+                attr_map = getattr(self, "_call_attributed_peers", None)
+                if attr_map is None:
+                    attr_map = self._call_attributed_peers = {}
+                wedged_map = getattr(self, "_peer_wedged_calls", None)
+                if wedged_map is None:
+                    wedged_map = self._peer_wedged_calls = {}
+                attr_map.setdefault(cid, set()).update(involved)
+                for p in involved:
+                    wedged_map.setdefault(p, set()).add(cid)
                 if len(involved) == 1 and self._peer_quarantine_ns > 0:
                     sole_peer = next(iter(involved))
                     self._quarantined_peers[sole_peer] = commit_ns + self._peer_quarantine_ns
@@ -1070,13 +1108,36 @@ class MooncakeStoreClient:
             call_id = self._next_get_call_id
             self._next_get_call_id += 1
             self._active_get_calls[call_id] = [start_ns, tuple(sub_keys), 0, False, outer_id]
+            if self._active_outer_gets > 1:
+                cond.notify_all()
+        ok_return = False
         try:
-            return self.zero_copy_get_impl(sub_keys, sub_ptrs, sub_sizes)
+            raw = self.zero_copy_get_impl(sub_keys, sub_ptrs, sub_sizes)
+            ok_return = (
+                isinstance(raw, list)
+                and len(raw) == len(sub_sizes)
+                and all(actual == expected for actual, expected in zip(raw, sub_sizes, strict=False))
+            )
+            return raw
         finally:
             with cond:
                 rec = self._active_get_calls.pop(call_id, None)
                 if rec is not None and rec[3]:
                     self._escaped_get_calls = max(0, self._escaped_get_calls - 1)
+                attr_peers = getattr(self, "_call_attributed_peers", {}).pop(call_id, None)
+                if attr_peers:
+                    wedged_map = getattr(self, "_peer_wedged_calls", {})
+                    for p in attr_peers:
+                        cset = wedged_map.get(p)
+                        if cset is not None:
+                            cset.discard(call_id)
+                            if not cset:
+                                wedged_map.pop(p, None)
+                        # If a slow call actually succeeded with full byte counts and
+                        # no other wedged call remains on that peer, clear its quarantine.
+                        if ok_return and not wedged_map.get(p):
+                            self._quarantined_peers.pop(p, None)
+                            self._suspect_peers.pop(p, None)
                 self._inflight_get_calls -= 1
                 self._inflight_get_bytes -= batch_cost
                 cond.notify_all()
@@ -1153,11 +1214,13 @@ class MooncakeStoreClient:
             outer_id = self._next_outer_get_id + 1
             self._next_outer_get_id = outer_id
             self._active_outer_gets += 1
-            self._outer_get_calls[outer_id] = [outer_id, False]
+            outer_start_ns = time.perf_counter_ns() if suspect_ns > 0 else 0
+            self._outer_get_calls[outer_id] = [outer_start_ns, False]
             need_fault_check = bool(
                 self._quarantined_peers
                 or self._suspect_peers
                 or self._escaped_get_calls > 0
+                or self._escaped_outer_gets > 0
             )
 
         try:

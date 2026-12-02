@@ -4428,7 +4428,10 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
                 if shed_now:
                     self._emit_immediate_read_fallback(item)
                     return
-                executor.submit(self._run_read_item_on_lane, item)
+                try:
+                    executor.submit(self._run_read_item_on_lane, item)
+                except BaseException as exc:
+                    self._stop_with_unknown_dma(f"Mooncake read lane submit failed: {exc}")
                 return
         super()._dispatch_transfer_item(item)
 

@@ -395,10 +395,14 @@ class RECSPrefetchAdvisor:
             ):
                 # Price single-peer / transient stalls as latency risk so healthy
                 # peers with free read lanes and byte capacity can still proceed;
-                # only force hazard=True when multiple lanes stall or byte budget is full.
+                # only force hazard=True when multiple lanes stall or not even a
+                # single block/chunk can fit in remaining byte capacity.
+                rem_tokens = max(1, target - cached)
+                rem_blocks = max(1, (rem_tokens + max(1, candidate.block_size) - 1) // max(1, candidate.block_size))
+                min_chunk_bytes = max(1, (nbytes + rem_blocks - 1) // rem_blocks) if nbytes > 0 else 1
                 capacity_exhausted = bool(
                     max_reserved_bytes > 0
-                    and (max_reserved_bytes - reserved_bytes) < max(1, nbytes)
+                    and (max_reserved_bytes - reserved_bytes) < min_chunk_bytes
                 )
                 if stalled_chunks >= 4 or capacity_exhausted:
                     hazard = True

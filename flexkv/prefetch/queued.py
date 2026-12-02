@@ -101,6 +101,7 @@ class QueuedPrefetch:
         self._dispatching = set()
         self._generation = 0
         self._published_revision = None
+        self._published_circuit_open = None
         self._state = None
         options = getattr(getattr(coordinator.backend, "engine", None), "_prefetch_options", None)
         default_limit = 4 if getattr(options, "policy", None) == "dynamic_etc" else 1
@@ -274,8 +275,11 @@ class QueuedPrefetch:
             and getattr(coordinator, "is_circuit_open", lambda _now=None: False)(now)
         )
         epoch = (coordinator.epoch, self._generation)
-        revision = (epoch, coordinator.session_revision, circuit_open)
-        if revision == self._published_revision:
+        revision = (epoch, coordinator.session_revision)
+        if (
+            revision == self._published_revision
+            and circuit_open == getattr(self, "_published_circuit_open", None)
+        ):
             return
         pending, ready, reading, jobs_progress = set(), {}, {}, {}
         formal_queries = 0
@@ -385,6 +389,7 @@ class QueuedPrefetch:
             circuit_open,
         )
         self._published_revision = revision
+        self._published_circuit_open = circuit_open
 
     @staticmethod
     def _unsubmitted_bytes(coordinator, session):

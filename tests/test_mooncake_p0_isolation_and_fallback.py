@@ -427,16 +427,12 @@ def test_dead_peer_a_hang_does_not_block_healthy_peer_b_on_same_read_worker(monk
         parent_conn.send(_op(5, ["peerB_k1"]))
         completed_by_id = {}
         deadline = time.monotonic() + 1.5
-        while 5 not in completed_by_id and time.monotonic() < deadline:
+        while not {2, 3, 4, 5}.issubset(completed_by_id) and time.monotonic() < deadline:
             res_item, ok_item, _ = finished_q.get(timeout=1.0)
             assert ok_item is True
             completed_by_id[res_item.transfer_op_id] = res_item.block_results
         assert completed_by_id[5] == (True,)
-        # Ops 2, 3, 4 also failed open cleanly without blocking on Peer A!
         for fast_fail_id in (2, 3, 4):
-            if fast_fail_id not in completed_by_id:
-                res_item, ok_item, _ = finished_q.get(timeout=1.0)
-                completed_by_id[res_item.transfer_op_id] = res_item.block_results
             assert completed_by_id[fast_fail_id] == (False,)
 
         # 3. Mixed batch [peerA_k9, peerB_k9] skips peerA_k9 (False) and reads peerB_k9 (True)!
@@ -762,3 +758,100 @@ def test_chunk_planner_query_bounds_hung_metadata_rpc_and_recovers(bootstrap, sw
         t_shut = time.monotonic()
         planner.shutdown()
         assert (time.monotonic() - t_shut) < 0.5
+
+
+def test_round2_swa_split_anchor_and_call_coupled_quarantine(monkeypatch):
+    """Codex R2: SWA compressed-node split attaches to prefix (not suffix), and quarantine tracks live calls."""
+    from flexkv.cache.swa_cache_engine import SWAOpConstructor
+    from flexkv.common.config import SWAPoolConfig
+
+    # 1. R2-P0: 8-block compressed L2 node without SWA -> 2-block SWA repair PUT attaches ONLY to block 2!
+    for prefix_len in (2, 5):
+        swa_cfg = SWAPoolConfig(enabled=True, num_slots=8)
+        manager = _make_manager(num_cpu_blocks=32, max_inflight_put_ops=16, max_inflight_put_cpu_ratio=0.8)
+        manager.cache_config.swa = swa_cfg
+        manager.cache_config.enable_swa_transfer = True
+        manager.cpu_cache_engine = cache_engine_mod.CacheEngine(
+            device_type=DeviceType.CPU,
+            num_total_blocks=32,
+            tokens_per_block=1,
+            evict_ratio=0.1,
+            swa_config=swa_cfg,
+        )
+        manager.cache_engines[DeviceType.CPU] = manager.cpu_cache_engine
+        manager.swa_op_constructor = SWAOpConstructor(manager)
+        seq8 = SequenceMeta(np.arange(8, dtype=np.int64), tokens_per_block=1)
+        blocks8 = manager.cpu_cache_engine.take(8)
+        manager.cpu_cache_engine.insert(seq8, blocks8, is_ready=True)
+
+        g_swa, _, cb_swa, op_cbs, _ = _put(
+            manager, 100 + prefix_len, list(range(prefix_len)), gpu_start=7000
+        )
+        for fn in op_cbs.values():
+            fn()
+        cb_swa()
+
+        m_exact = manager.cpu_cache_engine.match(
+            SequenceMeta(np.arange(prefix_len, dtype=np.int64), tokens_per_block=1)
+        )
+        m_longer = manager.cpu_cache_engine.match(
+            SequenceMeta(np.arange(prefix_len + 2, dtype=np.int64), tokens_per_block=1)
+        )
+        assert m_exact.swa_hit_blocks == prefix_len
+        assert m_longer.swa_hit_blocks == prefix_len
+
+    # 2. R2-P1: Quarantine stays active while A's SDK call is wedged across TTL, and clears on slow healthy success!
+    monkeypatch.setenv("FLEXKV_MOONCAKE_PEER_SUSPECT_MS", "15")
+    monkeypatch.setenv("FLEXKV_MOONCAKE_PEER_QUARANTINE_S", "0.03")
+    monkeypatch.setattr(MooncakeStoreClient, "setup", lambda self: setattr(self, "_is_setup", True))
+    monkeypatch.setattr(MooncakeStoreClient, "check_server", lambda self: None)
+    monkeypatch.setattr(MooncakeStoreClient, "warm_up", lambda self: None)
+
+    entered_a = threading.Event()
+    release_a = threading.Event()
+    a_sdk_calls = 0
+
+    class _FakeRep:
+        def __init__(self, ep):
+            self._ep = ep
+
+        def is_memory_replica(self):
+            return True
+
+        def get_memory_descriptor(self):
+            return SimpleNamespace(buffer_descriptor=SimpleNamespace(transport_endpoint=self._ep))
+
+    class _Store:
+        def batch_get_replica_desc(self, keys):
+            return {
+                k: [_FakeRep("10.0.0.1:15000" if k.startswith("A") else "10.0.0.2:15000")]
+                for k in keys
+            }
+
+        def batch_get_into(self, keys, ptrs, sizes):
+            nonlocal a_sdk_calls
+            del ptrs
+            if any(k.startswith("A") for k in keys):
+                a_sdk_calls += 1
+                entered_a.set()
+                release_a.wait(timeout=5.0)
+                return list(sizes)
+            return list(sizes)
+
+    c = MooncakeStoreClient(MooncakeStoreConfig())
+    c._store = _Store()
+    t_a = threading.Thread(target=lambda: c.batch_get(["A1"], [1], [64]), daemon=True)
+    t_a.start()
+    assert entered_a.wait(timeout=1.0)
+    time.sleep(0.05)  # Exceeds both suspect_ms (15ms) and quarantine_s (30ms) while A1 is STILL wedged!
+    for idx in range(4):
+        assert c.batch_get([f"A_extra_{idx}"], [1], [64]) == [False]
+        assert c.batch_get([f"B_ok_{idx}"], [1], [64]) == [True]
+    # A1 remained the ONLY native SDK call to peer A across multiple TTL expirations!
+    assert a_sdk_calls == 1
+
+    # Now let A1 succeed with full byte count -> peer A is unquarantined immediately!
+    release_a.set()
+    t_a.join(timeout=1.0)
+    assert c.batch_get(["A_recovered"], [1], [64]) == [True]
+    c.shutdown_get_workers()

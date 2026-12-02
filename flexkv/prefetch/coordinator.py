@@ -230,8 +230,8 @@ class PrefetchCoordinator:
         ):
             return True
         return bool(
-            (self.stalled_chunks > 0 or self._has_quarantined_inflight())
-            and (self.max_reserved_bytes - self.reserved_bytes) < self._min_chunk_bytes()
+            (self.max_reserved_bytes - self.reserved_bytes) < self._min_chunk_bytes()
+            and (self.stalled_chunks > 0 or self._has_quarantined_inflight())
         )
 
     def _should_shed_for_circuit_breaker(

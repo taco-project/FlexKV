@@ -298,11 +298,11 @@ class MooncakeChunkPlanner:
                 self._query_client = client
         matched = 0
         checkpoints = []
-        complete_cover = True
-        safe_cover_blocks = 0
+        first_uncertain_block: Optional[int] = None
         for begin in range(0, sequence.num_blocks, 256):
             if context.cancel_query.is_set():
-                complete_cover = False
+                if first_uncertain_block is None:
+                    first_uncertain_block = matched
                 break
             hashes = sequence.block_hashes[begin : begin + 256]
             keys = [remote._build_pool_key(str(h), PoolKind.KV) for h in hashes]
@@ -316,7 +316,8 @@ class MooncakeChunkPlanner:
                     client, client.batch_exists_impl, keys + swa_keys, timeout_s=rpc_timeout_s
                 )
                 if not ok or exists is None:
-                    complete_cover = False
+                    if first_uncertain_block is None:
+                        first_uncertain_block = matched
                     break
                 if len(exists) != 2 * len(keys):
                     raise RuntimeError("invalid Mooncake checkpoint metadata result")
@@ -342,7 +343,8 @@ class MooncakeChunkPlanner:
                         client, client.batch_exists_impl, keys, timeout_s=rpc_timeout_s
                     )
                     if not ok or exists is None:
-                        complete_cover = False
+                        if first_uncertain_block is None:
+                            first_uncertain_block = matched
                         break
                     if len(exists) != len(keys):
                         raise RuntimeError("invalid Mooncake metadata result")
@@ -357,7 +359,8 @@ class MooncakeChunkPlanner:
                         client, client.batch_exists, keys, timeout_s=rpc_timeout_s
                     )
                     if not ok or count_raw is None:
-                        complete_cover = False
+                        if first_uncertain_block is None:
+                            first_uncertain_block = matched
                         break
                     count = int(count_raw)
                     if count < len(keys):
@@ -365,14 +368,10 @@ class MooncakeChunkPlanner:
             if not 0 <= count <= len(keys):
                 raise RuntimeError("invalid Mooncake metadata result")
             matched += count
-            if swa_err_idx is not None:
-                complete_cover = False
-                safe_cover_blocks = begin + swa_err_idx
-            elif count < len(keys) and stop_status != 0:
-                complete_cover = False
-                safe_cover_blocks = matched
-            else:
-                safe_cover_blocks = matched
+            if swa_err_idx is not None and first_uncertain_block is None:
+                first_uncertain_block = begin + swa_err_idx
+            elif count < len(keys) and stop_status != 0 and first_uncertain_block is None:
+                first_uncertain_block = matched
             usable = matched
             if context.swa_aware:
                 usable = (
@@ -385,8 +384,8 @@ class MooncakeChunkPlanner:
                 break
         context.confirmed_cover_tokens = (
             len(context.tokens)
-            if complete_cover
-            else safe_cover_blocks * self.block_size
+            if first_uncertain_block is None
+            else first_uncertain_block * self.block_size
         )
         context.checkpoints = tuple(checkpoints)
         if context.swa_aware:

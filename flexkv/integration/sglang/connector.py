@@ -1529,7 +1529,6 @@ class FlexKVConnector:
             )
             return n, producer_id
 
-        self._release_prefetch_result(rid)
         if self._sync_ctx.is_sync_leader and self.kv_manager is not None:
             try:
                 launched_task_ids = self.kv_manager.launch(
@@ -1573,6 +1572,7 @@ class FlexKVConnector:
                 swa_slots=swa_slots,
                 producer_id=producer_id,
             )
+        self._release_prefetch_result(rid)
 
         return n, producer_id
 
@@ -3311,7 +3311,15 @@ class FlexKVConnector:
             return
         handle = getattr(self, "_prefetch_result_sessions", {}).pop(rid, None)
         if handle is not None and self._sync_ctx.is_sync_leader:
-            self.kv_manager.release_prefetch(handle)
+            try:
+                self.kv_manager.release_prefetch(handle)
+            except Exception as exc:
+                logger.warning(
+                    "[FlexKV] release_prefetch failed for rid=%s handle=%s: %s",
+                    rid,
+                    handle,
+                    exc,
+                )
 
     def pop_prefetch_loaded_span(self, rid):
         spans = getattr(self, "_prefetch_loaded_spans", {}).pop(rid, ())

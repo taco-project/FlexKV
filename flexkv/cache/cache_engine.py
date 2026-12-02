@@ -1104,6 +1104,7 @@ class GlobalCacheEngine:
         self.swa_op_constructor = SWAOpConstructor(self)
         self._cache_reset_epoch = 0
         self._mooncake_put_epoch = 0
+        self._inflight_put_plans = 0
         self._inflight_mooncake_put_ops = 0
         self._inflight_mooncake_put_cpu_blocks = 0
         self.shed_mooncake_put_ops = 0
@@ -1192,12 +1193,16 @@ class GlobalCacheEngine:
 
     @_synchronized_cache_tree
     def reset(self) -> None:
-        if int(getattr(self, "_inflight_mooncake_put_ops", 0)) > 0:
+        if (
+            int(getattr(self, "_inflight_mooncake_put_ops", 0)) > 0
+            or int(getattr(self, "_inflight_put_plans", 0)) > 0
+        ):
             raise RuntimeError(
-                "GlobalCacheEngine.reset requires all in-flight Mooncake PUT transfers to drain"
+                "GlobalCacheEngine.reset requires all in-flight PUT transfers to drain"
             )
         self._cache_reset_epoch = getattr(self, "_cache_reset_epoch", 0) + 1
         self._mooncake_put_epoch = getattr(self, "_mooncake_put_epoch", 0) + 1
+        self._inflight_put_plans = 0
         self._inflight_mooncake_put_ops = 0
         self._inflight_mooncake_put_cpu_blocks = 0
         if self.cpu_cache_engine:
@@ -2275,6 +2280,10 @@ class GlobalCacheEngine:
             remote_put_credit = [put_epoch, held]
 
         plan_epoch = int(getattr(self, "_cache_reset_epoch", 0))
+        put_plan_credit: Optional[List[int]] = None
+        if transfer_graph._op_map:
+            self._inflight_put_plans = int(getattr(self, "_inflight_put_plans", 0)) + 1
+            put_plan_credit = [plan_epoch, 1]
         callback = TransferPlanHandle(
             complete=partial(self._transfer_callback,
                              node_to_unlock=plan.node_to_unlock,
@@ -2284,6 +2293,7 @@ class GlobalCacheEngine:
                              swa_slots_to_free=plan.swa_slots_to_free,
                              swa_nodes_to_unpin=plan.swa_nodes_to_unpin,
                              remote_put_credit=remote_put_credit,
+                             put_plan_credit=put_plan_credit,
                              plan_epoch=plan_epoch),
             abort=partial(self._abort_transfer_plan,
                           node_to_unlock=plan.node_to_unlock,
@@ -2292,6 +2302,7 @@ class GlobalCacheEngine:
                           swa_slots_to_free=plan.swa_slots_to_free,
                           swa_nodes_to_unpin=plan.swa_nodes_to_unpin,
                           remote_put_credit=remote_put_credit,
+                          put_plan_credit=put_plan_credit,
                           plan_epoch=plan_epoch),
         )
 
@@ -2475,6 +2486,12 @@ class GlobalCacheEngine:
             )
             if split_anchor is not None:
                 cpu_anchor = split_anchor
+                cpu_matched_result = replace(
+                    cpu_matched_result,
+                    last_node=split_anchor,
+                    last_ready_node=split_anchor,
+                    last_node_matched_length=split_anchor.size(),
+                )
         fragment12_cpu_blocks = (
             self._take_cpu_blocks(
                 dp_client_id, num_required_blocks=fragment12_num_blocks,
@@ -3347,6 +3364,20 @@ class GlobalCacheEngine:
             0, int(getattr(self, "_inflight_mooncake_put_cpu_blocks", 0)) - held
         )
 
+    def _release_put_plan_credit(self, put_plan_credit: Optional[List[int]]) -> None:
+        if not put_plan_credit:
+            return
+        put_plan_credit.pop()
+        credit_epoch = (
+            int(put_plan_credit.pop())
+            if put_plan_credit
+            else int(getattr(self, "_cache_reset_epoch", 0))
+        )
+        put_plan_credit.clear()
+        if credit_epoch != int(getattr(self, "_cache_reset_epoch", 0)):
+            return
+        self._inflight_put_plans = max(0, int(getattr(self, "_inflight_put_plans", 0)) - 1)
+
     @_synchronized_cache_tree
     def _transfer_callback(self,
                            node_to_unlock: Dict[DeviceType, Tuple[RadixNode, int]],
@@ -3356,9 +3387,11 @@ class GlobalCacheEngine:
                            swa_slots_to_free: Optional[List[Tuple[DeviceType, int]]] = None,
                            swa_nodes_to_unpin: Optional[List[Union[RadixNode, CRadixNode]]] = None,
                            remote_put_credit: Optional[List[int]] = None,
+                           put_plan_credit: Optional[List[int]] = None,
                            plan_epoch: Optional[int] = None) -> None:
         if plan_epoch is not None and plan_epoch != int(getattr(self, "_cache_reset_epoch", 0)):
             self._release_remote_put_credit(remote_put_credit)
+            self._release_put_plan_credit(put_plan_credit)
             return
         try:
             for pending in deferred_inserts or []:
@@ -3382,6 +3415,7 @@ class GlobalCacheEngine:
                     )
         finally:
             self._release_remote_put_credit(remote_put_credit)
+            self._release_put_plan_credit(put_plan_credit)
             for node in swa_nodes_to_unpin or ():
                 node.dec_swa_lock_ref()
             for device_type, slot in swa_slots_to_free or ():
@@ -3435,6 +3469,7 @@ class GlobalCacheEngine:
                              swa_slots_to_free: Optional[List[Tuple[DeviceType, int]]] = None,
                              swa_nodes_to_unpin: Optional[List[Union[RadixNode, CRadixNode]]] = None,
                              remote_put_credit: Optional[List[int]] = None,
+                             put_plan_credit: Optional[List[int]] = None,
                              plan_epoch: Optional[int] = None) -> None:
         """Release an unlaunched plan or a failed graph after its workers drain.
 
@@ -3442,6 +3477,7 @@ class GlobalCacheEngine:
         detached staging are eligible for rollback.
         """
         self._release_remote_put_credit(remote_put_credit)
+        self._release_put_plan_credit(put_plan_credit)
         if plan_epoch is not None and plan_epoch != int(getattr(self, "_cache_reset_epoch", 0)):
             return
         for node in swa_nodes_to_unpin or ():
