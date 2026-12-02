@@ -89,6 +89,7 @@ class QueuedPrefetchState:
     formal_query_backlog: bool = False
     jobs_progress: Mapping[int, QueuedJobProgress] = field(default_factory=dict)
     storage_metrics: StorageRuntimeMetrics = field(default_factory=StorageRuntimeMetrics)
+    circuit_open: bool = False
 
 
 class QueuedPrefetch:
@@ -154,13 +155,13 @@ class QueuedPrefetch:
             for req in requests:
                 if req.bootstrap_query is None or req.deadline <= time.monotonic():
                     continue
-                if (
-                    (req.options.fallback_on_timeout or req.options.policy == "dynamic_etc")
-                    and getattr(self._coordinator, "is_circuit_open", lambda: False)()
-                ):
-                    continue
                 with self._dispatch_lock:
                     state = self._state
+                    if (
+                        (req.options.fallback_on_timeout or req.options.policy == "dynamic_etc")
+                        and getattr(state, "circuit_open", False)
+                    ):
+                        continue
                     if (
                         req.job_id in self._dispatching or req.job_id in state.pending
                         or req.job_id in state.ready
@@ -375,6 +376,10 @@ class QueuedPrefetch:
                 partial_fetch_saved_tokens=coordinator.partial_fetch_saved_tokens,
                 fallback_sessions=coordinator.fallback_sessions,
                 deadline_sessions=coordinator.deadline_sessions,
+            ),
+            bool(
+                not getattr(coordinator, "_breaker_shadow", False)
+                and getattr(coordinator, "is_circuit_open", lambda _now=None: False)(now)
             ),
         )
         self._published_revision = revision

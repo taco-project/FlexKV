@@ -203,7 +203,6 @@ class PutTransferPlan:
     # in an op callback); the abort path must return them to the host pool.
     swa_slots_to_free: List[Tuple[DeviceType, int]] = field(default_factory=list)
     swa_nodes_to_unpin: List[Union[RadixNode, CRadixNode]] = field(default_factory=list)
-    extra_nodes_to_unlock: List[Tuple[DeviceType, object]] = field(default_factory=list)
     remote_put_cpu_blocks_held: int = 0
 
     @classmethod
@@ -1103,13 +1102,15 @@ class GlobalCacheEngine:
         # SWA peer-op builder. Per-tier match/slot resolution is fused into the
         # Full-KV get/put implementations; this helper only appends SWA ops.
         self.swa_op_constructor = SWAOpConstructor(self)
+        self._mooncake_put_epoch = 0
         self._inflight_mooncake_put_ops = 0
         self._inflight_mooncake_put_cpu_blocks = 0
+        self.shed_mooncake_put_ops = 0
         self._mooncake_max_inflight_put_ops = int(
-            os.getenv("FLEXKV_MOONCAKE_MAX_INFLIGHT_PUT_OPS", "32")
+            os.getenv("FLEXKV_MOONCAKE_MAX_INFLIGHT_PUT_OPS", "16")
         )
         self._mooncake_max_inflight_put_cpu_ratio = float(
-            os.getenv("FLEXKV_MOONCAKE_MAX_INFLIGHT_PUT_CPU_RATIO", "0.5")
+            os.getenv("FLEXKV_MOONCAKE_MAX_INFLIGHT_PUT_CPU_RATIO", "0.2")
         )
         if self._mooncake_max_inflight_put_ops < 0:
             raise ValueError("FLEXKV_MOONCAKE_MAX_INFLIGHT_PUT_OPS must be nonnegative")
@@ -1190,6 +1191,7 @@ class GlobalCacheEngine:
 
     @_synchronized_cache_tree
     def reset(self) -> None:
+        self._mooncake_put_epoch = getattr(self, "_mooncake_put_epoch", 0) + 1
         self._inflight_mooncake_put_ops = 0
         self._inflight_mooncake_put_cpu_blocks = 0
         if self.cpu_cache_engine:
@@ -2259,11 +2261,12 @@ class GlobalCacheEngine:
             for op in transfer_graph._op_map.values()
         ):
             held = max(1, int(plan.remote_put_cpu_blocks_held))
+            put_epoch = int(getattr(self, "_mooncake_put_epoch", 0))
             self._inflight_mooncake_put_ops = getattr(self, "_inflight_mooncake_put_ops", 0) + 1
             self._inflight_mooncake_put_cpu_blocks = (
                 getattr(self, "_inflight_mooncake_put_cpu_blocks", 0) + held
             )
-            remote_put_credit = [held]
+            remote_put_credit = [put_epoch, held]
 
         callback = TransferPlanHandle(
             complete=partial(self._transfer_callback,
@@ -2273,7 +2276,6 @@ class GlobalCacheEngine:
                              is_put=True,
                              swa_slots_to_free=plan.swa_slots_to_free,
                              swa_nodes_to_unpin=plan.swa_nodes_to_unpin,
-                             extra_nodes_to_unlock=plan.extra_nodes_to_unlock,
                              remote_put_credit=remote_put_credit),
             abort=partial(self._abort_transfer_plan,
                           node_to_unlock=plan.node_to_unlock,
@@ -2281,7 +2283,6 @@ class GlobalCacheEngine:
                           deferred_inserts=plan.deferred_inserts,
                           swa_slots_to_free=plan.swa_slots_to_free,
                           swa_nodes_to_unpin=plan.swa_nodes_to_unpin,
-                          extra_nodes_to_unlock=plan.extra_nodes_to_unlock,
                           remote_put_credit=remote_put_credit),
         )
 
@@ -2331,10 +2332,9 @@ class GlobalCacheEngine:
         defer_put_commit = self.use_mooncake_store_backend
         suppress_mooncake_remote = False
         match_strategy = temp_cache_strategy
-        if defer_put_commit and not self._can_admit_mooncake_remote_put(
-            block_mask_end - block_mask_start
-        ):
+        if defer_put_commit and not self._can_admit_mooncake_remote_put(block_mask_end):
             suppress_mooncake_remote = True
+            self.shed_mooncake_put_ops = getattr(self, "shed_mooncake_put_ops", 0) + 1
             match_strategy = replace(temp_cache_strategy, ignore_remote=True)
 
         if self.index_accel:
@@ -2377,10 +2377,22 @@ class GlobalCacheEngine:
         if not enable_ssd:
             fragment2_num_blocks = 0
         # NOTE: to avoid full kv repeating write in mooncake store.
+        mooncake_missing_rel_indices: Optional[List[int]] = None
+        remote_kv_exists = getattr(remote_matched_result, "remote_kv_exists", None)
+        remote_swa_exists = getattr(remote_matched_result, "remote_swa_exists", None)
         if self.use_mooncake_store_backend:
             if suppress_mooncake_remote:
                 remote_put_hit_blocks = len(gpu_block_ids)
                 fragment3_num_blocks = 0
+            elif remote_kv_exists is not None:
+                mooncake_missing_rel_indices = [
+                    rel_i
+                    for rel_i in range(len(gpu_block_ids))
+                    if (block_mask_start + rel_i) < len(remote_kv_exists)
+                    and remote_kv_exists[block_mask_start + rel_i] == 0
+                ]
+                remote_put_hit_blocks = len(gpu_block_ids) - len(mooncake_missing_rel_indices)
+                fragment3_num_blocks = len(mooncake_missing_rel_indices)
             else:
                 kv_hit = int(getattr(remote_matched_result, "kv_matched_blocks", 0)
                              or remote_matched_result.num_matched_blocks)
@@ -2402,27 +2414,35 @@ class GlobalCacheEngine:
             cpu_boundary = self._matched_boundary_node(cpu_matched_result, requested_end)
         repair_cpu_swa = swa_enabled and (cpu_boundary is None or not cpu_boundary.has_swa())
 
+        mooncake_kv_prefix_has_error = bool(
+            remote_kv_exists is not None
+            and any(status not in (0, 1) for status in remote_kv_exists[:requested_end])
+        )
         repair_remote_swa = False
         mooncake_swa_tail_hash: Optional[str] = None
         if (not suppress_mooncake_remote and swa_enabled and fragment3_num_blocks == 0
                 and getattr(self.remote_cache_engine, "swa_enabled", False)):
             if defer_put_commit:
                 remote_swa_end = int(getattr(remote_matched_result, "swa_hit_blocks", 0) or 0)
-                if remote_swa_end != requested_end:
-                    tail_hash = str(sequence_meta.block_hashes[requested_end - 1])
-                    status_fn = getattr(self.remote_cache_engine, "swa_tail_key_status", None)
-                    if callable(status_fn):
-                        tail_status = status_fn(tail_hash)
-                        if tail_status is None:
-                            repair_remote_swa = False
-                        else:
-                            repair_remote_swa = remote_swa_end < requested_end or not tail_status
+                if remote_swa_end != requested_end and not mooncake_kv_prefix_has_error:
+                    tail_idx = requested_end - 1
+                    if remote_swa_exists is not None and tail_idx < len(remote_swa_exists):
+                        repair_remote_swa = remote_swa_exists[tail_idx] == 0
                     else:
-                        exists_fn = getattr(self.remote_cache_engine, "swa_tail_key_exists", None)
-                        repair_remote_swa = (
-                            remote_swa_end < requested_end or not callable(exists_fn)
-                            or not exists_fn(tail_hash)
-                        )
+                        tail_hash = str(sequence_meta.block_hashes[tail_idx])
+                        status_fn = getattr(self.remote_cache_engine, "swa_tail_key_status", None)
+                        if callable(status_fn):
+                            tail_status = status_fn(tail_hash)
+                            repair_remote_swa = (
+                                False if tail_status is None
+                                else (remote_swa_end < requested_end or not tail_status)
+                            )
+                        else:
+                            exists_fn = getattr(self.remote_cache_engine, "swa_tail_key_exists", None)
+                            repair_remote_swa = (
+                                remote_swa_end < requested_end or not callable(exists_fn)
+                                or not exists_fn(tail_hash)
+                            )
             elif remote_matched_result.num_ready_matched_blocks >= requested_end:
                 boundary = self._matched_boundary_node(remote_matched_result, requested_end)
                 repair_remote_swa = boundary is None or not boundary.has_swa()
@@ -2475,6 +2495,16 @@ class GlobalCacheEngine:
         cpu_swa_slot = -1
         ssd_swa_slot = -1
         remote_swa_slot = -1
+        want_mooncake_swa_put = False
+        if swa_enabled and self.use_mooncake_store_backend and (put_to_remote or repair_remote_swa):
+            tail_idx = block_mask_start + len(gpu_block_ids) - 1
+            want_mooncake_swa_put = not mooncake_kv_prefix_has_error and (
+                remote_swa_exists is None
+                or (tail_idx < len(remote_swa_exists) and remote_swa_exists[tail_idx] == 0)
+            )
+            if not want_mooncake_swa_put:
+                repair_remote_swa = False
+
         if swa_enabled and (repair_cpu_swa or put_to_ssd or put_to_remote or repair_remote_swa):
             cpu_swa_slot = self.cpu_cache_engine._alloc_swa_slot(cpu_anchor)
             if cpu_swa_slot >= 0 and put_to_ssd:
@@ -2485,18 +2515,18 @@ class GlobalCacheEngine:
                     (not put_to_ssd or ssd_swa_slot >= 0) and
                     (put_to_remote or repair_remote_swa)):
                 if self.use_mooncake_store_backend:
-                    # Key-addressed store: no remote slot to reserve / mount.
-                    # SWA snapshot keyed by the tail hash of the written prefix.
-                    tail_idx = block_mask_start + len(gpu_block_ids) - 1
-                    mooncake_swa_tail_hash = str(
-                        sequence_meta.block_hashes[tail_idx])
+                    if want_mooncake_swa_put:
+                        tail_idx = block_mask_start + len(gpu_block_ids) - 1
+                        mooncake_swa_tail_hash = str(
+                            sequence_meta.block_hashes[tail_idx])
                 else:
                     remote_swa_slot = self.remote_cache_engine._alloc_swa_slot(
                         remote_matched_result.last_node)
             if (cpu_swa_slot < 0 or
                     (put_to_ssd and ssd_swa_slot < 0) or
-                    ((put_to_remote or repair_remote_swa) and remote_swa_slot < 0
-                     and mooncake_swa_tail_hash is None)):
+                    (not self.use_mooncake_store_backend
+                     and (put_to_remote or repair_remote_swa)
+                     and remote_swa_slot < 0)):
                 return self._fail_put_before_insert(
                     request_id=request_id,
                     reason="swa_slot_alloc_failed",
@@ -2558,18 +2588,30 @@ class GlobalCacheEngine:
 
         op_h2remote = None
         if put_to_remote:
-            if fragment3_num_blocks > fragment12_num_blocks:
-                extra_num_cpu_blocks = fragment3_num_blocks - fragment12_num_blocks
-                fragment3_cpu_blocks = np.concatenate([cpu_matched_blocks[-extra_num_cpu_blocks:],
-                                                       fragment12_cpu_blocks])
-            else:
-                fragment3_cpu_blocks = fragment12_cpu_blocks[-fragment3_num_blocks:]
-            mooncake_block_hashes = None
-            if self.use_mooncake_store_backend:
+            if mooncake_missing_rel_indices is not None:
+                all_put_cpu_blocks = (
+                    np.concatenate([cpu_matched_blocks, fragment12_cpu_blocks])
+                    if len(cpu_matched_blocks) > 0
+                    else fragment12_cpu_blocks
+                )
+                rel_idx_arr = np.asarray(mooncake_missing_rel_indices, dtype=np.int64)
+                fragment3_cpu_blocks = all_put_cpu_blocks[rel_idx_arr]
                 mooncake_block_hashes = sequence_meta.block_hashes[
-                    block_mask_start + remote_put_hit_blocks:
-                    block_mask_start + remote_put_hit_blocks + fragment3_num_blocks
+                    block_mask_start + rel_idx_arr
                 ]
+            else:
+                if fragment3_num_blocks > fragment12_num_blocks:
+                    extra_num_cpu_blocks = fragment3_num_blocks - fragment12_num_blocks
+                    fragment3_cpu_blocks = np.concatenate([cpu_matched_blocks[-extra_num_cpu_blocks:],
+                                                           fragment12_cpu_blocks])
+                else:
+                    fragment3_cpu_blocks = fragment12_cpu_blocks[-fragment3_num_blocks:]
+                mooncake_block_hashes = None
+                if self.use_mooncake_store_backend:
+                    mooncake_block_hashes = sequence_meta.block_hashes[
+                        block_mask_start + remote_put_hit_blocks:
+                        block_mask_start + remote_put_hit_blocks + fragment3_num_blocks
+                    ]
             op_h2remote = TransferOp(
                 graph_id = transfer_graph.graph_id,
                 transfer_type = TransferType.H2REMOTE,
@@ -2623,23 +2665,10 @@ class GlobalCacheEngine:
             deferred_inserts: List[DeferredCacheInsert] = []
             node_to_unlock = {}
             op_callback_dict = {}
-            buffer_to_free: Dict[DeviceType, np.ndarray] = {}
             swa_slots_to_free = []
             swa_nodes_to_unpin = []
-            extra_nodes_to_unlock: List[Tuple[DeviceType, object]] = []
-            has_storage_tail = bool(
-                put_to_ssd
-                or put_to_remote
-                or (
-                    cpu_swa_slot >= 0
-                    and (
-                        swa_ops.h2disk_id is not None
-                        or swa_ops.h2remote_id is not None
-                    )
-                )
-            )
             if fragment12_num_blocks > 0:
-                cpu_pending = DeferredCacheInsert(
+                deferred_inserts.append(DeferredCacheInsert(
                     device_type=DeviceType.CPU,
                     sequence_meta=sequence_meta,
                     physical_blocks=fragment12_cpu_blocks,
@@ -2648,33 +2677,7 @@ class GlobalCacheEngine:
                     requested_end_block=requested_end,
                     swa_slot=cpu_swa_slot,
                     publish_to_peer=self.cache_config.enable_p2p_cpu,
-                )
-                deferred_inserts.append(cpu_pending)
-                if has_storage_tail and op_d2h is not None:
-                    # Publish CPU L2 as soon as D2H (and any SWA D2H) completes
-                    # so slow/stuck H2REMOTE tails cannot freeze local L2 hits.
-                    # Inserted nodes stay locked and unmounted staging stays
-                    # quarantined until all storage tails drain.
-                    d2h_gate_ops = [op_d2h.op_id]
-                    if cpu_swa_slot >= 0:
-                        d2h_gate_ops.append(swa_ops.d2h_id)
-                    remaining_d2h = set(d2h_gate_ops)
-                    for gate_op_id in d2h_gate_ops:
-                        self._append_op_callback(
-                            op_callback_dict,
-                            gate_op_id,
-                            partial(
-                                self._on_put_d2h_gate_ready,
-                                gate_op_id,
-                                remaining_d2h,
-                                cpu_pending,
-                                deferred_inserts,
-                                buffer_to_free,
-                                swa_slots_to_free,
-                                swa_nodes_to_unpin,
-                                extra_nodes_to_unlock,
-                            ),
-                        )
+                ))
             elif cpu_swa_slot >= 0:
                 # The Full prefix is already ready. Its repaired SWA can be
                 # published as soon as D2H completes, even if a storage tail fails.
@@ -2709,7 +2712,7 @@ class GlobalCacheEngine:
                 node_to_unlock[DeviceType.SSD] = (ssd_anchor, 0)
             skipped_gpu_blocks = len(cpu_matched_blocks)
             remote_held_blocks = (
-                max(1, len(gpu_block_ids))
+                max(1, requested_end)
                 if (put_to_remote or (cpu_swa_slot >= 0 and swa_ops.h2remote_id is not None))
                 else 0
             )
@@ -2718,13 +2721,12 @@ class GlobalCacheEngine:
                 finished_ops_ids=finished_ops_ids,
                 node_to_unlock=node_to_unlock,
                 op_callback_dict=op_callback_dict,
-                buffer_to_free=buffer_to_free,
+                buffer_to_free={},
                 num_gpu_blocks_to_transfer=len(fragment12_gpu_blocks),
                 skipped_gpu_blocks=skipped_gpu_blocks,
                 deferred_inserts=deferred_inserts,
                 swa_slots_to_free=swa_slots_to_free,
                 swa_nodes_to_unpin=swa_nodes_to_unpin,
-                extra_nodes_to_unlock=extra_nodes_to_unlock,
                 remote_put_cpu_blocks_held=remote_held_blocks,
             )
 
@@ -3074,141 +3076,27 @@ class GlobalCacheEngine:
             return node.split(length)
         return None
 
-    def _can_admit_mooncake_remote_put(self, required_cpu_blocks: int) -> bool:
-        inflight_ops = int(getattr(self, "_inflight_mooncake_put_ops", 0))
-        if inflight_ops <= 0:
-            return True
-        max_ops = getattr(self, "_mooncake_max_inflight_put_ops", None)
-        if max_ops is None:
-            max_ops = int(os.getenv("FLEXKV_MOONCAKE_MAX_INFLIGHT_PUT_OPS", "32"))
-        if max_ops > 0 and inflight_ops >= max_ops:
-            return False
-        max_ratio = getattr(self, "_mooncake_max_inflight_put_cpu_ratio", None)
-        if max_ratio is None:
-            max_ratio = float(os.getenv("FLEXKV_MOONCAKE_MAX_INFLIGHT_PUT_CPU_RATIO", "0.5"))
-        if max_ratio > 0 and self.cpu_cache_engine is not None:
-            total_cpu = int(getattr(self.cpu_cache_engine, "num_total_blocks", 0) or 0)
-            if total_cpu > 0:
-                block_cap = max(16, int(total_cpu * max_ratio))
-                inflight_blocks = int(getattr(self, "_inflight_mooncake_put_cpu_blocks", 0))
-                if inflight_blocks + max(0, int(required_cpu_blocks)) > block_cap:
-                    return False
-        return True
-
-    def _release_remote_put_credit(self, remote_put_credit: Optional[List[int]]) -> None:
-        if not remote_put_credit:
-            return
-        held = int(remote_put_credit.pop())
-        self._inflight_mooncake_put_ops = max(
-            0, int(getattr(self, "_inflight_mooncake_put_ops", 0)) - 1
-        )
-        self._inflight_mooncake_put_cpu_blocks = max(
-            0, int(getattr(self, "_inflight_mooncake_put_cpu_blocks", 0)) - held
-        )
-
-    @_synchronized_cache_tree
-    def _on_put_d2h_gate_ready(
-        self,
-        gate_op_id: int,
-        remaining_d2h: set,
-        cpu_pending: DeferredCacheInsert,
-        deferred_inserts: List[DeferredCacheInsert],
-        buffer_to_free: Dict[DeviceType, np.ndarray],
-        swa_slots_to_free: List[Tuple[DeviceType, int]],
-        swa_nodes_to_unpin: List[Union[RadixNode, CRadixNode]],
-        extra_nodes_to_unlock: List[Tuple[DeviceType, object]],
-    ) -> None:
-        remaining_d2h.discard(gate_op_id)
-        if remaining_d2h or not any(item is cpu_pending for item in deferred_inserts):
-            return
-        deferred_inserts[:] = [item for item in deferred_inserts if item is not cpu_pending]
-        deferred_recycle: List[np.ndarray] = []
-        deferred_swa_free: List[int] = []
-        mounted_swa_nodes: List = []
-        node = None
-        try:
-            node = self._commit_deferred_insert(
-                cpu_pending,
-                deferred_recycle_blocks=deferred_recycle,
-                deferred_free_swa_slots=deferred_swa_free,
-                mounted_swa_nodes=mounted_swa_nodes,
-            )
-        except Exception:
-            flexkv_logger.error(
-                "Early CPU PUT cache publication failed after D2H",
-                exc_info=True,
-            )
-        finally:
-            if deferred_recycle:
-                existing = buffer_to_free.get(DeviceType.CPU)
-                parts = (
-                    [existing] if existing is not None and len(existing) > 0 else []
-                ) + [arr for arr in deferred_recycle if arr is not None and len(arr) > 0]
-                if parts:
-                    buffer_to_free[DeviceType.CPU] = (
-                        parts[0] if len(parts) == 1 else np.concatenate(parts)
-                    )
-            for slot in deferred_swa_free:
-                if slot >= 0:
-                    swa_slots_to_free.append((DeviceType.CPU, int(slot)))
-            for swa_node in mounted_swa_nodes:
-                swa_node.inc_swa_lock_ref()
-                swa_nodes_to_unpin.append(swa_node)
-            if node is not None:
-                self.cpu_cache_engine.lock_node(node)
-                extra_nodes_to_unlock.append((DeviceType.CPU, node))
-
     @staticmethod
-    def _recycle_or_defer_blocks(
-        engine,
-        blocks: np.ndarray,
-        deferred_recycle_blocks: Optional[List[np.ndarray]] = None,
-    ) -> None:
-        if blocks is None or len(blocks) == 0:
-            return
-        if deferred_recycle_blocks is not None:
-            deferred_recycle_blocks.append(np.asarray(blocks, dtype=np.int64))
-        else:
-            engine.recycle(blocks)
-
-    @staticmethod
-    def _release_pending_swa_slot(
-        engine,
-        pending: DeferredCacheInsert,
-        deferred_free_swa_slots: Optional[List[int]] = None,
-    ) -> None:
+    def _release_pending_swa_slot(engine, pending: DeferredCacheInsert) -> None:
         if pending.swa_slot >= 0:
-            if deferred_free_swa_slots is not None:
-                deferred_free_swa_slots.append(int(pending.swa_slot))
-            else:
-                engine._free_swa_slot(pending.swa_slot)
+            engine._free_swa_slot(pending.swa_slot)
 
     def _discard_deferred_insert(
             self, engine, pending: DeferredCacheInsert,
-            physical_blocks: np.ndarray,
-            *,
-            deferred_recycle_blocks: Optional[List[np.ndarray]] = None,
-            deferred_free_swa_slots: Optional[List[int]] = None) -> None:
+            physical_blocks: np.ndarray) -> None:
         """Release staging that is still wholly owned by this request."""
-        self._recycle_or_defer_blocks(engine, physical_blocks, deferred_recycle_blocks)
-        self._release_pending_swa_slot(engine, pending, deferred_free_swa_slots)
+        engine.recycle(physical_blocks)
+        self._release_pending_swa_slot(engine, pending)
 
     @staticmethod
     def _publish_pending_swa_slot(
-            engine, pending: DeferredCacheInsert, node,
-            *,
-            deferred_free_swa_slots: Optional[List[int]] = None,
-            mounted_swa_nodes: Optional[List] = None) -> None:
+            engine, pending: DeferredCacheInsert, node) -> None:
         if pending.swa_slot < 0:
             return
         if node is None or node.has_swa():
-            GlobalCacheEngine._release_pending_swa_slot(
-                engine, pending, deferred_free_swa_slots
-            )
+            engine._free_swa_slot(pending.swa_slot)
             return
         engine.index.set_swa(node, int(pending.swa_slot))
-        if mounted_swa_nodes is not None:
-            mounted_swa_nodes.append(node)
         engine._drain_unmounted_swa_slots()
 
     @staticmethod
@@ -3226,14 +3114,7 @@ class GlobalCacheEngine:
         publish_result.record(
             published_remote, reason=reason, failed=failed)
 
-    def _commit_deferred_insert(
-        self,
-        pending: DeferredCacheInsert,
-        *,
-        deferred_recycle_blocks: Optional[List[np.ndarray]] = None,
-        deferred_free_swa_slots: Optional[List[int]] = None,
-        mounted_swa_nodes: Optional[List] = None,
-    ):
+    def _commit_deferred_insert(self, pending: DeferredCacheInsert):
         """Fresh-rematch and atomically publish one valid staging prefix.
 
         When ``pending.publish_result`` is set (CPU Mooncake loads), every
@@ -3248,11 +3129,7 @@ class GlobalCacheEngine:
         if (staged_blocks != len(physical_blocks)
                 or pending.staged_start_block > pending.remote_start_block
                 or remote_blocks < 0):
-            self._discard_deferred_insert(
-                engine, pending, physical_blocks,
-                deferred_recycle_blocks=deferred_recycle_blocks,
-                deferred_free_swa_slots=deferred_free_swa_slots,
-            )
+            self._discard_deferred_insert(engine, pending, physical_blocks)
             flexkv_logger.error(
                 "Invalid deferred cache insert range: "
                 f"staged=[{pending.staged_start_block}, "
@@ -3284,9 +3161,7 @@ class GlobalCacheEngine:
                 and all(pending.swa_load_result.block_results)
             )
             if not (swa_covered and swa_ok):
-                self._release_pending_swa_slot(
-                    engine, pending, deferred_free_swa_slots
-                )
+                engine._free_swa_slot(pending.swa_slot)
                 pending = replace(pending, swa_slot=-1)
 
         # Hierarchical engines must rematch their local tree. Bound the match
@@ -3302,11 +3177,7 @@ class GlobalCacheEngine:
                              else engine.match(sequence))
         except Exception:
             # No radix mutation has started, so all staging is still ours.
-            self._discard_deferred_insert(
-                engine, pending, physical_blocks,
-                deferred_recycle_blocks=deferred_recycle_blocks,
-                deferred_free_swa_slots=deferred_free_swa_slots,
-            )
+            self._discard_deferred_insert(engine, pending, physical_blocks)
             self._record_deferred_publish(
                 pending, pending.remote_start_block, "rematch_error", failed=True)
             raise
@@ -3317,34 +3188,23 @@ class GlobalCacheEngine:
         # unready node. The staged allocation remains ours and is safe to recycle.
         if (current_blocks != ready_blocks
                 or current_blocks < pending.staged_start_block):
-            self._discard_deferred_insert(
-                engine, pending, physical_blocks,
-                deferred_recycle_blocks=deferred_recycle_blocks,
-                deferred_free_swa_slots=deferred_free_swa_slots,
-            )
+            self._discard_deferred_insert(engine, pending, physical_blocks)
             self._record_deferred_publish(
                 pending, pending.remote_start_block, "rematch_stale")
             return None
 
         if current_blocks >= publish_end:
-            self._recycle_or_defer_blocks(
-                engine, physical_blocks, deferred_recycle_blocks
-            )
+            engine.recycle(physical_blocks)
             boundary_node = self._matched_boundary_node(
                 current_match, pending.requested_end_block,
                 split_engine=engine if pending.swa_slot >= 0 and publish_end == pending.requested_end_block else None,
             )
             if pending.swa_slot >= 0:
                 if boundary_node is None or publish_end != pending.requested_end_block:
-                    self._release_pending_swa_slot(
-                        engine, pending, deferred_free_swa_slots
-                    )
+                    self._release_pending_swa_slot(engine, pending)
                 else:
                     self._publish_pending_swa_slot(
-                        engine, pending, boundary_node,
-                        deferred_free_swa_slots=deferred_free_swa_slots,
-                        mounted_swa_nodes=mounted_swa_nodes,
-                    )
+                        engine, pending, boundary_node)
             # Tree already covers the transferred prefix — still usable.
             self._record_deferred_publish(
                 pending, publish_end, "already_covered")
@@ -3352,11 +3212,7 @@ class GlobalCacheEngine:
 
         successful_staged_blocks = publish_end - pending.staged_start_block
         if successful_staged_blocks <= 0:
-            self._discard_deferred_insert(
-                engine, pending, physical_blocks,
-                deferred_recycle_blocks=deferred_recycle_blocks,
-                deferred_free_swa_slots=deferred_free_swa_slots,
-            )
+            self._discard_deferred_insert(engine, pending, physical_blocks)
             self._record_deferred_publish(
                 pending, pending.remote_start_block, "zero_prefix")
             return None
@@ -3378,33 +3234,21 @@ class GlobalCacheEngine:
             # block ownership with the caller. Other insert failures may happen
             # after mutation, so keep those fail-closed.
             if not str(error).startswith("radix insert conflict:"):
-                self._release_pending_swa_slot(
-                    engine, pending, deferred_free_swa_slots
-                )
+                self._release_pending_swa_slot(engine, pending)
                 self._record_deferred_publish(
                     pending, pending.remote_start_block, "insert_error", failed=True)
                 raise
-            self._discard_deferred_insert(
-                engine, pending, physical_blocks,
-                deferred_recycle_blocks=deferred_recycle_blocks,
-                deferred_free_swa_slots=deferred_free_swa_slots,
-            )
+            self._discard_deferred_insert(engine, pending, physical_blocks)
             self._record_deferred_publish(
                 pending, pending.remote_start_block, "insert_conflict")
             return None
         except Exception:
-            self._release_pending_swa_slot(
-                engine, pending, deferred_free_swa_slots
-            )
+            self._release_pending_swa_slot(engine, pending)
             self._record_deferred_publish(
                 pending, pending.remote_start_block, "insert_error", failed=True)
             raise
         if node is None:
-            self._discard_deferred_insert(
-                engine, pending, physical_blocks,
-                deferred_recycle_blocks=deferred_recycle_blocks,
-                deferred_free_swa_slots=deferred_free_swa_slots,
-            )
+            self._discard_deferred_insert(engine, pending, physical_blocks)
             self._record_deferred_publish(
                 pending, pending.remote_start_block, "insert_none")
             return None
@@ -3414,9 +3258,7 @@ class GlobalCacheEngine:
             physical_blocks[successful_staged_blocks:],
         ))
         if len(unused_blocks) > 0:
-            self._recycle_or_defer_blocks(
-                engine, unused_blocks, deferred_recycle_blocks
-            )
+            engine.recycle(unused_blocks)
 
         # Keep the inserted length explicit. set_ready supports split fragments,
         # while this transaction keeps rematch, insert, and readiness atomic.
@@ -3425,29 +3267,59 @@ class GlobalCacheEngine:
         except Exception:
             # Inserted blocks now belong to the unready tree node and must not
             # be recycled, but the detached SWA slot is still ours.
-            self._release_pending_swa_slot(
-                engine, pending, deferred_free_swa_slots
-            )
+            self._release_pending_swa_slot(engine, pending)
             self._record_deferred_publish(
                 pending, pending.remote_start_block, "set_ready_error", failed=True)
             raise
 
         if pending.swa_slot >= 0:
             if publish_end == pending.requested_end_block:
-                self._publish_pending_swa_slot(
-                    engine, pending, node,
-                    deferred_free_swa_slots=deferred_free_swa_slots,
-                    mounted_swa_nodes=mounted_swa_nodes,
-                )
+                self._publish_pending_swa_slot(engine, pending, node)
             else:
-                self._release_pending_swa_slot(
-                    engine, pending, deferred_free_swa_slots
-                )
+                self._release_pending_swa_slot(engine, pending)
 
         if pending.publish_to_peer:
             engine.local_index.insert_and_publish(node)
         self._record_deferred_publish(pending, publish_end, "ok")
         return node
+
+    def _can_admit_mooncake_remote_put(self, required_cpu_blocks: int) -> bool:
+        inflight_ops = int(getattr(self, "_inflight_mooncake_put_ops", 0))
+        max_ops = getattr(self, "_mooncake_max_inflight_put_ops", None)
+        if max_ops is None:
+            max_ops = int(os.getenv("FLEXKV_MOONCAKE_MAX_INFLIGHT_PUT_OPS", "16"))
+        if max_ops > 0 and inflight_ops >= max_ops:
+            return False
+        max_ratio = getattr(self, "_mooncake_max_inflight_put_cpu_ratio", None)
+        if max_ratio is None:
+            max_ratio = float(os.getenv("FLEXKV_MOONCAKE_MAX_INFLIGHT_PUT_CPU_RATIO", "0.2"))
+        if max_ratio > 0 and self.cpu_cache_engine is not None:
+            total_cpu = int(getattr(self.cpu_cache_engine, "num_total_blocks", 0) or 0)
+            if total_cpu > 0:
+                block_cap = max(1, int(total_cpu * max_ratio))
+                inflight_blocks = int(getattr(self, "_inflight_mooncake_put_cpu_blocks", 0))
+                if inflight_blocks + max(0, int(required_cpu_blocks)) > block_cap:
+                    return False
+        return True
+
+    def _release_remote_put_credit(self, remote_put_credit: Optional[List[int]]) -> None:
+        if not remote_put_credit:
+            return
+        held = int(remote_put_credit.pop())
+        credit_epoch = (
+            int(remote_put_credit.pop())
+            if remote_put_credit
+            else int(getattr(self, "_mooncake_put_epoch", 0))
+        )
+        remote_put_credit.clear()
+        if credit_epoch != int(getattr(self, "_mooncake_put_epoch", 0)):
+            return
+        self._inflight_mooncake_put_ops = max(
+            0, int(getattr(self, "_inflight_mooncake_put_ops", 0)) - 1
+        )
+        self._inflight_mooncake_put_cpu_blocks = max(
+            0, int(getattr(self, "_inflight_mooncake_put_cpu_blocks", 0)) - held
+        )
 
     @_synchronized_cache_tree
     def _transfer_callback(self,
@@ -3457,7 +3329,6 @@ class GlobalCacheEngine:
                            is_put: bool = False,
                            swa_slots_to_free: Optional[List[Tuple[DeviceType, int]]] = None,
                            swa_nodes_to_unpin: Optional[List[Union[RadixNode, CRadixNode]]] = None,
-                           extra_nodes_to_unlock: Optional[List[Tuple[DeviceType, object]]] = None,
                            remote_put_credit: Optional[List[int]] = None) -> None:
         try:
             for pending in deferred_inserts or []:
@@ -3485,8 +3356,6 @@ class GlobalCacheEngine:
                 node.dec_swa_lock_ref()
             for device_type, slot in swa_slots_to_free or ():
                 self.cache_engines[device_type]._free_swa_slot(slot)
-            for device_type, extra_node in extra_nodes_to_unlock or ():
-                self.cache_engines[device_type].unlock(extra_node)
             if DeviceType.CPU in node_to_unlock:
                 assert self.cpu_cache_engine is not None
                 cpu_node = node_to_unlock[DeviceType.CPU][0]
@@ -3535,7 +3404,6 @@ class GlobalCacheEngine:
                              swa_reservation: Optional[SWAReadReservation] = None,
                              swa_slots_to_free: Optional[List[Tuple[DeviceType, int]]] = None,
                              swa_nodes_to_unpin: Optional[List[Union[RadixNode, CRadixNode]]] = None,
-                             extra_nodes_to_unlock: Optional[List[Tuple[DeviceType, object]]] = None,
                              remote_put_credit: Optional[List[int]] = None) -> None:
         """Release an unlaunched plan or a failed graph after its workers drain.
 
@@ -3545,8 +3413,6 @@ class GlobalCacheEngine:
         self._release_remote_put_credit(remote_put_credit)
         for node in swa_nodes_to_unpin or ():
             node.dec_swa_lock_ref()
-        for device_type, extra_node in extra_nodes_to_unlock or ():
-            self.cache_engines[device_type].unlock(extra_node)
         for device_type, (node, _ready_length) in node_to_unlock.items():
             engine = self.cache_engines[device_type]
             engine.unlock(node)

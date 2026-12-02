@@ -367,26 +367,13 @@ class FlexKVConnector:
         )
         self.model_config = self.flexkv_config.model_config
         self.cache_config = self.flexkv_config.cache_config
-        self._legacy_prefetch_policy = getattr(
-            server_args, "hicache_storage_prefetch_policy", "wait_complete"
-        )
-        legacy_timeout_env = os.getenv("FLEXKV_LEGACY_PREFETCH_TIMEOUT_S", "").strip()
-        if legacy_timeout_env:
-            self._legacy_prefetch_timeout_s = float(legacy_timeout_env)
-        elif self._legacy_prefetch_policy == "timeout":
-            self._legacy_prefetch_timeout_s = float(
-                getattr(server_args, "hicache_storage_prefetch_timeout", 2.0) or 2.0
-            )
-        else:
-            self._legacy_prefetch_timeout_s = 0.0
-        self._ongoing_prefetch_deadlines: Dict[str, float] = {}
         self._chunked_prefetch = bool(self.cache_config.enable_chunked_prefetch)
         if self._chunked_prefetch:
             from flexkv.prefetch.types import PrefetchOptions
             opts = dict(self.cache_config.prefetch_options or {})
             opts.setdefault(
                 "policy",
-                self._legacy_prefetch_policy,
+                getattr(server_args, "hicache_storage_prefetch_policy", "wait_complete"),
             )
             # The scheduler can recompute while the coordinator keeps the
             # in-flight destination pages reserved until RDMA completion.
@@ -406,6 +393,7 @@ class FlexKVConnector:
         self._queued_prefetch_enabled = False
         self._queued_prefetch_retained_jobs: OrderedDict[str, int] = OrderedDict()
         self._queued_prefetch_known_jobs: OrderedDict[str, int] = OrderedDict()
+        self._queued_prefetch_evicted_leases = 0
         self._prepared_prefix_lock = Lock()
         self._label = f"[model_config={self.model_config}, rank_info={self.rank_info}]"
 
@@ -2980,17 +2968,41 @@ class FlexKVConnector:
                 self._remember_queued_prefetch_job(rid, job_id, retained=False)
 
     def _remember_queued_prefetch_job(self, rid: str, job_id: int, *, retained: bool) -> None:
-        known = self.__dict__.setdefault("_queued_prefetch_known_jobs", OrderedDict())
-        known[rid] = job_id
-        known.move_to_end(rid)
-        while len(known) > 2048:
-            known.popitem(last=False)
-        if retained:
-            retained_map = self.__dict__.setdefault("_queued_prefetch_retained_jobs", OrderedDict())
-            retained_map[rid] = job_id
-            retained_map.move_to_end(rid)
-            while len(retained_map) > 2048:
-                retained_map.popitem(last=False)
+        max_sessions = int(
+            getattr(
+                getattr(getattr(self, "_queued_prefetch", None), "_coordinator", None),
+                "max_sessions",
+                256,
+            )
+            or 256
+        )
+        cap = max(2048, max_sessions * 4)
+        with getattr(self, "_queued_prefetch_cmd_lock", None) or nullcontext():
+            known = self.__dict__.setdefault("_queued_prefetch_known_jobs", OrderedDict())
+            known[rid] = job_id
+            known.move_to_end(rid)
+            while len(known) > cap:
+                known.popitem(last=False)
+            if retained:
+                retained_map = self.__dict__.setdefault("_queued_prefetch_retained_jobs", OrderedDict())
+                old_job = retained_map.get(rid)
+                if old_job is not None and old_job != job_id:
+                    self._queued_prefetch_releases.add(old_job)
+                retained_map[rid] = job_id
+                retained_map.move_to_end(rid)
+                while len(retained_map) > cap:
+                    evicted_rid, evicted_job = retained_map.popitem(last=False)
+                    self._queued_prefetch_releases.add(evicted_job)
+                    self._queued_prefetch_evicted_leases = (
+                        getattr(self, "_queued_prefetch_evicted_leases", 0) + 1
+                    )
+                    logger.warning(
+                        "[FlexKV] queued prefetch retained-lease map overflow (cap=%d); "
+                        "auto-releasing oldest rid=%s job_id=%d",
+                        cap,
+                        evicted_rid,
+                        evicted_job,
+                    )
 
     def queued_prefetch_prefix_end(self, rid: str, query_tokens: int) -> int:
         """Return a replicated planning hint for a fully queried admission key."""
@@ -3061,14 +3073,6 @@ class FlexKVConnector:
             self._ongoing_prefetches[rid] = task_id
             self._prefetch_contexts[rid] = context
             self._prefetch_planned_tokens[rid] = planned_tokens
-            legacy_timeout_s = getattr(self, "_legacy_prefetch_timeout_s", 0.0)
-            legacy_policy = getattr(self, "_legacy_prefetch_policy", "wait_complete")
-            if legacy_policy == "best_effort":
-                self.__dict__.setdefault("_ongoing_prefetch_deadlines", {})[rid] = 0.0
-            elif legacy_timeout_s > 0.0:
-                self.__dict__.setdefault("_ongoing_prefetch_deadlines", {})[rid] = (
-                    time.monotonic() + legacy_timeout_s
-                )
             self._log_cache_op(
                 context,
                 "launch",
@@ -3137,21 +3141,6 @@ class FlexKVConnector:
                         )
                     else:
                         loaded_tokens = int(np.count_nonzero(return_mask))
-            if not done:
-                deadline = getattr(self, "_ongoing_prefetch_deadlines", {}).get(rid)
-                legacy_policy = getattr(self, "_legacy_prefetch_policy", "wait_complete")
-                if legacy_policy == "best_effort" or (
-                    deadline is not None and time.monotonic() >= deadline
-                ):
-                    with suppress(Exception):
-                        self.kv_manager.cancel([task_id])
-                    done = True
-                    status = (
-                        "fallback_demand"
-                        if legacy_policy == "best_effort"
-                        else "fallback_timeout"
-                    )
-                    loaded_tokens = 0
         if self._sync_ctx.needs_sync:
             payload = self._sync_ctx.scatter(
                 {
@@ -3166,7 +3155,6 @@ class FlexKVConnector:
             loaded_tokens = int(payload["loaded_tokens"])
         if done:
             self._ongoing_prefetches.pop(rid, None)
-            getattr(self, "_ongoing_prefetch_deadlines", {}).pop(rid, None)
             self._prefetch_planned_tokens.pop(rid, None)
             self._prefetch_loaded_tokens[rid] = loaded_tokens
             context = self._pop_context("_prefetch_contexts", rid, "prefetch", task_id)
@@ -3358,7 +3346,6 @@ class FlexKVConnector:
                 reason="caller_cancelled",
             )
         task_id = self._ongoing_prefetches.pop(rid, -1)
-        getattr(self, "_ongoing_prefetch_deadlines", {}).pop(rid, None)
         if task_id >= 0 and self._sync_ctx.is_sync_leader and self.kv_manager is not None:
             self.kv_manager.cancel([task_id])
         self._prefetch_planned_tokens.pop(rid, None)
@@ -3423,7 +3410,6 @@ class FlexKVConnector:
             for rid in list(self._prefetch_result_sessions):
                 self._release_prefetch_result(rid)
             self._prefetch_loaded_spans.clear()
-        getattr(self, "_ongoing_prefetch_deadlines", {}).clear()
         # Layerwise launch merges the lookup task into a new batch task. Wait
         # for those returned batch task IDs before the scheduler clears GPU
         # slot ownership or the eventfd producer ring is reused. ``completely``

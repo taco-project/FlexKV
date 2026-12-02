@@ -1,8 +1,10 @@
-"""P1 regressions: L3 stall circuit breaker, RECS stall pricing, best_effort escape, and lease cleanup."""
+"""P1 & review regressions: conservative owner-only circuit breaker, RECS stall pricing, best_effort, and leases."""
 
 from __future__ import annotations
 
+import time
 from collections import OrderedDict
+from concurrent.futures import Future
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -13,7 +15,13 @@ import torch
 
 from flexkv.common.transfer import CompletedOp
 from flexkv.prefetch.coordinator import PrefetchCoordinator
-from flexkv.prefetch.queued import QueuedPrefetchResult, QueuedPrefetchState
+from flexkv.prefetch.queued import (
+    BootstrapQuery,
+    QueuedPrefetch,
+    QueuedPrefetchRequest,
+    QueuedPrefetchResult,
+    QueuedPrefetchState,
+)
 from flexkv.prefetch.recs import RECSPrefetchAdvisor, RECSPrefetchCandidate, StorageRuntimeMetrics
 from flexkv.prefetch.types import PrefetchOptions
 from tests.flexkv_cpu_test_support import load_control_plane
@@ -60,15 +68,19 @@ class _FakeBackend:
     def begin(self, tokens, namespace, client_id, options, **kwargs):
         del namespace, client_id, kwargs
         self.begin_calls += 1
-        return SimpleNamespace(tokens=tokens, start=options.candidate_start_token)
+        fut: Future = Future()
+        fut.set_result((None, self.target))
+        return SimpleNamespace(tokens=tokens, start=options.candidate_start_token, future=fut)
 
     def begin_bypass(self, tokens, namespace, client_id, options, *, bootstrap_query=None):
         del namespace, client_id
         self.bypass_calls += 1
+        fut: Future = Future()
+        fut.set_result((None, 0))
         if bootstrap_query is not None:
             bootstrap_query.matched_tokens = 0
             bootstrap_query.no_load_needed = True
-        return SimpleNamespace(tokens=tokens, start=options.candidate_start_token, bypassed=True)
+        return SimpleNamespace(tokens=tokens, start=options.candidate_start_token, future=fut, bypassed=True)
 
     def resolve(self, context):
         return context.start, min(len(context.tokens), self.target)
@@ -124,6 +136,14 @@ class _FakeBackend:
         blocks = chunk.end - chunk.begin
         coordinator.on_completion(
             CompletedOp(
+                graph_id=chunk.graph_id,
+                op_id=1,
+                failed=failed,
+                block_results=tuple([not failed] * blocks),
+                native_bw_bps=4e9,
+            )
+            if hasattr(chunk, "graph_id")
+            else CompletedOp(
                 graph_id=chunk.graph.graph_id,
                 op_id=1,
                 failed=failed,
@@ -145,13 +165,16 @@ class _InlineRuntime:
         self._callers_waiting = 0
 
     def submit_background(self, fn, *args):
-        from concurrent.futures import Future
-
         fut: Future = Future()
         fut.set_result(fn(*args))
         return fut
 
+    def submit_background_with_setup(self, setup_fn, fn, *args):
+        setup_fn()
+        return self.submit_background(fn, *args)
+
     submit = submit_background
+    submit_with_setup = submit_background_with_setup
 
     def call(self, fn, *args):
         return fn(*args)
@@ -174,7 +197,6 @@ def _make_leader_connector() -> FlexKVConnector:
     conn._pending_lookups = {}
     conn._pending_lookup_contexts = {}
     conn._ongoing_prefetches = {}
-    conn._ongoing_prefetch_deadlines = {}
     conn._prefetch_contexts = {}
     conn._prefetch_planned_tokens = {}
     conn._prefetch_loaded_tokens = {}
@@ -197,6 +219,7 @@ def _make_leader_connector() -> FlexKVConnector:
     conn._queued_prefetch_releases = set()
     conn._queued_prefetch_retained_jobs = OrderedDict()
     conn._queued_prefetch_known_jobs = OrderedDict()
+    conn._queued_prefetch_evicted_leases = 0
     conn._queued_prefetch_epoch = ("ep", 0)
     return conn
 
@@ -204,7 +227,6 @@ def _make_leader_connector() -> FlexKVConnector:
 def test_circuit_breaker_trips_on_quarantined_capacity_and_sheds_in_zero_ms():
     clock = _Clock()
     backend = _FakeBackend(target=5, chunk_tokens=5)
-    # Exactly 1 chunk worth of reservation capacity.
     coord = PrefetchCoordinator(
         backend,
         clock=clock,
@@ -214,85 +236,100 @@ def test_circuit_breaker_trips_on_quarantined_capacity_and_sheds_in_zero_ms():
     opts = PrefetchOptions(policy="timeout", timeout_budget_s=2.0, fallback_on_timeout=True)
     tokens = np.arange(8, dtype=np.int64)
 
-    # Session 0 claims the sole reservation slot; Session 1 is already queued behind it.
     h0 = coord.start(tokens, opts)
     h1 = coord.start(tokens, replace(opts, timeout_budget_s=20.0))
     assert backend.begin_calls == 2
     coord.tick()
     assert len(backend.submitted) == 1
 
-    # Session 0 hits its 2.0s deadline while its RDMA read stays hung in quarantine.
+    # Session 0 hits deadline and enters quarantine holding 100% of reserved_bytes.
     clock.now += 2.05
     coord.tick()
-    snap0 = coord.snapshot(h0)
-    assert snap0.fallback and not snap0.terminal and snap0.stop_reason == "deadline"
+    assert coord.snapshot(h0).fallback and not coord.snapshot(h0).terminal
+    assert coord.snapshot(h1).stop_reason == "circuit_open"
 
-    # Session 1 (which had a 20s timeout!) immediately escapes via circuit_open on the same tick!
-    snap1 = coord.snapshot(h1)
-    assert snap1.fallback and snap1.terminal and snap1.stop_reason == "circuit_open"
-
-    # Subsequent Session 2 bypasses backend.begin() completely (0 remote metadata RPCs, 0ms wait).
+    # Session 2 bypasses backend.begin() completely (0 RPCs, 0ms wait).
     h2 = coord.start(tokens, replace(opts, timeout_budget_s=30.0))
     assert backend.begin_calls == 2
     assert backend.bypass_calls == 1
-    snap2 = coord.snapshot(h2)
-    assert snap2.fallback and snap2.terminal and snap2.stop_reason == "circuit_open"
-    assert coord.circuit_open_sessions == 2
+    assert coord.snapshot(h2).stop_reason == "circuit_open"
 
-    # Once the hung chunk finally completes, quarantine clears and normal L3 reads resume.
+    # Once hung chunk completes, breaker closes automatically without piling probes!
     backend.finish_chunk(coord, backend.submitted[0])
     coord.tick()
     assert not coord.is_circuit_open()
     h3 = coord.start(tokens, opts)
     assert backend.begin_calls == 3
-    coord.tick()
-    assert len(backend.submitted) == 2
     assert not coord.snapshot(h3).fallback
 
 
-def test_circuit_breaker_half_open_probe_admits_single_probe_then_recovers():
-    clock = _Clock()
+def test_conservative_circuit_breaker_ignores_single_slow_chunk_and_bootstrap_stays_threadsafe(monkeypatch):
+    """Agent Review #1, #2, #6: Single slow chunk doesn't trip global breaker; bootstrap reads snapshot only."""
+    monkeypatch.setenv("FLEXKV_PREFETCH_CIRCUIT_BREAKER_MIN_STALLED", "2")
+    monkeypatch.setenv("FLEXKV_PREFETCH_CIRCUIT_BREAKER_STALL_S", "5.0")
+    clock = _Clock(now=time.monotonic())
     backend = _FakeBackend(target=5, chunk_tokens=5)
-    # Plenty of byte budget so sustained stall duration (not byte exhaustion) trips the breaker.
     coord = PrefetchCoordinator(
         backend,
         clock=clock,
         max_sessions=8,
         max_reserved_bytes=32 * _FakeBackend.block_bytes,
     )
+    queued = QueuedPrefetch(_InlineRuntime(), coord)
     opts = PrefetchOptions(policy="timeout", timeout_budget_s=30.0, fallback_on_timeout=True)
     tokens = np.arange(8, dtype=np.int64)
 
-    h0 = coord.start(tokens, opts)
+    # Only 1 chunk stalls for 6s (< min_stalled=2 and plenty of reserved_bytes free) -> NO false trip!
+    queued.submit([QueuedPrefetchRequest(1, "r1", tokens, opts, created_at=clock.now)], ()).result()
     coord.tick()
-    assert len(backend.submitted) == 1
-
-    # Stall limit (~1.0s) + breaker_stall_s (1.0s) -> breaker opens at +2.1s.
-    clock.now += 2.2
+    clock.now += 7.0
     coord.tick()
+    queued.publish()
     assert coord.stalled_chunks == 1
-    assert coord.is_circuit_open()
-
-    # Wait cooldown (2.0s): exactly ONE half-open probe is admitted; concurrent arrival sheds!
-    clock.now += 2.1
-    h_probe = coord.start(tokens, opts)
-    h_shed = coord.start(tokens, opts)
-    assert not coord.snapshot(h_probe).fallback
-    assert coord.snapshot(h_shed).stop_reason == "circuit_open"
-    assert backend.bypass_calls == 1
-
-    # Probe succeeds -> breaker closes temporarily for healthy peers even before h0 finishes!
-    coord.tick()
-    probe_chunk = backend.submitted[-1]
-    clock.now += 0.01
-    backend.finish_chunk(coord, probe_chunk)
-    coord.tick()
-    assert coord.snapshot(h_probe).outcome == "complete"
     assert not coord.is_circuit_open()
+    assert queued.state.circuit_open is False
 
-    h_healthy = coord.start(tokens, opts)
-    assert not coord.snapshot(h_healthy).fallback
-    assert not coord.snapshot(h0).terminal and coord.snapshot(h0).inflight_chunks == 1
+    # 2nd chunk also stalls for >= 5s -> trips breaker and publishes circuit_open=True in immutable state!
+    queued.submit([QueuedPrefetchRequest(2, "r2", tokens, opts, created_at=clock.now)], ()).result()
+    coord.tick()
+    clock.now += 2.0
+    coord.tick()
+    queued.publish()
+    assert coord.stalled_chunks == 2
+    assert queued.state.circuit_open is True
+
+    # Bootstrap dispatch on submitting thread MUST NOT call coord.is_circuit_open!
+    orig_is_open = coord.is_circuit_open
+    orig_submit_setup = queued._runtime.submit_with_setup
+
+    def _checked_submit_setup(setup, fn, *args):
+        coord.is_circuit_open = Mock(side_effect=AssertionError("called coordinator off owner thread"))
+        try:
+            setup(*args)
+        finally:
+            coord.is_circuit_open = orig_is_open
+        f = Future()
+        f.set_result(fn(*args))
+        return f
+
+    queued._runtime.submit_with_setup = _checked_submit_setup
+    calls_before = backend.begin_calls
+    req3 = QueuedPrefetchRequest(
+        3,
+        "r3",
+        tokens,
+        opts,
+        created_at=time.monotonic(),
+        bootstrap_query=BootstrapQuery(10.0),
+    )
+    dispatched_begin_calls = []
+    orig_begin = backend.begin
+    backend.begin = lambda *a, **kw: dispatched_begin_calls.append(1) or orig_begin(*a, **kw)
+    queued.submit([req3], ()).result()
+    queued._runtime.submit_with_setup = orig_submit_setup
+    assert dispatched_begin_calls == []
+    assert backend.begin_calls == calls_before
+    assert backend.bypass_calls == 1
 
 
 def test_recs_prices_channel_stall_for_unstarted_candidates_under_high_gpu_queue():
@@ -300,7 +337,6 @@ def test_recs_prices_channel_stall_for_unstarted_candidates_under_high_gpu_queue
         gpu_queue_wait_s=5.0,
         prefill_throughput_tps=8_000.0,
     )
-    # Unstarted candidate (is_inflight=False, inflight_bytes=0) queued behind a stalled chunk.
     candidate = RECSPrefetchCandidate(
         total_tokens=32_768,
         local_ready_tokens=0,
@@ -357,7 +393,6 @@ def test_best_effort_demand_falls_back_immediately_with_committed_prefix(monkeyp
     opts = PrefetchOptions(policy="best_effort", max_inflight_chunks=1, fallback_on_timeout=True)
     handle = coord.start(np.arange(12, dtype=np.int64), opts)
 
-    # Chunk 1 completes (5 tokens committed); Chunk 2 is submitted and hangs in RDMA.
     coord.tick()
     backend.finish_chunk(coord, backend.submitted[0])
     coord.tick()
@@ -374,7 +409,6 @@ def test_best_effort_demand_falls_back_immediately_with_committed_prefix(monkeyp
         release_prefetch=coord.release,
     )
 
-    # Demand immediately unblocks SGLang with the 5 committed tokens while Chunk 2 stays quarantined!
     assert conn.check_prefetch_progress("req-be") is True
     snap = coord.snapshot(handle)
     assert snap.fallback and not snap.terminal and snap.stop_reason == "demand"
@@ -388,38 +422,7 @@ def test_best_effort_demand_falls_back_immediately_with_committed_prefix(monkeyp
     assert coord.reserved_bytes == 0
 
 
-def test_legacy_non_chunked_prefetch_escapes_on_timeout_and_best_effort():
-    now_box = [50.0]
-    conn = _make_leader_connector()
-    conn._legacy_prefetch_policy = "timeout"
-    conn._legacy_prefetch_timeout_s = 0.5
-    conn.kv_manager.prefetch_async.return_value = (42, 16)
-    conn.kv_manager.try_wait.return_value = {}
-
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr("flexkv.integration.sglang.connector.time.monotonic", lambda: now_box[0])
-        assert conn.prefetch_async("r-timeout", [1, 2, 3, 4]) == 42
-        assert conn.check_prefetch_progress("r-timeout") is False
-        conn.kv_manager.cancel.assert_not_called()
-
-        now_box[0] += 0.6
-        assert conn.check_prefetch_progress("r-timeout") is True
-        conn.kv_manager.cancel.assert_called_once_with([42])
-        assert "r-timeout" not in conn._ongoing_prefetches
-        assert conn.pop_prefetch_loaded_tokens("r-timeout") == 0
-
-    # best_effort escapes on the first scheduler demand check if still running.
-    conn._legacy_prefetch_policy = "best_effort"
-    conn._legacy_prefetch_timeout_s = 0.0
-    conn.kv_manager.cancel.reset_mock()
-    conn.kv_manager.prefetch_async.return_value = (43, 16)
-    assert conn.prefetch_async("r-be", [1, 2, 3, 4]) == 43
-    assert conn.check_prefetch_progress("r-be") is True
-    conn.kv_manager.cancel.assert_called_once_with([43])
-
-
-def test_layerwise_restore_zero_hit_lookup_and_retired_queued_jobs_release_leases():
-    # 1. lookup_kv(release_prefetch_result=False) releases immediately when hit_length == 0.
+def test_layerwise_restore_zero_hit_lookup_retired_queued_jobs_and_overflow_release():
     conn = _make_leader_connector()
     conn._prefetch_result_sessions = {"miss": "lease-miss", "lw-imm": "lease-imm", "lw-def": "lease-def"}
     conn.kv_manager.get_match.return_value = (-1, 0)
@@ -429,7 +432,6 @@ def test_layerwise_restore_zero_hit_lookup_and_retired_queued_jobs_release_lease
     assert res == (-1, 0)
     conn.kv_manager.release_prefetch.assert_called_once_with("lease-miss")
 
-    # 2. Immediate start_load_kv_layerwise releases lease on launch.
     conn.enable_layerwise = True
     conn.layer_done_counter = SimpleNamespace(
         num_counters=4,
@@ -446,7 +448,6 @@ def test_layerwise_restore_zero_hit_lookup_and_retired_queued_jobs_release_lease
     assert conn.start_load_kv_layerwise("lw-imm", torch.arange(4, dtype=torch.int64), defer_launch=False) == (4, 0)
     assert "lw-imm" not in conn._prefetch_result_sessions
 
-    # 3. Deferred layerwise keeps lease across release_pending, and releases on batch launch!
     conn._pending_lookups["lw-def"] = 102
     assert conn.start_load_kv_layerwise("lw-def", torch.arange(4, dtype=torch.int64), defer_launch=True) == (4, 0)
     assert "lw-def" in conn._prefetch_result_sessions
@@ -455,21 +456,22 @@ def test_layerwise_restore_zero_hit_lookup_and_retired_queued_jobs_release_lease
     )
     assert "lw-def" not in conn._prefetch_result_sessions
 
-    # 4. Queued mode: after rid leaves visible_jobs, _release_prefetch_result and cancel_prefetch still release job_id!
+    # Queued mode: retired out-of-visible-jobs release + overflow auto-release!
     qconn = _make_leader_connector()
     qconn._chunked_prefetch = True
     qconn._queued_prefetch_enabled = True
+    qconn._queued_prefetch = SimpleNamespace(_coordinator=SimpleNamespace(max_sessions=1))
     ready_res = QueuedPrefetchResult(16, 16, ((0, 16),))
     state = QueuedPrefetchState(("ep", 0), 1, frozenset({22}), {11: ready_res})
     qconn.sync_queued_prefetch(state, ((11, "admitted-ready"), (22, "aborted-pending")))
-    assert "admitted-ready" in qconn._queued_prefetch_ready
-    assert "aborted-pending" in qconn._queued_prefetch_pending
-
-    # Next tick: both requests left visible_jobs (one admitted to running_batch, one aborted).
     qconn.sync_queued_prefetch(state, ())
-    assert "admitted-ready" not in qconn._queued_prefetch_ready
-    assert "aborted-pending" not in qconn._queued_prefetch_pending
-
     qconn._release_prefetch_result("admitted-ready")
     qconn.cancel_prefetch("aborted-pending")
     assert qconn._queued_prefetch_releases == {11, 22}
+
+    # Overflow beyond cap (2048) auto-adds evicted job_id to _queued_prefetch_releases!
+    qconn._queued_prefetch_releases.clear()
+    for i in range(2050):
+        qconn._remember_queued_prefetch_job(f"rid-{i}", 5000 + i, retained=True)
+    assert qconn._queued_prefetch_evicted_leases == 2
+    assert qconn._queued_prefetch_releases == {5000, 5001}

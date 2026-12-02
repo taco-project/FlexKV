@@ -263,6 +263,9 @@ class MooncakeChunkPlanner:
             else:
                 self._query_client = client
         remote = self.cache.remote_cache_engine
+        from flexkv.external.mooncake_store_utils import run_client_bounded_metadata_rpc
+
+        rpc_timeout_s = getattr(remote, "_metadata_timeout_s", None)
         matched = 0
         checkpoints = []
         for begin in range(0, sequence.num_blocks, 256):
@@ -274,7 +277,11 @@ class MooncakeChunkPlanner:
                 swa_keys = [
                     remote._build_pool_key(str(h), PoolKind.SWA) for h in hashes
                 ]
-                exists = client.batch_exists_impl(keys + swa_keys)
+                ok, exists = run_client_bounded_metadata_rpc(
+                    client, client.batch_exists_impl, keys + swa_keys, timeout_s=rpc_timeout_s
+                )
+                if not ok or exists is None:
+                    break
                 if len(exists) != 2 * len(keys):
                     raise RuntimeError("invalid Mooncake checkpoint metadata result")
                 count = next(
@@ -287,7 +294,25 @@ class MooncakeChunkPlanner:
                     if found == 1
                 )
             else:
-                count = int(client.batch_exists(keys))
+                if hasattr(client, "batch_exists_impl"):
+                    ok, exists = run_client_bounded_metadata_rpc(
+                        client, client.batch_exists_impl, keys, timeout_s=rpc_timeout_s
+                    )
+                    if not ok or exists is None:
+                        break
+                    if len(exists) != len(keys):
+                        raise RuntimeError("invalid Mooncake metadata result")
+                    count = next(
+                        (i for i, found in enumerate(exists) if found != 1),
+                        len(keys),
+                    )
+                else:
+                    ok, count_raw = run_client_bounded_metadata_rpc(
+                        client, client.batch_exists, keys, timeout_s=rpc_timeout_s
+                    )
+                    if not ok or count_raw is None:
+                        break
+                    count = int(count_raw)
             if not 0 <= count <= len(keys):
                 raise RuntimeError("invalid Mooncake metadata result")
             matched += count
@@ -587,5 +612,15 @@ class MooncakeChunkPlanner:
         context.future.cancel()
 
     def shutdown(self) -> None:
+        from flexkv.external.mooncake_store_utils import close_client_bounded_metadata_rpc
+
+        for client in (self._query_client, self._bootstrap_query_client):
+            if client is not None:
+                close_client_bounded_metadata_rpc(client)
+        with self._bootstrap_clients_lock:
+            bootstrap_clients = list(self._bootstrap_clients)
+            self._bootstrap_clients.clear()
+        for client in bootstrap_clients:
+            close_client_bounded_metadata_rpc(client)
         self._bootstrap_executor.shutdown(wait=True, cancel_futures=True)
         self.executor.shutdown(wait=True, cancel_futures=True)
