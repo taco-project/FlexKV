@@ -266,9 +266,54 @@ class TestDirectL3Publisher(unittest.TestCase):
         self.assertEqual(pub.stats["swa_pages"], 0)
         self.assertEqual(pub.stats["dropped_objects"], 1)
 
-        # 3. Out-of-bounds valid_off/capacity and strict unbound-page errors release slots & pending.
+        # 3. In non-strict mode, a malformed ChunkItem (bad token count / OOB / bad SWA)
+        #    is isolated per-request: bad A is marked broken & skipped, good B in the same
+        #    batch still publishes, worker stays healthy, and a later batch C still publishes.
+        iso_pub = self._publisher(slots=2, start_worker=True, strict=False)
+        try:
+            s_batch1 = iso_pub.try_borrow_slot()
+            iso_pub.valid_pages[s_batch1, :] = 1
+            bad_a, good_b, good_c = (
+                mod.PrefixState(["ns"]),
+                mod.PrefixState(["ns"]),
+                mod.PrefixState(["ns"]),
+            )
+            with self.assertLogs(mod.logger, level="ERROR"):
+                self.assertTrue(
+                    iso_pub.submit_chunk(
+                        s_batch1,
+                        [
+                            mod.PublishedItem(bad_a, array("q", range(512)), 1, False, 0, -1, 0, -1),
+                            mod.PublishedItem(good_b, array("q", range(256)), 1, False, 0, -1, 0, -1),
+                        ],
+                    )
+                )
+                s_batch2 = iso_pub.try_borrow_slot()
+                iso_pub.valid_pages[s_batch2, :] = 1
+                self.assertTrue(
+                    iso_pub.submit_chunk(
+                        s_batch2,
+                        [mod.PublishedItem(good_c, array("q", range(256, 512)), 1, False, 0, -1, 0, -1)],
+                    )
+                )
+                iso_pub.close()
+        finally:
+            iso_pub.close()
+        self.assertIsNone(iso_pub.error)
+        self.assertTrue(bad_a.broken)
+        self.assertIsNone(bad_a.hasher)
+        self.assertFalse(good_b.broken)
+        self.assertFalse(good_c.broken)
+        self.assertEqual(iso_pub.stats["full_pages"], 2)
+        self.assertEqual(iso_pub.stats["invalid_page_skips"], 1)
+        self.assertEqual(iso_pub.stats["pending"], 0)
+        self.assertEqual(iso_pub.free.qsize(), 2)
+
+        # 4. In strict mode, OOB valid_off, token-count mismatch, bad SWA, and unbound
+        #    physical pages all raise RuntimeError before batch_put and still release slots.
         pub.client.puts.clear()
         pub.client.put_fn = None
+        pub.strict = True
         oob_slot = pub.try_borrow_slot()
         with pub.lock:
             pub.stats["pending"] = 1
@@ -300,8 +345,6 @@ class TestDirectL3Publisher(unittest.TestCase):
         self.assertEqual(pub.stats["pending"], 0)
         self.assertEqual(pub.free.qsize(), 3)
 
-        # 4. Token-count vs item.pages mismatch (e.g. pages=1 with 512 tokens, or pages=0)
-        #    fails before _ensure_hasher mutates prefix.hasher and never invokes batch_put.
         for bad_pages, bad_tok_len in ((1, 512), (0, 0)):
             mismatch_slot = pub.try_borrow_slot()
             pub.valid_pages[mismatch_slot, :] = 1
@@ -335,8 +378,6 @@ class TestDirectL3Publisher(unittest.TestCase):
             self.assertEqual(pub.stats["pending"], 0)
             self.assertEqual(pub.free.qsize(), 3)
 
-        # 5. SWA with swa_valid_idx=-1 (or swa_off=-1) cannot bypass validity check;
-        #    negative/out-of-range slot indices are rejected immediately.
         for bad_swa_off, bad_swa_valid in ((16, -1), (-1, 1)):
             swa_bad_slot = pub.try_borrow_slot()
             pub.valid_pages[swa_bad_slot, :] = 1
@@ -374,7 +415,6 @@ class TestDirectL3Publisher(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pub.submit_chunk(bad_slot, [])
 
-        pub.strict = True
         strict_slot = pub.try_borrow_slot()
         pub.valid_pages[strict_slot, 0] = 0
         with pub.lock:

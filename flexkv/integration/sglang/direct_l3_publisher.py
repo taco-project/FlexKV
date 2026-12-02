@@ -35,7 +35,11 @@ from flexkv.external.mooncake_store_utils import (
     MooncakeStoreClient,
     MooncakeStoreConfig,
 )
-from flexkv.integration.sglang.draft_cache import _group
+from flexkv.integration.sglang.draft_cache import (
+    _extract_logical_pool_dtype,
+    _group,
+    _normalize_pool_dtype,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -52,42 +56,12 @@ def normalize_kv_dtype(dtype: Any) -> str | None:
     because physical KV buffers are stored as raw ``uint8`` bytes with incompatible
     exponent bias / NaN encodings (e.g. ``0x38`` decodes to ``1.0`` vs ``0.5``).
     """
-    if dtype is None:
-        return None
-    raw = str(dtype).strip().lower()
-    if not raw or raw == "auto":
-        return None
-    if raw.startswith("torch."):
-        raw = raw[len("torch.") :]
-    if raw in ("fp8_e4m3fnuz", "float8_e4m3fnuz"):
-        return "fp8_e4m3fnuz"
-    if raw in ("fp8_e4m3", "fp8_e4m3fn", "float8_e4m3fn"):
-        return "fp8_e4m3"
-    if raw in ("fp8_e5m2fnuz", "float8_e5m2fnuz"):
-        return "fp8_e5m2fnuz"
-    if raw in ("fp8_e5m2", "fp8_e5m2fn", "float8_e5m2"):
-        return "fp8_e5m2"
-    if raw in ("bf16", "bfloat16"):
-        return "bfloat16"
-    if raw in ("fp16", "float16", "half"):
-        return "float16"
-    if raw in ("fp32", "float32", "float"):
-        return "float32"
-    return raw
+    return _normalize_pool_dtype(dtype)
 
 
 def extract_pool_kv_dtype(target: Any) -> str | None:
-    """Extract the concrete canonical KV dtype from a pool or its split sub-pools."""
-    norm = normalize_kv_dtype(getattr(target, "dtype", None))
-    if norm is not None:
-        return norm
-    kv_pools = getattr(target, "kv_pools", None)
-    if isinstance(kv_pools, dict):
-        for sub in kv_pools.values():
-            sub_norm = normalize_kv_dtype(getattr(sub, "dtype", None))
-            if sub_norm is not None:
-                return sub_norm
-    return None
+    """Extract the concrete canonical KV dtype from a pool, its SWA pool, or split sub-pools."""
+    return _extract_logical_pool_dtype(target)
 
 
 def resolve_kv_cache_dtype(*candidates: Any) -> str | None:
@@ -838,9 +812,13 @@ class DirectL3Publisher:
                         token_arr = np.frombuffer(item.tokens, dtype=np.int64)
                     except (TypeError, ValueError) as exc:
                         state.broken = True
-                        raise RuntimeError(
-                            f"ChunkItem(slot={job.slot}) has invalid int64 token buffer"
-                        ) from exc
+                        msg = f"ChunkItem(slot={job.slot}) has invalid int64 token buffer"
+                        logger.error("Skipping Direct L3 %s: %s", msg, exc)
+                        with self.lock:
+                            self.stats["invalid_page_skips"] += 1
+                        if self.strict:
+                            raise RuntimeError(msg) from exc
+                        continue
                     expected_tokens = item.pages * self.page_size
                     has_swa = bool(item.swa and swa_size > 0)
                     swa_bounds_bad = (
@@ -862,7 +840,7 @@ class DirectL3Publisher:
                         or swa_bounds_bad
                     ):
                         state.broken = True
-                        raise RuntimeError(
+                        msg = (
                             f"ChunkItem(slot={job.slot}) exceeds slot/valid-flag/token bounds: "
                             f"pages={item.pages}, tokens={token_arr.size} (expected {expected_tokens}), "
                             f"valid={item.valid_off}+{item.pages}/{self.max_valid_flags}, "
@@ -870,6 +848,12 @@ class DirectL3Publisher:
                             f"full_off={item.full_off}, swa_off={item.swa_off}, "
                             f"capacity={self.capacity}"
                         )
+                        logger.error("Skipping Direct L3 %s", msg)
+                        with self.lock:
+                            self.stats["invalid_page_skips"] += 1
+                        if self.strict:
+                            raise RuntimeError(msg)
+                        continue
                     pages_ok = bool(
                         valid_row[item.valid_off : item.valid_off + item.pages]
                         .all()
@@ -898,9 +882,13 @@ class DirectL3Publisher:
                     )
                     if len(hashes) != item.pages:
                         state.broken = True
-                        raise RuntimeError(
-                            f"ChunkItem(slot={job.slot}) produced {len(hashes)} hashes for {item.pages} pages"
-                        )
+                        msg = f"ChunkItem(slot={job.slot}) produced {len(hashes)} hashes for {item.pages} pages"
+                        logger.error("Skipping Direct L3 %s", msg)
+                        with self.lock:
+                            self.stats["invalid_page_skips"] += 1
+                        if self.strict:
+                            raise RuntimeError(msg)
+                        continue
                     full_objs = [
                         (
                             build_mooncake_key(int(h), PoolKind.KV),
