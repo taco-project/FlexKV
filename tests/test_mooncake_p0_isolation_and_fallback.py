@@ -647,19 +647,19 @@ def test_first_oversized_put_respects_cpu_block_budget_and_reset_epoch():
     assert manager._inflight_mooncake_put_ops == 0
     assert manager._inflight_mooncake_put_cpu_blocks == 0
 
-    # Compressed 90-block CPU radix node split on 1-block PUT (Codex R1 #10):
-    # Stage 90 blocks into L2 without remote, then PUT 1 block to remote -> 89 trailing blocks stay evictable!
+    # Compressed 90-block CPU radix node budget accounting (Codex R1 #10 & test_mooncake_deferred_put):
+    # Stage 90 blocks into L2 without remote, then attempt a 1-block PUT: because locking cpu_anchor
+    # would pin all 90 blocks (> cap=20), H2REMOTE is shed immediately so [0..89] stays evictable!
     manager2 = _make_manager(num_cpu_blocks=100, max_inflight_put_ops=16, max_inflight_put_cpu_ratio=0.2)
     g_seed, _, cb_seed, _, _ = _put(manager2, 10, list(range(90)), gpu_start=4000)
     assert len(_ops_of_type(g_seed, TransferType.H2REMOTE)) == 0
     cb_seed()
     g_1blk, _, cb_1blk, _, _ = _put(manager2, 11, [0], gpu_start=5000)
-    assert len(_ops_of_type(g_1blk, TransferType.H2REMOTE)) == 1
-    # While g_1blk's H2REMOTE is still in flight, an 80-block local D2H PUT can STILL evict from [1..89]!
+    assert len(_ops_of_type(g_1blk, TransferType.H2REMOTE)) == 0
+    cb_1blk()
     g_evict, _, cb_evict, _, _ = _put(manager2, 12, list(range(500, 580)), gpu_start=6000)
     assert len(_ops_of_type(g_evict, TransferType.D2H)) == 1
     cb_evict()
-    cb_1blk()
 
 
 # ---------------------------------------------------------------------------

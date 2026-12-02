@@ -2478,20 +2478,30 @@ class GlobalCacheEngine:
         fragment12_gpu_blocks = gpu_block_ids[num_skipped_blocks:]
         cpu_anchor = (cpu_matched_result.last_ready_node
                       if defer_put_commit else cpu_matched_result.last_node)
-        if defer_put_commit and cpu_anchor is not None and cpu_matched_count > 0:
-            split_anchor = self._matched_boundary_node(
-                cpu_matched_result,
-                cpu_matched_count,
-                split_engine=self.cpu_cache_engine,
+        anchor_extra = 0
+        if (
+            defer_put_commit
+            and cpu_anchor is not None
+            and len(cpu_matched_blocks) > 0
+            and cpu_matched_result.num_matched_blocks == cpu_matched_count
+        ):
+            anchor_extra = max(
+                0,
+                int(cpu_anchor.size()) - int(cpu_matched_result.last_node_matched_length),
             )
-            if split_anchor is not None:
-                cpu_anchor = split_anchor
-                cpu_matched_result = replace(
-                    cpu_matched_result,
-                    last_node=split_anchor,
-                    last_ready_node=split_anchor,
-                    last_node_matched_length=split_anchor.size(),
-                )
+        actual_pinned_blocks = max(1, requested_end + anchor_extra)
+        if (
+            defer_put_commit
+            and not suppress_mooncake_remote
+            and (fragment3_num_blocks > 0 or repair_remote_swa)
+            and not self._can_admit_mooncake_remote_put(actual_pinned_blocks)
+        ):
+            suppress_mooncake_remote = True
+            fragment3_num_blocks = 0
+            repair_remote_swa = False
+            self.shed_mooncake_put_ops = getattr(self, "shed_mooncake_put_ops", 0) + 1
+            if not (fragment12_num_blocks or fragment2_num_blocks or repair_cpu_swa):
+                return self._empty_put_return(request_id)
         fragment12_cpu_blocks = (
             self._take_cpu_blocks(
                 dp_client_id, num_required_blocks=fragment12_num_blocks,
@@ -2755,7 +2765,7 @@ class GlobalCacheEngine:
                 node_to_unlock[DeviceType.SSD] = (ssd_anchor, 0)
             skipped_gpu_blocks = len(cpu_matched_blocks)
             remote_held_blocks = (
-                max(1, requested_end)
+                actual_pinned_blocks
                 if (put_to_remote or (cpu_swa_slot >= 0 and swa_ops.h2remote_id is not None))
                 else 0
             )
