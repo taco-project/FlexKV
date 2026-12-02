@@ -9,6 +9,7 @@ from flexkv.common.hash_utils import HashType, Hasher, gen_hashes, get_hash_size
 
 
 _NAMESPACE_MARKER = np.array([-1], dtype=np.int64)
+_NEGATIVE_UNSCOPED_MARKER = np.array([-2], dtype=np.int64)
 
 
 def _get_namespace_hash_key(namespace: Optional[List[str]]) -> Optional[np.ndarray]:
@@ -21,20 +22,34 @@ def _get_namespace_hash_key(namespace: Optional[List[str]]) -> Optional[np.ndarr
         len(part).to_bytes(4, "little") + part
         for part in (str(component).encode("utf-8") for component in namespace))
     namespace_array = np.frombuffer(namespace_bytes, dtype=np.uint8).astype(np.int64)
-    # Namespace bytes and token ids share one hash stream. Lead with a value no
-    # token id can take, so a request without a namespace cannot send token ids
-    # that spell out a namespace and land on its block hashes.
+    # Namespace bytes and token ids share one hash stream; see _stream_prefix.
     return np.concatenate([_NAMESPACE_MARKER, namespace_array])
+
+
+def _stream_prefix(token_ids: np.ndarray,
+                   namespace: Optional[List[str]]) -> Optional[np.ndarray]:
+    """What goes into the hash stream ahead of the token ids.
+
+    Streams fall into three classes by their first value, so no two requests
+    from different classes can produce the same block hashes: namespaced
+    streams start with -1; unscoped streams whose first token id is negative
+    (an engine that does not reject negative ids) start with -2; every other
+    unscoped stream is the token ids alone, as before.
+    """
+    if namespace:
+        return _get_namespace_hash_key(namespace)
+    if token_ids.size and token_ids[0] < 0:
+        return _NEGATIVE_UNSCOPED_MARKER
+    return None
 
 
 def hash_token(token_ids: np.ndarray, namespace: Optional[List[str]]) -> HashType:
     hasher = Hasher()
     hasher.reset()
 
-    if namespace:
-        namespace_key = _get_namespace_hash_key(namespace)
-        if namespace_key is not None:
-            hasher.update(namespace_key)
+    prefix = _stream_prefix(token_ids, namespace)
+    if prefix is not None:
+        hasher.update(prefix)
 
     hasher.update(token_ids)
 
@@ -89,10 +104,10 @@ class SequenceMeta:
     def _create_initialized_hasher(self) -> Hasher:
         hasher = Hasher()
         hasher.reset()
-        if self._namespace and len(self._namespace) > 0:
-            namespace_key = _get_namespace_hash_key(self._namespace)
-            if namespace_key is not None:
-                hasher.update(namespace_key)
+        prefix = _stream_prefix(self.token_ids, self._namespace)
+        if prefix is not None:
+            hasher.update(prefix)
+            if self._namespace:
                 self.namespace_id = int(hasher.digest())
         return hasher
 
