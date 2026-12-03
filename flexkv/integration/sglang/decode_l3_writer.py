@@ -270,7 +270,7 @@ class DecodeL3Writer:
             self.client.register_buffer(self.host_storage)
             if self.backfill_prompt:
                 self.probe_slots = threading.BoundedSemaphore(self.slots)
-                self.probes = _DaemonProbeWorker(name="decode-l3-prefix")
+                self.probes = _DaemonProbeWorker(name="decode-l3-prefix", auto_start=False)
                 self.probes.start()
             self.thread = threading.Thread(target=self._write, daemon=True, name="decode-flexkv-l3")
             self.thread.start()

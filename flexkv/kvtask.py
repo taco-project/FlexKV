@@ -4,6 +4,7 @@ from queue import Full
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 import time
+from types import SimpleNamespace
 from typing import Dict, Optional, List, Union, Tuple, Sequence
 import threading
 from enum import Enum
@@ -283,6 +284,10 @@ class KVTaskManager:
         self.shutdown()
 
     def shutdown(self) -> None:
+        cache_engine = getattr(self, "cache_engine", None)
+        remote_engine = getattr(cache_engine, "remote_cache_engine", None)
+        if remote_engine is not None and hasattr(remote_engine, "stop"):
+            remote_engine.stop()
         if hasattr(self, "transfer_handles") and self.transfer_handles is not None:
             for transfer_handle in self.transfer_handles:
                 transfer_handle.shutdown()
@@ -1169,6 +1174,7 @@ class KVTaskEngine(KVTaskManager):
         self._store_lookup_closing = False
         self._store_lookup_executor: Optional[ThreadPoolExecutor] = None
         self._store_lookup_client = None
+        self._store_lookup_rpc_lane = SimpleNamespace()
         if cache_config.enable_chunked_prefetch:
             self._prefetch_backend = MooncakeChunkPlanner(self)
             self._prefetch = PrefetchCoordinator(
@@ -1260,9 +1266,7 @@ class KVTaskEngine(KVTaskManager):
         *, validate_slots: Optional[Callable[[], None]] = None,
     ) -> StoreMatch:
         self._wait_for_store_lookup_window()
-        from flexkv.external.mooncake_store_utils import (
-            MooncakeStoreCacheEngine, MooncakeStoreClient, MooncakeStoreConfig,
-        )
+        from flexkv.external.mooncake_store_utils import MooncakeStoreCacheEngine
 
         remote = self.cache_engine.remote_cache_engine
         if not isinstance(remote, MooncakeStoreCacheEngine):
@@ -1271,12 +1275,22 @@ class KVTaskEngine(KVTaskManager):
         length = (len(token_ids) // block_size) * block_size
         aligned = token_ids if length == len(token_ids) else token_ids[:length]
         sequence = SequenceMeta(np.asarray(aligned, dtype=np.int64), block_size, namespace)
-        if self._store_lookup_client is None:
-            config = MooncakeStoreConfig.from_file(self.cache_config, override_global_segment_size=0)
-            if config is None:
-                raise ValueError("Missing Mooncake Store configuration")
-            self._store_lookup_client = MooncakeStoreClient(config, query_only=True)
-        match = remote.match(sequence, query_client=self._store_lookup_client)
+        can_admit = getattr(self.cache_engine, "_can_admit_mooncake_remote_put", None)
+        if callable(can_admit) and not can_admit(sequence.num_blocks):
+            from flexkv.common.type import MatchResultAccel
+
+            match = MatchResultAccel(
+                matched_pos=getattr(remote, "MATCHED_POS", "global"),
+                remote_unavailable=True,
+            )
+            if validate_slots is None:
+                return match
+            validate_slots()
+            return PreparedStoreMatch(sequence, match)
+        client = self._store_lookup_client
+        if client is None:
+            client = remote.mooncake_store_client
+        match = remote.match(sequence, query_client=client, rpc_lane_owner=self._store_lookup_rpc_lane)
         self._wait_for_store_lookup_window()
         if validate_slots is None:
             return match
@@ -1368,6 +1382,18 @@ class KVTaskEngine(KVTaskManager):
             with self._bg_pause_cond:
                 self._store_lookup_closing = True
                 self._bg_pause_cond.notify_all()
+        if hasattr(self, "_store_lookup_rpc_lane"):
+            from flexkv.external.mooncake_store_utils import close_client_bounded_metadata_rpc
+
+            close_client_bounded_metadata_rpc(self._store_lookup_rpc_lane)
+        remote = getattr(getattr(self, "cache_engine", None), "remote_cache_engine", None)
+        if remote is not None:
+            from flexkv.external.mooncake_store_utils import MooncakeStoreCacheEngine
+
+            if isinstance(remote, MooncakeStoreCacheEngine):
+                # The runtime owner may itself be waiting inside remote.match().
+                remote.close_foreground_metadata_lane()
+        if executor is not None:
             # Finish lookup callbacks before fencing the PUT commands they
             # could already have submitted to the runtime.
             executor.shutdown(wait=True, cancel_futures=True)

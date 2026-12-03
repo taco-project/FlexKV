@@ -147,6 +147,24 @@ class PrefetchCoordinator:
         self.chunk_reads: Dict[int, ChunkRead] = {}
         self._next_stall_at = math.inf
         self.stalled_chunks = 0
+        self._breaker_stall_s = float(
+            os.getenv("FLEXKV_PREFETCH_CIRCUIT_BREAKER_STALL_S", "5.0")
+        )
+        self._breaker_min_stalled = int(
+            os.getenv("FLEXKV_PREFETCH_CIRCUIT_BREAKER_MIN_STALLED", "4")
+        )
+        self._breaker_shadow = (
+            os.getenv("FLEXKV_PREFETCH_CIRCUIT_BREAKER_SHADOW", "0") == "1"
+        )
+        if not (
+            math.isfinite(self._breaker_stall_s)
+            and self._breaker_stall_s >= 0
+            and self._breaker_min_stalled >= 1
+        ):
+            raise ValueError("invalid FlexKV prefetch circuit breaker settings")
+        self._stall_episode_since: Optional[float] = None
+        self.circuit_open_sessions: int = 0
+        self.circuit_shadow_sessions: int = 0
         freeze_policies()
 
     def separate_result_budget(self):
@@ -190,6 +208,42 @@ class PrefetchCoordinator:
         except (OSError, ValueError, TypeError, AttributeError):
             pass
 
+    @staticmethod
+    def _fallback_enabled(options: PrefetchOptions) -> bool:
+        return bool(options.fallback_on_timeout or options.policy == "dynamic_etc")
+
+    def _min_chunk_bytes(self) -> int:
+        return max(1, int(getattr(self.backend, "block_bytes", 1) or 1))
+
+    def _has_quarantined_inflight(self) -> bool:
+        return any(owner.fallback for owner in self.graphs.values())
+
+    def is_circuit_open(self, now: Optional[float] = None) -> bool:
+        """Read-only owner-thread check; never mutates coordinator state."""
+        if self._breaker_stall_s <= 0:
+            return False
+        now = self.clock() if now is None else now
+        if (
+            self.stalled_chunks >= self._breaker_min_stalled
+            and self._stall_episode_since is not None
+            and (now - self._stall_episode_since) >= self._breaker_stall_s
+        ):
+            return True
+        return bool(
+            (self.max_reserved_bytes - self.reserved_bytes) < self._min_chunk_bytes()
+            and (self.stalled_chunks > 0 or self._has_quarantined_inflight())
+        )
+
+    def _should_shed_for_circuit_breaker(
+        self, options: PrefetchOptions, now: float
+    ) -> bool:
+        if not self._fallback_enabled(options) or not self.is_circuit_open(now):
+            return False
+        if self._breaker_shadow:
+            self.circuit_shadow_sessions += 1
+            return False
+        return True
+
     def start(self, tokens, options=None, namespace=None, client_id=0, *,
               prepared_prefix=None, bootstrap_query=None, query_context=None):
         if self._knobs_file:
@@ -204,13 +258,22 @@ class PrefetchCoordinator:
         handle = PrefetchHandle(self.epoch, self._next_id)
         self._next_id += 1
         now = self.clock()
+        if now > self._next_stall_at:
+            self._update_stalls(now)
+        bypass = self._should_shed_for_circuit_breaker(options, now)
         context = query_context
         if context is None:
-            context = self.backend.begin(
-                tokens, namespace, client_id, options,
-                **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
-                **({"bootstrap_query": bootstrap_query} if bootstrap_query is not None else {}),
-            )
+            if bypass and hasattr(self.backend, "begin_bypass"):
+                context = self.backend.begin_bypass(
+                    tokens, namespace, client_id, options,
+                    bootstrap_query=bootstrap_query,
+                )
+            else:
+                context = self.backend.begin(
+                    tokens, namespace, client_id, options,
+                    **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
+                    **({"bootstrap_query": bootstrap_query} if bootstrap_query is not None else {}),
+                )
         n = max(0, len(tokens) - options.candidate_start_token)
         deadline = now + options.budget(n) if options.policy in ("timeout", "dynamic_etc") else None
         session = Session(
@@ -226,6 +289,12 @@ class PrefetchCoordinator:
         if options.policy == "dynamic_etc":
             self._open_dynamic_sessions += 1
         self.session_revision += 1
+        if bypass:
+            session.start = session.target = session.cursor = session.committed = (
+                options.candidate_start_token
+            )
+            self.circuit_open_sessions += 1
+            self.seal_fallback(handle, "circuit_open")
         return handle
 
     def _get(self, handle):
@@ -323,10 +392,16 @@ class PrefetchCoordinator:
                 "demand", self.clock(), session.deadline
             )
             if reason:
-                if session.options.policy == "dynamic_etc" and session.reason in (None, "complete"):
-                    self.seal_fallback(handle, reason)
-                else:
-                    self.seal(session, reason)
+                self._seal_for_policy(session, reason)
+
+    def _seal_for_policy(self, session, reason):
+        if reason in ("deadline", "demand") and (
+            (session.options.fallback_on_timeout and session.reason in (None, "complete", "partial_read"))
+            or (session.options.policy == "dynamic_etc" and session.reason in (None, "complete"))
+        ):
+            self.seal_fallback(session.handle, reason)
+        else:
+            self.seal(session, reason)
 
     def tick(self):
         if getattr(self, "fatal_error", None) is not None:
@@ -359,10 +434,7 @@ class PrefetchCoordinator:
                 "tick", self.clock(), session.deadline
             )
             if reason:
-                if session.options.policy == "dynamic_etc" and session.reason in (None, "complete"):
-                    self.seal_fallback(session.handle, reason)
-                else:
-                    self.seal(session, reason)
+                self._seal_for_policy(session, reason)
             self._commit_ready(session)
             self._finalize(session)
             if session.reason is not None:
@@ -479,6 +551,18 @@ class PrefetchCoordinator:
 
     def _plan_and_claim(self, session):
         """Reserve one chunk and record ownership before handing it to IPC."""
+        if (
+            not session.chunks
+            and session.submitted == 0
+            and self._should_shed_for_circuit_breaker(session.options, self.clock())
+        ):
+            if session.target is None:
+                session.start = session.target = session.cursor = session.committed = (
+                    session.options.candidate_start_token
+                )
+            self.circuit_open_sessions += 1
+            self.seal_fallback(session.handle, "circuit_open")
+            return None
         self._extend_remote_target(session)
         if session.target is None:
             early = session.bootstrap_query
@@ -566,6 +650,18 @@ class PrefetchCoordinator:
             if not session.chunks and not self.reserved_bytes:
                 self.seal(session, "capacity")
                 self._finalize(session)
+            elif (
+                not session.chunks
+                and session.submitted == 0
+                and self._breaker_stall_s > 0
+                and self._fallback_enabled(session.options)
+                and (self.stalled_chunks > 0 or self._has_quarantined_inflight())
+            ):
+                if self._breaker_shadow:
+                    self.circuit_shadow_sessions += 1
+                else:
+                    self.circuit_open_sessions += 1
+                    self.seal_fallback(session.handle, "circuit_open")
             return None
         # Planning may have consumed time: check again at CLAIMED.
         reason = get_policy(session.options.policy)(
@@ -573,7 +669,7 @@ class PrefetchCoordinator:
         )
         if reason:
             self.backend.discard(session.context, chunk)
-            self.seal(session, reason)
+            self._seal_for_policy(session, reason)
             self._finalize(session)
             return None
         if (
@@ -626,6 +722,8 @@ class PrefetchCoordinator:
                 continue
             if now > read.stall_at:
                 read.stalled = True
+                if self._stall_episode_since is None or read.stall_at < self._stall_episode_since:
+                    self._stall_episode_since = read.stall_at
                 session.stalled_chunks += 1
                 self.stalled_chunks += 1
                 self.storage.note_stall()
@@ -683,6 +781,8 @@ class PrefetchCoordinator:
                 if read.stalled:
                     self.stalled_chunks -= 1
                     session.stalled_chunks -= 1
+                    if self.stalled_chunks == 0:
+                        self._stall_episode_since = None
             self.session_revision += 1
         return True
 
@@ -750,6 +850,8 @@ class PrefetchCoordinator:
             self.reserved_bytes -= chunk.nbytes
             del session.chunks[graph_id]
             self.graphs.pop(graph_id, None)
+            if self.stalled_chunks == 0 and not self._has_quarantined_inflight():
+                self._stall_episode_since = None
             session.version += 1
             self.session_revision += 1
 
@@ -867,6 +969,7 @@ class PrefetchCoordinator:
             session.sealed_seq,
             not session.released and not session.discard_result,
             session.error,
+            session.fallback,
         )
 
     def next_wakeup(self, poll_s):

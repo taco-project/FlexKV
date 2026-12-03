@@ -58,17 +58,15 @@ class MemoryStore(MooncakeStoreClient):
     """Exercise the SDK wrapper's real result-length and short-read validation."""
 
     def __init__(self):
-        self._get_lock = threading.Lock()
-        self._get_closed = False
-        self._get_executor = None
-        self._config = MooncakeStoreConfig(global_segment_size=0)
-        self._is_setup = True
-        self._init_pid = os.getpid()
+        super().__init__(MooncakeStoreConfig(global_segment_size=0))
         self._bw_limit_bps = 0
         self.data = {}
         self.waves = []
         self.registered = None
         self.before_get = lambda: None
+
+    def setup(self) -> None:
+        self._is_setup = True
 
     def register_buffer(self, tensor_or_ptr, size: int = 0):
         assert self.registered is None
@@ -630,14 +628,19 @@ def test_fork_rejects_inherited_client_and_creates_new_client_under_parent_locks
                 child = MooncakeStoreClient(cfg)
                 assert child._store is not parent._store and mooncake_sdk.setup.call_count == 2
                 assert child.batch_get([], [], []) == []
-                for method, args in (
-                    (parent.setup, ()), (parent._ensure_setup, ()), (parent.batch_exists_impl, ([],)),
-                    (parent.zero_copy_put_impl, ([], [], [])), (parent.zero_copy_get_impl, ([], [], [])),
-                    (parent.register_buffer, (1, 1)), (parent.unregister_buffer, (1,)),
-                    (parent.batch_put, ([], [], [])), (parent.batch_get, ([], [], [])),
+                for call in (
+                    parent.setup,
+                    parent._ensure_setup,
+                    lambda: parent.batch_exists_impl([]),
+                    lambda: parent.zero_copy_put_impl([], [], []),
+                    lambda: parent.zero_copy_get_impl([], [], []),
+                    lambda: parent.register_buffer(1, 1),
+                    lambda: parent.unregister_buffer(1),
+                    lambda: parent.batch_put([], [], []),
+                    lambda: parent.batch_get([], [], []),
                 ):
                     with pytest.raises(RuntimeError) as error:
-                        method(*args)
+                        call()
                     assert str(error.value) == (
                         "MooncakeStoreClient cannot be reused across os.fork(); "
                         "create a new client in the child process"

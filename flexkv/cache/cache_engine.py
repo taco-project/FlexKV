@@ -203,6 +203,7 @@ class PutTransferPlan:
     # in an op callback); the abort path must return them to the host pool.
     swa_slots_to_free: List[Tuple[DeviceType, int]] = field(default_factory=list)
     swa_nodes_to_unpin: List[Union[RadixNode, CRadixNode]] = field(default_factory=list)
+    remote_put_cpu_blocks_held: int = 0
 
     @classmethod
     def empty(cls) -> "PutTransferPlan":
@@ -1101,6 +1102,25 @@ class GlobalCacheEngine:
         # SWA peer-op builder. Per-tier match/slot resolution is fused into the
         # Full-KV get/put implementations; this helper only appends SWA ops.
         self.swa_op_constructor = SWAOpConstructor(self)
+        self._cache_reset_epoch = 0
+        self._mooncake_put_epoch = 0
+        self._inflight_put_plans = 0
+        self._inflight_mooncake_put_ops = 0
+        self._inflight_mooncake_put_cpu_blocks = 0
+        self.shed_mooncake_put_ops = 0
+        self._mooncake_max_inflight_put_ops = int(
+            os.getenv("FLEXKV_MOONCAKE_MAX_INFLIGHT_PUT_OPS", "16")
+        )
+        self._mooncake_max_inflight_put_cpu_ratio = float(
+            os.getenv("FLEXKV_MOONCAKE_MAX_INFLIGHT_PUT_CPU_RATIO", "0.2")
+        )
+        if self._mooncake_max_inflight_put_ops < 0:
+            raise ValueError("FLEXKV_MOONCAKE_MAX_INFLIGHT_PUT_OPS must be nonnegative")
+        if (
+            not np.isfinite(self._mooncake_max_inflight_put_cpu_ratio)
+            or not 0.0 <= self._mooncake_max_inflight_put_cpu_ratio <= 1.0
+        ):
+            raise ValueError("FLEXKV_MOONCAKE_MAX_INFLIGHT_PUT_CPU_RATIO must be in [0.0, 1.0]")
 
         #TODO move this to kvmanager.start()
         self.start()
@@ -1173,6 +1193,18 @@ class GlobalCacheEngine:
 
     @_synchronized_cache_tree
     def reset(self) -> None:
+        if (
+            int(getattr(self, "_inflight_mooncake_put_ops", 0)) > 0
+            or int(getattr(self, "_inflight_put_plans", 0)) > 0
+        ):
+            raise RuntimeError(
+                "GlobalCacheEngine.reset requires all in-flight PUT transfers to drain"
+            )
+        self._cache_reset_epoch = getattr(self, "_cache_reset_epoch", 0) + 1
+        self._mooncake_put_epoch = getattr(self, "_mooncake_put_epoch", 0) + 1
+        self._inflight_put_plans = 0
+        self._inflight_mooncake_put_ops = 0
+        self._inflight_mooncake_put_cpu_blocks = 0
         if self.cpu_cache_engine:
             self.cpu_cache_engine.reset()
         if self.ssd_cache_engine:
@@ -2234,6 +2266,24 @@ class GlobalCacheEngine:
         for device_type in plan.node_to_unlock:
             self.cache_engines[device_type].lock_node(plan.node_to_unlock[device_type][0])
 
+        remote_put_credit: Optional[List[int]] = None
+        if self.use_mooncake_store_backend and any(
+            op.transfer_type == TransferType.H2REMOTE
+            for op in transfer_graph._op_map.values()
+        ):
+            held = max(1, int(plan.remote_put_cpu_blocks_held))
+            put_epoch = int(getattr(self, "_mooncake_put_epoch", 0))
+            self._inflight_mooncake_put_ops = getattr(self, "_inflight_mooncake_put_ops", 0) + 1
+            self._inflight_mooncake_put_cpu_blocks = (
+                getattr(self, "_inflight_mooncake_put_cpu_blocks", 0) + held
+            )
+            remote_put_credit = [put_epoch, held]
+
+        plan_epoch = int(getattr(self, "_cache_reset_epoch", 0))
+        put_plan_credit: Optional[List[int]] = None
+        if transfer_graph._op_map:
+            self._inflight_put_plans = int(getattr(self, "_inflight_put_plans", 0)) + 1
+            put_plan_credit = [plan_epoch, 1]
         callback = TransferPlanHandle(
             complete=partial(self._transfer_callback,
                              node_to_unlock=plan.node_to_unlock,
@@ -2241,13 +2291,19 @@ class GlobalCacheEngine:
                              deferred_inserts=plan.deferred_inserts,
                              is_put=True,
                              swa_slots_to_free=plan.swa_slots_to_free,
-                             swa_nodes_to_unpin=plan.swa_nodes_to_unpin),
+                             swa_nodes_to_unpin=plan.swa_nodes_to_unpin,
+                             remote_put_credit=remote_put_credit,
+                             put_plan_credit=put_plan_credit,
+                             plan_epoch=plan_epoch),
             abort=partial(self._abort_transfer_plan,
                           node_to_unlock=plan.node_to_unlock,
                           buffer_to_free=plan.buffer_to_free,
                           deferred_inserts=plan.deferred_inserts,
                           swa_slots_to_free=plan.swa_slots_to_free,
-                          swa_nodes_to_unpin=plan.swa_nodes_to_unpin),
+                          swa_nodes_to_unpin=plan.swa_nodes_to_unpin,
+                          remote_put_credit=remote_put_credit,
+                          put_plan_credit=put_plan_credit,
+                          plan_epoch=plan_epoch),
         )
 
         op_callback_dict = plan.op_callback_dict
@@ -2293,15 +2349,28 @@ class GlobalCacheEngine:
         assert self.cpu_cache_engine is not None
         assert self.remote_cache_engine is not None
 
-        if self.index_accel:
-            cpu_matched_result, ssd_matched_result, remote_matched_result = self.match_all_accel(sequence_meta,
-                                                                                               temp_cache_strategy=temp_cache_strategy,
-                                                                                               is_get=False,
-                                                                                               prepared_remote_match=prepared_remote_match)
-        else:
-            cpu_matched_result, ssd_matched_result, remote_matched_result = self.match_all(sequence_meta,
-                                                                                           temp_cache_strategy=temp_cache_strategy)
         defer_put_commit = self.use_mooncake_store_backend
+        suppress_mooncake_remote = False
+        match_strategy = temp_cache_strategy
+        if defer_put_commit and not self._can_admit_mooncake_remote_put(block_mask_end):
+            suppress_mooncake_remote = True
+            self.shed_mooncake_put_ops = getattr(self, "shed_mooncake_put_ops", 0) + 1
+            match_strategy = replace(temp_cache_strategy, ignore_remote=True)
+
+        if self.index_accel:
+            cpu_matched_result, ssd_matched_result, remote_matched_result = self.match_all_accel(
+                sequence_meta,
+                temp_cache_strategy=match_strategy,
+                is_get=False,
+                prepared_remote_match=None if suppress_mooncake_remote else prepared_remote_match,
+            )
+        else:
+            cpu_matched_result, ssd_matched_result, remote_matched_result = self.match_all(
+                sequence_meta,
+                temp_cache_strategy=match_strategy,
+            )
+        if defer_put_commit and getattr(remote_matched_result, "remote_unavailable", False):
+            suppress_mooncake_remote = True
         if defer_put_commit:
             # PUT sources must be addresses in this process's registered host
             # buffers. A hierarchical match may select a peer node, which is a
@@ -2332,11 +2401,27 @@ class GlobalCacheEngine:
         if not enable_ssd:
             fragment2_num_blocks = 0
         # NOTE: to avoid full kv repeating write in mooncake store.
+        mooncake_missing_rel_indices: Optional[List[int]] = None
+        remote_kv_exists = getattr(remote_matched_result, "remote_kv_exists", None)
+        remote_swa_exists = getattr(remote_matched_result, "remote_swa_exists", None)
         if self.use_mooncake_store_backend:
-            kv_hit = int(getattr(remote_matched_result, "kv_matched_blocks", 0)
-                         or remote_matched_result.num_matched_blocks)
-            remote_put_hit_blocks = max(0, min(len(gpu_block_ids), kv_hit - block_mask_start))
-            fragment3_num_blocks = len(gpu_block_ids) - remote_put_hit_blocks
+            if suppress_mooncake_remote:
+                remote_put_hit_blocks = len(gpu_block_ids)
+                fragment3_num_blocks = 0
+            elif remote_kv_exists is not None:
+                mooncake_missing_rel_indices = [
+                    rel_i
+                    for rel_i in range(len(gpu_block_ids))
+                    if (block_mask_start + rel_i) < len(remote_kv_exists)
+                    and remote_kv_exists[block_mask_start + rel_i] == 0
+                ]
+                remote_put_hit_blocks = len(gpu_block_ids) - len(mooncake_missing_rel_indices)
+                fragment3_num_blocks = len(mooncake_missing_rel_indices)
+            else:
+                kv_hit = int(getattr(remote_matched_result, "kv_matched_blocks", 0)
+                             or remote_matched_result.num_matched_blocks)
+                remote_put_hit_blocks = max(0, min(len(gpu_block_ids), kv_hit - block_mask_start))
+                fragment3_num_blocks = len(gpu_block_ids) - remote_put_hit_blocks
         else:
             remote_put_hit_blocks = len(remote_matched_blocks)
             fragment3_num_blocks = len(gpu_block_ids) - len(remote_matched_blocks)
@@ -2353,19 +2438,35 @@ class GlobalCacheEngine:
             cpu_boundary = self._matched_boundary_node(cpu_matched_result, requested_end)
         repair_cpu_swa = swa_enabled and (cpu_boundary is None or not cpu_boundary.has_swa())
 
+        mooncake_kv_prefix_has_error = bool(
+            remote_kv_exists is not None
+            and any(status not in (0, 1) for status in remote_kv_exists[:requested_end])
+        )
         repair_remote_swa = False
         mooncake_swa_tail_hash: Optional[str] = None
-        if (swa_enabled and fragment3_num_blocks == 0
+        if (not suppress_mooncake_remote and swa_enabled and fragment3_num_blocks == 0
                 and getattr(self.remote_cache_engine, "swa_enabled", False)):
             if defer_put_commit:
                 remote_swa_end = int(getattr(remote_matched_result, "swa_hit_blocks", 0) or 0)
-                if remote_swa_end != requested_end:
-                    tail_hash = str(sequence_meta.block_hashes[requested_end - 1])
-                    exists_fn = getattr(self.remote_cache_engine, "swa_tail_key_exists", None)
-                    repair_remote_swa = (
-                        remote_swa_end < requested_end or not callable(exists_fn)
-                        or not exists_fn(tail_hash)
-                    )
+                if remote_swa_end != requested_end and not mooncake_kv_prefix_has_error:
+                    tail_idx = requested_end - 1
+                    if remote_swa_exists is not None and tail_idx < len(remote_swa_exists):
+                        repair_remote_swa = remote_swa_exists[tail_idx] == 0
+                    else:
+                        tail_hash = str(sequence_meta.block_hashes[tail_idx])
+                        status_fn = getattr(self.remote_cache_engine, "swa_tail_key_status", None)
+                        if callable(status_fn):
+                            tail_status = status_fn(tail_hash)
+                            repair_remote_swa = (
+                                False if tail_status is None
+                                else (remote_swa_end < requested_end or not tail_status)
+                            )
+                        else:
+                            exists_fn = getattr(self.remote_cache_engine, "swa_tail_key_exists", None)
+                            repair_remote_swa = (
+                                remote_swa_end < requested_end or not callable(exists_fn)
+                                or not exists_fn(tail_hash)
+                            )
             elif remote_matched_result.num_ready_matched_blocks >= requested_end:
                 boundary = self._matched_boundary_node(remote_matched_result, requested_end)
                 repair_remote_swa = boundary is None or not boundary.has_swa()
@@ -2377,6 +2478,30 @@ class GlobalCacheEngine:
         fragment12_gpu_blocks = gpu_block_ids[num_skipped_blocks:]
         cpu_anchor = (cpu_matched_result.last_ready_node
                       if defer_put_commit else cpu_matched_result.last_node)
+        anchor_extra = 0
+        if (
+            defer_put_commit
+            and cpu_anchor is not None
+            and len(cpu_matched_blocks) > 0
+            and cpu_matched_result.num_matched_blocks == cpu_matched_count
+        ):
+            anchor_extra = max(
+                0,
+                int(cpu_anchor.size()) - int(cpu_matched_result.last_node_matched_length),
+            )
+        actual_pinned_blocks = max(1, requested_end + anchor_extra)
+        if (
+            defer_put_commit
+            and not suppress_mooncake_remote
+            and (fragment3_num_blocks > 0 or repair_remote_swa)
+            and not self._can_admit_mooncake_remote_put(actual_pinned_blocks)
+        ):
+            suppress_mooncake_remote = True
+            fragment3_num_blocks = 0
+            repair_remote_swa = False
+            self.shed_mooncake_put_ops = getattr(self, "shed_mooncake_put_ops", 0) + 1
+            if not (fragment12_num_blocks or fragment2_num_blocks or repair_cpu_swa):
+                return self._empty_put_return(request_id)
         fragment12_cpu_blocks = (
             self._take_cpu_blocks(
                 dp_client_id, num_required_blocks=fragment12_num_blocks,
@@ -2418,7 +2543,22 @@ class GlobalCacheEngine:
         cpu_swa_slot = -1
         ssd_swa_slot = -1
         remote_swa_slot = -1
-        if swa_enabled and (repair_cpu_swa or put_to_ssd or put_to_remote or repair_remote_swa):
+        want_mooncake_swa_put = False
+        if swa_enabled and self.use_mooncake_store_backend and (put_to_remote or repair_remote_swa):
+            tail_idx = block_mask_start + len(gpu_block_ids) - 1
+            want_mooncake_swa_put = not mooncake_kv_prefix_has_error and (
+                remote_swa_exists is None
+                or (tail_idx < len(remote_swa_exists) and remote_swa_exists[tail_idx] == 0)
+            )
+            if not want_mooncake_swa_put:
+                repair_remote_swa = False
+
+        need_remote_swa = (
+            want_mooncake_swa_put
+            if self.use_mooncake_store_backend
+            else (put_to_remote or repair_remote_swa)
+        )
+        if swa_enabled and (repair_cpu_swa or put_to_ssd or need_remote_swa):
             cpu_swa_slot = self.cpu_cache_engine._alloc_swa_slot(cpu_anchor)
             if cpu_swa_slot >= 0 and put_to_ssd:
                 ssd_swa_slot = self.ssd_cache_engine._alloc_swa_slot(
@@ -2428,18 +2568,18 @@ class GlobalCacheEngine:
                     (not put_to_ssd or ssd_swa_slot >= 0) and
                     (put_to_remote or repair_remote_swa)):
                 if self.use_mooncake_store_backend:
-                    # Key-addressed store: no remote slot to reserve / mount.
-                    # SWA snapshot keyed by the tail hash of the written prefix.
-                    tail_idx = block_mask_start + len(gpu_block_ids) - 1
-                    mooncake_swa_tail_hash = str(
-                        sequence_meta.block_hashes[tail_idx])
+                    if want_mooncake_swa_put:
+                        tail_idx = block_mask_start + len(gpu_block_ids) - 1
+                        mooncake_swa_tail_hash = str(
+                            sequence_meta.block_hashes[tail_idx])
                 else:
                     remote_swa_slot = self.remote_cache_engine._alloc_swa_slot(
                         remote_matched_result.last_node)
             if (cpu_swa_slot < 0 or
                     (put_to_ssd and ssd_swa_slot < 0) or
-                    ((put_to_remote or repair_remote_swa) and remote_swa_slot < 0
-                     and mooncake_swa_tail_hash is None)):
+                    (not self.use_mooncake_store_backend
+                     and (put_to_remote or repair_remote_swa)
+                     and remote_swa_slot < 0)):
                 return self._fail_put_before_insert(
                     request_id=request_id,
                     reason="swa_slot_alloc_failed",
@@ -2501,18 +2641,30 @@ class GlobalCacheEngine:
 
         op_h2remote = None
         if put_to_remote:
-            if fragment3_num_blocks > fragment12_num_blocks:
-                extra_num_cpu_blocks = fragment3_num_blocks - fragment12_num_blocks
-                fragment3_cpu_blocks = np.concatenate([cpu_matched_blocks[-extra_num_cpu_blocks:],
-                                                       fragment12_cpu_blocks])
-            else:
-                fragment3_cpu_blocks = fragment12_cpu_blocks[-fragment3_num_blocks:]
-            mooncake_block_hashes = None
-            if self.use_mooncake_store_backend:
+            if mooncake_missing_rel_indices is not None:
+                all_put_cpu_blocks = (
+                    np.concatenate([cpu_matched_blocks, fragment12_cpu_blocks])
+                    if len(cpu_matched_blocks) > 0
+                    else fragment12_cpu_blocks
+                )
+                rel_idx_arr = np.asarray(mooncake_missing_rel_indices, dtype=np.int64)
+                fragment3_cpu_blocks = all_put_cpu_blocks[rel_idx_arr]
                 mooncake_block_hashes = sequence_meta.block_hashes[
-                    block_mask_start + remote_put_hit_blocks:
-                    block_mask_start + remote_put_hit_blocks + fragment3_num_blocks
+                    block_mask_start + rel_idx_arr
                 ]
+            else:
+                if fragment3_num_blocks > fragment12_num_blocks:
+                    extra_num_cpu_blocks = fragment3_num_blocks - fragment12_num_blocks
+                    fragment3_cpu_blocks = np.concatenate([cpu_matched_blocks[-extra_num_cpu_blocks:],
+                                                           fragment12_cpu_blocks])
+                else:
+                    fragment3_cpu_blocks = fragment12_cpu_blocks[-fragment3_num_blocks:]
+                mooncake_block_hashes = None
+                if self.use_mooncake_store_backend:
+                    mooncake_block_hashes = sequence_meta.block_hashes[
+                        block_mask_start + remote_put_hit_blocks:
+                        block_mask_start + remote_put_hit_blocks + fragment3_num_blocks
+                    ]
             op_h2remote = TransferOp(
                 graph_id = transfer_graph.graph_id,
                 transfer_type = TransferType.H2REMOTE,
@@ -2612,6 +2764,11 @@ class GlobalCacheEngine:
                     and ssd_anchor is not None):
                 node_to_unlock[DeviceType.SSD] = (ssd_anchor, 0)
             skipped_gpu_blocks = len(cpu_matched_blocks)
+            remote_held_blocks = (
+                actual_pinned_blocks
+                if (put_to_remote or (cpu_swa_slot >= 0 and swa_ops.h2remote_id is not None))
+                else 0
+            )
             return PutTransferPlan(
                 transfer_graph=transfer_graph,
                 finished_ops_ids=finished_ops_ids,
@@ -2623,6 +2780,7 @@ class GlobalCacheEngine:
                 deferred_inserts=deferred_inserts,
                 swa_slots_to_free=swa_slots_to_free,
                 swa_nodes_to_unpin=swa_nodes_to_unpin,
+                remote_put_cpu_blocks_held=remote_held_blocks,
             )
 
         cpu_node_to_unlock = cpu_anchor
@@ -3178,6 +3336,58 @@ class GlobalCacheEngine:
         self._record_deferred_publish(pending, publish_end, "ok")
         return node
 
+    def _can_admit_mooncake_remote_put(self, required_cpu_blocks: int) -> bool:
+        inflight_ops = int(getattr(self, "_inflight_mooncake_put_ops", 0))
+        max_ops = getattr(self, "_mooncake_max_inflight_put_ops", None)
+        if max_ops is None:
+            max_ops = int(os.getenv("FLEXKV_MOONCAKE_MAX_INFLIGHT_PUT_OPS", "16"))
+        if max_ops > 0 and inflight_ops >= max_ops:
+            return False
+        max_ratio = getattr(self, "_mooncake_max_inflight_put_cpu_ratio", None)
+        if max_ratio is None:
+            max_ratio = float(os.getenv("FLEXKV_MOONCAKE_MAX_INFLIGHT_PUT_CPU_RATIO", "0.2"))
+        if max_ratio > 0 and self.cpu_cache_engine is not None:
+            total_cpu = int(getattr(self.cpu_cache_engine, "num_total_blocks", 0) or 0)
+            if total_cpu > 0:
+                block_cap = max(1, int(total_cpu * max_ratio))
+                inflight_blocks = int(getattr(self, "_inflight_mooncake_put_cpu_blocks", 0))
+                if inflight_blocks + max(0, int(required_cpu_blocks)) > block_cap:
+                    return False
+        return True
+
+    def _release_remote_put_credit(self, remote_put_credit: Optional[List[int]]) -> None:
+        if not remote_put_credit:
+            return
+        held = int(remote_put_credit.pop())
+        credit_epoch = (
+            int(remote_put_credit.pop())
+            if remote_put_credit
+            else int(getattr(self, "_mooncake_put_epoch", 0))
+        )
+        remote_put_credit.clear()
+        if credit_epoch != int(getattr(self, "_mooncake_put_epoch", 0)):
+            return
+        self._inflight_mooncake_put_ops = max(
+            0, int(getattr(self, "_inflight_mooncake_put_ops", 0)) - 1
+        )
+        self._inflight_mooncake_put_cpu_blocks = max(
+            0, int(getattr(self, "_inflight_mooncake_put_cpu_blocks", 0)) - held
+        )
+
+    def _release_put_plan_credit(self, put_plan_credit: Optional[List[int]]) -> None:
+        if not put_plan_credit:
+            return
+        put_plan_credit.pop()
+        credit_epoch = (
+            int(put_plan_credit.pop())
+            if put_plan_credit
+            else int(getattr(self, "_cache_reset_epoch", 0))
+        )
+        put_plan_credit.clear()
+        if credit_epoch != int(getattr(self, "_cache_reset_epoch", 0)):
+            return
+        self._inflight_put_plans = max(0, int(getattr(self, "_inflight_put_plans", 0)) - 1)
+
     @_synchronized_cache_tree
     def _transfer_callback(self,
                            node_to_unlock: Dict[DeviceType, Tuple[RadixNode, int]],
@@ -3185,7 +3395,14 @@ class GlobalCacheEngine:
                            deferred_inserts: Optional[List[DeferredCacheInsert]] = None,
                            is_put: bool = False,
                            swa_slots_to_free: Optional[List[Tuple[DeviceType, int]]] = None,
-                           swa_nodes_to_unpin: Optional[List[Union[RadixNode, CRadixNode]]] = None) -> None:
+                           swa_nodes_to_unpin: Optional[List[Union[RadixNode, CRadixNode]]] = None,
+                           remote_put_credit: Optional[List[int]] = None,
+                           put_plan_credit: Optional[List[int]] = None,
+                           plan_epoch: Optional[int] = None) -> None:
+        if plan_epoch is not None and plan_epoch != int(getattr(self, "_cache_reset_epoch", 0)):
+            self._release_remote_put_credit(remote_put_credit)
+            self._release_put_plan_credit(put_plan_credit)
+            return
         try:
             for pending in deferred_inserts or []:
                 try:
@@ -3207,6 +3424,8 @@ class GlobalCacheEngine:
                         exc_info=True,
                     )
         finally:
+            self._release_remote_put_credit(remote_put_credit)
+            self._release_put_plan_credit(put_plan_credit)
             for node in swa_nodes_to_unpin or ():
                 node.dec_swa_lock_ref()
             for device_type, slot in swa_slots_to_free or ():
@@ -3258,12 +3477,19 @@ class GlobalCacheEngine:
                              deferred_inserts: Optional[List[DeferredCacheInsert]] = None,
                              swa_reservation: Optional[SWAReadReservation] = None,
                              swa_slots_to_free: Optional[List[Tuple[DeviceType, int]]] = None,
-                             swa_nodes_to_unpin: Optional[List[Union[RadixNode, CRadixNode]]] = None) -> None:
+                             swa_nodes_to_unpin: Optional[List[Union[RadixNode, CRadixNode]]] = None,
+                             remote_put_credit: Optional[List[int]] = None,
+                             put_plan_credit: Optional[List[int]] = None,
+                             plan_epoch: Optional[int] = None) -> None:
         """Release an unlaunched plan or a failed graph after its workers drain.
 
         Ready nodes and their published slots survive. Unready inserts and
         detached staging are eligible for rollback.
         """
+        self._release_remote_put_credit(remote_put_credit)
+        self._release_put_plan_credit(put_plan_credit)
+        if plan_epoch is not None and plan_epoch != int(getattr(self, "_cache_reset_epoch", 0)):
+            return
         for node in swa_nodes_to_unpin or ():
             node.dec_swa_lock_ref()
         for device_type, (node, _ready_length) in node_to_unlock.items():

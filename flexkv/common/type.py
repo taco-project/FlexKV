@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import Optional, TYPE_CHECKING, Union
+from typing import Optional, Tuple, TYPE_CHECKING, Union
 import numpy as np
 
 if TYPE_CHECKING:
@@ -42,6 +42,13 @@ class MatchResultAccel:
     # the matched path.
     last_swa_node: Optional['CRadixNode'] = None
     swa_hit_blocks: int = 0
+    # True when a remote metadata lookup timed out or failed open so callers
+    # can preserve local L2 caching while shedding remote L3 operations.
+    remote_unavailable: bool = False
+    # Per-block raw status codes from Mooncake metadata lookup (1=exists,
+    # 0=missing, <0=query error) so PUT only uploads explicitly missing (0) keys.
+    remote_kv_exists: Optional[Tuple[int, ...]] = None
+    remote_swa_exists: Optional[Tuple[int, ...]] = None
 
     def __post_init__(self) -> None:
         assert self.physical_blocks.ndim == 1

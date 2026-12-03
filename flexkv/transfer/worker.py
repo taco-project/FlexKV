@@ -805,6 +805,80 @@ class TransferWorkerBase(ABC):
             f"{type(self).__name__} cannot merge Mooncake KV transfers"
         )
 
+    def _execute_single_transfer_op(self, op) -> None:
+        transfer_status = False
+        transfer_start_ns = time.perf_counter_ns()
+        nvtx_pushed = False
+        try:
+            nvtx.push_range(
+                f"launch {op.transfer_type.name} op_id: {op.transfer_op_id}, "
+                f"graph_id: {op.transfer_graph_id}",
+                color=get_nvtx_range_color(op.transfer_graph_id),
+            )
+            nvtx_pushed = True
+            transfer_status = self.launch_transfer(op)
+        except Exception as e:
+            is_layerwise = op.transfer_type == TransferType.LAYERWISE
+            direction = "H2D" if is_layerwise else op.transfer_type.value
+            blocks = (
+                len(op.src_block_ids_h2d)
+                if is_layerwise
+                else op.valid_block_num
+            )
+            flexkv_logger.error(
+                "[FlexKV-IO] operation=transfer act=complete "
+                "status=failed direction=%s blocks=%d op_id=%d "
+                "graph_id=%d mode=%s transfer_time=%.4fs "
+                "error=%r",
+                direction,
+                blocks,
+                op.transfer_op_id,
+                op.transfer_graph_id,
+                "layerwise" if is_layerwise else "no-layerwise",
+                (time.perf_counter_ns() - transfer_start_ns) / 1e9,
+                str(e),
+                exc_info=True,
+            )
+            if is_layerwise:
+                failure_writer = getattr(self, "_layer_failure_writer", None)
+                if failure_writer is not None:
+                    failure_writer.close()
+                self._stop_with_unknown_dma(f"layerwise transfer failed: {e}")
+        finally:
+            if nvtx_pushed:
+                nvtx.pop_range()
+        launched_ns = time.perf_counter_ns()
+        is_h2d = (
+            op.transfer_type == TransferType.H2D
+            or op.transfer_type == TransferType.LAYERWISE
+        )
+        metrics = trace.build_worker_metrics(
+            op,
+            getattr(op, "prof_submitted_ns", 0),
+            getattr(op, "_received_ns", launched_ns),
+            transfer_start_ns,
+            launched_ns,
+            self.worker_id,
+            getattr(self, "_bytes_per_block", 0),
+            getattr(self, "kv_dim", 2),
+            is_h2d,
+        )
+        if isinstance(transfer_status, WorkerTransferResult):
+            self.finished_ops_queue.put((transfer_status, True, metrics))
+        elif transfer_status:
+            self.finished_ops_queue.put((op.transfer_op_id, True, metrics))
+        else:
+            self.finished_ops_queue.put((op.transfer_op_id, False, None))
+
+    def _dispatch_transfer_item(self, item) -> None:
+        if isinstance(item, list):
+            self._run_merged_mooncake_kv(item)
+            return
+        if isinstance(item, dict) and item.get("type") == "control":
+            self._reply_control(item)
+            return
+        self._execute_single_transfer_op(item)
+
     def run(self) -> None:
         """Main loop for the worker process.
 
@@ -845,84 +919,7 @@ class TransferWorkerBase(ABC):
                         op._received_ns = time.perf_counter_ns()
                     batch_ops.append(op)
                 for item in self._iter_transfer_items(batch_ops):
-                    if isinstance(item, list):
-                        self._run_merged_mooncake_kv(item)
-                        continue
-                    op = item
-                    if isinstance(op, dict) and op.get("type") == "control":
-                        self._reply_control(op)
-                        continue
-                    transfer_status = False
-                    transfer_start_ns = time.perf_counter_ns()
-                    nvtx_pushed = False
-                    try:
-                        nvtx.push_range(f"launch {op.transfer_type.name} op_id: {op.transfer_op_id}, "
-                                            f"graph_id: {op.transfer_graph_id}",
-                                            color=get_nvtx_range_color(op.transfer_graph_id))
-                        nvtx_pushed = True
-                        transfer_status = self.launch_transfer(op)
-                    except Exception as e:
-                        is_layerwise = op.transfer_type == TransferType.LAYERWISE
-                        direction = "H2D" if is_layerwise else op.transfer_type.value
-                        blocks = (
-                            len(op.src_block_ids_h2d)
-                            if is_layerwise
-                            else op.valid_block_num
-                        )
-                        flexkv_logger.error(
-                            "[FlexKV-IO] operation=transfer act=complete "
-                            "status=failed direction=%s blocks=%d op_id=%d "
-                            "graph_id=%d mode=%s transfer_time=%.4fs "
-                            "error=%r",
-                            direction,
-                            blocks,
-                            op.transfer_op_id,
-                            op.transfer_graph_id,
-                            "layerwise" if is_layerwise else "no-layerwise",
-                            (time.perf_counter_ns() - transfer_start_ns) / 1e9,
-                            str(e),
-                            exc_info=True,
-                        )
-                        if is_layerwise:
-                            failure_writer = getattr(self, "_layer_failure_writer", None)
-                            if failure_writer is not None:
-                                failure_writer.close()
-                            self._stop_with_unknown_dma(f"layerwise transfer failed: {e}")
-                    finally:
-                        if nvtx_pushed:
-                            nvtx.pop_range()
-                    launched_ns = time.perf_counter_ns()
-                    is_h2d = (op.transfer_type == TransferType.H2D
-                              or op.transfer_type == TransferType.LAYERWISE)
-                    metrics = trace.build_worker_metrics(
-                        op,
-                        getattr(op, "prof_submitted_ns", 0),
-                        getattr(op, "_received_ns", launched_ns),
-                        transfer_start_ns,
-                        launched_ns,
-                        self.worker_id,
-                        getattr(self, "_bytes_per_block", 0),
-                        getattr(self, "kv_dim", 2),
-                        is_h2d,
-                    )
-                    if isinstance(transfer_status, WorkerTransferResult):
-                        # Partial-capable backends report completion even when
-                        # zero blocks succeeded, so the graph can clean up and
-                        # the caller can fall back instead of hanging forever.
-                        # Carry metrics so FLEXKV_TRANSFER_TRACE still works.
-                        self.finished_ops_queue.put(
-                            (transfer_status, True, metrics))
-                    elif transfer_status:
-                        self.finished_ops_queue.put(
-                            (op.transfer_op_id, True, metrics))
-                    else:
-                        # Report the failure instead of dropping it: a
-                        # dropped op leaves its graph incomplete forever
-                        # and leaks every resource its plan holds. A bare
-                        # int still means success, so the queue format
-                        # stays compatible.
-                        self.finished_ops_queue.put(
-                            (op.transfer_op_id, False, None))
+                    self._dispatch_transfer_item(item)
                 if stop_after_batch:
                     # _worker_process owns the single shutdown() call in its
                     # finally block. Calling subclass shutdown here can repeat
@@ -4346,9 +4343,97 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
     _is_remote_worker = True
 
     def _iter_transfer_items(self, batch_ops):
-        return iter_mooncake_transfer_items(
-            batch_ops, merge_kv=self.pool_kind == PoolKind.KV
-        )
+        merge_kv = self.pool_kind == PoolKind.KV
+        if merge_kv:
+            client = getattr(self, "mooncake_client", None)
+            if client is not None and getattr(client, "has_peer_fault_state", lambda: False)():
+                merge_kv = False
+        return iter_mooncake_transfer_items(batch_ops, merge_kv=merge_kv)
+
+    def _emit_immediate_read_fallback(self, item) -> None:
+        transfer_start_ns = time.perf_counter_ns()
+        ops = item if isinstance(item, list) else [item]
+        for op in ops:
+            src_ids = getattr(op, "src_block_ids", None)
+            block_count = (
+                len(src_ids)
+                if src_ids is not None
+                else int(getattr(op, "valid_block_num", 0) or 0)
+            )
+            self._emit_transfer_result(
+                op,
+                WorkerTransferResult(
+                    transfer_op_id=op.transfer_op_id,
+                    block_results=(False,) * block_count,
+                ),
+                transfer_start_ns,
+            )
+
+    def _run_read_item_on_lane(self, item) -> None:
+        try:
+            if isinstance(item, list):
+                self._run_merged_mooncake_kv(item)
+            else:
+                self._execute_single_transfer_op(item)
+        except BaseException as exc:
+            self._stop_with_unknown_dma(f"Mooncake read lane crashed: {exc}")
+        finally:
+            cond = getattr(self, "_read_lane_cond", None)
+            if cond is not None:
+                with cond:
+                    self._inflight_read_items = max(0, self._inflight_read_items - 1)
+                    cond.notify_all()
+            else:
+                lock = getattr(self, "_read_lane_lock", None)
+                if lock is not None:
+                    with lock:
+                        self._inflight_read_items = max(0, self._inflight_read_items - 1)
+
+    def _dispatch_transfer_item(self, item) -> None:
+        executor = getattr(self, "_read_lane_executor", None)
+        if executor is not None:
+            cond = getattr(self, "_read_lane_cond", None)
+            if cond is None:
+                lock = getattr(self, "_read_lane_lock", None) or threading.Lock()
+                self._read_lane_lock = lock
+                cond = self._read_lane_cond = threading.Condition(lock)
+            max_lanes = int(getattr(self, "_read_lanes", 4) or 4)
+            if isinstance(item, dict) and item.get("type") == "control":
+                with cond:
+                    while self._inflight_read_items > 0:
+                        cond.wait(timeout=0.05)
+                super()._dispatch_transfer_item(item)
+                return
+            is_read = (
+                isinstance(item, list)
+                and bool(item)
+                and item[0].transfer_type == TransferType.REMOTE2H
+            ) or (
+                not isinstance(item, (list, dict))
+                and getattr(item, "transfer_type", None) == TransferType.REMOTE2H
+            )
+            if is_read:
+                client = getattr(self, "mooncake_client", None)
+                shed_now = False
+                with cond:
+                    while self._inflight_read_items >= max_lanes:
+                        if client is not None and getattr(
+                            client, "all_read_lanes_wedged", lambda _n: False
+                        )(max_lanes):
+                            shed_now = True
+                            break
+                        cond.wait(timeout=0.01)
+                    if not shed_now:
+                        self._inflight_read_items += 1
+                if shed_now:
+                    self._emit_immediate_read_fallback(item)
+                    return
+                try:
+                    executor.submit(self._run_read_item_on_lane, item)
+                except BaseException as exc:
+                    self._stop_with_unknown_dma(f"Mooncake read lane submit failed: {exc}")
+                return
+        super()._dispatch_transfer_item(item)
 
     def _run_merged_mooncake_kv(self, ops) -> None:
         """One batch_get for several KV ops so their RDMA is not serialized."""
@@ -4413,7 +4498,12 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
         for op in ops:
             if id(op) in reported:
                 continue
-            block_count = len(getattr(op, "src_block_ids", ()) or ())
+            src_ids = getattr(op, "src_block_ids", None)
+            block_count = (
+                len(src_ids)
+                if src_ids is not None
+                else int(getattr(op, "valid_block_num", 0) or 0)
+            )
             self._emit_transfer_result(
                 op,
                 WorkerTransferResult(
@@ -4435,6 +4525,7 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
         cache_config: "CacheConfig",
         pool_kind: PoolKind = PoolKind.KV,
         override_global_segment_size: Optional[int] = None,
+        read_only: bool = False,
     ) -> None:
         super().__init__(worker_id, transfer_conn, finished_ops_queue, op_buffer_tensor)
         self.pp_rank = int(getattr(cache_config, 'mooncake_store_pp_rank', 0) or 0)
@@ -4473,12 +4564,30 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
         # Bytes per KV block (all layers); used by transfer tracing for bw.
         self._bytes_per_block = self.block_size_bytes
 
+        from concurrent.futures import ThreadPoolExecutor
         from flexkv.external.mooncake_store_utils import MooncakeStoreClient, MooncakeStoreConfig
         store_config = MooncakeStoreConfig.from_file(
             self.cache_config,
             override_global_segment_size=override_global_segment_size,
         )
         self.mooncake_client = MooncakeStoreClient(store_config)
+        cfg_lanes = int(os.getenv("FLEXKV_MOONCAKE_READ_LANES", "4"))
+        if cfg_lanes < 1:
+            raise ValueError("FLEXKV_MOONCAKE_READ_LANES must be >= 1")
+        # Shared R/W workers (isolate_rw=False) and write workers stay synchronous
+        # so H2REMOTE can never overtake an earlier REMOTE2H on the same CPU block.
+        read_lanes = cfg_lanes if read_only else 1
+        self._read_lanes = read_lanes
+        self._read_lane_lock = threading.Lock()
+        self._read_lane_cond = threading.Condition(self._read_lane_lock)
+        self._inflight_read_items = 0
+        self._read_lane_executor = (
+            ThreadPoolExecutor(
+                max_workers=read_lanes, thread_name_prefix="flexkv-mc-read-lane"
+            )
+            if read_lanes > 1
+            else None
+        )
         self._mooncake_registered_regions: List[Tuple[int, int]] = []
         self._mooncake_registered_regions = _register_mooncake_regions(
             self.mooncake_client, self._registration_regions(mapped_size)
@@ -4541,6 +4650,10 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
     def shutdown(self) -> None:
         """Release every split MR; also tolerate incomplete initialization."""
         try:
+            read_executor = getattr(self, "_read_lane_executor", None)
+            self._read_lane_executor = None
+            if read_executor is not None:
+                read_executor.shutdown(wait=True)
             client = getattr(self, "mooncake_client", None)
             regions = getattr(self, "_mooncake_registered_regions", [])
             if client is not None:

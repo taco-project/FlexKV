@@ -75,6 +75,7 @@ class QueuedJobProgress:
     cursor_tokens: int = 0
     swa_aware: bool = False
     ahead_inflight_bytes: Optional[int] = None
+    fallback: bool = False
 
 
 @dataclass(frozen=True)
@@ -88,6 +89,7 @@ class QueuedPrefetchState:
     formal_query_backlog: bool = False
     jobs_progress: Mapping[int, QueuedJobProgress] = field(default_factory=dict)
     storage_metrics: StorageRuntimeMetrics = field(default_factory=StorageRuntimeMetrics)
+    circuit_open: bool = False
 
 
 class QueuedPrefetch:
@@ -99,6 +101,7 @@ class QueuedPrefetch:
         self._dispatching = set()
         self._generation = 0
         self._published_revision = None
+        self._published_circuit_open = None
         self._state = None
         options = getattr(getattr(coordinator.backend, "engine", None), "_prefetch_options", None)
         default_limit = 4 if getattr(options, "policy", None) == "dynamic_etc" else 1
@@ -155,6 +158,11 @@ class QueuedPrefetch:
                     continue
                 with self._dispatch_lock:
                     state = self._state
+                    if (
+                        (req.options.fallback_on_timeout or req.options.policy == "dynamic_etc")
+                        and getattr(state, "circuit_open", False)
+                    ):
+                        continue
                     if (
                         req.job_id in self._dispatching or req.job_id in state.pending
                         or req.job_id in state.ready
@@ -261,14 +269,21 @@ class QueuedPrefetch:
     def publish(self):
         """Publish an immutable view when the owner changes session state."""
         coordinator = self._coordinator
+        now = coordinator.clock()
+        circuit_open = bool(
+            not getattr(coordinator, "_breaker_shadow", False)
+            and getattr(coordinator, "is_circuit_open", lambda _now=None: False)(now)
+        )
         epoch = (coordinator.epoch, self._generation)
         revision = (epoch, coordinator.session_revision)
-        if revision == self._published_revision:
+        if (
+            revision == self._published_revision
+            and circuit_open == getattr(self, "_published_circuit_open", None)
+        ):
             return
         pending, ready, reading, jobs_progress = set(), {}, {}, {}
         formal_queries = 0
         read_p90 = self._p90(coordinator.read_latency)
-        now = coordinator.clock()
         block_size = getattr(coordinator.backend, "block_size", 1)
         block_bytes = getattr(coordinator.backend, "block_bytes", block_size)
         submitted_bytes = 0
@@ -327,7 +342,7 @@ class QueuedPrefetch:
                     session.reason not in (None, "complete"),
                     candidate_start, local_h2d_bytes, inflight_started_at, inflight_chunk_bytes,
                     checkpoints, block_size, session.options.min_load_tokens, session.cursor,
-                    getattr(context, "swa_aware", False), ahead,
+                    getattr(context, "swa_aware", False), ahead, session.fallback,
                 )
                 if session.fallback and committed > start:
                     ready[job_id] = QueuedPrefetchResult(queried_tokens, 0, ((start, committed),))
@@ -369,9 +384,12 @@ class QueuedPrefetch:
                 partial_fetch_saved_tokens=coordinator.partial_fetch_saved_tokens,
                 fallback_sessions=coordinator.fallback_sessions,
                 deadline_sessions=coordinator.deadline_sessions,
+                max_reserved_bytes=coordinator.max_reserved_bytes,
             ),
+            circuit_open,
         )
         self._published_revision = revision
+        self._published_circuit_open = circuit_open
 
     @staticmethod
     def _unsubmitted_bytes(coordinator, session):

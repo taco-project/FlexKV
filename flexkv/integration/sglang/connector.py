@@ -35,6 +35,7 @@ import signal
 import socket
 import struct
 import time
+from collections import OrderedDict
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, fields, replace
 from threading import Lock, Thread
@@ -132,6 +133,8 @@ def _dsv4_layer_group_specs(groups) -> List[LayerGroupSpec]:
 
 
 from flexkv.integration.sglang.direct_l3_publisher import (
+    DEFAULT_PAGE_SIZE as _DIRECT_L3_PAGE_SIZE,
+    load_mooncake_store_config_and_settings,
     pack_dsv4_indexer_full_pages as _pack_dsv4_indexer_full_pages,
 )
 
@@ -152,6 +155,7 @@ class _PreparedLayerwiseLoad:
     swa_slot_mapping: Optional[torch.Tensor]
     context: _CacheOpContext
     start_ns: int
+    rid: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -348,6 +352,10 @@ class FlexKVConnector:
                 "policy",
                 getattr(server_args, "hicache_storage_prefetch_policy", "wait_complete"),
             )
+            # The scheduler can recompute while the coordinator keeps the
+            # in-flight destination pages reserved until RDMA completion.
+            if opts["policy"] in ("timeout", "dynamic_etc", "best_effort"):
+                opts.setdefault("fallback_on_timeout", True)
             self._chunked_prefetch_options = PrefetchOptions(**opts)
             self._chunked_prefetch_options.validate()
             self.cache_config.prefetch_options = opts
@@ -360,6 +368,9 @@ class FlexKVConnector:
         self._prefetch_result_sessions = {}
         self._prefetch_loaded_spans = {}
         self._queued_prefetch_enabled = False
+        self._queued_prefetch_retained_jobs: OrderedDict[str, int] = OrderedDict()
+        self._queued_prefetch_known_jobs: OrderedDict[str, int] = OrderedDict()
+        self._queued_prefetch_evicted_leases = 0
         self._prepared_prefix_lock = Lock()
         self._label = f"[model_config={self.model_config}, rank_info={self.rank_info}]"
 
@@ -675,10 +686,6 @@ class FlexKVConnector:
 
     def _prepare_shared_decode_l3_store(self, server_args: Any):
         """Start the data store before KVManager creates its query-only client."""
-        from flexkv.integration.sglang.direct_l3_publisher import (
-            DEFAULT_PAGE_SIZE as _DIRECT_L3_PAGE_SIZE,
-        )
-
         if not (
             self.cache_config.use_mooncake_store_backend
             and self.cache_config.enable_remote
@@ -1145,7 +1152,7 @@ class FlexKVConnector:
             assert self.kv_manager is not None
             self.kv_manager.cancel([fkv_task_id])
 
-        if rid is not None and release_prefetch_result:
+        if rid is not None and (release_prefetch_result or hit_length <= 0):
             self._release_prefetch_result(rid)
         return fkv_task_id, hit_length
 
@@ -1228,6 +1235,7 @@ class FlexKVConnector:
                     prepared.task_id, prepared.producer_id, transfer_added=True
                 )
             del self._prepared_layerwise_loads[rid]
+            self._release_prefetch_result(rid)
             self._log_cache_op(prepared.context, "complete", "cancelled",
                                reason="prepared_layerwise_cancel")
         fkv_task_id = self._pending_lookups.pop(rid, -1)
@@ -1380,6 +1388,7 @@ class FlexKVConnector:
                     swa if self._swa_kv_pool is not None else None,
                     context,
                     time.perf_counter_ns(),
+                    rid=rid,
                 )
                 prepared._l2_gpu_receipt_source = (slot_mapping, version)
                 self._prepared_layerwise_loads[rid] = prepared
@@ -1405,7 +1414,7 @@ class FlexKVConnector:
                 "_pending_lookup_contexts", rid, "load", fkv_task_id
             )
             self._prepared_layerwise_loads[rid] = _PreparedLayerwiseLoad(
-                fkv_task_id, -1, slot_mapping, swa, context, time.perf_counter_ns()
+                fkv_task_id, -1, slot_mapping, swa, context, time.perf_counter_ns(), rid=rid
             )
             return int(slot_mapping.numel()), -1
         if any(
@@ -1601,6 +1610,7 @@ class FlexKVConnector:
                 producer_id=producer_id,
                 error=local_error or "another rank rejected the pre-launch state",
             )
+            self._release_prefetch_result(rid)
             return 0, -1
 
         self._log_cache_op(
@@ -1620,7 +1630,7 @@ class FlexKVConnector:
                 self._prepared_layerwise_loads = {}
             self._prepared_layerwise_loads[rid] = _PreparedLayerwiseLoad(
                 fkv_task_id, producer_id, slot_mapping_cpu, swa_slot_mapping,
-                context, load_start_ns,
+                context, load_start_ns, rid=rid,
             )
             return n, producer_id
 
@@ -1667,6 +1677,7 @@ class FlexKVConnector:
                 swa_slots=swa_slots,
                 producer_id=producer_id,
             )
+        self._release_prefetch_result(rid)
 
         return n, producer_id
 
@@ -1762,6 +1773,8 @@ class FlexKVConnector:
         self._layerwise_batch_launch_error = None
         self._prepared_layerwise_loads.clear()
         for m in members:
+            if m.rid is not None:
+                self._release_prefetch_result(m.rid)
             self._log_cache_op(
                 m.context, "launch", "running", direction="H2D",
                 flexkv_batch_task_ids=result["task_ids"], transfer_mode="layerwise",
@@ -2954,7 +2967,14 @@ class FlexKVConnector:
         delta = {}
         if recs_enabled:
             delta.update(self._recs_prefetch_delta(state, pending, ready, now, request_context))
-        elif getattr(self, "_queued_prefetch_wait_ms", 0):
+        else:
+            fallbacks = {
+                rid: job_id for rid, job_id in pending.items()
+                if (progress := state.jobs_progress.get(job_id)) is not None and progress.fallback
+            }
+            if fallbacks != getattr(self, "_queued_prefetch_fallback_jobs", {}):
+                delta["fallback_jobs"] = fallbacks
+        if not recs_enabled and getattr(self, "_queued_prefetch_wait_ms", 0):
             now = time.monotonic()
             deadlines = self._queued_prefetch_wait_deadlines
             for rid in deadlines.keys() - pending.keys():
@@ -3022,6 +3042,9 @@ class FlexKVConnector:
             raise RuntimeError("FlexKV queued prefetch failed: " + payload["error"])
         if "epoch" in payload:
             self._queued_prefetch_epoch = payload["epoch"]
+            if self._sync_ctx.is_sync_leader:
+                self.__dict__.setdefault("_queued_prefetch_retained_jobs", OrderedDict()).clear()
+                self.__dict__.setdefault("_queued_prefetch_known_jobs", OrderedDict()).clear()
         if "pending" in payload:
             self._queued_prefetch_pending = payload["pending"]
         if "waiting" in payload:
@@ -3032,8 +3055,11 @@ class FlexKVConnector:
             self._queued_prefetch_fallback_jobs = payload["fallback_jobs"]
         if "recs_metrics" in payload:
             self._queued_prefetch_recs_metrics = payload["recs_metrics"]
+        job_updates: list[tuple[str, int, bool]] = []
         for rid in payload.get("retired", ()):
-            self._queued_prefetch_ready.pop(rid, None)
+            old_ready = self._queued_prefetch_ready.pop(rid, None)
+            if old_ready is not None and self._sync_ctx.is_sync_leader:
+                job_updates.append((rid, old_ready[0], True))
             self._prefetch_loaded_tokens.pop(rid, None)
             self._prefetch_loaded_spans.pop(rid, None)
         for rid, record in payload.get("ready", {}).items():
@@ -3041,6 +3067,58 @@ class FlexKVConnector:
             spans = record[1].l3_loaded_spans
             self._prefetch_loaded_tokens[rid] = sum(end - start for start, end in spans)
             self._prefetch_loaded_spans[rid] = spans
+            if self._sync_ctx.is_sync_leader:
+                job_updates.append((rid, record[0], True))
+        if self._sync_ctx.is_sync_leader:
+            if "fallback_jobs" in payload:
+                for rid, job_id in payload["fallback_jobs"].items():
+                    job_updates.append((rid, job_id, True))
+            if "pending" in payload:
+                for rid, job_id in payload["pending"].items():
+                    job_updates.append((rid, job_id, False))
+            if job_updates:
+                self._remember_queued_prefetch_jobs(job_updates)
+
+    def _remember_queued_prefetch_job(self, rid: str, job_id: int, *, retained: bool) -> None:
+        self._remember_queued_prefetch_jobs(((rid, job_id, retained),))
+
+    def _remember_queued_prefetch_jobs(self, updates) -> None:
+        max_sessions = int(
+            getattr(
+                getattr(getattr(self, "_queued_prefetch", None), "_coordinator", None),
+                "max_sessions",
+                256,
+            )
+            or 256
+        )
+        cap = max(2048, max_sessions * 4)
+        with getattr(self, "_queued_prefetch_cmd_lock", None) or nullcontext():
+            known = self.__dict__.setdefault("_queued_prefetch_known_jobs", OrderedDict())
+            retained_map = self.__dict__.setdefault("_queued_prefetch_retained_jobs", OrderedDict())
+            for rid, job_id, retained in updates:
+                known[rid] = job_id
+                known.move_to_end(rid)
+                if retained:
+                    old_job = retained_map.get(rid)
+                    if old_job is not None and old_job != job_id:
+                        self._queued_prefetch_releases.add(old_job)
+                    retained_map[rid] = job_id
+                    retained_map.move_to_end(rid)
+            while len(known) > cap:
+                known.popitem(last=False)
+            while len(retained_map) > cap:
+                evicted_rid, evicted_job = retained_map.popitem(last=False)
+                self._queued_prefetch_releases.add(evicted_job)
+                self._queued_prefetch_evicted_leases = (
+                    getattr(self, "_queued_prefetch_evicted_leases", 0) + 1
+                )
+                logger.warning(
+                    "[FlexKV] queued prefetch retained-lease map overflow (cap=%d); "
+                    "auto-releasing oldest rid=%s job_id=%d",
+                    cap,
+                    evicted_rid,
+                    evicted_job,
+                )
 
     def queued_prefetch_prefix_end(self, rid: str, query_tokens: int) -> int:
         """Return a replicated planning hint for a fully queried admission key."""
@@ -3307,7 +3385,7 @@ class FlexKVConnector:
             # Do not let any rank compute with a stale/incomplete prefix.
             raise RuntimeError("FlexKV prefetch progress failed: " + payload["error"])
         snapshot = payload["snapshot"]
-        if not snapshot.terminal:
+        if not (snapshot.terminal or snapshot.fallback):
             return False
         self._prefetch_sessions.pop(rid)
         self._prefetch_result_sessions[rid] = handle
@@ -3319,17 +3397,34 @@ class FlexKVConnector:
         if getattr(self, "_queued_prefetch_enabled", False):
             if self._sync_ctx.is_sync_leader:
                 with getattr(self, "_queued_prefetch_cmd_lock", None) or nullcontext():
+                    job_id = None
                     ready = self._queued_prefetch_ready.get(rid)
                     if ready is not None:
-                        self._queued_prefetch_releases.add(ready[0])
+                        job_id = ready[0]
                     else:
                         job_id = getattr(self, "_queued_prefetch_fallback_jobs", {}).get(rid)
-                        if job_id is not None:
-                            self._queued_prefetch_releases.add(job_id)
+                    retained = getattr(self, "_queued_prefetch_retained_jobs", None)
+                    if retained is not None:
+                        retained_id = retained.pop(rid, None)
+                        if job_id is None:
+                            job_id = retained_id
+                    if job_id is not None:
+                        self._queued_prefetch_releases.add(job_id)
+                        known = getattr(self, "_queued_prefetch_known_jobs", None)
+                        if known is not None and known.get(rid) == job_id:
+                            known.pop(rid, None)
             return
         handle = getattr(self, "_prefetch_result_sessions", {}).pop(rid, None)
         if handle is not None and self._sync_ctx.is_sync_leader:
-            self.kv_manager.release_prefetch(handle)
+            try:
+                self.kv_manager.release_prefetch(handle)
+            except Exception as exc:
+                logger.warning(
+                    "[FlexKV] release_prefetch failed for rid=%s handle=%s: %s",
+                    rid,
+                    handle,
+                    exc,
+                )
 
     def pop_prefetch_loaded_span(self, rid):
         spans = getattr(self, "_prefetch_loaded_spans", {}).pop(rid, ())
@@ -3345,6 +3440,11 @@ class FlexKVConnector:
             if getattr(self, "_queued_prefetch_enabled", False) and self._sync_ctx.is_sync_leader:
                 with getattr(self, "_queued_prefetch_cmd_lock", None) or nullcontext():
                     job_id = self._queued_prefetch_pending.get(rid)
+                    known = getattr(self, "_queued_prefetch_known_jobs", None)
+                    if known is not None:
+                        known_id = known.pop(rid, None)
+                        if job_id is None:
+                            job_id = known_id
                     if job_id is not None:
                         self._queued_prefetch_releases.add(job_id)
             handle = self._prefetch_sessions.pop(rid, None)
@@ -3452,6 +3552,8 @@ class FlexKVConnector:
                     self._queued_prefetch_futures = []
                     self._inflight_queued_prefetch_job_ids = frozenset()
                     self._queued_prefetch_releases.clear()
+                    getattr(self, "_queued_prefetch_retained_jobs", OrderedDict()).clear()
+                    getattr(self, "_queued_prefetch_known_jobs", OrderedDict()).clear()
                     getattr(self, "_queued_prefetch_seals", set()).clear()
                     getattr(self, "_queued_prefetch_caps", {}).clear()
                     getattr(self, "_queued_prefetch_applied_caps", {}).clear()
