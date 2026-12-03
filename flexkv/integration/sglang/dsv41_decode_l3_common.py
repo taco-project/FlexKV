@@ -264,11 +264,19 @@ def _target_full_groups(target):
     return groups
 
 
-def full_cache_identity(full_groups, resolved_dtype, args):
+def full_cache_identity(full_groups, resolved_dtype, args, *, target=None):
     """Return the physical fingerprint and the namespace advertised to peers."""
+    from .direct_l3_publisher import extract_pool_kv_dtype, resolve_kv_cache_dtype
+
+    pool_dtype = extract_pool_kv_dtype(target) if target is not None else None
+    canon_dtype = resolve_kv_cache_dtype(resolved_dtype, pool_dtype)
+    if canon_dtype in ("fp8_e4m3", "fp8_e5m2") and pool_dtype == f"{canon_dtype}fnuz":
+        canon_dtype = pool_dtype
+    if canon_dtype is None:
+        canon_dtype = str(resolved_dtype)
     payload = {
         "page_size": PAGE,
-        "resolved_kv_cache_dtype": str(resolved_dtype),
+        "resolved_kv_cache_dtype": canon_dtype,
         "model_path": getattr(args, "model_path", None),
         "revision": getattr(args, "revision", None),
         "groups": [
@@ -307,12 +315,18 @@ def _full_layout_fingerprint(full_groups, resolved_dtype, args) -> str:
 
 def try_compute_full_cache_namespace(target, resolved_dtype, args) -> str | None:
     """Compute the shared versioned FULL-only namespace, or None if unsupported."""
+    from .direct_l3_publisher import extract_pool_kv_dtype, resolve_kv_cache_dtype
+
+    pool_dtype = extract_pool_kv_dtype(target)
+    canon_dtype = resolve_kv_cache_dtype(resolved_dtype, pool_dtype)
+    if canon_dtype is None:
+        return None
     try:
         full_groups = _target_full_groups(target)
     except (AttributeError, KeyError, TypeError, ValueError, RuntimeError):
         return None
     # A malformed checkpoint must never fall back to writing unversioned KV.
-    return full_cache_identity(full_groups, resolved_dtype, args)[1]
+    return full_cache_identity(full_groups, canon_dtype, args, target=target)[1]
 
 
 def _draft_plan(target, draft, args, peer, resolved_dtype):

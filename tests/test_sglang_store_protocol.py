@@ -11,6 +11,7 @@ from tests.flexkv_cpu_test_support import load_control_plane
 # Gloo rank processes use spawn and do not inherit the pytest plugin.
 load_control_plane()
 
+from flexkv.integration.sglang.async_store import StoreLedger
 from flexkv.integration.sglang.comm import FlexKVComm, FlexKVScatterChannel
 from flexkv.integration.sglang.connector import FlexKVConnector
 from flexkv.common.request import KVResponseStatus
@@ -107,6 +108,7 @@ def _follower_connector(payload):
     )
     connector._inflight_stores = {}
     connector._inflight_store_contexts = {}
+    connector._async_store_ledger = None
     connector._new_op_context = MagicMock(
         return_value=SimpleNamespace(task_id=-1)
     )
@@ -129,7 +131,8 @@ def test_async_store_slot_mapping_support_is_topology_driven():
     assert connector.supports_async_store_slot_mapping is False
 
 
-def test_store_start_tracks_task_on_nonleader_rank():
+@pytest.mark.parametrize("token_ids", [[1, 2, 3, 4], array("q", [1, 2, 3, 4])], ids=["list", "array"])
+def test_store_start_tracks_task_on_nonleader_rank(token_ids):
     payload = {
         "rid": "request",
         "task_id": 17,
@@ -142,7 +145,7 @@ def test_store_start_tracks_task_on_nonleader_rank():
     connector = _follower_connector(payload)
 
     task_id = connector.store_kv(
-        "request", [1, 2, 3, 4], torch.arange(4, dtype=torch.int64)
+        "request", token_ids, torch.arange(4, dtype=torch.int64)
     )
 
     assert task_id == 17
@@ -162,7 +165,17 @@ def test_store_start_tracks_task_on_nonleader_rank():
 
 
 @pytest.mark.parametrize("match", [None, MatchResultAccel(num_matched_blocks=2)], ids=["ordinary", "prepared"])
-def test_store_leader_accepts_pinned_sideband_cpu_mapping(match):
+@pytest.mark.parametrize("use_ledger", [False, True], ids=["direct", "ledger"])
+@pytest.mark.parametrize(
+    "token_ids",
+    [
+        [1, 2, 3, 4],
+        array("q", [1, 2, 3, 4]),
+        array("q", [(1 << 32) | 2, (2 << 32) | 3, (3 << 32) | 4, (4 << 32) | 5]),
+    ],
+    ids=["list", "array", "bigram-array"],
+)
+def test_store_leader_accepts_pinned_sideband_cpu_mapping(match, use_ledger, token_ids):
     connector = FlexKVConnector.__new__(FlexKVConnector)
     connector.page_size = 1
     connector._swa_kv_pool = None
@@ -186,11 +199,31 @@ def test_store_leader_accepts_pinned_sideband_cpu_mapping(match):
     connector._log_cache_op = MagicMock()
     cpu_mapping = torch.tensor([4, 5, 8, 9], dtype=torch.int64)
 
-    assert connector.store_kv(
-        "request", [1, 2, 3, 4], cpu_mapping, namespace=["tenant"], prepared_remote_match=match
-    ) == 17
+    if use_ledger:
+        ledger = StoreLedger(
+            connector, type(connector).store_kv, type(connector)._check_completed_stores
+        )
+        pending = SimpleNamespace(
+            store_key="request",
+            token_ids=token_ids,
+            cpu_indices=cpu_mapping,
+            swa_indices=None,
+            sglang_req_id="request",
+            namespace=["tenant"],
+        )
+        assert ledger._execute(pending, prepared_remote_match=match) == 17
+        owner = ledger.shadow
+        assert pending.token_ids is token_ids
+    else:
+        assert connector.store_kv(
+            "request", token_ids, cpu_mapping, namespace=["tenant"], prepared_remote_match=match
+        ) == 17
+        owner = connector
+    assert owner._inflight_stores == {"request": 17}
     match_args = connector.kv_manager.put_match.call_args.kwargs
     assert match_args["namespace"] == ["tenant"]
+    assert match_args["token_ids"].dtype == np.int64
+    np.testing.assert_array_equal(match_args["token_ids"], np.asarray(token_ids, dtype=np.int64))
     if match is None:
         assert "prepared_remote_match" not in match_args
     else:
@@ -361,6 +394,141 @@ def test_store_completion_clears_nonleader_tracking():
     connector._sync_ctx.scatter.assert_called_once_with(
         [], channel=FlexKVScatterChannel.STORE_COMPLETION
     )
+
+
+@pytest.mark.parametrize(
+    "local_ready, minimum", [([], 0), (["first"], 1), (["first", "second"], 1)]
+)
+def test_combined_store_events_uses_one_frame_and_all_rank_ready_prefix(
+    local_ready, minimum
+):
+    frame = {
+        "completed_rids": ["request"],
+        "ready_rids": ["first", "second"],
+    }
+    connector = _follower_connector(frame)
+    connector._inflight_stores = {"request": 17}
+    connector._inflight_store_contexts = {"request": object()}
+    connector._sync_ctx.all_reduce_min = MagicMock(return_value=minimum)
+
+    assert connector.poll_store_events(local_ready) == (
+        ["request"], ["first", "second"][:minimum]
+    )
+    assert connector._inflight_stores == {}
+    assert connector._inflight_store_contexts == {}
+    connector._sync_ctx.scatter.assert_called_once_with(
+        {"completed_rids": [], "ready_rids": []},
+        channel=FlexKVScatterChannel.STORE_EVENTS,
+    )
+    connector._sync_ctx.all_reduce_min.assert_called_once_with(len(local_ready))
+
+
+@pytest.mark.parametrize("completed, ready", [([], []), (["request"], [])])
+def test_combined_store_events_without_ready_does_not_vote(completed, ready):
+    connector = _follower_connector(
+        {"completed_rids": completed, "ready_rids": ready}
+    )
+    connector._inflight_stores = {"request": 17}
+    connector._inflight_store_contexts = {"request": object()}
+    connector._sync_ctx.all_reduce_min = MagicMock()
+    assert connector.poll_store_events([]) == (completed, ready)
+    connector._sync_ctx.scatter.assert_called_once()
+    connector._sync_ctx.all_reduce_min.assert_not_called()
+    assert bool(connector._inflight_stores) is (not completed)
+
+
+@pytest.mark.parametrize("needs_sync", [False, True])
+def test_combined_store_events_leader_preserves_source_completion_and_tails(needs_sync):
+    connector = _follower_connector(None)
+    connector._sync_ctx.is_sync_leader = True
+    connector._sync_ctx.needs_sync = needs_sync
+    connector._sync_ctx.scatter.side_effect = lambda frame, **_: frame
+    connector._sync_ctx.all_reduce_min = MagicMock(return_value=1)
+    connector.kv_manager = MagicMock()
+    response = SimpleNamespace(status=KVResponseStatus.SUCCESS)
+    connector.kv_manager.wait.return_value = {17: response}
+    connector._inflight_stores = {"request": 17, "running": 18}
+    connector._inflight_store_contexts = {
+        "request": SimpleNamespace(task_id=17), "running": SimpleNamespace(task_id=18)
+    }
+    connector._track_store_tail = MagicMock()
+
+    assert connector.poll_store_events(["first"]) == (
+        ["request"], ["first"]
+    )
+    connector.kv_manager.wait.assert_called_once_with(
+        [17, 18], timeout=0.0, completely=False
+    )
+    assert connector._inflight_stores == {"running": 18}
+    connector._track_store_tail.assert_called_once()
+    assert connector._track_store_tail.call_args.args[0] == 17
+    assert connector._sync_ctx.scatter.call_count == int(needs_sync)
+    assert connector._sync_ctx.all_reduce_min.call_count == int(needs_sync)
+
+
+def test_combined_store_events_keeps_empty_completion_skip_and_ready_protocol(monkeypatch):
+    monkeypatch.setenv("FLEXKV_SKIP_EMPTY_STORE_POLLS", "1")
+    connector = _follower_connector(["request"])
+    connector._sync_ctx.is_pp_active = False
+    connector._sync_ctx.all_reduce_min = MagicMock(return_value=0)
+    assert connector.poll_store_events([]) == ([], [])
+    connector._sync_ctx.scatter.assert_called_once_with(
+        [], channel=FlexKVScatterChannel.STORE_READY
+    )
+    connector._sync_ctx.all_reduce_min.assert_called_once_with(0)
+
+
+def test_combined_store_events_rejects_existing_async_ledger():
+    connector = _follower_connector(None)
+    connector._async_store_ledger = SimpleNamespace(poll=MagicMock())
+    with pytest.raises(RuntimeError, match="Async store ledger"):
+        connector.poll_store_events([])
+    connector._sync_ctx.scatter.assert_not_called()
+    connector._async_store_ledger.poll.assert_not_called()
+
+
+@pytest.mark.parametrize("source", ["local", "received"])
+@pytest.mark.parametrize(
+    "frame",
+    [
+        {},
+        {"completed_rids": []},
+        {"ready_rids": []},
+        {"completed_rids": "request", "ready_rids": []},
+        {"completed_rids": [], "ready_rids": "request"},
+    ],
+)
+def test_combined_store_event_frame_rejects_malformed_payload(frame, source):
+    comm = FlexKVComm.__new__(FlexKVComm)
+    comm.world_rank = 0
+    with pytest.raises(TypeError, match="invalid store event frame"):
+        comm._validate_scatter_payload(
+            frame, FlexKVScatterChannel.STORE_EVENTS, source=source
+        )
+
+
+def test_combined_store_event_frame_accepts_valid_payload_and_isolates_tags():
+    comm = FlexKVComm.__new__(FlexKVComm)
+    comm.world_rank = 0
+    frame = {"completed_rids": ["done"], "ready_rids": ["ready"]}
+    comm._validate_scatter_payload(frame, FlexKVScatterChannel.STORE_EVENTS, source="local")
+    tags = {comm._scatter_tag(comm._TAG_TP, channel) for channel in FlexKVScatterChannel}
+    assert len(tags) == len(FlexKVScatterChannel)
+
+
+def test_combined_store_event_validation_does_not_scan_ids():
+    class UnscannableList(list):
+        def __iter__(self):
+            raise AssertionError("validation must not scan IDs")
+
+    comm = FlexKVComm.__new__(FlexKVComm)
+    comm.world_rank = 0
+    frame = {
+        "completed_rids": UnscannableList(["done"]),
+        "ready_rids": UnscannableList(["ready"]),
+        "unused": True,
+    }
+    comm._validate_scatter_payload(frame, FlexKVScatterChannel.STORE_EVENTS, source="local")
 
 
 def test_store_ready_uses_leader_payload_and_dedicated_channel():

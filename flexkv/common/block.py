@@ -178,7 +178,9 @@ class PreparedPrefix:
             with self._hash_lock:
                 if self._sequence is None:
                     self._sequence = SequenceMeta(
-                        self.tokens, self.tokens_per_block, self.namespace
+                        self.tokens,
+                        self.tokens_per_block,
+                        list(self.namespace) if self.namespace else None,
                     )
         return self._sequence
 

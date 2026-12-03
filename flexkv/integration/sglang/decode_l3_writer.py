@@ -174,7 +174,7 @@ class DecodeL3Writer:
                 )
             full_groups = _target_full_groups(target)
             self.full_layout_fingerprint, self.cache_format_namespace = full_cache_identity(
-                full_groups, resolved_dtype, args
+                full_groups, resolved_dtype, args, target=target
             )
             if peer and "full_fingerprint" in peer and self.full_layout_fingerprint != peer["full_fingerprint"]:
                 raise ValueError(

@@ -15,6 +15,47 @@ import json
 from flexkv.integration.sglang.weights_identity import weights_digest
 
 
+def _normalize_pool_dtype(dtype) -> str | None:
+    if dtype is None:
+        return None
+    raw = str(dtype).strip().lower()
+    if not raw or raw == "auto":
+        return None
+    if raw.startswith("torch."):
+        raw = raw[len("torch.") :]
+    if raw in ("fp8_e4m3fnuz", "float8_e4m3fnuz"):
+        return "fp8_e4m3fnuz"
+    if raw in ("fp8_e4m3", "fp8_e4m3fn", "float8_e4m3fn"):
+        return "fp8_e4m3"
+    if raw in ("fp8_e5m2fnuz", "float8_e5m2fnuz"):
+        return "fp8_e5m2fnuz"
+    if raw in ("fp8_e5m2", "fp8_e5m2fn", "float8_e5m2"):
+        return "fp8_e5m2"
+    if raw in ("bf16", "bfloat16"):
+        return "bfloat16"
+    if raw in ("fp16", "float16", "half"):
+        return "float16"
+    if raw in ("fp32", "float32", "float"):
+        return "float32"
+    return raw
+
+
+def _extract_logical_pool_dtype(pool) -> str | None:
+    for candidate in (pool, getattr(pool, "swa_kv_pool", None)):
+        if candidate is None:
+            continue
+        norm = _normalize_pool_dtype(getattr(candidate, "dtype", None))
+        if norm is not None:
+            return norm
+    kv_pools = getattr(pool, "kv_pools", None)
+    if isinstance(kv_pools, dict):
+        for sub in kv_pools.values():
+            norm = _normalize_pool_dtype(getattr(sub, "dtype", None))
+            if norm is not None:
+                return norm
+    return None
+
+
 def _signature(group):
     sample = group["buffers"][0]
     return (
@@ -196,15 +237,19 @@ def build_draft_cache_plan(*, target_pool, draft_pools, target_layers, page_size
         "full": [],
         "swa": [],
     }
-    description["physical_formats"] = [
-        dict(
+    physical_formats = []
+    for p in (target_pool, *draft_pools):
+        fmt = dict(
             type=type(p).__name__,
             layout=str(getattr(p, "kv_layout", None)),
             start_layer=getattr(p, "start_layer", getattr(p, "_stage_start", None)),
             end_layer=getattr(p, "end_layer", getattr(p, "_stage_end", None)),
         )
-        for p in (target_pool, *draft_pools)
-    ]
+        pool_dtype = _extract_logical_pool_dtype(p)
+        if pool_dtype is not None:
+            fmt["kv_dtype"] = pool_dtype
+        physical_formats.append(fmt)
+    description["physical_formats"] = physical_formats
     for label, groups in [("full", full), ("swa", swa)]:
         for group in groups:
             sample = group["buffers"][0]

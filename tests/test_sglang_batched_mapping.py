@@ -1,6 +1,8 @@
 """CPU protocol/failure contracts using real Linux eventfd counters, no GPU."""
 
+import ast
 import os
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -250,3 +252,22 @@ def test_pp_mapping_path_is_explicitly_rejected_before_preparation(candidate):
     with pytest.raises(RuntimeError):
         c.start_load_kv_layerwise("a", torch.arange(4), defer_launch=True)
     assert c._pending_lookups["a"] == 1 and not c._prepared_layerwise_loads
+
+
+def test_batched_mapping_source_has_no_negative_subscripts():
+    """Release wheels cythonize with wraparound=False: seq[-1] becomes OOB C indexing."""
+    source = (
+        Path(__file__).resolve().parents[1]
+        / "flexkv/integration/sglang/batch_restore.py"
+    )
+    tree = ast.parse(source.read_text(encoding="utf-8"))
+    negative = [
+        node.lineno
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Subscript)
+        and isinstance(node.slice, ast.UnaryOp)
+        and isinstance(node.slice.op, ast.USub)
+        and isinstance(node.slice.operand, ast.Constant)
+        and type(node.slice.operand.value) is int
+    ]
+    assert negative == [], f"Cython-unsafe negative subscripts at lines {negative}"

@@ -131,57 +131,9 @@ def _dsv4_layer_group_specs(groups) -> List[LayerGroupSpec]:
     return specs
 
 
-def _pack_dsv4_indexer_full_pages(
-    buffers: Sequence[torch.Tensor],
-    *,
-    full_page_size: int,
-    compress_ratio: int,
-    physical_page_size: int,
-) -> Tuple[List[torch.Tensor], int]:
-    """View indexer rows so one GPU row is one FlexKV (full) page.
-
-    V4.1 ratio-1/2 indexers page at 64 or 128 tokens, while FlexKV addresses
-    every main-KV group by the full ``page_size`` id. SGLang's PD path already
-    groups ``(full_page_size // ratio) / physical_page_size`` indexer rows
-    into one transfer item; this view lets the existing DSv4
-    ``LayerGroupSpec`` path do the same without a new transfer mode.
-
-    Returns ``(buffers, logical_tokens_per_full_page)``.
-    """
-    if compress_ratio < 1 or full_page_size % compress_ratio != 0:
-        raise RuntimeError(
-            f"FlexKV DSv4 indexer compress_ratio={compress_ratio} does not "
-            f"divide page_size={full_page_size}"
-        )
-    slots_per_full_page = full_page_size // compress_ratio
-    if physical_page_size < 1 or slots_per_full_page % physical_page_size != 0:
-        raise RuntimeError(
-            f"FlexKV DSv4 ratio-{compress_ratio} indexer page_size="
-            f"{physical_page_size} does not tile a full page of "
-            f"{slots_per_full_page} slots"
-        )
-    pages_per = slots_per_full_page // physical_page_size
-    if pages_per <= 1:
-        return list(buffers), slots_per_full_page
-    packed: List[torch.Tensor] = []
-    for buf in buffers:
-        if buf.ndim != 2:
-            raise RuntimeError(
-                "FlexKV DSv4 indexer buffers must be 2D page rows, "
-                f"got shape={tuple(buf.shape)}"
-            )
-        usable_rows = (buf.shape[0] // pages_per) * pages_per
-        if usable_rows == 0:
-            raise RuntimeError(
-                "FlexKV DSv4 indexer is shorter than one full page: "
-                f"rows={buf.shape[0]}, pages_per_full_page={pages_per}"
-            )
-        packed.append(
-            buf[:usable_rows].reshape(
-                usable_rows // pages_per, pages_per * buf.shape[1]
-            )
-        )
-    return packed, slots_per_full_page
+from flexkv.integration.sglang.direct_l3_publisher import (
+    pack_dsv4_indexer_full_pages as _pack_dsv4_indexer_full_pages,
+)
 
 
 @dataclass
@@ -520,6 +472,10 @@ class FlexKVConnector:
             logger.info("[FlexKV] draft cache modes=%s target_layers=%d transfer_layers=%d format=%s",
                         self._draft_cache_plan.modes, target_layers,
                         self._draft_cache_plan.transfer_layers, self.cache_format_namespace)
+        else:
+            self._maybe_bind_dsv4_full_only_namespace(
+                kvcache, sgl_model_config, server_args
+            )
         if self._swa_kv_pool is not None and self.cache_config.swa is not None:
             buffers = self._swa_kv_pool.kv_buffer
             snapshot_bytes = sum(
@@ -708,6 +664,77 @@ class FlexKVConnector:
             self._label,
             self.enable_layerwise,
             self._prefetch_enabled,
+        )
+
+    def _maybe_bind_dsv4_full_only_namespace(
+        self,
+        kvcache: Any,
+        sgl_model_config: Any,
+        server_args: Any,
+    ) -> None:
+        if not (
+            self.cache_format_namespace is None
+            and self._is_dsv4
+            and self._dsv4_layer_groups
+            and getattr(kvcache, "request_window", None) is not None
+            and self._swa_kv_pool is None
+        ):
+            return
+        from flexkv.integration.sglang.direct_l3_publisher import (
+            build_dsv4_full_groups,
+            extract_pool_kv_dtype,
+            full_cache_format_namespace,
+            full_layout_fingerprint,
+            resolve_kv_cache_dtype,
+        )
+        from flexkv.integration.sglang.weights_identity import weights_digest
+
+        resolved_dtype = resolve_kv_cache_dtype(
+            extract_pool_kv_dtype(kvcache),
+            getattr(sgl_model_config, "kv_cache_dtype", None),
+            getattr(server_args, "kv_cache_dtype", None),
+        )
+        if resolved_dtype is None:
+            logger.warning(
+                "[FlexKV] Cannot bind FULL-only DSv4 cache_format_namespace: "
+                "unresolved kv_cache_dtype (kvcache=%r, model_config=%r, server_args=%r)",
+                getattr(kvcache, "dtype", None),
+                getattr(sgl_model_config, "kv_cache_dtype", None),
+                getattr(server_args, "kv_cache_dtype", None),
+            )
+            return
+        try:
+            full_groups = build_dsv4_full_groups(
+                kvcache,
+                page_size=self.page_size,
+                allow_request_window=True,
+            )
+        except (AttributeError, KeyError, RuntimeError, TypeError, ValueError) as exc:
+            logger.warning(
+                "[FlexKV] Failed to bind FULL-only DSv4 cache_format_namespace "
+                "(dtype=%s): %s",
+                resolved_dtype,
+                exc,
+            )
+            return
+        model_path = getattr(server_args, "model_path", None)
+        generation = weights_digest(model_path)
+        fp = full_layout_fingerprint(
+            full_groups,
+            resolved_dtype,
+            page_size=self.page_size,
+            model_path=model_path,
+            revision=getattr(server_args, "revision", None),
+            weights_digest_str=generation,
+        )
+        self.cache_format_namespace = full_cache_format_namespace(
+            fp, weights_digest_str=generation
+        )
+        logger.info(
+            "[FlexKV] FULL-only DSv4 cache format=%s (dtype=%s groups=%d)",
+            self.cache_format_namespace,
+            resolved_dtype,
+            sum(1 for g in full_groups if g is not None),
         )
 
     def _new_op_context(
@@ -1840,6 +1867,26 @@ class FlexKVConnector:
             getattr(self._sync_ctx, "is_pp_active", True) is False
         )
 
+    def poll_store_events(self, ready_rids: List[str]) -> Tuple[List[str], List[str]]:
+        """Poll ordinary store completions and readiness in one fan-out."""
+        if self._async_store_ledger is not None:
+            raise RuntimeError("Async store ledger requires its own completion protocol")
+        self._drain_store_tails()
+        if not self._inflight_stores and self.skip_empty_store_completion_polls:
+            return [], self.sync_ready_store_rids(ready_rids, require_all_ranks=True)
+        completed, responses = self._collect_completed_stores()
+        ready = list(ready_rids) if self._sync_ctx.is_sync_leader else []
+        if self._sync_ctx.needs_sync:
+            frame = self._sync_ctx.scatter(
+                {"completed_rids": completed, "ready_rids": ready},
+                channel=FlexKVScatterChannel.STORE_EVENTS,
+            )
+            completed = frame["completed_rids"]
+            ready = frame["ready_rids"]
+        self._apply_completed_stores(completed, responses)
+        ready = self._agree_ready_store_rids(ready, ready_rids, require_all_ranks=True)
+        return completed, ready
+
     def sync_ready_store_rids(
         self, ready_rids: List[str], *, require_all_ranks: bool = False
     ) -> List[str]:
@@ -1850,6 +1897,13 @@ class FlexKVConnector:
                 payload,
                 channel=FlexKVScatterChannel.STORE_READY,
             )
+        return self._agree_ready_store_rids(
+            payload, ready_rids, require_all_ranks=require_all_ranks
+        )
+
+    def _agree_ready_store_rids(
+        self, payload: List[str], ready_rids: List[str], *, require_all_ranks: bool
+    ) -> List[str]:
         if require_all_ranks and payload and self._sync_ctx.needs_sync:
             ready = set(ready_rids)
             count = 0
@@ -1866,7 +1920,7 @@ class FlexKVConnector:
     def store_kv(
         self,
         rid: str,
-        token_ids: List[int],
+        token_ids: Sequence[int],
         kv_indices: torch.Tensor,
         sglang_req_id: Any = _SGLANG_REQ_ID_UNSET,
         namespace: Optional[List[str]] = None,
@@ -2296,6 +2350,16 @@ class FlexKVConnector:
         self._drain_store_tails()
         if not self._inflight_stores and self.skip_empty_store_completion_polls:
             return []
+        completed_rids, completed_by_rid = self._collect_completed_stores()
+        if self._sync_ctx.needs_sync:
+            completed_rids = self._sync_ctx.scatter(
+                completed_rids,
+                channel=FlexKVScatterChannel.STORE_COMPLETION,
+            )
+        self._apply_completed_stores(completed_rids, completed_by_rid)
+        return completed_rids
+
+    def _collect_completed_stores(self) -> Tuple[List[str], Dict[str, Any]]:
         completed_rids: List[str] = []
         completed_by_rid: Dict[str, Any] = {}
 
@@ -2332,12 +2396,11 @@ class FlexKVConnector:
                 rid = fk_to_rid[fk_tid]
                 completed_rids.append(rid)
                 completed_by_rid[rid] = response
+        return completed_rids, completed_by_rid
 
-        if self._sync_ctx.needs_sync:
-            completed_rids = self._sync_ctx.scatter(
-                completed_rids,
-                channel=FlexKVScatterChannel.STORE_COMPLETION,
-            )
+    def _apply_completed_stores(
+        self, completed_rids: List[str], completed_by_rid: Dict[str, Any]
+    ) -> None:
         for rid in completed_rids:
             fk_tid = self._inflight_stores.pop(rid, None)
             if fk_tid is None:
@@ -2358,7 +2421,6 @@ class FlexKVConnector:
                 )
             else:
                 getattr(self, "_inflight_store_contexts", {}).pop(rid, None)
-        return completed_rids
 
     def wait_store(self, rid: str, timeout: float = 30.0) -> bool:
         """Wait for GPU source safety; the collective sweep releases ownership.

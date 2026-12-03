@@ -244,3 +244,14 @@ def test_last_target_layer_fences_every_draft_depth():
     assert waits == [0, 2, 0, 1, 2, 3, 4, 5]
     module.DraftTransferCounter(counter, 6).wait_until(1)
     assert waits[-6:] == [0, 1, 2, 3, 4, 5]
+
+
+def test_draft_plan_isolates_fp8_fn_vs_fnuz_over_uint8_buffers():
+    def make_pair(logical_dtype):
+        t, d = mla(2, torch.uint8), mla(1, torch.uint8)
+        t.dtype = logical_dtype
+        d.dtype = logical_dtype
+        return plan(t, d, {"kv_cache_dtype": "fp8_e4m3"})
+
+    assert make_pair(torch.float8_e4m3fn).fingerprint != make_pair(torch.float8_e4m3fnuz).fingerprint
+    assert make_pair(torch.float8_e5m2).fingerprint != make_pair(torch.float8_e5m2fnuz).fingerprint
