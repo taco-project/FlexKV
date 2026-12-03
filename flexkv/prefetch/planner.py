@@ -262,9 +262,6 @@ class MooncakeChunkPlanner:
                   if parallel_bootstrap else
                   self._bootstrap_query_client if context.bootstrap else self._query_client)
         if client is None:
-            config = MooncakeStoreConfig.from_file(
-                self.engine.cache_config, override_global_segment_size=0
-            )
             setup_guards = getattr(self, "_client_setup_guards", None)
             if setup_guards is None:
                 setup_guards = self._client_setup_guards = {}
@@ -276,21 +273,42 @@ class MooncakeChunkPlanner:
             with self._bootstrap_clients_lock:
                 setup_guard = setup_guards.get(guard_key)
                 if setup_guard is None:
-                    setup_guard = type("_SetupGuard", (), {})()
+                    setup_guard = type("_SetupGuard", (), {"client": None})()
                     setup_guards[guard_key] = setup_guard
-            ok_init, created = run_client_bounded_metadata_rpc(
-                setup_guard,
-                lambda: MooncakeStoreClient(config, query_only=True),
-                timeout_s=rpc_timeout_s,
-            )
-            if not ok_init or created is None:
-                context.confirmed_cover_tokens = 0
-                context.checkpoints = ()
-                return sequence, 0
-            client = created
+                ready_client = getattr(setup_guard, "client", None)
+            if ready_client is not None:
+                client = ready_client
+            else:
+                config = MooncakeStoreConfig.from_file(
+                    self.engine.cache_config, override_global_segment_size=0
+                )
+
+                def _init_client(guard=setup_guard, cfg=config):
+                    created_client = MooncakeStoreClient(cfg, query_only=True)
+                    with self._bootstrap_clients_lock:
+                        guard.client = created_client
+                    return created_client
+
+                ok_init, created = run_client_bounded_metadata_rpc(
+                    setup_guard,
+                    _init_client,
+                    timeout_s=rpc_timeout_s,
+                )
+                with self._bootstrap_clients_lock:
+                    adopted = (
+                        created
+                        if (ok_init and created is not None)
+                        else getattr(setup_guard, "client", None)
+                    )
+                if adopted is None:
+                    context.confirmed_cover_tokens = 0
+                    context.checkpoints = ()
+                    return sequence, 0
+                client = adopted
             if parallel_bootstrap:
                 with self._bootstrap_clients_lock:
-                    self._bootstrap_clients.append(client)
+                    if client not in self._bootstrap_clients:
+                        self._bootstrap_clients.append(client)
                 self._bootstrap_client_local.client = client
             elif context.bootstrap:
                 self._bootstrap_query_client = client
@@ -686,6 +704,9 @@ class MooncakeChunkPlanner:
                 self._client_setup_guards.clear()
         for guard in setup_guards:
             close_client_bounded_metadata_rpc(guard)
+            late_client = getattr(guard, "client", None)
+            if late_client is not None:
+                close_client_bounded_metadata_rpc(late_client)
         for client in bootstrap_clients:
             close_client_bounded_metadata_rpc(client)
         self._bootstrap_executor.shutdown(wait=True, cancel_futures=True)

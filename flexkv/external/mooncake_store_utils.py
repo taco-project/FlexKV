@@ -1314,7 +1314,6 @@ class MooncakeStoreClient:
             self._prune_peer_ttl_locked(now_ns)
             quarantined = set(self._quarantined_peers)
             suspect = set(self._suspect_peers)
-            probing = set(getattr(self, "_suspect_probing_peers", ()))
 
         max_bytes = int(getattr(self, "_get_max_inflight_bytes", 0) or 0)
         eff_limit = (min(limit, max_bytes) if limit else max_bytes) if max_bytes > 0 else limit
@@ -1324,11 +1323,12 @@ class MooncakeStoreClient:
             peers = peer_map.get(key) or ()
             # Skip missing/unattributed keys and any key touching a quarantined
             # replica (the SDK selects replicas internally and could pick the dead one).
-            # For multi-replica keys, also skip if any replica is a suspect peer that
-            # already has an active probe in flight.
+            # For multi-replica keys, also skip if any replica is suspect because
+            # batch_get_into cannot pin a healthy replica and would bypass the
+            # single-peer suspect probe cap.
             if not peers or any(p in quarantined for p in peers):
                 continue
-            if len(peers) > 1 and any(p in probing for p in peers):
+            if len(peers) > 1 and any(p in suspect for p in peers):
                 continue
             group_key = peers[0] if len(peers) == 1 else ""
             peer_groups.setdefault(group_key, []).append(idx)
