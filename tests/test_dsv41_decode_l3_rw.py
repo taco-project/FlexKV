@@ -378,30 +378,31 @@ def test_distinct_data_plane_configs_keep_their_own_store(mooncake_sdk, field, v
 def test_mooncake_registry_watch_and_sdk_identity(mooncake_sdk, monkeypatch):
     cfg = MooncakeStoreConfig(master_addr="etcd://a:2379,b:2379", cluster_id="configured")
     alias = replace(cfg, master_addr="  etcd://b:2379/ , a:2379/ , etcd://a:2379  ",
-                    cluster_id="other", metadata_server=" P2PHANDSHAKE ")
+                    cluster_id="configured", metadata_server=" P2PHANDSHAKE ")
     first = MooncakeStoreClient(alias)
     assert mooncake_sdk.setup.call_args.args[1] == cfg.metadata_server
     assert mooncake_sdk.setup.call_args.args[6] == cfg.master_addr
-    monkeypatch.setenv("MC_STORE_CLUSTER_ID", "")
+    assert os.environ["MC_STORE_CLUSTER_ID"] == "configured"
     assert MooncakeStoreClient(cfg)._shared_entry is first._shared_entry
-    default = mooncake_store_utils.DEFAULT_CLUSTER_ID
-    assert (os.getpid(), mooncake_sdk, "etcd://", default) in mooncake_store_utils._shared_stores
-    monkeypatch.setenv("MC_STORE_CLUSTER_ID", default)
+    assert (os.getpid(), mooncake_sdk, "etcd://", "configured") in mooncake_store_utils._shared_stores
     assert MooncakeStoreClient(alias, query_only=True)._store is first._store
+    with pytest.raises(ValueError, match="conflicts with MC_STORE_CLUSTER_ID"):
+        MooncakeStoreClient(replace(cfg, cluster_id="other"))
     with pytest.raises(RuntimeError, match="already uses.*requested"):
         MooncakeStoreClient(replace(cfg, master_addr="etcd://other:2379"), query_only=True)
     with pytest.raises(RuntimeError, match="Incompatible MooncakeDistributedStore"):
         MooncakeStoreClient(replace(cfg, device_name="other"))
     monkeypatch.setenv("MC_STORE_CLUSTER_ID", "tenant")
-    tenant = MooncakeStoreClient(alias)
+    tenant_cfg = replace(cfg, cluster_id="tenant")
+    tenant = MooncakeStoreClient(replace(alias, cluster_id="tenant"))
     assert tenant._store is not first._store
-    assert MooncakeStoreClient(cfg)._store is tenant._store
+    assert MooncakeStoreClient(tenant_cfg)._store is tenant._store
 
     class OtherStore(mooncake_sdk):
         pass
 
     monkeypatch.setattr(sys.modules["mooncake.store"], "MooncakeDistributedStore", OtherStore)
-    assert type(MooncakeStoreClient(cfg, query_only=True)._store) is OtherStore
+    assert type(MooncakeStoreClient(tenant_cfg, query_only=True)._store) is OtherStore
     assert len(mooncake_sdk.instances) == 3
 
 
@@ -469,11 +470,11 @@ def test_connector_prepares_shared_decode_l3_store_with_rank_device(mooncake_sdk
         enable_dp_attention=True,
         tp_size=1, dp_size=1, pp_size=1, attn_cp_size=1,
     )
-    prepared = bridge._prepare_shared_decode_l3_store(server_args)
-    assert prepared is not None
+    bridge._decode_l3_store_owner = None
+    bridge._prepare_shared_decode_l3_store(server_args)
+    assert bridge._decode_l3_store_owner is not None
+    assert bridge._decode_l3_store_owner._get_closed
     query = MooncakeStoreClient(replace(cfg, device_name="ionic_0,ionic_1"), query_only=True)
-    prepared.shutdown_get_workers()
-    del prepared
     # Subsequent DecodeL3Writer/Reader using the same rank-resolved device reuses the store.
     worker = MooncakeStoreClient(replace(cfg, device_name="mlx5_3"))
     assert worker._store is query._store
@@ -492,14 +493,16 @@ def test_etcd_endpoints_and_per_target_readiness(mooncake_sdk, monkeypatch, sep)
     assert mooncake_sdk.setup.call_args.args[6] == canonical
     monkeypatch.setenv("MC_STORE_CLUSTER_ID", "tenant")
     port = cfg.master_metrics_port
-    for cluster, metrics_port in [("tenant/", port), ("other", port), ("other/", port + 1), ("other", port + 1)]:
+    for cluster, metrics_port in [("tenant/", port), ("", port + 1), ("tenant", port + 1)]:
         client = MooncakeStoreClient(replace(cfg, master_addr=canonical, cluster_id=cluster,
                                              master_metrics_port=metrics_port))
         assert client._shared_entry is first._shared_entry
+    with pytest.raises(ValueError, match="conflicts with MC_STORE_CLUSTER_ID"):
+        MooncakeStoreClient(replace(cfg, master_addr=canonical, cluster_id="other"))
     assert first._shared_entry.checked_targets == {
-        ("tenant", port, True), ("other", port, True), ("other", port + 1, True),
+        ("tenant", port, True), ("tenant", port + 1, True),
     }
-    assert MooncakeStoreClient.check_server.call_count == 3
+    assert MooncakeStoreClient.check_server.call_count == 2
     MooncakeStoreClient.warm_up.assert_called_once()
     mooncake_sdk.setup.assert_called_once()
     for value, expected in [("/", ""), ("tenant//", "tenant/")]:
