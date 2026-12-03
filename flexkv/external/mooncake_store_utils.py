@@ -20,8 +20,9 @@ from __future__ import annotations
 import os
 import math
 import threading
+import weakref
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
 from typing import Optional, Set, Union, Any, List, Tuple, TYPE_CHECKING
 
@@ -60,6 +61,19 @@ MASTER_VIEW_ADDRESS_FIELDS = (
     "leader",
     "master",
 )
+
+
+def _canonical_master_addr(master_addr: str) -> str:
+    tokens = [token.strip() for token in master_addr.replace(";", ",").split(",")]
+    prefix = "etcd://" if any(token.startswith("etcd://") for token in tokens) else ""
+    endpoints = {
+        token.removeprefix("etcd://").strip().rstrip("/") for token in tokens
+    }
+    return prefix + ",".join(sorted(endpoints - {""}))
+
+
+def _sdk_cluster_id() -> str:
+    return os.getenv("MC_STORE_CLUSTER_ID", "").removesuffix("/") or DEFAULT_CLUSTER_ID
 
 
 def _split_host_port(addr: str) -> Tuple[str, str]:
@@ -265,16 +279,73 @@ class MooncakeStoreConfig:
 # ---------------------------------------------------------------------------
 
 
+@dataclass
+class _SharedMooncakeStore:
+    store: Any
+    group: _SharedMooncakeStores
+    readiness_lock: threading.Lock = field(default_factory=threading.Lock)
+    checked_targets: set[tuple[str, int, bool]] = field(default_factory=set)
+    warmed_up: bool = False
+    buffer_lock: threading.Lock = field(default_factory=threading.Lock)
+    registered_buffers: dict[int, tuple[int, int]] = field(default_factory=dict)
+
+
+@dataclass
+class _SharedMooncakeStores:
+    cluster_id: str
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    data_stores: dict[tuple, weakref.ReferenceType[_SharedMooncakeStore]] = field(default_factory=dict)
+    # Keep the rpc_only entry discoverable even if a newer data store goes away.
+    query_store: Optional[weakref.ReferenceType[_SharedMooncakeStore]] = None
+
+    def live_entries(self) -> dict[tuple, _SharedMooncakeStore]:
+        # Caller holds lock. The newest live data store is preferred for queries.
+        entries = {}
+        rpc_only = self.query_store() if self.query_store is not None else None
+        if rpc_only is None:
+            self.query_store = None
+        else:
+            entries[("rpc_only",)] = rpc_only
+        for signature, ref in list(self.data_stores.items()):
+            entry = ref()
+            if entry is None:
+                del self.data_stores[signature]
+            else:
+                entries[signature] = entry
+        return entries
+
+
+_shared_stores: weakref.WeakValueDictionary[tuple, _SharedMooncakeStores] = weakref.WeakValueDictionary()
+_shared_stores_lock = threading.Lock()
+
+
+def _reset_shared_mooncake_stores_for_test() -> None:
+    with _shared_stores_lock:
+        _shared_stores.clear()
+
+
+def _reset_registry_lock_after_fork() -> None:
+    # A vanished parent thread may own the directory lock. PID-keyed entries
+    # ensure the child never touches a parent SDK object or its setup lock.
+    global _shared_stores_lock
+    _shared_stores_lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_registry_lock_after_fork)
+
+
 class MooncakeStoreClient:
     """
     Thin wrapper around ``mooncake.store.MooncakeDistributedStore`` that adds
     FlexKV-specific helpers (register_buffer, batch_put, batch_get, batch_exists).
 
-    The underlying store object is lazily created on first use to allow
-    pickling of the config across process boundaries.
+    Wrappers in one worker share the SDK store for a cluster. GET workers
+    and their concurrency limits belong to each wrapper.
     """
 
     def __init__(self, config: MooncakeStoreConfig, query_only: bool = False) -> None:
+        self._init_pid = os.getpid()
         self._config = config
         self._bw_limit_bps = float(os.getenv("FLEXKV_REMOTE_BW_LIMIT_MBPS", "0") or 0.0) * 1e6
         if not math.isfinite(self._bw_limit_bps) or self._bw_limit_bps < 0:
@@ -301,17 +372,12 @@ class MooncakeStoreClient:
             ThreadPoolExecutor(max_workers=self._get_concurrency, thread_name_prefix="flexkv-store-get")
             if self._get_concurrency > 1 else None
         )
-        self._store = None  # created lazily in setup()
+        self._store = None
+        self._shared_entry: Optional[_SharedMooncakeStore] = None
+        self._registered_buffers: dict[int, int] = {}
         self._is_setup = False
         self._query_only = query_only
         self.setup()
-        print("client setup done")
-        if not self._query_only:
-            self.check_server()
-            print("client check server done")
-        if not self._query_only:
-            # only warm up when not in query only mode
-            self.warm_up()
 
     def setup(self) -> None:
         """Initialise the underlying MooncakeDistributedStore.
@@ -320,6 +386,7 @@ class MooncakeStoreClient:
         Importing ``mooncake.store`` is deferred here so that processes that
         do not use the backend are not affected by the import cost.
         """
+        self._ensure_current_process()
         if self._is_setup:
             return
         try:
@@ -330,19 +397,86 @@ class MooncakeStoreClient:
                 "Install it with: pip install mooncake-store"
             ) from exc
 
+        entry = self._acquire_shared_entry(MooncakeDistributedStore)
+        with (nullcontext() if self._query_only else entry.readiness_lock):
+            self._shared_entry = entry
+            self._store = entry.store
+            try:
+                if not self._query_only:
+                    target = (
+                        self._cluster_id(), self._config.master_metrics_port,
+                        self._config.global_segment_size == 0,
+                    )
+                    if target not in entry.checked_targets:
+                        self.check_server()
+                        entry.checked_targets.add(target)
+                    if not entry.warmed_up:
+                        self.warm_up()
+                        entry.warmed_up = True
+            except BaseException:
+                self._store = self._shared_entry = None
+                del entry  # A retained readiness traceback must not keep the watch alive.
+                raise
+            self._is_setup = True
+
+    def _acquire_shared_entry(self, store_cls) -> _SharedMooncakeStore:
+        cfg = self._config
+        # The native SDK reads its cluster ID from the environment. The Python
+        # readiness probe separately uses _cluster_id(), which accepts a config override.
+        cluster_id = _sdk_cluster_id()
+        pid = os.getpid()
+        key = (pid, store_cls, _canonical_master_addr(cfg.master_addr), cluster_id)
+        with _shared_stores_lock:
+            group = _shared_stores.get(key)
+            if group is None:
+                group = _shared_stores[key] = _SharedMooncakeStores(cluster_id)
+
+        signature = (
+            cfg.metadata_server.strip(), cfg.protocol, cfg.device_name,
+            cfg.local_hostname, cfg.global_segment_size,
+        )
+        with group.lock:
+            if _sdk_cluster_id() != cluster_id:
+                raise RuntimeError("MC_STORE_CLUSTER_ID changed while acquiring the Mooncake store")
+            live = group.live_entries()
+            if self._query_only:
+                entry = next(reversed(live.values()), None)
+            else:
+                entry = live.get(signature)
+            if entry is not None:
+                return entry
+            if live:
+                message = (
+                    f"Incompatible MooncakeDistributedStore in PID {pid} for etcd watch prefix "
+                    f"{MASTER_VIEW_KEY_TEMPLATE.format(cluster_id=cluster_id)}: "
+                    f"existing={list(live)}, requested={signature}"
+                )
+                flexkv_logger.warning(message)
+                if os.getenv("FLEXKV_MOONCAKE_STRICT_SINGLE_CLIENT") == "1":
+                    raise RuntimeError(message)
+            entry = _SharedMooncakeStore(self._create_store(store_cls), group)
+            if _sdk_cluster_id() != cluster_id:
+                raise RuntimeError("MC_STORE_CLUSTER_ID changed during Mooncake store setup")
+            if self._query_only:
+                group.query_store = weakref.ref(entry)
+            else:
+                group.data_stores[signature] = weakref.ref(entry)
+            return entry
+
+    def _create_store(self, store_cls):
         cfg = self._config
         protocol = "rpc_only" if self._query_only else cfg.protocol
         global_segment_size = 0 if self._query_only else cfg.global_segment_size
         local_segment_size = 0 if self._query_only else DEFAULT_LOCAL_BUFFER_SIZE
-        self._store = MooncakeDistributedStore()
-        ret_code = self._store.setup(
+        store = store_cls()
+        ret_code = store.setup(
             cfg.local_hostname,  # 1: client_hostname
-            cfg.metadata_server,  # 2: metadata_server
+            cfg.metadata_server.strip(),  # 2: metadata_server
             global_segment_size,  # 3: global_segment_size
             local_segment_size,  # 4: local_buffer_size (16 MB SDK buffer)
             protocol,  # 5: protocol
             cfg.device_name,  # 6: device_name
-            cfg.master_addr,  # 7: master_server_address
+            _canonical_master_addr(cfg.master_addr),  # 7: master_server_address
             # cfg.enable_ssd_offload,       # 8: enable ssd offload
             # cfg.ssd_offload_path,         # 9: ssd offload path
         )
@@ -351,22 +485,22 @@ class MooncakeStoreClient:
                 f"[MooncakeStoreClient] MooncakeDistributedStore.setup() failed "
                 f"with error code: {ret_code}"
             )
-        self._is_setup = True
         flexkv_logger.info(
             "[MooncakeStoreClient] Store initialised: "
             f"master_addr={cfg.master_addr}, protocol={protocol}"
         )
+        return store
 
     def _cluster_id(self) -> str:
-        return (
-            self._config.cluster_id
-            or os.getenv("MC_STORE_CLUSTER_ID", "")
-            or DEFAULT_CLUSTER_ID
-        )
+        if self._config.cluster_id:
+            return self._config.cluster_id.removesuffix("/") or DEFAULT_CLUSTER_ID
+        if self._shared_entry is not None:
+            return self._shared_entry.group.cluster_id
+        return _sdk_cluster_id()
 
     def _etcd_endpoints(self) -> List[str]:
         """Return etcd base URLs when ``master_addr`` points at etcd, else []."""
-        raw = self._config.master_addr.strip()
+        raw = _canonical_master_addr(self._config.master_addr)
         if not raw:
             return []
         is_etcd = raw.startswith("etcd://")
@@ -391,7 +525,7 @@ class MooncakeStoreClient:
                 is_etcd = True
             endpoints.append(f"{scheme}://{hostport}")
 
-        return endpoints if is_etcd else []
+        return sorted(set(endpoints)) if is_etcd else []
 
     def _resolve_master_host(self) -> Optional[str]:
         """Resolve the host exposing the master metrics endpoint.
@@ -491,6 +625,7 @@ class MooncakeStoreClient:
             )
 
     def warm_up(self):
+        self._ensure_current_process()
         flexkv_logger.info(
             "[MooncakeStoreClient] Warmup the mooncake store server by writing a 4KB warmup value to the store."
         )
@@ -537,22 +672,27 @@ class MooncakeStoreClient:
             Byte size of the region.  Ignored when ``tensor_or_ptr`` is a tensor.
         """
         self._ensure_setup()
-        # TODO: we should ensure the tensor is BLOCKFIRST aligned
-        # assert
         if isinstance(tensor_or_ptr, torch.Tensor):
             ptr: int = tensor_or_ptr.data_ptr()
             size = tensor_or_ptr.numel() * tensor_or_ptr.element_size()
         else:
             ptr = int(tensor_or_ptr)
-        ret_code = self._store.register_buffer(ptr, size)
-        if ret_code != 0:
-            flexkv_logger.error(
-                f"[MooncakeStoreClient] register_buffer failed with error code: {ret_code}"
-            )
-            raise RuntimeError(
-                f"[MooncakeStoreClient] register_buffer failed "
-                f"with error code: {ret_code}"
-            )
+        entry = self._shared_entry
+        assert entry is not None
+        with entry.buffer_lock:
+            registered_size, owners = entry.registered_buffers.get(ptr, (size, 0))
+            if registered_size != size:
+                raise ValueError(f"Buffer 0x{ptr:x} already registered with size {registered_size}")
+            if ptr in self._registered_buffers:
+                return
+            if owners == 0:
+                ret_code = entry.store.register_buffer(ptr, size)
+                if ret_code != 0:
+                    message = f"[MooncakeStoreClient] register_buffer failed with error code: {ret_code}"
+                    flexkv_logger.error(message)
+                    raise RuntimeError(message)
+            entry.registered_buffers[ptr] = (size, owners + 1)
+            self._registered_buffers[ptr] = size
         flexkv_logger.info(
             f"[MooncakeStoreClient] Registered buffer ptr=0x{ptr:x} size={size}"
         )
@@ -564,15 +704,22 @@ class MooncakeStoreClient:
             ptr = buffer_or_ptr.data_ptr()
         else:
             ptr = int(buffer_or_ptr)
-        ret_code = self._store.unregister_buffer(ptr)
-        if ret_code != 0:
-            flexkv_logger.error(
-                f"[MooncakeStoreClient] unregister_buffer failed with error code: {ret_code}"
-            )
-            raise RuntimeError(
-                f"[MooncakeStoreClient] unregister_buffer failed "
-                f"with error code: {ret_code}"
-            )
+        entry = self._shared_entry
+        assert entry is not None
+        with entry.buffer_lock:
+            if ptr not in self._registered_buffers:
+                raise ValueError(f"Buffer 0x{ptr:x} is not registered by this client")
+            size, owners = entry.registered_buffers[ptr]
+            if owners == 1:
+                ret_code = entry.store.unregister_buffer(ptr)
+                if ret_code != 0:
+                    message = f"[MooncakeStoreClient] unregister_buffer failed with error code: {ret_code}"
+                    flexkv_logger.error(message)
+                    raise RuntimeError(message)
+                del entry.registered_buffers[ptr]
+            else:
+                entry.registered_buffers[ptr] = (size, owners - 1)
+            del self._registered_buffers[ptr]
         flexkv_logger.info(f"[MooncakeStoreClient] Unregistered buffer ptr=0x{ptr:x}")
 
     def put(self, key: str, buffer_ptr: int, buffer_size: int) -> bool:
@@ -597,6 +744,7 @@ class MooncakeStoreClient:
         buffer_ptrs: list[int],
         buffer_sizes: list[int],
     ) -> List[bool]:
+        self._ensure_setup()
         assert buffer_ptrs is not None and buffer_sizes is not None
         assert len(key_strs) == len(buffer_ptrs) == len(buffer_sizes)
 
@@ -640,6 +788,8 @@ class MooncakeStoreClient:
 
     def shutdown_get_workers(self) -> None:
         """Drain all SDK calls before the worker unregisters destination MRs."""
+        if self._init_pid != os.getpid():
+            return
         with self._get_lock:
             self._get_closed = True
             if self._get_executor is not None:
@@ -651,7 +801,11 @@ class MooncakeStoreClient:
     ) -> List[bool]:
         # Serialize outer callers too: the aggregate byte bound applies to this
         # client, rather than multiplying with concurrent batch_get invocations.
+        self._ensure_current_process()
         with self._get_lock:
+            if self._get_closed:
+                raise RuntimeError("Mooncake Get workers are closed")
+            self._ensure_setup()
             results = self._batch_get_bounded(key_strs, buffer_ptrs, buffer_sizes)
         if self._bw_limit_bps > 0:
             if not self._query_only:
@@ -675,9 +829,6 @@ class MooncakeStoreClient:
         All accepted futures drain even after an exception or submission error.
         Callers cannot recycle or publish their destination blocks early.
         """
-        if self._get_closed:
-            raise RuntimeError("Mooncake Get workers are closed")
-        self._ensure_setup()
         if not (len(key_strs) == len(buffer_ptrs) == len(buffer_sizes)):
             raise ValueError("Mooncake Get vector lengths differ")
         limit = self._config.max_get_batch_bytes
@@ -794,6 +945,7 @@ class MooncakeStoreClient:
         A single object larger than the configured budget is sent alone.
         This limits each SDK call; it does not retry failed writes.
         """
+        self._ensure_setup()
         if not (len(keys_strs) == len(buffer_ptrs) == len(buffer_sizes)):
             raise ValueError("Mooncake Put vector lengths differ")
         cap = int(os.environ.get("FLEXKV_MOONCAKE_PUT_BATCH_BYTES", "0"))
@@ -822,6 +974,7 @@ class MooncakeStoreClient:
         self, keys_strs: list[str], buffer_ptrs: list[int], buffer_sizes: list[int]
     ) -> List[int]:
         """Read multiple KV blocks from the store in one call."""
+        self._ensure_setup()
         return self._store.batch_get_into(keys_strs, buffer_ptrs, buffer_sizes)
 
     def batch_exists_impl(self, keys_strs: list[str]) -> List[int]:
@@ -832,13 +985,22 @@ class MooncakeStoreClient:
                 0  = key not found,
                 -1 = store error.
         """
+        self._ensure_setup()
         return self._store.batch_is_exist(keys_strs)
 
     def _check_success(self, results: List[int], is_set_operate: bool) -> List[bool]:
         # put: success when return == 0; get: success when return > 0 (bytes read)
         return [k_res == 0 if is_set_operate else k_res > 0 for k_res in results]
 
+    def _ensure_current_process(self) -> None:
+        if self._init_pid != os.getpid():
+            raise RuntimeError(
+                "MooncakeStoreClient cannot be reused across os.fork(); "
+                "create a new client in the child process"
+            )
+
     def _ensure_setup(self) -> None:
+        self._ensure_current_process()
         if not self._is_setup:
             raise RuntimeError(
                 "MooncakeStoreClient.setup() must be called before any I/O. "

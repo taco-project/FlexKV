@@ -11,7 +11,7 @@ import time
 from array import array
 from collections import Counter
 from contextlib import nullcontext
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -23,6 +23,7 @@ from flexkv.external.mooncake_store_keys import PoolKind, build_key
 from flexkv.external.mooncake_store_utils import (
     MooncakeStoreClient,
 )
+from .direct_l3_publisher import _DaemonProbeWorker
 from .dsv41_decode_l3_common import (
     PAGE,
     PageLayout,
@@ -44,6 +45,8 @@ DEFAULT_SWA_WINDOW = 128
 BACKPRESSURE_WAIT_S = 5.0
 DEFAULT_PROBE_TIMEOUT_S = 0.05
 DEFAULT_FINISH_WAIT_S = 0.25
+# Failed SDK unregistration leaves a raw pointer live for the process lifetime.
+_retained_registrations: list[tuple[MooncakeStoreClient, torch.Tensor]] = []
 
 
 @dataclass
@@ -103,6 +106,32 @@ class _StagedCapture:
     start: int = 0
     req: object = None
     req_finished: bool = False
+
+
+def _probe_prompt(client, ids, namespace, stop_event, probe_slots):
+    # This thread reads a stable prompt and never touches request/GPU state.
+    try:
+        if stop_event.is_set():
+            return 0, None
+        ids = np.asarray(ids, dtype=np.int64)
+        hasher = namespace_hasher(namespace)
+        hashes = gen_hashes(ids, PAGE, hasher)
+        keys = [build_key(int(h), PoolKind.KV) for h in hashes]
+        statuses = client.batch_exists_impl(keys)
+        if len(statuses) != len(keys):
+            return 0, None
+        hit = next((i for i, status in enumerate(statuses) if status != 1), len(keys))
+        if hit == 0:
+            return 0, None
+        if hit != len(hashes):
+            hasher = namespace_hasher(namespace)
+            hasher.update(ids[: hit * PAGE])
+        return hit, hasher
+    except Exception:
+        logger.exception("Decode L3 prompt probe failed; backfilling from GPU")
+        return 0, None
+    finally:
+        probe_slots.release()
 
 
 class DecodeL3Writer:
@@ -217,8 +246,11 @@ class DecodeL3Writer:
             self.free.put(slot)
         self.stats = Counter(mm_requests_recorded=0)
         self.lock = threading.Lock()
+        # Order capture submission and the close sentinel without blocking worker statistics.
+        self._capture_lock = threading.RLock()
         self._client_lock = threading.Lock()
-        self._probe_client_lock = threading.Lock()
+        self._teardown_lock = threading.Lock()
+        self._teardown_claimed = False
         self._stop_event = threading.Event()
         self._closed = False
         self.error = None
@@ -230,35 +262,42 @@ class DecodeL3Writer:
         # Prewarm Triton specializations before triton_load_watch marks serving started.
         self._prewarm_kernels()
 
+        self.probe_client = None
+        self.probes = None
+        self.probe_slots = None
         self.client = MooncakeStoreClient(store_cfg)
-        with self._client_lock:
+        try:
             self.client.register_buffer(self.host_storage)
-        if self.backfill_prompt:
-            # Dedicated RPC-only client for prompt probes so slow batch_put transfers
-            # and batch_exists lookups never block each other on a shared lock.
-            self.probe_client = MooncakeStoreClient(store_cfg, query_only=True)
-            self.probes = ThreadPoolExecutor(max_workers=1, thread_name_prefix="decode-l3-prefix")
-            self.probe_slots = threading.BoundedSemaphore(self.slots)
-        else:
-            self.probe_client = None
-            self.probes = None
-            self.probe_slots = None
-        self.thread = threading.Thread(target=self._write, daemon=True, name="decode-flexkv-l3")
-        self.thread.start()
-        logger.info(
-            "Decode L3 active: format=%s full_fp=%s export_swa=%s backfill_prompt=%s full=%d swa=%d "
-            "host_slots=%d gpu_slots=%d pinned_MiB=%.2f gpu_MiB=%.2f",
-            self.cache_format_namespace or "<raw-full-only>",
-            self.full_layout_fingerprint,
-            self.export_swa,
-            self.backfill_prompt,
-            self.full.size,
-            swa_bytes,
-            self.slots,
-            self.gpu_slots,
-            self.host_storage.nbytes / 2**20,
-            self.gpu_storage.nbytes / 2**20,
-        )
+            if self.backfill_prompt:
+                self.probe_slots = threading.BoundedSemaphore(self.slots)
+                self.probes = _DaemonProbeWorker(name="decode-l3-prefix")
+                self.probes.start()
+            self.thread = threading.Thread(target=self._write, daemon=True, name="decode-flexkv-l3")
+            self.thread.start()
+            logger.info(
+                "Decode L3 active: format=%s full_fp=%s export_swa=%s backfill_prompt=%s full=%d swa=%d "
+                "host_slots=%d gpu_slots=%d pinned_MiB=%.2f gpu_MiB=%.2f",
+                self.cache_format_namespace or "<raw-full-only>",
+                self.full_layout_fingerprint,
+                self.export_swa,
+                self.backfill_prompt,
+                self.full.size,
+                swa_bytes,
+                self.slots,
+                self.gpu_slots,
+                self.host_storage.nbytes / 2**20,
+                self.gpu_storage.nbytes / 2**20,
+            )
+        except BaseException:
+            self._closed = True
+            self._stop_event.set()
+            self.pending.put(None)
+            try:
+                if self.probes is not None:
+                    self.probes.shutdown(wait=True)
+            finally:
+                self._teardown_client()
+            raise
 
     def _allocate_staging(self):
         self.max_valid_flags = TAIL_PACK_MAX_FULL * 2
@@ -293,37 +332,54 @@ class DecodeL3Writer:
                 self.swa.gather(dummy_row, self.gpu[0, : self.swa.size], dummy_valid)
         self.gather_stream.synchronize()
 
+    def _teardown_client(self):
+        with self._teardown_lock:
+            if self._teardown_claimed:
+                return
+            self._teardown_claimed = True
+            try:
+                if self.host_storage.data_ptr() in self.client._registered_buffers:
+                    with self._client_lock:
+                        self.client.unregister_buffer(self.host_storage)
+            except BaseException:
+                _retained_registrations.append((self.client, self.host_storage))
+                logger.exception("Decode L3 buffer unregistration failed")
+            finally:
+                try:
+                    self.client.shutdown_get_workers()
+                except Exception:
+                    logger.exception("Decode L3 GET worker shutdown failed")
+
     def close(self):
         with self.lock:
             if self._closed:
                 return
             self._closed = True
             self.enabled = False
-        self._stop_event.set()
-        if getattr(self, "_step_active", False):
-            self.finish_step()
-        # Cancel queued probes without blocking shutdown behind a wedged Store RPC;
-        # drain the write worker first so accepted snapshots finish cleanly.
-        if self.probes is not None:
-            self.probes.shutdown(wait=False, cancel_futures=True)
-        self.pending.put(None)
-        self.thread.join(timeout=10.0)
         try:
-            if self.strict and self.error:
-                raise RuntimeError(f"Decode L3 drain failed: {self.error}")
+            with self._capture_lock:
+                try:
+                    self.finish_step()
+                finally:
+                    self._stop_event.set()
+                    self.pending.put(None)
         finally:
+            if self.probes is not None:
+                self.probes.shutdown(wait=False, cancel_futures=True)
+            self.thread.join(timeout=10.0)
+            timed_out = self.thread.is_alive()
             try:
                 self.gather_stream.synchronize()
                 self.stream.synchronize()
             except Exception:
                 logger.exception("Decode L3 stream sync failed during close")
-            if not self.thread.is_alive():
-                try:
-                    with self._client_lock:
-                        self.client.unregister_buffer(self.host_storage)
-                        self.client.shutdown_get_workers()
-                except Exception:
-                    logger.exception("Decode L3 client teardown failed during close")
+            finally:
+                if not self.thread.is_alive():
+                    self._teardown_client()
+            if self.strict and timed_out:
+                raise RuntimeError("Decode L3 drain timed out with worker still active")
+        if self.strict and self.error:
+            raise RuntimeError(f"Decode L3 drain failed: {self.error}")
 
     def snapshot(self):
         with self.lock:
@@ -440,12 +496,9 @@ class DecodeL3Writer:
     _hasher = staticmethod(namespace_hasher)
 
     def _batch_exists(self, keys: list[str]) -> list[int]:
+        # Metadata RPCs use no registered buffers and may overlap PUT and teardown.
         query_client = getattr(self, "probe_client", None) or self.client
-        lock = getattr(self, "_probe_client_lock", None) or getattr(self, "_client_lock", None)
-        if lock is None:
-            return query_client.batch_exists_impl(keys)
-        with lock:
-            return query_client.batch_exists_impl(keys)
+        return query_client.batch_exists_impl(keys)
 
     def _batch_put(self, keys: list[str], ptrs: list[int], sizes: list[int]) -> list[bool]:
         client_lock = getattr(self, "_client_lock", None)
@@ -453,31 +506,6 @@ class DecodeL3Writer:
             return self.client.batch_put(keys, ptrs, sizes)
         with client_lock:
             return self.client.batch_put(keys, ptrs, sizes)
-
-    def _probe_prompt(self, ids, namespace):
-        # This thread reads a stable prompt and never touches request/GPU state.
-        try:
-            if getattr(self, "_stop_event", None) is not None and self._stop_event.is_set():
-                return 0, None
-            ids = np.asarray(ids, dtype=np.int64)
-            hasher = self._hasher(namespace)
-            hashes = gen_hashes(ids, PAGE, hasher)
-            keys = [build_key(int(h), PoolKind.KV) for h in hashes]
-            statuses = self._batch_exists(keys)
-            if len(statuses) != len(keys):
-                return 0, None
-            hit = next((i for i, status in enumerate(statuses) if status != 1), len(keys))
-            if hit == 0:
-                return 0, None
-            if hit != len(hashes):
-                hasher = self._hasher(namespace)
-                hasher.update(ids[: hit * PAGE])
-            return hit, hasher
-        except Exception:
-            logger.exception("Decode L3 prompt probe failed; backfilling from GPU")
-            return 0, None
-        finally:
-            self.probe_slots.release()
 
     @staticmethod
     def _is_req_finished(req) -> bool:
@@ -500,12 +528,14 @@ class DecodeL3Writer:
         self._step_copy_done = copy_done
 
     def finish_step(self) -> None:
-        if not getattr(self, "_step_active", False):
-            return
-        if self._step_captures:
-            self._flush_pending_step_captures()
-        self._step_copy_done = None
-        self._step_active = False
+        with self._capture_lock:
+            if not self._step_active or self._stop_event.is_set():
+                return
+            try:
+                self._flush_pending_step_captures()
+            finally:
+                self._step_copy_done = None
+                self._step_active = False
 
     def _submit_prompt_probe(self, req, prefix: Prefix, prompt_pages: int) -> bool:
         if (
@@ -514,6 +544,7 @@ class DecodeL3Writer:
             or prefix.probe is not None
             or getattr(self, "probes", None) is None
             or getattr(self, "probe_slots", None) is None
+            or self._stop_event.is_set()
         ):
             return False
         if not self.probe_slots.acquire(blocking=False):
@@ -522,14 +553,18 @@ class DecodeL3Writer:
         try:
             prefix.probe_deadline = time.monotonic() + timeout_s
             prefix.probe = self.probes.submit(
-                self._probe_prompt,
+                _probe_prompt,
+                self.client,
                 array("q", req.origin_input_ids[: prompt_pages * PAGE]),
                 prefix.namespace,
+                self._stop_event,
+                self.probe_slots,
             )
             return True
         except Exception:
             self.probe_slots.release()
-            logger.exception("Failed to submit Decode L3 prompt probe")
+            if not self._stop_event.is_set():
+                logger.exception("Failed to submit Decode L3 prompt probe")
             return False
 
     def _resolve_probe_if_ready(self, prefix: Prefix, *, req_finished: bool, crossed_prompt: bool) -> bool:
@@ -873,11 +908,15 @@ class DecodeL3Writer:
         )
 
     def _flush_staged_captures(self, captures: list[_StagedCapture], *, copy_done=None) -> None:
-        try:
-            self._execute_capture_chunk(captures, copy_done=copy_done)
-        except Exception as exc:
-            self.free.put(captures[0].slot)
-            self._disable_on_error(str(exc), exc)
+        with self._capture_lock:
+            if self._stop_event.is_set():
+                self.free.put(captures[0].slot)
+                return
+            try:
+                self._execute_capture_chunk(captures, copy_done=copy_done)
+            except Exception as exc:
+                self.free.put(captures[0].slot)
+                self._disable_on_error(str(exc), exc)
 
     def _execute_capture_chunk(self, chunk: list[_StagedCapture], *, copy_done=None) -> None:
         gslot = self._next_gpu_slot()
@@ -1264,3 +1303,6 @@ class DecodeL3Writer:
                     with self.lock:
                         self.stats["pending"] = max(0, self.stats["pending"] - 1)
                     self.free.put(job.slot)
+        finally:
+            if self._closed:
+                self._teardown_client()

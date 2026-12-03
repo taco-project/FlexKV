@@ -1,16 +1,24 @@
 """Byte-level Store and allocator ownership contracts, without an SGLang runtime."""
 
 import ctypes
+import errno
 import fcntl
+import gc
 import json
+import os
 import queue
 import re
+import signal
 import subprocess
 import sys
 import threading
 import time
+import traceback
+import weakref
 from array import array
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -22,6 +30,7 @@ import xxhash
 
 from flexkv.common.block import SequenceMeta
 from flexkv.external.mooncake_store_keys import PoolKind, build_key
+from flexkv.external import mooncake_store_utils
 from flexkv.external.mooncake_store_utils import MooncakeStoreClient, MooncakeStoreConfig
 from flexkv.integration.sglang import (
     DecodeL3Reader,
@@ -33,7 +42,7 @@ from flexkv.integration.sglang import (
     try_compute_full_cache_namespace,
 )
 from flexkv.integration.sglang.decode_l3_cost_model import DecodeL3CostModel
-from flexkv.integration.sglang.decode_l3_writer import Transfer
+from flexkv.integration.sglang.decode_l3_writer import Prefix, Transfer
 from flexkv.integration.sglang.dsv41_decode_l3_common import (
     MM_PAD_MAX_VALUE,
     MM_PAD_SHIFT_VALUE,
@@ -54,6 +63,7 @@ class MemoryStore(MooncakeStoreClient):
         self._get_executor = None
         self._config = MooncakeStoreConfig(global_segment_size=0)
         self._is_setup = True
+        self._init_pid = os.getpid()
         self._bw_limit_bps = 0
         self.data = {}
         self.waves = []
@@ -184,6 +194,797 @@ def until(fn):
     while not fn():
         assert time.monotonic() < deadline
         time.sleep(0.001)
+
+
+@pytest.fixture
+def mooncake_sdk(monkeypatch):
+    """Fake the native SDK boundary, keeping the real client and buffer lifetimes."""
+
+    class Store:
+        instances = []
+        setup = Mock(return_value=0)
+
+        def __init__(self):
+            self.instances.append(self)
+            self.buffers = {}
+            self.data = {}
+
+        def register_buffer(self, ptr, size):
+            assert ptr not in self.buffers
+            self.buffers[ptr] = size
+            return 0
+
+        def unregister_buffer(self, ptr):
+            del self.buffers[ptr]
+            return 0
+
+        def batch_is_exist(self, keys):
+            return [int(key in self.data) for key in keys]
+
+        def batch_put_from(self, keys, ptrs, sizes):
+            for key, ptr, size in zip(keys, ptrs, sizes, strict=True):
+                assert size <= self.buffers[ptr]
+                self.data[key] = ctypes.string_at(ptr, size)
+            return [0] * len(keys)
+
+        def batch_get_into(self, keys, ptrs, sizes):
+            for key, ptr, size in zip(keys, ptrs, sizes, strict=True):
+                assert len(self.data[key]) == size <= self.buffers[ptr]
+                ctypes.memmove(ptr, self.data[key], size)
+            return sizes
+
+    monkeypatch.setitem(sys.modules, "mooncake.store", SimpleNamespace(MooncakeDistributedStore=Store))
+    monkeypatch.delenv("MC_STORE_CLUSTER_ID", raising=False)
+    monkeypatch.delenv("FLEXKV_MOONCAKE_STRICT_SINGLE_CLIENT", raising=False)
+    mooncake_store_utils._reset_shared_mooncake_stores_for_test()
+    monkeypatch.setattr(MooncakeStoreClient, "check_server", Mock())
+    monkeypatch.setattr(MooncakeStoreClient, "warm_up", Mock())
+    yield Store
+    mooncake_store_utils._reset_shared_mooncake_stores_for_test()
+
+
+@pytest.mark.parametrize("stage", ["check_server", "warm_up"])
+def test_concurrent_mooncake_clients_share_initialized_store(mooncake_sdk, stage):
+    cfg = MooncakeStoreConfig(global_segment_size=0)
+    warming, release = threading.Event(), threading.Event()
+
+    def slow_readiness():
+        if not warming.is_set():
+            warming.set()
+            assert release.wait(5)
+
+    getattr(MooncakeStoreClient, stage).side_effect = slow_readiness
+    with ThreadPoolExecutor(4) as workers:
+        first = workers.submit(MooncakeStoreClient, cfg)
+        try:
+            assert warming.wait(3)
+            second = workers.submit(MooncakeStoreClient, replace(cfg, get_concurrency=2))
+            query = workers.submit(MooncakeStoreClient, cfg, query_only=True)
+            assert query.result(timeout=3).batch_exists_impl(["missing"]) == [0]
+            # An incompatible data store in the same watch group can also initialize.
+            other = workers.submit(MooncakeStoreClient, replace(cfg, device_name="other"))
+            other_store = other.result(timeout=3)._store
+            assert not second.done()
+        finally:
+            release.set()
+        data = first.result()
+        peer = second.result()
+        assert data._store is peer._store is query.result()._store
+        assert data._store is not other_store
+        assert len(mooncake_sdk.instances) == mooncake_sdk.setup.call_count == 2
+        assert MooncakeStoreClient.check_server.call_count == MooncakeStoreClient.warm_up.call_count == 2
+        peer.shutdown_get_workers()
+
+
+@pytest.mark.parametrize("failure", ["setup", "check_server", "warm_up"])
+def test_failed_mooncake_initialization_is_retried(mooncake_sdk, failure):
+    cfg = MooncakeStoreConfig(global_segment_size=0)
+    if failure == "setup":
+        mooncake_sdk.setup.side_effect = [1, 0]
+    else:
+        hook = getattr(MooncakeStoreClient, failure)
+
+        def fail_once():
+            if hook.call_count == 1:
+                raise RuntimeError(failure)
+
+        hook.side_effect = fail_once
+    failed = MooncakeStoreClient.__new__(MooncakeStoreClient)
+    with pytest.raises(RuntimeError, match=failure):
+        failed.__init__(cfg)
+    assert failed._store is failed._shared_entry is None and not failed._is_setup
+    abandoned = weakref.ref(mooncake_sdk.instances.pop())
+    gc.collect()
+    assert abandoned() is None
+    assert not mooncake_store_utils._shared_stores
+    client = MooncakeStoreClient(cfg)
+    assert MooncakeStoreClient(cfg)._store is client._store is mooncake_sdk.instances[-1]
+    assert mooncake_sdk.setup.call_count == 2
+    assert MooncakeStoreClient.check_server.call_count == (1 if failure == "setup" else 2)
+    assert MooncakeStoreClient.warm_up.call_count == (2 if failure == "warm_up" else 1)
+    entry = weakref.ref(client._shared_entry)
+    del client
+    gc.collect()
+    assert entry() is None
+
+
+@pytest.mark.parametrize("failure", ["check_server", "warm_up"])
+@pytest.mark.parametrize("keep_owner", [True, False])
+def test_readiness_retry_reuses_live_entry(mooncake_sdk, failure, keep_owner):
+    cfg = MooncakeStoreConfig()
+    query = None
+
+    def fail_once():
+        nonlocal query
+        if hook.call_count == 1:
+            if keep_owner:
+                query = MooncakeStoreClient(cfg, query_only=True)
+            raise RuntimeError(failure)
+
+    hook = getattr(MooncakeStoreClient, failure)
+    hook.side_effect = fail_once
+    with pytest.raises(RuntimeError, match=failure) as error:
+        MooncakeStoreClient(cfg)
+    assert error.value is not None  # Keep the traceback alive across collection.
+    gc.collect()
+    client = MooncakeStoreClient(cfg)
+    if keep_owner:
+        assert client._shared_entry is query._shared_entry
+        mooncake_sdk.setup.assert_called_once()
+        assert MooncakeStoreClient.check_server.call_count == (2 if failure == "check_server" else 1)
+    else:
+        assert mooncake_sdk.setup.call_count == 2
+        assert MooncakeStoreClient.check_server.call_count == 2
+    assert hook.call_count == 2
+
+
+def test_rpc_only_store_promotes_for_future_clients(mooncake_sdk, monkeypatch):
+    warning = Mock()
+    monkeypatch.setattr(mooncake_store_utils.flexkv_logger, "warning", warning)
+    cfg = MooncakeStoreConfig(global_segment_size=0)
+    rpc = MooncakeStoreClient(cfg, query_only=True)
+    assert rpc._store is MooncakeStoreClient(cfg, query_only=True)._store
+    assert mooncake_sdk.setup.call_args.args[2:5] == (0, 0, "rpc_only")
+    MooncakeStoreClient.check_server.assert_not_called()
+    MooncakeStoreClient.warm_up.assert_not_called()
+    data = MooncakeStoreClient(cfg)
+    assert data._store is not rpc._store
+    assert MooncakeStoreClient(cfg, query_only=True)._store is MooncakeStoreClient(cfg)._store is data._store
+    assert len(mooncake_sdk.instances) == mooncake_sdk.setup.call_count == 2
+    warning.assert_called_once()
+    template, *args = warning.call_args.args
+    message = template % tuple(args)
+    assert "Incompatible MooncakeDistributedStore" in message
+    assert "rpc_only" in message and "requested=" in message
+    assert f"mooncake-store/{mooncake_store_utils.DEFAULT_CLUSTER_ID}/master_view" in message
+
+
+@pytest.mark.parametrize("field,value", [
+    ("metadata_server", "other"), ("protocol", "tcp"), ("device_name", "nic1,nic0"),
+    ("local_hostname", "host2"), ("global_segment_size", 4096),
+])
+def test_distinct_data_plane_configs_keep_their_own_store(mooncake_sdk, field, value):
+    cfg = MooncakeStoreConfig(global_segment_size=0, device_name="nic0,nic1")
+    other_cfg = replace(cfg, **{field: value})
+    first, other = MooncakeStoreClient(cfg), MooncakeStoreClient(other_cfg)
+    assert first._store is not other._store
+    assert MooncakeStoreClient(cfg)._store is first._store
+    assert MooncakeStoreClient(other_cfg)._store is other._store
+    assert len(mooncake_sdk.instances) == 2
+
+
+def test_mooncake_registry_watch_and_sdk_identity(mooncake_sdk, monkeypatch):
+    cfg = MooncakeStoreConfig(master_addr="etcd://a:2379,b:2379", cluster_id="configured")
+    alias = replace(cfg, master_addr="  etcd://b:2379/ , a:2379/ , etcd://a:2379  ",
+                    cluster_id="other", metadata_server=" P2PHANDSHAKE ")
+    first = MooncakeStoreClient(alias)
+    assert mooncake_sdk.setup.call_args.args[1] == cfg.metadata_server
+    assert mooncake_sdk.setup.call_args.args[6] == cfg.master_addr
+    monkeypatch.setenv("MC_STORE_CLUSTER_ID", "")
+    assert MooncakeStoreClient(cfg)._shared_entry is first._shared_entry
+    default = mooncake_store_utils.DEFAULT_CLUSTER_ID
+    assert (os.getpid(), mooncake_sdk, cfg.master_addr, default) in mooncake_store_utils._shared_stores
+    monkeypatch.setenv("MC_STORE_CLUSTER_ID", default)
+    assert MooncakeStoreClient(alias, query_only=True)._store is first._store
+    monkeypatch.setenv("MC_STORE_CLUSTER_ID", "tenant")
+    tenant = MooncakeStoreClient(alias)
+    assert tenant._store is not first._store
+    assert MooncakeStoreClient(cfg)._store is tenant._store
+
+    class OtherStore(mooncake_sdk):
+        pass
+
+    monkeypatch.setattr(sys.modules["mooncake.store"], "MooncakeDistributedStore", OtherStore)
+    assert type(MooncakeStoreClient(cfg, query_only=True)._store) is OtherStore
+    assert len(mooncake_sdk.instances) == 3
+
+
+@pytest.mark.parametrize("sep", [",", ";"])
+def test_etcd_endpoints_and_per_target_readiness(mooncake_sdk, monkeypatch, sep):
+    addr = sep.join(("etcd://b:2379/", "etcd://a:2379", "b:2379"))
+    cfg = MooncakeStoreConfig(master_addr=addr, global_segment_size=0)
+    monkeypatch.setenv("MC_STORE_CLUSTER_ID", "tenant/")
+    first = MooncakeStoreClient(cfg)
+    assert first._etcd_endpoints() == ["http://a:2379", "http://b:2379"]
+    canonical = "etcd://a:2379,b:2379"
+    assert mooncake_sdk.setup.call_args.args[6] == canonical
+    monkeypatch.setenv("MC_STORE_CLUSTER_ID", "tenant")
+    port = cfg.master_metrics_port
+    for cluster, metrics_port in [("tenant/", port), ("other", port), ("other/", port + 1), ("other", port + 1)]:
+        client = MooncakeStoreClient(replace(cfg, master_addr=canonical, cluster_id=cluster,
+                                             master_metrics_port=metrics_port))
+        assert client._shared_entry is first._shared_entry
+    assert first._shared_entry.checked_targets == {
+        ("tenant", port, True), ("other", port, True), ("other", port + 1, True),
+    }
+    assert MooncakeStoreClient.check_server.call_count == 3
+    MooncakeStoreClient.warm_up.assert_called_once()
+    mooncake_sdk.setup.assert_called_once()
+    for value, expected in [("/", mooncake_store_utils.DEFAULT_CLUSTER_ID), ("tenant//", "tenant/")]:
+        monkeypatch.setenv("MC_STORE_CLUSTER_ID", value)
+        assert mooncake_store_utils._sdk_cluster_id() == expected
+
+
+def test_env_change_cannot_reuse_or_publish_a_miskeyed_store(mooncake_sdk, monkeypatch):
+    cfg = MooncakeStoreConfig()
+    first = MooncakeStoreClient(cfg)
+    read_id = mooncake_store_utils._sdk_cluster_id
+
+    def change_after_key_read():
+        cluster = read_id()
+        monkeypatch.setenv("MC_STORE_CLUSTER_ID", "new")
+        return cluster
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mooncake_store_utils, "_sdk_cluster_id", change_after_key_read)
+        with pytest.raises(RuntimeError, match="MC_STORE_CLUSTER_ID changed"):
+            MooncakeStoreClient(cfg, query_only=True)
+    mooncake_sdk.setup.assert_called_once()
+
+    def change_during_setup(*args):
+        monkeypatch.setenv("MC_STORE_CLUSTER_ID", "third")
+        return 0
+
+    mooncake_sdk.setup.side_effect = change_during_setup
+    with pytest.raises(RuntimeError, match="MC_STORE_CLUSTER_ID changed"):
+        MooncakeStoreClient(cfg)
+    mooncake_sdk.setup.side_effect = None
+    monkeypatch.setenv("MC_STORE_CLUSTER_ID", "new")
+    retry = MooncakeStoreClient(cfg)
+    assert retry._store is not first._store
+    assert mooncake_sdk.setup.call_count == 3
+
+
+def test_shared_buffer_registration_ownership_and_retry(mooncake_sdk, monkeypatch):
+    cfg = MooncakeStoreConfig()
+    clients = [MooncakeStoreClient(cfg) for _ in range(2)]
+    first, last = clients
+    store = first._store
+    register = Mock(wraps=store.register_buffer)
+    unregister = Mock(wraps=store.unregister_buffer)
+    monkeypatch.setattr(store, "register_buffer", register)
+    monkeypatch.setattr(store, "unregister_buffer", unregister)
+    tensor = torch.empty(8, dtype=torch.uint8)
+    ptr = tensor.data_ptr()
+    with ThreadPoolExecutor(2) as pool:
+        futures = [pool.submit(client.register_buffer, tensor) for client in clients]
+        for future in futures:
+            future.result(timeout=3)
+    first.register_buffer(ptr, 8)
+    with pytest.raises(ValueError, match="size"):
+        last.register_buffer(ptr, 4)
+    register.assert_called_once_with(ptr, 8)
+    shared = first._shared_entry.registered_buffers
+    assert shared == {ptr: (8, 2)}
+    first.unregister_buffer(tensor)
+    with pytest.raises(ValueError, match="not registered by this client"):
+        first.unregister_buffer(ptr)
+    unregister.assert_not_called()
+    unregister.return_value = 1
+    with pytest.raises(RuntimeError, match="unregister_buffer failed"):
+        last.unregister_buffer(ptr)
+    assert shared == {ptr: (8, 1)} and last._registered_buffers == {ptr: 8}
+    assert store.buffers == {ptr: 8}
+    unregister.side_effect = mooncake_sdk.unregister_buffer.__get__(store)
+    last.unregister_buffer(ptr)
+    assert not (store.buffers or shared or last._registered_buffers)
+
+
+def test_warmup_rejects_inherited_pid_before_sdk_io(monkeypatch):
+    monkeypatch.setattr(MooncakeStoreClient, "setup", lambda self: None)
+    client = MooncakeStoreClient(MooncakeStoreConfig())
+    monkeypatch.setattr(os, "getpid", lambda: client._init_pid + 1)
+    with pytest.raises(RuntimeError, match="fork"):
+        client.warm_up()
+
+
+@pytest.mark.parametrize("query_only", [False, True])
+def test_strict_single_client_and_weakref_reclamation(mooncake_sdk, monkeypatch, query_only):
+    monkeypatch.setenv("FLEXKV_MOONCAKE_STRICT_SINGLE_CLIENT", "1")
+    cfg = MooncakeStoreConfig()
+    first = MooncakeStoreClient(cfg, query_only=query_only)
+    query = MooncakeStoreClient(cfg, query_only=True)
+    assert query._shared_entry is first._shared_entry
+    other_cfg = replace(cfg, metadata_server="other")
+    del first
+    with pytest.raises(RuntimeError, match="incompatible|Incompatible"):
+        MooncakeStoreClient(other_cfg)
+    mooncake_sdk.setup.assert_called_once()
+    entry, store = weakref.ref(query._shared_entry), weakref.ref(query._store)
+    mooncake_sdk.instances.clear()
+    del query
+    gc.collect()
+    assert entry() is store() is None
+    assert not mooncake_store_utils._shared_stores
+    other = MooncakeStoreClient(other_cfg)
+    assert MooncakeStoreClient(cfg, query_only=True)._store is other._store
+    assert mooncake_sdk.setup.call_count == 2
+
+
+def test_query_falls_back_to_a_live_store_after_preferred_store_expires(mooncake_sdk, monkeypatch):
+    cfg = MooncakeStoreConfig()
+    rpc = MooncakeStoreClient(cfg, query_only=True)
+    first = MooncakeStoreClient(cfg)
+    second = MooncakeStoreClient(replace(cfg, device_name="other"))
+    assert MooncakeStoreClient(cfg, query_only=True)._store is second._store
+    monkeypatch.setenv("FLEXKV_MOONCAKE_STRICT_SINGLE_CLIENT", "1")
+    del second
+    assert MooncakeStoreClient(cfg, query_only=True)._store is first._store
+    del first
+    assert MooncakeStoreClient(cfg, query_only=True)._store is rpc._store
+    assert not rpc._shared_entry.group.data_stores
+    with pytest.raises(RuntimeError, match="rpc_only"):
+        MooncakeStoreClient(cfg)
+    assert mooncake_sdk.setup.call_count == 3
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires os.fork")
+def test_fork_rejects_inherited_client_and_creates_new_client_under_parent_locks(mooncake_sdk):
+    cfg = MooncakeStoreConfig()
+    parent = MooncakeStoreClient(cfg)
+    with mooncake_store_utils._shared_stores_lock, parent._get_lock:
+        pid = os.fork()
+        if pid == 0:
+            try:
+                signal.alarm(5)  # Bound a regression on either inherited lock.
+                child = MooncakeStoreClient(cfg)
+                assert child._store is not parent._store and mooncake_sdk.setup.call_count == 2
+                assert child.batch_get([], [], []) == []
+                for method, args in (
+                    (parent.setup, ()), (parent._ensure_setup, ()), (parent.batch_exists_impl, ([],)),
+                    (parent.zero_copy_put_impl, ([], [], [])), (parent.zero_copy_get_impl, ([], [], [])),
+                    (parent.register_buffer, (1, 1)), (parent.unregister_buffer, (1,)),
+                    (parent.batch_put, ([], [], [])), (parent.batch_get, ([], [], [])),
+                ):
+                    with pytest.raises(RuntimeError) as error:
+                        method(*args)
+                    assert str(error.value) == (
+                        "MooncakeStoreClient cannot be reused across os.fork(); "
+                        "create a new client in the child process"
+                    )
+                # Shutdown must avoid touching the inherited GET lock. An
+                # unfinished parent setup must also reject reuse in the child.
+                parent.shutdown_get_workers()
+                assert not parent._get_closed
+                parent._is_setup = False
+                with pytest.raises(RuntimeError, match="fork"):
+                    parent.setup()
+                with pytest.raises(RuntimeError, match="fork"):
+                    parent._ensure_setup()
+                child.shutdown_get_workers()
+            except BaseException:
+                traceback.print_exc()
+                os._exit(1)
+            os._exit(0)
+        _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 0
+    assert MooncakeStoreClient(cfg)._store is parent._store
+    mooncake_sdk.setup.assert_called_once()
+
+
+@pytest.fixture
+def cpu_writer(monkeypatch, tmp_path):
+    cfg = tmp_path / "store.json"
+    cfg.write_text(json.dumps(vars(MooncakeStoreConfig(master_addr="etcd://master:2379", global_segment_size=0))))
+    monkeypatch.setenv("FLEXKV_MOONCAKE_STORE_CONFIG_PATH", str(cfg))
+    monkeypatch.setenv("FLEXKV_MOONCAKE_GET_CONCURRENCY", "2")
+    args = SimpleNamespace(pp_size=1, attn_cp_size=1, enable_dp_attention=True, tp_size=1, dp_size=1,
+                           model_path="flash", revision="v1")
+    scheduler = SimpleNamespace(
+        server_args=args, disaggregation_mode=SimpleNamespace(value="decode"), page_size=PAGE,
+        req_to_token_pool=SimpleNamespace(req_to_token=torch.empty(1)), token_to_kv_pool_allocator=None,
+        forward_stream=None, tp_worker=SimpleNamespace(model_runner=SimpleNamespace(token_to_kv_pool=pool(False))),
+    )
+    envs = Mock()
+    for name, value in {
+        "EXPORT_SWA": False, "SLOTS": 1, "GPU_STAGING_SLOTS": 1, "MAX_RETRIES": 0,
+        "PROBE_TIMEOUT_MS": 50, "FINISH_WAIT_MS": 0, "BACKFILL_PROMPT": True,
+        "PAGES_PER_STEP": 0, "AUDIT_DIR": None, "BLOCK_ON_BACKPRESSURE": False,
+    }.items():
+        getattr(envs, f"SGLANG_DSV41_DECODE_L3_{name}").get.return_value = value
+
+    def cpu_staging(writer):
+        writer.host_storage = torch.full((writer.capacity,), 37, dtype=torch.uint8)
+        writer.gpu_storage = torch.empty_like(writer.host_storage)
+        writer.host = writer.host_storage.view(1, -1)
+        writer.valid = torch.ones((1, 1), dtype=torch.bool)
+        writer.events = [Mock()]
+
+    monkeypatch.setattr(torch.cuda, "Stream", Mock())
+    monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
+    monkeypatch.setattr(DecodeL3Writer, "_allocate_staging", cpu_staging)
+    monkeypatch.setattr(DecodeL3Writer, "_prewarm_kernels", lambda self: None)
+    return lambda: DecodeL3Writer(scheduler, envs=envs, resolved_dtype="fp8_e4m3",
+                                  strip_thinking_cache=False, rank=0, ib_device="nic0")
+
+
+@pytest.mark.parametrize("reader_first", [True, False])
+def test_decode_l3_clients_close_independently(mooncake_sdk, cpu_writer, reader_first):
+    cfg, _ = _load_store_config_and_settings(0, "nic0")
+    layout = PageLayout.full(_target_full_groups(pool(False)))
+    settings = PullSettings(slot_bytes=layout.size, wave_pages=1, get_concurrency=3)
+    with ExitStack() as cleanup:
+        if not reader_first:
+            writer = cpu_writer()
+            cleanup.callback(writer.close)
+        reader = DecodeL3Reader(layout, "ns", cfg, settings)
+        cleanup.callback(reader.close)
+        if reader_first:
+            writer = cpu_writer()
+            cleanup.callback(writer.close)
+        store, = mooncake_sdk.instances
+        mooncake_sdk.setup.assert_called_once()
+        MooncakeStoreClient.check_server.assert_called_once()
+        MooncakeStoreClient.warm_up.assert_called_once()
+        assert reader.client._store is writer.client._store is store
+        rp, wp = reader.host.data_ptr(), writer.host_storage.data_ptr()
+        assert rp != wp and store.buffers == {rp: reader.host.nbytes, wp: writer.host_storage.nbytes}
+        assert reader.client._get_concurrency == 3 and writer.client._get_concurrency == 2
+        assert reader.client._get_executor is not writer.client._get_executor
+        assert writer._batch_put(["page"], [wp], [1]) == [True]
+        if reader_first:
+            reader.close()
+            until(lambda: rp not in store.buffers)
+            assert store.buffers == {wp: writer.host_storage.nbytes}
+            assert reader.client._get_executor is None and not writer.client._get_closed
+            assert writer._batch_put(["new"], [wp], [1]) == [True]
+            assert writer._batch_exists(["page", "new", "missing"]) == [1, 1, 0]
+        else:
+            writer.close()
+            assert store.buffers == {rp: reader.host.nbytes}
+            assert writer.client._get_executor is None and not reader.client._get_closed
+            assert reader.client.batch_get(["page"], [rp], [1]) == [True]
+            assert reader.host.flatten()[0].item() == 37
+    until(lambda: not store.buffers)
+
+
+def test_writer_prompt_probe_overlaps_put_and_close(mooncake_sdk, cpu_writer, monkeypatch):
+    from flexkv.integration.sglang import decode_l3_writer as writer_module
+
+    factory = Mock(wraps=MooncakeStoreClient)
+    monkeypatch.setattr(writer_module, "MooncakeStoreClient", factory)
+    writer = cpu_writer()
+    store, = mooncake_sdk.instances
+    put_started, release_put = threading.Event(), threading.Event()
+    probe_started, release_probe = threading.Event(), threading.Event()
+    put_from, lookup = store.batch_put_from, store.batch_is_exist
+    prompt = np.arange(PAGE, dtype=np.int64)
+    prefix = Prefix(["model"])
+    prompt_hash, = SequenceMeta(prompt, PAGE, prefix.namespace).block_hashes
+    prompt_key = build_key(int(prompt_hash), PoolKind.KV)
+    store.data[prompt_key] = b"cached prompt"
+    req = SimpleNamespace(origin_input_ids=prompt)
+
+    def slow_put(*args):
+        put_started.set()
+        assert release_put.wait(5)
+        return put_from(*args)
+
+    def wedged_probe(keys):
+        assert keys == [prompt_key]
+        probe_started.set()
+        release_probe.wait()
+        return lookup(keys)
+
+    with ThreadPoolExecutor(1) as worker:
+        try:
+            factory.assert_called_once()
+            mooncake_sdk.setup.assert_called_once()
+            assert writer.backfill_prompt and writer.probe_client is None
+            assert writer.probes._thread.daemon
+            monkeypatch.setattr(store, "batch_put_from", slow_put)
+            put = worker.submit(writer._batch_put, ["page"], [writer.host_storage.data_ptr()], [1])
+            assert put_started.wait(3) and writer._client_lock.locked()
+            monkeypatch.setattr(store, "batch_is_exist", wedged_probe)
+            assert writer._submit_prompt_probe(req, prefix, 1)
+            assert probe_started.wait(3)
+            release_put.set()
+            assert put.result(timeout=3) == [True]
+            worker.submit(writer.close).result(timeout=3)
+            assert not prefix.probe.done() and writer.probes._thread.is_alive()
+            assert not store.buffers and writer.client._get_closed
+            acquire_slot = Mock(wraps=writer.probe_slots.acquire)
+            monkeypatch.setattr(writer.probe_slots, "acquire", acquire_slot)
+            assert not writer._submit_prompt_probe(req, Prefix(["model"]), 1)
+            acquire_slot.assert_not_called()
+        finally:
+            release_put.set()
+            release_probe.set()
+            writer.close()
+    hit, hasher = prefix.probe.result(timeout=3)
+    assert hit == 1 and hasher.digest() == int(prompt_hash)
+    writer.probes._thread.join(timeout=3)
+    assert not writer.probes._thread.is_alive()
+
+
+def test_wedged_probe_releases_writer_and_staging_on_close(mooncake_sdk, cpu_writer, monkeypatch):
+    writer = cpu_writer()
+    entered, release = threading.Event(), threading.Event()
+    thread = writer.probes._thread
+
+    def wedged(keys):
+        entered.set()
+        release.wait()
+        return [0] * len(keys)
+
+    monkeypatch.setattr(writer.client._store, "batch_is_exist", wedged)
+    refs = [weakref.ref(obj) for obj in (writer, writer.host_storage, writer.gpu_storage)]
+    prefix = Prefix(["model"])
+    try:
+        assert writer._submit_prompt_probe(SimpleNamespace(origin_input_ids=range(PAGE)), prefix, 1)
+        assert entered.wait(3)
+        writer.close()
+        del writer
+        gc.collect()
+        assert thread.is_alive() and not prefix.probe.done()
+        assert all(ref() is None for ref in refs)
+    finally:
+        release.set()
+        if refs[0]() is not None:
+            refs[0]().close()
+        thread.join(timeout=3)
+    assert not thread.is_alive()
+
+
+def test_close_orders_finishing_capture_before_sentinel(mooncake_sdk, cpu_writer, monkeypatch):
+    writer = cpu_writer()
+    entered, release, sentinel = threading.Event(), threading.Event(), threading.Event()
+    job = Transfer(writer.free.get_nowait(), Prefix(["model"]), array("q", range(PAGE)),
+                   1, False, None, time.monotonic())
+    writer.begin_step()
+    writer._step_captures.append(job)
+    enqueued = []
+    put = writer.pending.put
+
+    def record(item):
+        enqueued.append(item)
+        put(item)
+        if item is None:
+            sentinel.set()
+
+    def capture(items, *, copy_done):
+        entered.set()
+        assert release.wait(3)
+        writer.pending.put(items[0])
+
+    monkeypatch.setattr(writer.pending, "put", record)
+    monkeypatch.setattr(writer, "_execute_capture_chunk", capture)
+    with ThreadPoolExecutor(2) as callers:
+        try:
+            finish = callers.submit(writer.finish_step)
+            assert entered.wait(3)
+            close = callers.submit(writer.close)
+            until(lambda: writer._closed)
+            assert not sentinel.wait(0.05)
+        finally:
+            release.set()
+            writer.close()
+        finish.result(timeout=3)
+        close.result(timeout=3)
+    writer.finish_step()
+    assert enqueued == [job, None]
+    assert len(writer.client._store.data) == 1
+    assert not writer.client._store.buffers
+
+
+def test_strict_close_drains_even_if_final_capture_fails(mooncake_sdk, cpu_writer, monkeypatch):
+    writer = cpu_writer()
+    writer.strict = True
+    writer.begin_step()
+    writer._step_captures.append(SimpleNamespace(slot=writer.free.get_nowait()))
+    monkeypatch.setattr(writer, "_execute_capture_chunk", Mock(side_effect=ValueError("final capture failed")))
+    with pytest.raises(RuntimeError, match="final capture failed"):
+        writer.close()
+    writer.probes._thread.join(timeout=3)
+    assert not writer.thread.is_alive() and not writer.probes._thread.is_alive()
+    assert writer._stop_event.is_set() and writer.client._get_closed
+    assert not writer.client._store.buffers
+
+
+def test_probe_worker_completes_system_exit_and_cancels_queue():
+    from flexkv.integration.sglang.direct_l3_publisher import _DaemonProbeWorker
+
+    worker = _DaemonProbeWorker()
+    entered, release = threading.Event(), threading.Event()
+
+    def exit_probe():
+        entered.set()
+        assert release.wait(3)
+        raise SystemExit("probe exit")
+
+    worker.start()
+    try:
+        failed = worker.submit(exit_probe)
+        assert entered.wait(3)
+        queued = worker.submit(lambda: None)
+        release.set()
+        with pytest.raises(SystemExit, match="probe exit"):
+            failed.result(timeout=3)
+        worker._thread.join(timeout=3)
+        assert not worker._thread.is_alive() and queued.cancelled()
+        with pytest.raises(RuntimeError, match="after shutdown"):
+            worker.submit(lambda: None)
+    finally:
+        release.set()
+        worker.shutdown(wait=True)
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_writer_unregisters_after_a_put_outlives_close(mooncake_sdk, cpu_writer, monkeypatch, strict):
+    writer = cpu_writer()
+    writer.strict = strict
+    store, = mooncake_sdk.instances
+    put_started, release_put = threading.Event(), threading.Event()
+    put_from = store.batch_put_from
+    unregister = Mock(wraps=writer.client.unregister_buffer)
+    shutdown = Mock(wraps=writer.client.shutdown_get_workers)
+    monkeypatch.setattr(writer.client, "unregister_buffer", unregister)
+    monkeypatch.setattr(writer.client, "shutdown_get_workers", shutdown)
+    join = writer.thread.join
+    monkeypatch.setattr(writer.thread, "join", lambda timeout: join(timeout=0.01))
+
+    def slow_put(*args):
+        put_started.set()
+        assert release_put.wait(5)
+        return put_from(*args)
+
+    monkeypatch.setattr(store, "batch_put_from", slow_put)
+    prompt = array("q", range(PAGE))
+    job = Transfer(writer.free.get_nowait(), Prefix(["model"]), prompt, 1, False, None, time.monotonic())
+    writer.pending.put(job)
+    try:
+        assert put_started.wait(3)
+        if strict:
+            with pytest.raises(RuntimeError, match="^Decode L3 drain timed out with worker still active$"):
+                writer.close()
+        else:
+            writer.close()
+        assert writer.thread.is_alive()
+        assert writer.host_storage.data_ptr() in store.buffers
+        unregister.assert_not_called()
+        shutdown.assert_not_called()
+    finally:
+        release_put.set()
+        writer.close()
+        join(timeout=3)
+    assert not writer.thread.is_alive()
+    assert len(store.data) == 1 and not store.buffers
+    writer.close()
+    unregister.assert_called_once_with(writer.host_storage)
+    shutdown.assert_called_once_with()
+
+
+@pytest.mark.parametrize("failure", ["register_buffer", "register_log", "probe_start", "probe_started", "writer_start"])
+def test_writer_constructor_rolls_back(mooncake_sdk, cpu_writer, monkeypatch, failure):
+    start = threading.Thread.start
+    started_probes = []
+
+    class StartFailed(BaseException):
+        pass
+
+    def start_or_fail(thread):
+        if (thread.name, failure) in (("decode-l3-prefix", "probe_start"), ("decode-flexkv-l3", "writer_start")):
+            raise StartFailed(thread.name)
+        start(thread)
+        if thread.name == "decode-l3-prefix":
+            started_probes.append(thread)
+            if failure == "probe_started":
+                raise StartFailed(thread.name)
+
+    if failure == "register_buffer":
+        monkeypatch.setattr(mooncake_sdk, "register_buffer", Mock(return_value=1))
+    if failure == "register_log":
+        def interrupt_log(message, *args):
+            if "Registered buffer ptr=" in message:
+                raise KeyboardInterrupt
+
+        monkeypatch.setattr(mooncake_store_utils.flexkv_logger, "info", interrupt_log)
+    monkeypatch.setattr(threading.Thread, "start", start_or_fail)
+    unregister = Mock(side_effect=mooncake_sdk.unregister_buffer)
+    shutdown = Mock(side_effect=MooncakeStoreClient.shutdown_get_workers)
+    monkeypatch.setattr(mooncake_sdk, "unregister_buffer", lambda self, ptr: unregister(self, ptr))
+    monkeypatch.setattr(MooncakeStoreClient, "shutdown_get_workers", lambda self: shutdown(self))
+    expected = {"register_buffer": RuntimeError, "register_log": KeyboardInterrupt}.get(failure, StartFailed)
+    with pytest.raises(expected):
+        cpu_writer()
+    store, = mooncake_sdk.instances
+    assert not store.buffers
+    assert unregister.call_count == int(failure != "register_buffer")
+    shutdown.assert_called_once()
+    assert shutdown.call_args.args[0]._get_closed
+    assert len(started_probes) == int(failure in ("writer_start", "probe_started"))
+    for thread in started_probes:
+        thread.join(timeout=3)
+        assert not thread.is_alive()
+
+
+def test_failed_unregister_keeps_pinned_storage_alive_and_shuts_down_workers(mooncake_sdk, cpu_writer, monkeypatch):
+    from flexkv.integration.sglang import decode_l3_writer as writer_module
+
+    monkeypatch.setattr(writer_module, "_retained_registrations", [])
+    writer = cpu_writer()
+    store, = mooncake_sdk.instances
+    unregister = Mock(return_value=1)
+    monkeypatch.setattr(store, "unregister_buffer", unregister)
+    client, host = weakref.ref(writer.client), weakref.ref(writer.host_storage)
+    ptr = writer.host_storage.data_ptr()
+    writer.close()
+    writer.close()
+    writer.probes._thread.join(timeout=3)
+    del writer
+    gc.collect()
+    assert ptr in store.buffers
+    assert len(writer_module._retained_registrations) == 1
+    retained_client, retained_host = writer_module._retained_registrations[0]
+    assert retained_client is client() and retained_client._get_closed
+    assert retained_host is host() and retained_host.data_ptr() == ptr
+    unregister.assert_called_once_with(ptr)
+
+
+def test_reader_unregister_failure_pins_arena_and_closes_pod_fd(cases, monkeypatch):
+    from flexkv.integration.sglang import decode_l3_reader as reader_module
+
+    pins = []
+    monkeypatch.setattr(reader_module, "_retained_registrations", pins)
+    case = cases()
+    case.seed()
+    assert case.submit((1, 1))
+    case.wait_get((1, 1))
+    reader = case.reader
+    assert reader.commit_h2d(1, 1, 0, [1])
+    fd, = reader.pod_fds
+    monkeypatch.setattr(reader.client, "unregister_buffer", Mock(side_effect=KeyboardInterrupt))
+    reader.close()
+    until(lambda: not reader.attempts)
+    assert not reader.pod_fds
+    with pytest.raises(OSError) as exc:
+        os.fstat(fd)
+    assert exc.value.errno == errno.EBADF
+    (client, host), = pins
+    assert client is reader.client and host is reader.host
+    assert client._get_closed and client.registered == (host.data_ptr(), host.nbytes)
+
+
+def test_reader_constructor_rollback_pins_failed_unregistration(mooncake_sdk, monkeypatch):
+    from flexkv.integration.sglang import decode_l3_reader as reader_module
+
+    pins = []
+    monkeypatch.setattr(reader_module, "_retained_registrations", pins)
+    monkeypatch.setattr(mooncake_sdk, "unregister_buffer", Mock(side_effect=SystemExit))
+    submit = ThreadPoolExecutor.submit
+
+    def fail_copy_init(executor, fn, *args):
+        if executor._thread_name_prefix == "decode-l3-h2d":
+            raise RuntimeError("copy worker init failed")
+        return submit(executor, fn, *args)
+
+    monkeypatch.setattr(ThreadPoolExecutor, "submit", fail_copy_init)
+    layout = PageLayout.full(_target_full_groups(pool(False)))
+    settings = PullSettings(wave_pages=1, slot_bytes=layout.size)
+    with pytest.raises(RuntimeError, match="copy worker init failed"):
+        DecodeL3Reader(layout, "ns", MooncakeStoreConfig(global_segment_size=0), settings)
+    (client, host), = pins
+    assert client._get_closed and client._store.buffers == {host.data_ptr(): host.nbytes}
 
 
 @pytest.mark.parametrize("backend", ["ce", "triton"])

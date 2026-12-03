@@ -353,6 +353,8 @@ class _DaemonProbeWorker:
         self._lock = threading.Lock()
         self._closed = False
         self._thread = threading.Thread(target=self._run, daemon=True, name=name)
+
+    def start(self) -> None:
         self._thread.start()
 
     def submit(self, fn: Callable[..., Any], *args: Any) -> Future:
@@ -364,10 +366,8 @@ class _DaemonProbeWorker:
             return fut
 
     def shutdown(self, wait: bool = False, cancel_futures: bool = True) -> None:
+        cancelled = []
         with self._lock:
-            if self._closed:
-                return
-            self._closed = True
             if cancel_futures:
                 while True:
                     try:
@@ -375,23 +375,34 @@ class _DaemonProbeWorker:
                     except queue.Empty:
                         break
                     if item is not None:
-                        item[0].cancel()
-            self._queue.put(None)
+                        cancelled.append(item[0])
+            if not self._closed or cancel_futures:
+                self._queue.put(None)
+            self._closed = True
+        for future in cancelled:
+            future.cancel()
         if wait and self._thread.ident is not None:
             self._thread.join()
 
     def _run(self) -> None:
-        while True:
-            item = self._queue.get()
-            if item is None:
-                return
-            fut, fn, args = item
-            if not fut.set_running_or_notify_cancel():
-                continue
-            try:
-                fut.set_result(fn(*args))
-            except Exception as exc:
-                fut.set_exception(exc)
+        try:
+            while True:
+                item = self._queue.get()
+                if item is None:
+                    return
+                fut, fn, args = item
+                if not fut.set_running_or_notify_cancel():
+                    continue
+                try:
+                    result = fn(*args)
+                except BaseException as exc:
+                    fut.set_exception(exc)
+                    if not isinstance(exc, Exception):
+                        return
+                else:
+                    fut.set_result(result)
+        finally:
+            self.shutdown(wait=False, cancel_futures=True)
 
 
 class DirectL3Publisher:
@@ -492,15 +503,15 @@ class DirectL3Publisher:
             if self.backfill_prompt:
                 self.probe_client = client_factory(store_cfg, query_only=True)
                 self.probes = _DaemonProbeWorker(name="decode-l3-prefix")
+                self.probes.start()
                 self.probe_slots = threading.BoundedSemaphore(self.slots)
 
             if start_worker:
-                worker = threading.Thread(
+                self.thread = threading.Thread(
                     target=self._write_loop, daemon=True, name="decode-flexkv-l3"
                 )
-                worker.start()
-                self.thread = worker
-        except Exception:
+                self.thread.start()
+        except BaseException:
             self.close()
             raise
 

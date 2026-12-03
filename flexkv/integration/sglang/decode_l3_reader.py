@@ -27,6 +27,16 @@ from .dsv41_decode_l3_common import PAGE, PageLayout, cache_namespace, namespace
 from .dsv41_decode_l3_scatter import PageScatter
 
 logger = logging.getLogger(__name__)
+_retained_registrations: list[tuple[MooncakeStoreClient, torch.Tensor]] = []
+
+
+def _unregister_arena(client, host):
+    try:
+        client.unregister_buffer(host)
+    except BaseException:
+        # The SDK may still use the raw pointer after the reader is gone.
+        _retained_registrations.append((client, host))
+        logger.exception("Decode L3 reader could not unregister its host arena")
 
 
 @dataclass(frozen=True)
@@ -271,7 +281,7 @@ class DecodeL3Reader:
                 self.copy_worker.submit(lambda: None).result()
             except BaseException:
                 self.client.shutdown_get_workers()
-                self.client.unregister_buffer(self.host)
+                _unregister_arena(self.client, self.host)
                 raise
         except BaseException:
             self.get_workers.shutdown()
@@ -308,6 +318,8 @@ class DecodeL3Reader:
             client.register_buffer(host)
         except BaseException:
             client.shutdown_get_workers()
+            if host.data_ptr() in getattr(client, "_registered_buffers", {}):
+                _unregister_arena(client, host)
             raise
         return host, client
 
@@ -885,9 +897,11 @@ class DecodeL3Reader:
         if self.scatter.gpu:
             self.scatter.stream.synchronize()
         self.client.shutdown_get_workers()
-        self.client.unregister_buffer(self.host)
-        with self.condition:
-            for fd in self.pod_fds:
-                os.close(fd)
-            self.pod_fds.clear()
-            self.attempts.clear()
+        try:
+            _unregister_arena(self.client, self.host)
+        finally:
+            with self.condition:
+                for fd in self.pod_fds:
+                    os.close(fd)
+                self.pod_fds.clear()
+                self.attempts.clear()
