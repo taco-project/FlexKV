@@ -513,7 +513,7 @@ class FlexKVConnector:
         # 6. Bring up KVManager on the sync leader only.
         self.kv_manager: Optional[KVManager] = None
         if self._sync_ctx.is_sync_leader:
-            publisher_store = self._prepare_shared_decode_l3_store(server_args)
+            self._prepare_shared_decode_l3_store(server_args)
             try:
                 self.kv_manager = KVManager(
                     model_config=self.model_config,
@@ -523,11 +523,9 @@ class FlexKVConnector:
                     gpu_register_port=self.flexkv_config.gpu_register_port,
                 )
                 self.kv_manager.start()
-            finally:
-                # The in-process Mooncake cache now holds the shared store.
-                if publisher_store is not None:
-                    publisher_store.shutdown_get_workers()
-                del publisher_store
+            except BaseException:
+                self._decode_l3_store_owner = None
+                raise
 
         # 7. Per-rank TP client registers this rank's GPU buffers.
         self.tp_client = KVTPClient(
@@ -661,8 +659,11 @@ class FlexKVConnector:
             self._prefetch_enabled,
         )
 
-    def _prepare_shared_decode_l3_store(self, server_args: Any):
-        """Start the data store before KVManager creates its query-only client."""
+    def _prepare_shared_decode_l3_store(self, server_args: Any) -> None:
+        """Keep the native watch alive while query and publisher clients come and go."""
+        if getattr(self, "_decode_l3_store_owner", None) is not None:
+            return
+        self._decode_l3_store_owner = None
         if not (
             self.cache_config.use_mooncake_store_backend
             and self.cache_config.enable_remote
@@ -675,12 +676,12 @@ class FlexKVConnector:
             and getattr(server_args, "tp_size", None) == getattr(server_args, "dp_size", None) == 1
             and getattr(server_args, "pp_size", None) == getattr(server_args, "attn_cp_size", None) == 1
         ):
-            return None
+            return
         mode = getattr(server_args, "disaggregation_mode", None)
         mode = getattr(mode, "value", mode)
         enabled = os.getenv("SGLANG_DSV41_DECODE_L3", "1" if mode == "decode" else "0")
         if mode not in ("decode", "null") or enabled.strip().lower() not in {"true", "1", "yes", "y"}:
-            return None
+            return
 
         from flexkv.external.mooncake_store_utils import (
             MooncakeStoreClient, MooncakeStoreConfig, _canonical_master_addr,
@@ -689,13 +690,15 @@ class FlexKVConnector:
             query_config = MooncakeStoreConfig.from_file(self.cache_config)
             query_master = _canonical_master_addr(query_config.master_addr)
             if not query_master.startswith("etcd://"):
-                return None
+                return
             publisher_config, _ = load_mooncake_store_config_and_settings()
             if query_master == _canonical_master_addr(publisher_config.master_addr):
-                return MooncakeStoreClient(publisher_config)
+                owner = MooncakeStoreClient(publisher_config)
+                # This wrapper only owns the store. Each consumer has its own GET workers.
+                owner.shutdown_get_workers()
+                self._decode_l3_store_owner = owner
         except Exception:
             logger.warning("Could not prepare the shared Decode L3 store at startup", exc_info=True)
-        return None
 
     def _maybe_bind_dsv4_full_only_namespace(
         self,
@@ -3693,6 +3696,7 @@ class FlexKVConnector:
                 f"[FLEXKV] connector shutdown skip kv_manager "
                 f"(leader={self._sync_ctx.is_sync_leader}) {self._label}",
             )
+        self._decode_l3_store_owner = None
         if self._remote_process is not None:
             try:
                 self._remote_process.terminate()
