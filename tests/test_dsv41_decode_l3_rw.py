@@ -383,9 +383,13 @@ def test_mooncake_registry_watch_and_sdk_identity(mooncake_sdk, monkeypatch):
     monkeypatch.setenv("MC_STORE_CLUSTER_ID", "")
     assert MooncakeStoreClient(cfg)._shared_entry is first._shared_entry
     default = mooncake_store_utils.DEFAULT_CLUSTER_ID
-    assert (os.getpid(), mooncake_sdk, cfg.master_addr, default) in mooncake_store_utils._shared_stores
+    assert (os.getpid(), mooncake_sdk, "etcd://", default) in mooncake_store_utils._shared_stores
     monkeypatch.setenv("MC_STORE_CLUSTER_ID", default)
     assert MooncakeStoreClient(alias, query_only=True)._store is first._store
+    with pytest.raises(RuntimeError, match="already uses.*requested"):
+        MooncakeStoreClient(replace(cfg, master_addr="etcd://other:2379"), query_only=True)
+    with pytest.raises(RuntimeError, match="Incompatible MooncakeDistributedStore"):
+        MooncakeStoreClient(replace(cfg, device_name="other"))
     monkeypatch.setenv("MC_STORE_CLUSTER_ID", "tenant")
     tenant = MooncakeStoreClient(alias)
     assert tenant._store is not first._store
@@ -397,6 +401,82 @@ def test_mooncake_registry_watch_and_sdk_identity(mooncake_sdk, monkeypatch):
     monkeypatch.setattr(sys.modules["mooncake.store"], "MooncakeDistributedStore", OtherStore)
     assert type(MooncakeStoreClient(cfg, query_only=True)._store) is OtherStore
     assert len(mooncake_sdk.instances) == 3
+
+
+def test_failed_etcd_setup_does_not_pin_master_addr_for_concurrent_waiter(mooncake_sdk):
+    cfg = MooncakeStoreConfig(master_addr="etcd://a:2379", global_segment_size=0)
+    other = replace(cfg, master_addr="etcd://b:2379")
+    entered, release = threading.Event(), threading.Event()
+    calls = 0
+
+    def setup(*args):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            entered.set()
+            assert release.wait(5)
+            return 1
+        return 0
+
+    mooncake_sdk.setup.side_effect = setup
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(MooncakeStoreClient, cfg)
+        assert entered.wait(5)
+        second = pool.submit(MooncakeStoreClient, other)
+        time.sleep(0.02)
+        release.set()
+        with pytest.raises(RuntimeError, match="setup"):
+            first.result(timeout=5)
+        client = second.result(timeout=5)
+    assert client._shared_entry.group.master_addr == "etcd://b:2379"
+    assert MooncakeStoreClient(other, query_only=True)._store is client._store
+    with pytest.raises(RuntimeError, match="already uses 'etcd://b:2379'"):
+        MooncakeStoreClient(cfg, query_only=True)
+
+
+@pytest.mark.parametrize("pull_only", [False, True])
+def test_connector_prepares_shared_decode_l3_store_with_rank_device(mooncake_sdk, monkeypatch, pull_only):
+    from flexkv.common.config import GLOBAL_CONFIG_FROM_ENV
+    from flexkv.integration.sglang import connector, dsv41_decode_l3_common
+
+    cfg = MooncakeStoreConfig(master_addr="etcd://a:2379", device_name="ionic_0", global_segment_size=0)
+    monkeypatch.setattr(MooncakeStoreConfig, "from_file", lambda *_, **__: replace(cfg, device_name="ionic_0,ionic_1"))
+    monkeypatch.setattr(GLOBAL_CONFIG_FROM_ENV, "server_client_mode", False)
+    if pull_only:
+        monkeypatch.setenv("SGLANG_DSV41_DECODE_L3", "0")
+        monkeypatch.setenv("SGLANG_DSV41_DECODE_L3_PULL", "1")
+    else:
+        monkeypatch.delenv("SGLANG_DSV41_DECODE_L3", raising=False)
+        monkeypatch.delenv("SGLANG_DSV41_DECODE_L3_PULL", raising=False)
+    monkeypatch.setattr(
+        dsv41_decode_l3_common,
+        "_load_store_config_and_settings",
+        lambda rank=0, ib_device=None: (replace(cfg, device_name=f"{ib_device or 'ionic'}_{rank}"), {}),
+    )
+    bridge = connector.FlexKVConnector.__new__(connector.FlexKVConnector)
+    bridge._is_dsv4 = True
+    bridge.page_size = 256
+    bridge.rank_info = SimpleNamespace(local_rank=3)
+    bridge.cache_config = SimpleNamespace(
+        tokens_per_block=4, enable_remote=True, use_mooncake_store_backend=True,
+    )
+    bridge.model_config = SimpleNamespace(dp_size=1, instance_num=1)
+    server_args = SimpleNamespace(
+        disaggregation_mode=SimpleNamespace(value="decode"),
+        disaggregation_ib_device="mlx5",
+        enable_dp_attention=True,
+        tp_size=1, dp_size=1, pp_size=1, attn_cp_size=1,
+    )
+    prepared = bridge._prepare_shared_decode_l3_store(server_args)
+    assert prepared is not None
+    query = MooncakeStoreClient(replace(cfg, device_name="ionic_0,ionic_1"), query_only=True)
+    prepared.shutdown_get_workers()
+    del prepared
+    # Subsequent DecodeL3Writer/Reader using the same rank-resolved device reuses the store.
+    worker = MooncakeStoreClient(replace(cfg, device_name="mlx5_3"))
+    assert worker._store is query._store
+    mooncake_sdk.setup.assert_called_once()
+    assert mooncake_sdk.setup.call_args.args[5] == "mlx5_3"
 
 
 @pytest.mark.parametrize("sep", [",", ";"])
@@ -420,7 +500,7 @@ def test_etcd_endpoints_and_per_target_readiness(mooncake_sdk, monkeypatch, sep)
     assert MooncakeStoreClient.check_server.call_count == 3
     MooncakeStoreClient.warm_up.assert_called_once()
     mooncake_sdk.setup.assert_called_once()
-    for value, expected in [("/", mooncake_store_utils.DEFAULT_CLUSTER_ID), ("tenant//", "tenant/")]:
+    for value, expected in [("/", ""), ("tenant//", "tenant/")]:
         monkeypatch.setenv("MC_STORE_CLUSTER_ID", value)
         assert mooncake_store_utils._sdk_cluster_id() == expected
 
