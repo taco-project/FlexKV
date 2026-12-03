@@ -4,7 +4,7 @@ import os
 import re
 import shutil
 import subprocess
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.parser import Parser
 from hashlib import sha256
 from pathlib import Path
@@ -17,6 +17,7 @@ from torch.utils import cpp_extension
 
 # The Gongfeng mirror can be checked out without the upstream release tags.
 DEFAULT_PUBLIC_VERSION = "1.2.0"
+CHINA_STANDARD_TIME = timezone(timedelta(hours=8))
 
 
 def is_rocm_build() -> bool:
@@ -308,7 +309,7 @@ def get_version(commit):
     # PEP 517 metadata and wheel invocations consistent without an explicit epoch.
     epoch = int(os.environ.get("SOURCE_DATE_EPOCH") or commit_epoch)
     # The "t" keeps PEP 440 from stripping leading zeros from the time.
-    timestamp = datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y%m%d.t%H%M")
+    timestamp = datetime.fromtimestamp(epoch, tz=CHINA_STANDARD_TIME).strftime("%Y%m%d.t%H%M")
     return f"{public_version}+{normalize_branch(branch)}.git{commit}.{timestamp}"
 
 
