@@ -74,7 +74,7 @@ def _canonical_master_addr(master_addr: str) -> str:
 
 
 def _sdk_cluster_id() -> str:
-    return os.getenv("MC_STORE_CLUSTER_ID", "").removesuffix("/") or DEFAULT_CLUSTER_ID
+    return (os.getenv("MC_STORE_CLUSTER_ID") or DEFAULT_CLUSTER_ID).removesuffix("/")
 
 
 def _split_host_port(addr: str) -> Tuple[str, str]:
@@ -483,6 +483,7 @@ class _SharedMooncakeStore:
 @dataclass
 class _SharedMooncakeStores:
     cluster_id: str
+    master_addr: str
     lock: threading.Lock = field(default_factory=threading.Lock)
     data_stores: dict[tuple, weakref.ReferenceType[_SharedMooncakeStore]] = field(default_factory=dict)
     # Keep the rpc_only entry discoverable even if a newer data store goes away.
@@ -643,11 +644,14 @@ class MooncakeStoreClient:
         # readiness probe separately uses _cluster_id(), which accepts a config override.
         cluster_id = _sdk_cluster_id()
         pid = os.getpid()
-        key = (pid, store_cls, _canonical_master_addr(cfg.master_addr), cluster_id)
+        master_addr = _canonical_master_addr(cfg.master_addr)
+        etcd = master_addr.startswith("etcd://")
+        # The SDK's etcd watch registry is keyed by prefix across endpoints.
+        key = (pid, store_cls, "etcd://" if etcd else master_addr, cluster_id)
         with _shared_stores_lock:
             group = _shared_stores.get(key)
             if group is None:
-                group = _shared_stores[key] = _SharedMooncakeStores(cluster_id)
+                group = _shared_stores[key] = _SharedMooncakeStores(cluster_id, master_addr)
 
         signature = (
             cfg.metadata_server.strip(), cfg.protocol, cfg.device_name,
@@ -656,6 +660,11 @@ class MooncakeStoreClient:
         with group.lock:
             if _sdk_cluster_id() != cluster_id:
                 raise RuntimeError("MC_STORE_CLUSTER_ID changed while acquiring the Mooncake store")
+            if group.master_addr != master_addr:
+                raise RuntimeError(
+                    f"Mooncake etcd watch for cluster {cluster_id!r} already uses "
+                    f"{group.master_addr!r}, requested {master_addr!r}"
+                )
             live = group.live_entries()
             if self._query_only:
                 entry = next(reversed(live.values()), None)
@@ -669,12 +678,16 @@ class MooncakeStoreClient:
                     f"{MASTER_VIEW_KEY_TEMPLATE.format(cluster_id=cluster_id)}: "
                     f"existing={list(live)}, requested={signature}"
                 )
-                flexkv_logger.warning(message)
-                if os.getenv("FLEXKV_MOONCAKE_STRICT_SINGLE_CLIENT") == "1":
+                if etcd or os.getenv("FLEXKV_MOONCAKE_STRICT_SINGLE_CLIENT") == "1":
+                    if ("rpc_only",) in live:
+                        message += "; initialize the data client before the query-only client"
                     raise RuntimeError(message)
-            entry = _SharedMooncakeStore(self._create_store(store_cls), group)
+                flexkv_logger.warning(message)
+            store = self._create_store(store_cls)
             if _sdk_cluster_id() != cluster_id:
+                del store
                 raise RuntimeError("MC_STORE_CLUSTER_ID changed during Mooncake store setup")
+            entry = _SharedMooncakeStore(store, group)
             if self._query_only:
                 group.query_store = weakref.ref(entry)
             else:
@@ -699,6 +712,7 @@ class MooncakeStoreClient:
             # cfg.ssd_offload_path,         # 9: ssd offload path
         )
         if ret_code:
+            del store
             raise RuntimeError(
                 f"[MooncakeStoreClient] MooncakeDistributedStore.setup() failed "
                 f"with error code: {ret_code}"

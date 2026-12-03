@@ -494,6 +494,10 @@ class DirectL3Publisher:
         self.lock = threading.Lock()
         self._client_lock = threading.Lock()
         self._close_cond = threading.Condition(self.lock)
+        self._borrowed_slots: set[int] = set()
+        self._close_streams: dict[int, Any] = {}
+        self._close_events: list[Any] = []
+        self._resync_close_streams = False
         self._syncing_closes = 0
         self._failed_close_streams: list[Any] = []
         self._cleanup_in_progress = False
@@ -568,10 +572,7 @@ class DirectL3Publisher:
             return None
         try:
             slot = self.free.get_nowait()
-            if getattr(self, "_closed", False):
-                self.free.put(slot)
-                return None
-            return slot
+            return self._claim_slot(slot)
         except queue.Empty:
             pass
         should_block = (
@@ -605,14 +606,7 @@ class DirectL3Publisher:
                 )
             except queue.Empty:
                 continue
-            if getattr(self, "_closed", False):
-                self.free.put(slot)
-                return None
-            if self.error:
-                self.free.put(slot)
-                if self.strict:
-                    raise RuntimeError(f"Direct L3 write failed: {self.error}")
-                return None
+            slot = self._claim_slot(slot)
             with self.lock:
                 self.stats["backpressure_events"] += 1
                 self.stats["backpressure_ms"] += (time.monotonic() - started) * 1000
@@ -622,6 +616,16 @@ class DirectL3Publisher:
             self.stats["backpressure_ms"] += (time.monotonic() - started) * 1000
         return None
 
+    def _claim_slot(self, slot: int) -> int | None:
+        with self.lock:
+            if not self._closed and not self.error:
+                self._borrowed_slots.add(slot)
+                return slot
+            self.free.put(slot)
+            if not self._closed and self.strict:
+                raise RuntimeError(f"Direct L3 write failed: {self.error}")
+            return None
+
     def _validate_slot_index(self, slot: int) -> None:
         if isinstance(slot, bool) or not isinstance(slot, int) or not (0 <= slot < self.slots):
             raise ValueError(
@@ -629,8 +633,14 @@ class DirectL3Publisher:
             )
 
     def return_slot(self, slot: int) -> None:
+        """Return a slot without handing off a copy to the writer."""
         self._validate_slot_index(slot)
-        self.free.put(slot)
+        with self.lock:
+            self._borrowed_slots.discard(slot)
+            self.free.put(slot)
+            retry_close = self._closed and not self._borrowed_slots
+        if retry_close:
+            self._schedule_close_cleanup()
 
     def submit_chunk(
         self,
@@ -648,21 +658,31 @@ class DirectL3Publisher:
         self._validate_slot_index(slot)
         now = time.monotonic() if enqueued_at is None else enqueued_at
         with self.lock:
+            borrowed = slot in self._borrowed_slots
+            self._borrowed_slots.discard(slot)
             if self._closed or self.error is not None:
                 for item in items:
                     item.prefix.broken = True
+                event = self.events[slot]
+                if borrowed and event is not None:
+                    # The producer recorded this event before handing us the slot.
+                    self._close_events.append(event)
                 if self.free is not None:
                     self.free.put(slot)
-                return False
-            self.stats["submitted"] += len(items)
-            self.stats["pending"] += 1
-            if len(items) > 1:
-                self.stats["coalesced_capture_chunks"] += 1
-            self.stats["high_water_slots"] = max(
-                self.stats["high_water_slots"], self.stats["pending"]
-            )
-            self.pending.put(ChunkPublishJob(slot, items, now))
-            return True
+                retry_close = self._closed and not self._borrowed_slots
+            else:
+                self.stats["submitted"] += len(items)
+                self.stats["pending"] += 1
+                if len(items) > 1:
+                    self.stats["coalesced_capture_chunks"] += 1
+                self.stats["high_water_slots"] = max(
+                    self.stats["high_water_slots"], self.stats["pending"]
+                )
+                self.pending.put(ChunkPublishJob(slot, items, now))
+                return True
+        if retry_close:
+            self._schedule_close_cleanup()
+        return False
 
     def start_prompt_probe(
         self,
@@ -987,6 +1007,7 @@ class DirectL3Publisher:
                 )
         finally:
             with self.lock:
+                self._borrowed_slots.difference_update(slots_to_release)
                 self.stats["pending"] = max(
                     0, self.stats["pending"] - len(slots_to_release)
                 )
@@ -1052,7 +1073,8 @@ class DirectL3Publisher:
                             try:
                                 ev.synchronize()
                             except Exception:
-                                pass
+                                with self.lock:
+                                    self._failed_close_streams.append(ev)
                 with self.lock:
                     self.stats["pending"] = max(0, self.stats["pending"] - len(aborted))
                 if self.free is not None:
@@ -1117,15 +1139,27 @@ class DirectL3Publisher:
         while True:
             try:
                 with self._close_cond:
-                    # The last close to finish synchronizing requests another pass.
-                    unregister = (
+                    self._cleanup_retry_requested = False
+                    ready = (
                         self._buffer_registered
+                        and not self._borrowed_slots
                         and self._syncing_closes == 0
                         and not self._failed_close_streams
                     )
+                    fences = []
+                    if ready:
+                        fences, self._close_events = self._close_events, []
+                        if self._resync_close_streams:
+                            fences.extend(self._close_streams.values())
+                            self._resync_close_streams = False
+                        if fences:
+                            self._syncing_closes += 1
+                    unregister = ready and not fences
                     if unregister:
                         self._unregister_started = True
-                    self._cleanup_retry_requested = False
+                if fences:
+                    self._sync_close_streams(fences)
+                    continue
                 if unregister:
                     with self._client_lock:
                         self.client.unregister_buffer(self.host_storage)
@@ -1158,17 +1192,7 @@ class DirectL3Publisher:
                     self._cleanup_in_progress = False
                     return
 
-    def close(self, *, extra_streams: Sequence[Any] = ()) -> None:
-        deadline = time.monotonic() + self.close_timeout_s
-        with self._close_cond:
-            self._syncing_closes += 1
-            streams = [*self._failed_close_streams, *extra_streams]
-            self._failed_close_streams.clear()
-            if not self._closed:
-                self._closed = True
-                self.enabled = False
-                self._stop_event.set()
-                self.pending.put(None)
+    def _sync_close_streams(self, streams: Sequence[Any]) -> None:
         failed_streams = []
         try:
             for stream in streams:
@@ -1181,16 +1205,16 @@ class DirectL3Publisher:
             with self._close_cond:
                 self._failed_close_streams.extend(failed_streams)
                 self._syncing_closes -= 1
-        if self.probes is not None:
-            self.probes.shutdown(wait=False)
 
+    def _schedule_close_cleanup(self) -> threading.Thread | None:
         cleanup_inline = False
         with self.lock:
             cleanup = self._cleanup_thread
             if self._cleanup_in_progress:
                 if (
                     self._buffer_registered and not self._unregister_started
-                    and not self._syncing_closes and not self._failed_close_streams
+                    and not self._borrowed_slots and not self._syncing_closes
+                    and not self._failed_close_streams
                 ):
                     self._cleanup_retry_requested = True
             elif self._buffer_registered or not self._client_shutdown_requested:
@@ -1211,6 +1235,36 @@ class DirectL3Publisher:
 
         if cleanup_inline:
             self._finish_close()
+        return cleanup
+
+    def close(self, *, extra_streams: Sequence[Any] = ()) -> None:
+        """Close the ring. Supply producer streams before unregistration starts."""
+        deadline = time.monotonic() + self.close_timeout_s
+        with self._close_cond:
+            if self._unregister_started:
+                if any(id(stream) not in self._close_streams for stream in extra_streams):
+                    raise RuntimeError("Cannot add a Direct L3 producer stream after unregister starts")
+                streams = []
+            else:
+                self._close_streams.update((id(stream), stream) for stream in extra_streams)
+                streams = [*self._failed_close_streams, *extra_streams]
+                self._failed_close_streams.clear()
+                if self._borrowed_slots:
+                    # A borrowed slot can still enqueue copies after this sync.
+                    self._resync_close_streams = True
+            if streams:
+                self._syncing_closes += 1
+            if not self._closed:
+                self._closed = True
+                self.enabled = False
+                self._stop_event.set()
+                self.pending.put(None)
+        if streams:
+            self._sync_close_streams(streams)
+        if self.probes is not None:
+            self.probes.shutdown(wait=False)
+
+        cleanup = self._schedule_close_cleanup()
         if self.thread is not None:
             self.thread.join(timeout=max(0.0, deadline - time.monotonic()))
         if cleanup is not None:

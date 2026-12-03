@@ -110,6 +110,8 @@ def _recs_trace_writer(path, records, status):
 
 
 from flexkv.integration.sglang.direct_l3_publisher import (
+    DEFAULT_PAGE_SIZE as _DIRECT_L3_PAGE_SIZE,
+    load_mooncake_store_config_and_settings,
     pack_dsv4_indexer_full_pages as _pack_dsv4_indexer_full_pages,
 )
 
@@ -511,6 +513,7 @@ class FlexKVConnector:
         # 6. Bring up KVManager on the sync leader only.
         self.kv_manager: Optional[KVManager] = None
         if self._sync_ctx.is_sync_leader:
+            publisher_store = self._prepare_shared_decode_l3_store(server_args)
             self.kv_manager = KVManager(
                 model_config=self.model_config,
                 cache_config=self.cache_config,
@@ -519,6 +522,8 @@ class FlexKVConnector:
                 gpu_register_port=self.flexkv_config.gpu_register_port,
             )
             self.kv_manager.start()
+            # The in-process Mooncake cache now holds the shared store.
+            del publisher_store
 
         # 7. Per-rank TP client registers this rank's GPU buffers.
         self.tp_client = KVTPClient(
@@ -651,6 +656,41 @@ class FlexKVConnector:
             self.enable_layerwise,
             self._prefetch_enabled,
         )
+
+    def _prepare_shared_decode_l3_store(self, server_args: Any):
+        """Start the data store before KVManager creates its query-only client."""
+        if not (
+            self.cache_config.use_mooncake_store_backend
+            and self.cache_config.enable_remote
+            and not GLOBAL_CONFIG_FROM_ENV.server_client_mode
+            and self.model_config.dp_size == self.model_config.instance_num == 1
+            and self._is_dsv4
+            and self.page_size == _DIRECT_L3_PAGE_SIZE
+            and getattr(server_args, "enable_dp_attention", False)
+            and not getattr(server_args, "strip_thinking_cache", False)
+            and getattr(server_args, "tp_size", None) == getattr(server_args, "dp_size", None) == 1
+            and getattr(server_args, "pp_size", None) == getattr(server_args, "attn_cp_size", None) == 1
+        ):
+            return None
+        mode = getattr(server_args, "disaggregation_mode", None)
+        enabled = os.getenv("SGLANG_DSV41_DECODE_L3", "1" if mode == "decode" else "0")
+        if mode not in ("decode", "null") or enabled.lower() not in {"true", "1", "yes", "y"}:
+            return None
+
+        from flexkv.external.mooncake_store_utils import (
+            MooncakeStoreClient, MooncakeStoreConfig, _canonical_master_addr,
+        )
+        try:
+            query_config = MooncakeStoreConfig.from_file(self.cache_config)
+            query_master = _canonical_master_addr(query_config.master_addr)
+            if not query_master.startswith("etcd://"):
+                return None
+            publisher_config, _ = load_mooncake_store_config_and_settings()
+            if query_master == _canonical_master_addr(publisher_config.master_addr):
+                return MooncakeStoreClient(publisher_config)
+        except Exception:
+            logger.warning("Could not prepare the shared Decode L3 store at startup", exc_info=True)
+        return None
 
     def _maybe_bind_dsv4_full_only_namespace(
         self,

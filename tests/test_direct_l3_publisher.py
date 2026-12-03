@@ -716,11 +716,10 @@ class TestDirectL3Publisher(unittest.TestCase):
                     ev.set()
             calls[1].result(timeout=1)
         self.assertEqual(len(pub.client.unregistered), 1)
-        late_stream = Mock()
-        pub.close(extra_streams=[late_stream])
-        late_stream.synchronize.assert_called_once_with()
+        pub.close(extra_streams=streams)
+        self.assertEqual(len(pub.client.unregistered), 1)
 
-    def test_stream_arriving_after_unregister_claim_still_synchronizes(self):
+    def test_cannot_add_a_producer_stream_after_unregister_claim(self):
         pub = self._publisher(close_timeout_s=0.02)
         entered, release = threading.Event(), threading.Event()
         unregister = pub.client.unregister_buffer
@@ -736,8 +735,9 @@ class TestDirectL3Publisher(unittest.TestCase):
             pub.close()
             self.assertTrue(entered.wait(1))
             self.assertTrue(pub._unregister_started)
-            pub.close(extra_streams=[stream])
-            stream.synchronize.assert_called_once_with()
+            with self.assertRaisesRegex(RuntimeError, "producer stream after unregister starts"):
+                pub.close(extra_streams=[stream])
+            stream.synchronize.assert_not_called()
         finally:
             release.set()
             pub._cleanup_thread.join(timeout=1)
@@ -813,7 +813,21 @@ class TestDirectL3Publisher(unittest.TestCase):
         race_pub = self._publisher(slots=2, start_worker=True)
         borrowed_before_close = race_pub.try_borrow_slot()
         self.assertIsNotNone(borrowed_before_close)
+        stream = Mock()
+        event = Mock()
+        race_pub.events[borrowed_before_close] = event
+        unregister = race_pub.client.unregister_buffer
+
+        def verify_drained(buffer):
+            event.synchronize.assert_called_once_with()
+            self.assertEqual(stream.synchronize.call_count, 2)
+            unregister(buffer)
+
+        race_pub.client.unregister_buffer = verify_drained
         race_pub.close()
+        self.assertEqual(race_pub.client.unregistered, [])
+        race_pub.close(extra_streams=[stream])
+        self.assertEqual(race_pub.client.unregistered, [])
         self.assertIsNone(race_pub.try_borrow_slot())
         late_prefix = mod.PrefixState(["ns"])
         accepted = race_pub.submit_chunk(
@@ -824,6 +838,8 @@ class TestDirectL3Publisher(unittest.TestCase):
         self.assertTrue(late_prefix.broken)
         self.assertEqual(race_pub.stats["pending"], 0)
         self.assertEqual(race_pub.free.qsize(), 2)
+        race_pub.close()
+        self.assertEqual(len(race_pub.client.unregistered), 1)
 
     def test_slow_unregister_keeps_close_bounded_without_a_writer(self):
         entered = threading.Event()
