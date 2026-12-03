@@ -229,6 +229,8 @@ class DecodeL3Reader:
                     "skip_cost_low_roi",
                     "skip_cost_min_commit_pages",
                     "store_errors",
+                    "store_transport_errors",
+                    "store_timeouts",
                     "store_misses",
                     "store_partial_hits",
                     "breaker_trips",
@@ -337,6 +339,13 @@ class DecodeL3Reader:
                 return False
             return self.accepting(count_skip=True)
 
+    def _trip_breaker(self, lane="store", *, count_trip=True):
+        self.cooldown_until = max(self.cooldown_until, time.monotonic() + self.settings.cooldown_s)
+        if count_trip:
+            self.stats["breaker_trips"] += 1
+        self.consecutive_errors[lane] = 0
+        self.outcomes[lane].clear()
+
     def _outcome(self, ok, lane="store"):
         # Keep lane-specific windows so healthy GETs cannot mask persistent H2D failures.
         window = self.outcomes[lane]
@@ -345,16 +354,17 @@ class DecodeL3Reader:
         if self.consecutive_errors[lane] >= self.settings.failure_threshold or (
             len(window) == self.settings.window_size and sum(window) >= self.settings.error_rate * len(window)
         ):
-            self.cooldown_until = time.monotonic() + self.settings.cooldown_s
-            self.stats["breaker_trips"] += 1
-            self.consecutive_errors[lane] = 0
-            window.clear()
+            self._trip_breaker(lane)
+            return True
+        return False
 
-    def _store_error(self, job):
+    def _store_error(self, job, *, trip_breaker=False):
         if not job.store_failed:
             job.store_failed = True
             self.stats["store_errors"] += 1
-            self._outcome(False)
+            tripped = self._outcome(False)
+            if trip_breaker and not tripped:
+                self._trip_breaker("store")
 
     def submit_prefetch(
         self,
@@ -457,7 +467,11 @@ class DecodeL3Reader:
                     keys = [build_key(int(h), PoolKind.KV) for h in hashes[start:stop]]
                     ptrs = [base + (i - job.start) * size for i in range(start, stop)]
                     started = time.monotonic()
-                    ok = self.client.batch_get(keys, ptrs, [size] * len(keys))
+                    if hasattr(type(self.client), "batch_get_with_errors"):
+                        ok, had_transport_error = self.client.batch_get_with_errors(keys, ptrs, [size] * len(keys))
+                    else:
+                        ok = self.client.batch_get(keys, ptrs, [size] * len(keys))
+                        had_transport_error = False
                     elapsed = time.monotonic() - started
                     if len(ok) != len(keys):
                         raise ValueError("Wrong Store GET result count")
@@ -477,20 +491,27 @@ class DecodeL3Reader:
                         # still trains discovery, but can no longer extend the handoff.
                         observed_end = start + count
                         if job.stop:
+                            if had_transport_error:
+                                self.stats["store_transport_errors"] += 1
+                                self._store_error(job)
                             return
                         job.ready += count
                         self.stats["prefetched_pages"] += count
                         self.stats["prefetched_bytes"] += count * size
+                        if had_transport_error:
+                            self.stats["store_transport_errors"] += 1
+                            self._store_error(job)
                         self.condition.notify_all()
-                    if count < len(keys):
+                    if had_transport_error or count < len(keys):
                         break
-                if job.ready == end:
+                if job.store_failed or job.ready == end:
                     break
-            search_completed = True
+            search_completed = not job.store_failed
             with self.condition:
-                self._outcome(True)
-                if job.ready < end:
-                    self.stats["store_misses" if job.ready == job.start else "store_partial_hits"] += 1
+                if not job.store_failed:
+                    self._outcome(True)
+                    if job.ready < end:
+                        self.stats["store_misses" if job.ready == job.start else "store_partial_hits"] += 1
         except Exception:
             logger.exception("Decode L3 prefetch failed for %s", key)
             with self.condition:
@@ -804,7 +825,12 @@ class DecodeL3Reader:
             now = time.monotonic()
             for key, job in list(self.attempts.items()):
                 if job.in_store and now >= job.deadline:
-                    self._store_error(job)
+                    if not job.store_failed:
+                        self.stats["store_timeouts"] += 1
+                        self._store_error(job, trip_breaker=True)
+                    elif now >= self.cooldown_until:
+                        # Keep the breaker explicitly open while the single get worker remains wedged.
+                        self._trip_breaker("store", count_trip=False)
                 if job.retired:
                     self._recycle(key, job)
 

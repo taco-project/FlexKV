@@ -713,6 +713,9 @@ class FlexKVConnector:
         from flexkv.external.mooncake_store_utils import (
             MooncakeStoreClient, MooncakeStoreConfig, _canonical_master_addr,
         )
+        from flexkv.integration.sglang.direct_l3_publisher import (
+            load_mooncake_store_config_and_settings as _default_load_store_config,
+        )
         from flexkv.integration.sglang.dsv41_decode_l3_common import (
             _load_store_config_and_settings,
         )
@@ -721,9 +724,12 @@ class FlexKVConnector:
             query_master = _canonical_master_addr(query_config.master_addr)
             if not query_master.startswith("etcd://"):
                 return None
-            local_rank = getattr(getattr(self, "rank_info", None), "local_rank", 0)
-            ib_device = getattr(server_args, "disaggregation_ib_device", None)
-            publisher_config, _ = _load_store_config_and_settings(local_rank, ib_device)
+            if load_mooncake_store_config_and_settings is _default_load_store_config:
+                local_rank = getattr(getattr(self, "rank_info", None), "local_rank", 0)
+                ib_device = getattr(server_args, "disaggregation_ib_device", None)
+                publisher_config, _ = _load_store_config_and_settings(local_rank, ib_device)
+            else:
+                publisher_config, _ = load_mooncake_store_config_and_settings()
             if query_master == _canonical_master_addr(publisher_config.master_addr):
                 return MooncakeStoreClient(publisher_config)
         except Exception:

@@ -61,6 +61,7 @@ class MemoryStore(MooncakeStoreClient):
         super().__init__(MooncakeStoreConfig(global_segment_size=0))
         self._bw_limit_bps = 0
         self.data = {}
+        self.error_codes = {}
         self.waves = []
         self.registered = None
         self.before_get = lambda: None
@@ -92,9 +93,12 @@ class MemoryStore(MooncakeStoreClient):
         base, capacity = self.registered
         for key, ptr, size in zip(keys_strs, buffer_ptrs, buffer_sizes, strict=True):
             assert base <= ptr and ptr + size <= base + capacity
+            if key in self.error_codes:
+                result.append(self.error_codes[key])
+                continue
             data = self.data.get(key, b"")
             ctypes.memmove(ptr, data, min(size, len(data)))
-            result.append(len(data) if data else -1)
+            result.append(len(data) if data else -704)
         return result
 
     def batch_put(self, key_strs, buffer_ptrs, buffer_sizes):
@@ -2645,3 +2649,99 @@ def test_dynamic_wait_uses_live_progress_load_and_one_tick_clock(cases, monkeypa
     finally:
         for gate in release:
             gate.set()
+
+
+def test_mooncake_negative_transport_codes_trip_breaker_while_miss_codes_do_not(cases):
+    c = cases(failure_threshold=2, cooldown_s=0.05, wave_pages=4)
+    keys = c.seed()
+    # Benign Mooncake C++ miss / eviction codes (-704 OBJECT_NOT_FOUND, -707 LEASE_EXPIRED, -712 REPLICA_IS_GONE)
+    # must NOT count as store transport errors or trip the breaker.
+    for attempt, code in enumerate((-704, -707, -712)):
+        c.store.error_codes[keys[1]] = code
+        assert c.submit((30, attempt), 0, 4)
+        c.wait_get((30, attempt))
+        assert c.reader.ready_end(30, attempt, 0, 4) == 1
+        c.reader.cancel_prefetch(30, attempt)
+    stats = c.reader.snapshot()
+    assert stats["store_partial_hits"] == 3
+    assert stats["store_errors"] == 0
+    assert stats["store_transport_errors"] == 0
+    assert stats["breaker_trips"] == 0
+
+    # Real Mooncake transport/RPC codes (-800 TRANSFER_FAIL, -901 RPC_TIMEOUT) must preserve any
+    # preceding byte-verified prefix, count as store_transport_errors, and trip the breaker.
+    for attempt, code in enumerate((-800, -901), start=10):
+        c.store.error_codes[keys[1]] = code
+        assert c.submit((30, attempt), 0, 4)
+        c.wait_get((30, attempt))
+        assert c.reader.ready_end(30, attempt, 0, 4) == 1
+        c.reader.cancel_prefetch(30, attempt)
+    stats = c.reader.snapshot()
+    assert stats["store_transport_errors"] == 2
+    assert stats["store_errors"] == 2
+    assert stats["breaker_trips"] == 1
+    assert not c.reader.accepting()
+    until(c.reader.accepting)
+
+
+def test_wedged_get_immediately_trips_breaker_and_holds_open_until_unblocked(cases):
+    # Default failure_threshold=3 and host_slots=2: a single wedged batch_get past
+    # prefetch_timeout_s must immediately trip the breaker so subsequent requests skip
+    # via skip_disabled_or_breaker rather than consuming the remaining host slots.
+    c = cases(host_slots=2, prefetch_timeout_s=1.0, failure_threshold=3, cooldown_s=0.05)
+    c.seed()
+    entered = threading.Event()
+    release = threading.Event()
+    c.store.before_get = lambda: (entered.set(), release.wait())
+    try:
+        assert c.submit((40, 1))
+        assert entered.wait(3)
+        c.reader.attempts[40, 1].deadline = time.monotonic() - 0.01
+        c.reader.poll_local_resources()
+        stats = c.reader.snapshot()
+        assert stats["store_timeouts"] == 1
+        assert stats["store_errors"] == 1
+        assert stats["breaker_trips"] == 1
+        assert not c.reader.accepting()
+        # Next request is rejected by the breaker, NOT by consuming slot #2.
+        assert not c.submit((40, 2))
+        assert c.reader.snapshot()["skip_disabled_or_breaker"] >= 1
+        assert len(c.reader.free) == 1
+        # Even after cooldown elapses while still wedged, poll_local_resources extends
+        # cooldown without spamming breaker_trips.
+        c.reader.cooldown_until = time.monotonic() - 0.01
+        c.reader.poll_local_resources()
+        assert not c.reader.accepting()
+        assert c.reader.snapshot()["breaker_trips"] == 1
+        c.reader.cancel_prefetch(40, 1)
+    finally:
+        release.set()
+    until(lambda: len(c.reader.free) == 2)
+    until(c.reader.accepting)
+    assert c.reader.snapshot()["breaker_trips"] == 1
+
+
+def test_batch_get_with_errors_flags_quarantined_peer_and_transport_codes():
+    store = MemoryStore()
+    buf = torch.zeros(16, dtype=torch.uint8)
+    store.register_buffer(buf)
+    store.data["hit"] = b"12345678"
+    store.error_codes["miss"] = -704
+    store.error_codes["evicted"] = -712
+    store.error_codes["rdma_fail"] = -800
+
+    hits, err = store.batch_get_with_errors(["hit", "miss", "evicted"], [buf.data_ptr()] * 3, [8, 8, 8])
+    assert hits == [True, False, False]
+    assert err is False
+
+    hits, err = store.batch_get_with_errors(["hit", "rdma_fail"], [buf.data_ptr()] * 2, [8, 8])
+    assert hits == [True, False]
+    assert err is True
+
+    # Simulate an active peer quarantine: skipping a key on a quarantined peer must flag transport error.
+    store._quarantined_peers["peer-dead"] = time.perf_counter_ns() + 10_000_000_000
+    store._lookup_key_peers = lambda keys: {"hit": ("peer-dead",)}
+    hits, err = store.batch_get_with_errors(["hit"], [buf.data_ptr()], [8])
+    assert hits == [False]
+    assert err is True
+    store.unregister_buffer(buf)
