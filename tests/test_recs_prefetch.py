@@ -721,23 +721,77 @@ def test_partial_read_records_bytes_and_risk_before_any_full_request_completes()
     assert metrics.stall_ewma > 0
 
 
-def test_dynamic_etc_hard_deadline_does_not_wait_for_final_chunk():
+@pytest.mark.parametrize("policy", ["dynamic_etc", "timeout"])
+@pytest.mark.parametrize("queued_path", [True, False])
+@pytest.mark.parametrize("committed", [0, 5])
+def test_hard_deadline_releases_request_and_quarantines_inflight(policy, queued_path, committed):
     assert "dynamic_etc" in PrefetchCapabilities().policies
-    backend, clock, coordinator, queued = setup_queue(target=5)
-    queued.submit([request(1, timeout=0.2)], ()).result()
-    coordinator.tick()
-    clock.now += 0.21
-    coordinator.tick()
-    queued.publish()
-    assert queued.state.jobs_progress[1].stopping
+    backend, clock, coordinator, queued = setup_queue(
+        target=committed + 5, max_sessions=1, max_reserved_bytes=5 * Storage.block_bytes,
+    )
+    job = request(1, timeout=0.2)
+    options = replace(job.options, policy=policy, fallback_on_timeout=True)
+    if queued_path:
+        queued.submit([replace(job, options=options)], ()).result()
+        handle, _ = queued._handles[1]
+    else:
+        handle = coordinator.start(job.token_ids, options)
+    rid = "slow"
     leader = connector(True, queued=queued)
-    leader.sync_queued_prefetch(queued.state, ((1, "slow"),))
-    assert leader.check_prefetch_progress("slow")
+    if policy == "timeout":
+        del leader._recs_advisor
+    if not queued_path:
+        leader._queued_prefetch_enabled = False
+        leader._chunked_prefetch = True
+        leader._prefetch_sessions = {rid: handle}
+        leader._prefetch_result_sessions = {}
+
+        def progress(handles, *, demand_handles):
+            coordinator.demand(demand_handles)
+            return {handle: coordinator.snapshot(handle) for handle in handles}
+
+        leader.kv_manager = SimpleNamespace(
+            progress_prefetch=progress, release_prefetch=coordinator.release,
+        )
+
+    coordinator.tick()
+    if committed:
+        backend.complete_chunk(coordinator)
+        coordinator.tick()
+    visible = ((1, rid),)
+    if queued_path:
+        queued.publish()
+        leader.sync_queued_prefetch(queued.state, visible)
+    assert not leader.check_prefetch_progress(rid)
+
+    clock.now += 0.21
+    if queued_path:
+        coordinator.tick()
+        queued.publish()
+        leader.sync_queued_prefetch(queued.state, visible)
+    assert leader.check_prefetch_progress(rid)
+    snapshot = coordinator.snapshot(handle)
+    assert snapshot.fallback and not snapshot.terminal
+    assert snapshot.stop_reason == "deadline"
+    assert leader.pop_prefetch_loaded_span(rid) == (
+        committed, 0 if committed else None,
+    )
     assert coordinator.reserved_bytes == 5 * Storage.block_bytes
+    assert not coordinator.available_sessions()
+    assert not backend.discarded
+
+    leader._release_prefetch_result(rid)
+    if queued_path:
+        assert leader._queued_prefetch_releases == {1}
+        queued.submit((), leader._queued_prefetch_releases).result()
+    assert coordinator.reserved_bytes == 5 * Storage.block_bytes
+
     backend.complete_chunk(coordinator)
     coordinator.tick()
     queued.publish()
-    assert not queued.state.pending and not queued.state.ready
+    assert queued.state.available_sessions == 1
+    assert not queued.state.pending and not queued.state.ready and not coordinator.reserved_bytes
+    assert backend.discarded == [backend.chunks[-1]]
     assert queued.state.storage_metrics.wasted_bytes == 5 * Storage.block_bytes
 
 
