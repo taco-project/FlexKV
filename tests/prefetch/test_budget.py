@@ -95,7 +95,8 @@ def planner_class():
     cls = next(n for n in ast.parse(path.read_text()).body if isinstance(n, ast.ClassDef)
                and n.name == "MooncakeChunkPlanner")
     return execute([cls], path, dict(ThreadPoolExecutor=ThreadPoolExecutor, threading=threading,
-                   copy=copy, PrefetchCapacityExhausted=PrefetchCapacityExhausted))[cls.name]
+                   os=os, SimpleNamespace=NS, copy=copy,
+                   PrefetchCapacityExhausted=PrefetchCapacityExhausted))[cls.name]
 
 
 def planner_fixture(geometry, blocks=512):
@@ -150,7 +151,7 @@ def test_task_engine_initializes_the_real_planner_with_automatic_budget(geometry
                and n.name == "KVTaskEngine")
     cls.body = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "__init__"]
     scope = dict(KVTaskManager=Base, FlexKVTracer=lambda: NS(trace_config=lambda *a, **kw: None),
-                 get_global_collector=lambda: None, os=os, threading=threading)
+                 get_global_collector=lambda: None, os=os, threading=threading, SimpleNamespace=NS)
     engine_type = execute([cls], path, scope)["KVTaskEngine"]
     engine = engine_type(model, cache)
     try:
@@ -308,7 +309,7 @@ def test_bootstrap_query_worker_limit_validation(geometry, monkeypatch, workers)
         planner_fixture(geometry)
 
 
-def test_parallel_bootstrap_tracks_one_client_per_worker(geometry, monkeypatch):
+def test_parallel_bootstrap_workers_share_one_fallback_client(geometry, monkeypatch):
     import numpy as np
     import flexkv.external.mooncake_store_utils as store_utils
 
@@ -330,12 +331,11 @@ def test_parallel_bootstrap_tracks_one_client_per_worker(geometry, monkeypatch):
     planner, _ = planner_fixture(geometry)
     planner.cache.remote_cache_engine = NS(_build_pool_key=lambda value, kind: value)
     contexts = [NS(cancel_query=threading.Event(), sequence=NS(num_blocks=1, block_hashes=np.array([1])),
-                   bootstrap_prefix=None, bootstrap=True, swa_aware=False, query_lock=threading.Lock(),
+                   tokens=np.array([1]), bootstrap_prefix=None, bootstrap=True, swa_aware=False, query_lock=threading.Lock(),
                    checkpoints=(), query_published=False) for _ in range(2)]
     try:
         futures = [planner._bootstrap_executor.submit(planner._query, ctx) for ctx in contexts]
         assert [f.result(timeout=4)[1] for f in futures] == [1, 1]
-        assert len(created) == 2
-        assert set(planner._bootstrap_clients) == set(created)
+        assert len(created) == 1
     finally:
         planner.shutdown()

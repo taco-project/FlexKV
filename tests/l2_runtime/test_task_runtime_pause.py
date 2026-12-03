@@ -23,6 +23,7 @@ def lookup_engine(monkeypatch):
         max_workers=1, thread_name_prefix="flexkv-store-lookup"
     )
     engine._store_lookup_client = object()
+    engine._store_lookup_rpc_lane = NS()
     engine.transfer_handles = []
     engine.tasks = {}
     engine.graph_to_task = {}
@@ -72,6 +73,10 @@ def test_store_lookup_waits_before_remote_match(monkeypatch, lookup_engine, rele
     prepared = result.result(timeout=1)
     assert isinstance(prepared, PreparedStoreMatch)
     assert prepared.remote_match is remote.match.return_value
+    assert remote.match.call_args.kwargs == {
+        "query_client": engine._store_lookup_client,
+        "rpc_lane_owner": engine._store_lookup_rpc_lane,
+    }
     assert not runtime.is_paused()
     validate.assert_called_once_with()
 

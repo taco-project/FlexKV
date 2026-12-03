@@ -88,7 +88,7 @@ def test_every_accepted_call_drains_before_error_escapes(client, failure):
 def test_closed_client_never_performs_lazy_setup(client, monkeypatch):
     client.shutdown_get_workers()
     client._is_setup = False
-    monkeypatch.setattr(client, "_ensure_setup", lambda: pytest.fail("setup after shutdown"))
+    monkeypatch.setattr(client, "setup", lambda: pytest.fail("setup after shutdown"))
     with pytest.raises(RuntimeError, match="closed"):
         client.batch_get(["a"], [1], [1])
 
