@@ -173,3 +173,83 @@ class TestNamespace:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def _hashes(namespace):
+    token_ids = np.arange(1, 9, dtype=np.int64)
+    return SequenceMeta(token_ids=token_ids, tokens_per_block=4,
+                        namespace=namespace).block_hashes
+
+
+def test_namespace_component_boundaries_are_unambiguous():
+    assert not np.array_equal(_hashes(["a\x00b"]), _hashes(["a", "b"]))
+    assert not np.array_equal(_hashes(["ab", ""]), _hashes(["a", "b"]))
+
+
+def test_lora_salt_and_user_namespace_never_coincide():
+    from flexkv.integration.namespace import build_namespace
+    adapter = build_namespace(lora="X")
+    salted = build_namespace(salt="X")
+    user = build_namespace(user=["X"])
+    assert len({tuple(adapter), tuple(salted), tuple(user)}) == 3
+    assert not np.array_equal(_hashes(adapter), _hashes(salted))
+    assert not np.array_equal(_hashes(adapter), _hashes(user))
+    assert not np.array_equal(_hashes(salted), _hashes(user))
+    assert build_namespace() is None
+
+
+def test_unscoped_tokens_cannot_spell_out_a_namespace():
+    """A request without a namespace that sends the namespace's encoded bytes
+    as token ids must not land on that namespace's block hashes."""
+    tokens_per_block = 4
+    namespace = ["salt:abc"]  # 4-byte length + 8 bytes: a whole number of blocks
+    encoded = len(namespace[0]).to_bytes(4, "little") + namespace[0].encode()
+    assert len(encoded) % tokens_per_block == 0
+    victim_tokens = np.arange(100, 108, dtype=np.int64)
+    victim = SequenceMeta(victim_tokens, tokens_per_block, namespace).block_hashes
+    spoof_tokens = np.concatenate(
+        [np.frombuffer(encoded, dtype=np.uint8).astype(np.int64), victim_tokens])
+    spoof = SequenceMeta(spoof_tokens, tokens_per_block, None).block_hashes
+    skip = len(encoded) // tokens_per_block
+    assert not np.array_equal(spoof[skip:], victim)
+
+
+def _vllm_request(lora_name=None, cache_salt=None, namespace_info=None):
+    from types import SimpleNamespace
+    lora = SimpleNamespace(lora_name=lora_name) if lora_name is not None else None
+    return SimpleNamespace(lora_request=lora, cache_salt=cache_salt,
+                           namespace_info=namespace_info)
+
+
+def test_vllm_cache_salt_cannot_reach_a_lora_adapters_blocks():
+    pytest.importorskip("vllm")
+    from flexkv.integration.vllm.vllm_v1_adapter import FlexKVSchedulerConnector
+    connector = object.__new__(FlexKVSchedulerConnector)
+
+    adapter = connector._extract_namespace(_vllm_request(lora_name="X"))
+    salted = connector._extract_namespace(_vllm_request(cache_salt="X"))
+    user = connector._extract_namespace(_vllm_request(namespace_info="X"))
+    assert len({tuple(adapter), tuple(salted), tuple(user)}) == 3
+    assert not np.array_equal(_hashes(adapter), _hashes(salted))
+    assert not np.array_equal(_hashes(adapter), _hashes(user))
+    assert not np.array_equal(_hashes(salted), _hashes(user))
+    assert connector._extract_namespace(_vllm_request()) is None
+
+
+def test_negative_leading_token_cannot_reach_a_namespace():
+    """If an engine passes negative token ids through, a request without a
+    namespace must still not reproduce a namespaced hash stream."""
+    from flexkv.common.block import hash_token
+    namespace = ["salt:abc"]
+    encoded = len(namespace[0]).to_bytes(4, "little") + namespace[0].encode()
+    victim_tokens = np.arange(100, 108, dtype=np.int64)
+    spoof_tokens = np.concatenate([
+        [-1], np.frombuffer(encoded, dtype=np.uint8).astype(np.int64), victim_tokens])
+    assert hash_token(spoof_tokens, None) != hash_token(victim_tokens, namespace)
+
+
+def test_non_negative_unscoped_hashes_are_unchanged():
+    tokens = np.arange(1, 9, dtype=np.int64)
+    meta = SequenceMeta(tokens, 4, None)
+    from flexkv.common.hash_utils import Hasher, gen_hashes
+    assert np.array_equal(meta.block_hashes, gen_hashes(tokens, 4, Hasher()))
