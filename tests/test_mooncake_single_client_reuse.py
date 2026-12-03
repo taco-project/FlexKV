@@ -170,6 +170,62 @@ def test_failed_sdk_setup_is_retried(sdk, config):
     assert sdk.setup.call_count == 2
 
 
+def test_failed_etcd_setup_does_not_pin_master_addr_for_concurrent_waiter(sdk, config):
+    entered, release = threading.Event(), threading.Event()
+    calls = 0
+
+    def setup(*args):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            entered.set()
+            assert release.wait(5)
+            return 1
+        return 0
+
+    sdk.setup.side_effect = setup
+    other = replace(config, master_addr="etcd://other:2379")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(mc.MooncakeStoreClient, config)
+        assert entered.wait(5)
+        second = pool.submit(mc.MooncakeStoreClient, other)
+        # Let second fetch the shared group and wait on group.lock before first fails.
+        time.sleep(0.02)
+        release.set()
+        with pytest.raises(RuntimeError, match="setup"):
+            first.result(timeout=5)
+        client = second.result(timeout=5)
+    assert client._shared_entry.group.master_addr == "etcd://other:2379"
+    assert mc.MooncakeStoreClient(other, query_only=True)._store is client._store
+    with pytest.raises(RuntimeError, match="already uses 'etcd://other:2379'"):
+        mc.MooncakeStoreClient(config, query_only=True)
+
+
+def test_sglang_startup_accepts_enum_mode_and_whitespace_env(sdk, config, monkeypatch):
+    monkeypatch.setattr(mc.MooncakeStoreConfig, "from_file", lambda *_: config)
+    monkeypatch.setenv("SGLANG_DSV41_DECODE_L3", " true ")
+    monkeypatch.setattr(GLOBAL_CONFIG_FROM_ENV, "server_client_mode", False)
+    publisher_config = replace(config, global_segment_size=0)
+    monkeypatch.setattr(
+        connector, "load_mooncake_store_config_and_settings", lambda: (publisher_config, {}),
+    )
+    bridge = connector.FlexKVConnector.__new__(connector.FlexKVConnector)
+    bridge._is_dsv4 = True
+    bridge.page_size = 256
+    bridge.cache_config = SimpleNamespace(
+        tokens_per_block=4, enable_remote=True, use_mooncake_store_backend=True,
+    )
+    bridge.model_config = SimpleNamespace(dp_size=1, instance_num=1)
+    server_args = SimpleNamespace(
+        disaggregation_mode=SimpleNamespace(value="decode"), enable_dp_attention=True,
+        tp_size=1, dp_size=1, pp_size=1, attn_cp_size=1,
+    )
+    prepared = bridge._prepare_shared_decode_l3_store(server_args)
+    assert prepared is not None
+    prepared.shutdown_get_workers()
+    sdk.setup.assert_called_once()
+
+
 @pytest.mark.parametrize("stage", ["check_server", "warm_up"])
 @pytest.mark.parametrize("keep_owner", [True, False])
 def test_failed_readiness_can_be_retried_or_reclaimed(sdk, config, monkeypatch, stage, keep_owner):

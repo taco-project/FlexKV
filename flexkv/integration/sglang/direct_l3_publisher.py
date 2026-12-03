@@ -495,7 +495,7 @@ class DirectL3Publisher:
         self._client_lock = threading.Lock()
         self._close_cond = threading.Condition(self.lock)
         self._borrowed_slots: set[int] = set()
-        self._close_streams: dict[int, Any] = {}
+        self._close_streams: dict[Any, Any] = {}
         self._close_events: list[Any] = []
         self._resync_close_streams = False
         self._syncing_closes = 0
@@ -1237,16 +1237,24 @@ class DirectL3Publisher:
             self._finish_close()
         return cleanup
 
+    @staticmethod
+    def _stream_key(stream: Any) -> Any:
+        try:
+            hash(stream)
+        except TypeError:
+            return ("id", id(stream))
+        return ("obj", stream)
+
     def close(self, *, extra_streams: Sequence[Any] = ()) -> None:
         """Close the ring. Supply producer streams before unregistration starts."""
         deadline = time.monotonic() + self.close_timeout_s
         with self._close_cond:
             if self._unregister_started:
-                if any(id(stream) not in self._close_streams for stream in extra_streams):
+                if any(self._stream_key(stream) not in self._close_streams for stream in extra_streams):
                     raise RuntimeError("Cannot add a Direct L3 producer stream after unregister starts")
                 streams = []
             else:
-                self._close_streams.update((id(stream), stream) for stream in extra_streams)
+                self._close_streams.update((self._stream_key(stream), stream) for stream in extra_streams)
                 streams = [*self._failed_close_streams, *extra_streams]
                 self._failed_close_streams.clear()
                 if self._borrowed_slots:

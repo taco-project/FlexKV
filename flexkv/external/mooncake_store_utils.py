@@ -660,12 +660,12 @@ class MooncakeStoreClient:
         with group.lock:
             if _sdk_cluster_id() != cluster_id:
                 raise RuntimeError("MC_STORE_CLUSTER_ID changed while acquiring the Mooncake store")
-            if group.master_addr != master_addr:
+            live = group.live_entries()
+            if live and group.master_addr != master_addr:
                 raise RuntimeError(
                     f"Mooncake etcd watch for cluster {cluster_id!r} already uses "
                     f"{group.master_addr!r}, requested {master_addr!r}"
                 )
-            live = group.live_entries()
             if self._query_only:
                 entry = next(reversed(live.values()), None)
             else:
@@ -687,6 +687,8 @@ class MooncakeStoreClient:
             if _sdk_cluster_id() != cluster_id:
                 del store
                 raise RuntimeError("MC_STORE_CLUSTER_ID changed during Mooncake store setup")
+            if not live:
+                group.master_addr = master_addr
             entry = _SharedMooncakeStore(store, group)
             if self._query_only:
                 group.query_store = weakref.ref(entry)

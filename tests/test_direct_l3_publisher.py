@@ -743,6 +743,46 @@ class TestDirectL3Publisher(unittest.TestCase):
             pub._cleanup_thread.join(timeout=1)
         self.assertEqual(len(pub.client.unregistered), 1)
 
+    def test_close_accepts_equal_stream_wrappers_and_unhashable_streams(self):
+        class _StreamWrapper:
+            def __init__(self, handle, log):
+                self.handle = handle
+                self.log = log
+
+            def __eq__(self, other):
+                return isinstance(other, _StreamWrapper) and self.handle == other.handle
+
+            def __hash__(self):
+                return hash(self.handle)
+
+            def synchronize(self):
+                self.log.append(self.handle)
+
+        class _UnhashableStream:
+            __hash__ = None
+
+            def __init__(self, log):
+                self.log = log
+
+            def synchronize(self):
+                self.log.append("unhashable")
+
+        syncs = []
+        pub = self._publisher()
+        s1 = _StreamWrapper(42, syncs)
+        s1_alias = _StreamWrapper(42, syncs)
+        s2 = _StreamWrapper(99, syncs)
+        u1 = _UnhashableStream(syncs)
+        self.assertIsNot(s1, s1_alias)
+        pub.close(extra_streams=[s1, u1])
+        self.assertEqual(syncs, [42, "unhashable"])
+        self.assertEqual(len(pub.client.unregistered), 1)
+        # Re-closing with a distinct wrapper for the same stream handle (like torch.cuda.current_stream()) is idempotent.
+        pub.close(extra_streams=[s1_alias, u1])
+        self.assertEqual(syncs, [42, "unhashable"])
+        with self.assertRaisesRegex(RuntimeError, "producer stream after unregister starts"):
+            pub.close(extra_streams=[s2])
+
     def test_stream_retry_while_cleanup_is_in_progress_unregisters_once(self):
         pub = self._publisher(close_timeout_s=0.02)
         entered, release = threading.Event(), threading.Event()

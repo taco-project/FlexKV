@@ -514,16 +514,20 @@ class FlexKVConnector:
         self.kv_manager: Optional[KVManager] = None
         if self._sync_ctx.is_sync_leader:
             publisher_store = self._prepare_shared_decode_l3_store(server_args)
-            self.kv_manager = KVManager(
-                model_config=self.model_config,
-                cache_config=self.cache_config,
-                dp_client_id=self.rank_info.dp_client_id,
-                server_recv_port=self.flexkv_config.server_recv_port,
-                gpu_register_port=self.flexkv_config.gpu_register_port,
-            )
-            self.kv_manager.start()
-            # The in-process Mooncake cache now holds the shared store.
-            del publisher_store
+            try:
+                self.kv_manager = KVManager(
+                    model_config=self.model_config,
+                    cache_config=self.cache_config,
+                    dp_client_id=self.rank_info.dp_client_id,
+                    server_recv_port=self.flexkv_config.server_recv_port,
+                    gpu_register_port=self.flexkv_config.gpu_register_port,
+                )
+                self.kv_manager.start()
+            finally:
+                # The in-process Mooncake cache now holds the shared store.
+                if publisher_store is not None:
+                    publisher_store.shutdown_get_workers()
+                del publisher_store
 
         # 7. Per-rank TP client registers this rank's GPU buffers.
         self.tp_client = KVTPClient(
@@ -673,8 +677,9 @@ class FlexKVConnector:
         ):
             return None
         mode = getattr(server_args, "disaggregation_mode", None)
+        mode = getattr(mode, "value", mode)
         enabled = os.getenv("SGLANG_DSV41_DECODE_L3", "1" if mode == "decode" else "0")
-        if mode not in ("decode", "null") or enabled.lower() not in {"true", "1", "yes", "y"}:
+        if mode not in ("decode", "null") or enabled.strip().lower() not in {"true", "1", "yes", "y"}:
             return None
 
         from flexkv.external.mooncake_store_utils import (
