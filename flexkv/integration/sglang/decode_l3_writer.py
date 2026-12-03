@@ -1,0 +1,1265 @@
+"""Write sealed DSV4.1 Flash decode pages without taking over the resident radix."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import queue
+import threading
+import time
+from array import array
+from collections import Counter
+from contextlib import nullcontext
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+
+import numpy as np
+import torch
+from flexkv.common.hash_utils import Hasher, gen_hashes
+from flexkv.external.mooncake_store_keys import PoolKind, build_key
+from flexkv.external.mooncake_store_utils import (
+    MooncakeStoreClient,
+)
+from .dsv41_decode_l3_common import (
+    PAGE,
+    PageLayout,
+    _draft_plan,
+    full_cache_identity,
+    _load_store_config_and_settings,
+    _target_full_groups,
+    cache_namespace,
+    has_mm_features,
+    is_multimodal_l3_compatible,
+    namespace_hasher,
+)
+
+logger = logging.getLogger(__name__)
+FULL_BATCH = 16
+TAIL_PACK_MAX_FULL = FULL_BATCH + 1
+STORE_BATCH = 16
+DEFAULT_SWA_WINDOW = 128
+BACKPRESSURE_WAIT_S = 5.0
+DEFAULT_PROBE_TIMEOUT_S = 0.05
+DEFAULT_FINISH_WAIT_S = 0.25
+
+
+@dataclass
+class Prefix:
+    namespace: list
+    pages: int = 0
+    probed: bool = False
+    broken: bool = False
+    probe: Future | None = None
+    probe_deadline: float = 0.0
+    probe_defers: int = 0
+    prompt_seed_src: object = None
+    prompt_seed_len: int = 0
+    hasher: Hasher | None = None  # Only the FIFO store worker mutates the hasher.
+
+
+@dataclass
+class Transfer:
+    slot: int
+    prefix: Prefix
+    tokens: array
+    pages: int
+    swa: bool
+    expected: list | None
+    enqueued: float
+
+
+@dataclass
+class _ChunkItem:
+    prefix: Prefix
+    tokens: array
+    pages: int
+    swa: bool
+    full_off: int
+    swa_off: int
+    valid_off: int
+    swa_valid_idx: int
+    expected: list | None
+
+
+@dataclass
+class ChunkTransfer:
+    slot: int
+    items: list[_ChunkItem]
+    enqueued: float
+
+
+@dataclass
+class _StagedCapture:
+    prefix: Prefix
+    rows: object
+    tail: object
+    count: int
+    swa: bool
+    tokens: array
+    slot: int | None
+    start: int = 0
+    req: object = None
+    req_finished: bool = False
+
+
+class DecodeL3Writer:
+    supports_cache_namespace = True
+    error: str | None = None
+    strict: bool = False
+    enabled: bool = True
+    export_swa: bool = True
+    backfill_prompt: bool = True
+    sliding_window_size: int = DEFAULT_SWA_WINDOW
+    pages_per_step: int = 0
+    _step_active: bool = False
+    block_on_backpressure: bool = False
+    finish_wait_s: float = DEFAULT_FINISH_WAIT_S
+    probe_timeout_s: float = DEFAULT_PROBE_TIMEOUT_S
+    max_retries: int = 3
+
+    def __init__(self, scheduler, *, envs, resolved_dtype, strip_thinking_cache, rank, ib_device, gpu_id=None):
+        args = scheduler.server_args
+        if (
+            scheduler.disaggregation_mode.value not in ("decode", "null")
+            or getattr(scheduler, "is_hybrid_ssm", False)
+            or args.pp_size != 1
+            or args.attn_cp_size != 1
+            or not args.enable_dp_attention
+            or args.tp_size != args.dp_size
+            or scheduler.page_size != PAGE
+        ):
+            raise ValueError("Decode L3 needs PP1, CP1 and one attention owner per request")
+        if strip_thinking_cache:
+            raise ValueError("Decode L3 cannot export reasoning when strip_thinking_cache is enabled")
+        self.table = scheduler.req_to_token_pool.req_to_token
+        self.allocator = scheduler.token_to_kv_pool_allocator
+        self.device = self.table.device
+        self.forward = scheduler.forward_stream
+        raw_window = getattr(scheduler, "sliding_window_size", None)
+        self.sliding_window_size = int(raw_window) if raw_window and raw_window > 0 else DEFAULT_SWA_WINDOW
+        target = scheduler.tp_worker.model_runner.token_to_kv_pool
+        store_cfg, settings = _load_store_config_and_settings(rank if gpu_id is None else gpu_id, ib_device)
+        peer = settings.get("decode_l3_prefill_peer")
+
+        # Release Prefill runs with `--enable-encoder-swa-bounded-replay`, which
+        # drops SWA-only draft pools and uses versioned FULL keys.
+        # Enable draft-cache SWA namespace/export only when
+        # explicitly requested via env or a non-replay peer contract.
+        peer_wants_swa = bool(peer and not peer.get("encoder_swa_replay", False) and "fingerprint" in peer)
+        self.export_swa = envs.SGLANG_DSV41_DECODE_L3_EXPORT_SWA.get() or peer_wants_swa
+        if self.export_swa:
+            if not scheduler.spec_algorithm.is_dspark() or scheduler.draft_worker is None:
+                raise ValueError("Decode L3 SWA export requires DSpark draft worker")
+            plan = _draft_plan(
+                target,
+                scheduler.draft_worker.primary_draft_kv_pool,
+                args,
+                peer,
+                resolved_dtype,
+            )
+            self.cache_format_namespace = "sglang-draft-cache-v1:" + plan.fingerprint
+            self.full_layout_fingerprint = plan.fingerprint
+            self.full = PageLayout(plan.full_groups)
+            self.swa = PageLayout(plan.swa_groups)
+            swa_bytes = self.swa.size
+        else:
+            expected_dtype = peer.get("resolved_kv_cache_dtype", "fp8_e4m3") if peer else "fp8_e4m3"
+            if resolved_dtype != expected_dtype:
+                raise ValueError(
+                    f"P and D do not resolve to the same Flash KV precision: "
+                    f"D={resolved_dtype}, expected={expected_dtype}"
+                )
+            full_groups = _target_full_groups(target)
+            self.full_layout_fingerprint, self.cache_format_namespace = full_cache_identity(
+                full_groups, resolved_dtype, args
+            )
+            if peer and "full_fingerprint" in peer and self.full_layout_fingerprint != peer["full_fingerprint"]:
+                raise ValueError(
+                    f"Physical FULL decode pages do not match the configured P "
+                    f"full_fingerprint: {self.full_layout_fingerprint}"
+                )
+            self.full = PageLayout.full(full_groups)
+            self.swa = None
+            swa_bytes = 0
+
+        # Allow the final slot of a cold 64K (256-page) prompt + 1 decode page
+        # (257 pages total across 16 slots) to pack `FULL_BATCH + 1` FULL pages
+        # plus optional SWA without dropping the newly sealed decode tail page.
+        self.capacity = TAIL_PACK_MAX_FULL * self.full.size + swa_bytes
+        self.slots = envs.SGLANG_DSV41_DECODE_L3_SLOTS.get()
+        if self.slots < 1:
+            raise ValueError("Decode L3 needs at least one buffer slot")
+        requested_gpu_slots = envs.SGLANG_DSV41_DECODE_L3_GPU_STAGING_SLOTS.get()
+        self.gpu_slots = max(1, min(self.slots, requested_gpu_slots))
+        self.max_retries = max(0, envs.SGLANG_DSV41_DECODE_L3_MAX_RETRIES.get())
+        self.probe_timeout_s = max(0, envs.SGLANG_DSV41_DECODE_L3_PROBE_TIMEOUT_MS.get()) / 1000.0
+        self.finish_wait_s = max(0, envs.SGLANG_DSV41_DECODE_L3_FINISH_WAIT_MS.get()) / 1000.0
+        self.backfill_prompt = envs.SGLANG_DSV41_DECODE_L3_BACKFILL_PROMPT.get()
+        self.pages_per_step = max(0, envs.SGLANG_DSV41_DECODE_L3_PAGES_PER_STEP.get())
+
+        self.audit = envs.SGLANG_DSV41_DECODE_L3_AUDIT_DIR.get()
+        self.audit_remaining = 2 if self.audit else 0
+        self.strict = bool(self.audit)
+        self.block_on_backpressure = self.strict or envs.SGLANG_DSV41_DECODE_L3_BLOCK_ON_BACKPRESSURE.get()
+        if self.audit:
+            audit_dir = Path(self.audit)
+            audit_dir.mkdir(exist_ok=True, parents=True)
+            self.audit = audit_dir / f"rank-{rank}.jsonl"
+
+        self.gather_stream = torch.cuda.Stream(device=self.device)
+        self.stream = torch.cuda.Stream(device=self.device)  # D2H DMA stream
+        self._allocate_staging()
+        self.free, self.pending = queue.Queue(), queue.Queue()
+        for slot in range(self.slots):
+            self.free.put(slot)
+        self.stats = Counter(mm_requests_recorded=0)
+        self.lock = threading.Lock()
+        self._client_lock = threading.Lock()
+        self._probe_client_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._closed = False
+        self.error = None
+        self.enabled = True
+        self._step_active = False
+        self._step_copy_done = None
+        self._step_captures: list[_StagedCapture] = []
+
+        # Prewarm Triton specializations before triton_load_watch marks serving started.
+        self._prewarm_kernels()
+
+        self.client = MooncakeStoreClient(store_cfg)
+        with self._client_lock:
+            self.client.register_buffer(self.host_storage)
+        if self.backfill_prompt:
+            # Dedicated RPC-only client for prompt probes so slow batch_put transfers
+            # and batch_exists lookups never block each other on a shared lock.
+            self.probe_client = MooncakeStoreClient(store_cfg, query_only=True)
+            self.probes = ThreadPoolExecutor(max_workers=1, thread_name_prefix="decode-l3-prefix")
+            self.probe_slots = threading.BoundedSemaphore(self.slots)
+        else:
+            self.probe_client = None
+            self.probes = None
+            self.probe_slots = None
+        self.thread = threading.Thread(target=self._write, daemon=True, name="decode-flexkv-l3")
+        self.thread.start()
+        logger.info(
+            "Decode L3 active: format=%s full_fp=%s export_swa=%s backfill_prompt=%s full=%d swa=%d "
+            "host_slots=%d gpu_slots=%d pinned_MiB=%.2f gpu_MiB=%.2f",
+            self.cache_format_namespace or "<raw-full-only>",
+            self.full_layout_fingerprint,
+            self.export_swa,
+            self.backfill_prompt,
+            self.full.size,
+            swa_bytes,
+            self.slots,
+            self.gpu_slots,
+            self.host_storage.nbytes / 2**20,
+            self.gpu_storage.nbytes / 2**20,
+        )
+
+    def _allocate_staging(self):
+        self.max_valid_flags = TAIL_PACK_MAX_FULL * 2
+        # Reserve a validity byte per object before the payload. Align the
+        # payload and each slot for the GPU gather and registered host reads.
+        self.header_bytes = ((self.max_valid_flags + 255) // 256) * 256
+        slot_bytes = ((self.header_bytes + self.capacity + 255) // 256) * 256
+        self.host_storage = torch.empty((self.slots, slot_bytes), dtype=torch.uint8, pin_memory=True)
+        self.gpu_storage = torch.empty((self.gpu_slots, slot_bytes), dtype=torch.uint8, device=self.device)
+        payload = slice(self.header_bytes, self.header_bytes + self.capacity)
+        self.host = self.host_storage[:, payload]
+        self.gpu = self.gpu_storage[:, payload]
+        self.valid_pages = self.host_storage[:, : self.max_valid_flags]
+        self.gpu_valid = self.gpu_storage[:, : self.max_valid_flags]
+        # These borrowed views live as long as their registered staging buffers.
+        self.gather_targets = tuple(zip(self.gpu.unbind(), self.gpu_valid.unbind(), strict=True))
+        single_bytes = self.header_bytes + self.full.size
+        self.single_gpu_copy = self.gpu_storage[:, :single_bytes].unbind()
+        self.single_host_copy = self.host_storage[:, :single_bytes].unbind()
+        self.gather_done = [torch.cuda.Event() for _ in range(self.gpu_slots)]
+        self.gpu_d2h_done = [torch.cuda.Event() for _ in range(self.gpu_slots)]
+        self.gpu_cursor = 0
+        self.events = [torch.cuda.Event() for _ in range(self.slots)]
+        self.valid = torch.empty((self.slots, 1), dtype=torch.bool, pin_memory=True)
+
+    def _prewarm_kernels(self):
+        dummy_row = torch.zeros(1, dtype=torch.int64, device=self.device)
+        dummy_valid = self.gpu_valid[0, :1]
+        with torch.cuda.stream(self.gather_stream):
+            self.full.gather(dummy_row, self.gpu[0, : self.full.size], dummy_valid)
+            if self.swa is not None:
+                self.swa.gather(dummy_row, self.gpu[0, : self.swa.size], dummy_valid)
+        self.gather_stream.synchronize()
+
+    def close(self):
+        with self.lock:
+            if self._closed:
+                return
+            self._closed = True
+            self.enabled = False
+        self._stop_event.set()
+        if getattr(self, "_step_active", False):
+            self.finish_step()
+        # Cancel queued probes without blocking shutdown behind a wedged Store RPC;
+        # drain the write worker first so accepted snapshots finish cleanly.
+        if self.probes is not None:
+            self.probes.shutdown(wait=False, cancel_futures=True)
+        self.pending.put(None)
+        self.thread.join(timeout=10.0)
+        try:
+            if self.strict and self.error:
+                raise RuntimeError(f"Decode L3 drain failed: {self.error}")
+        finally:
+            try:
+                self.gather_stream.synchronize()
+                self.stream.synchronize()
+            except Exception:
+                logger.exception("Decode L3 stream sync failed during close")
+            if not self.thread.is_alive():
+                try:
+                    with self._client_lock:
+                        self.client.unregister_buffer(self.host_storage)
+                        self.client.shutdown_get_workers()
+                except Exception:
+                    logger.exception("Decode L3 client teardown failed during close")
+
+    def snapshot(self):
+        with self.lock:
+            return dict(
+                self.stats,
+                error=self.error,
+                enabled=self.enabled,
+                export_swa=getattr(self, "export_swa", True),
+                backfill_prompt=getattr(self, "backfill_prompt", True),
+                pages_per_step=self.pages_per_step,
+                buffer_bytes=self.host_storage.nbytes,
+                gpu_buffer_bytes=self.gpu_storage.nbytes,
+                buffer_slots=self.slots,
+                gpu_buffer_slots=self.gpu_slots,
+                namespace=self.cache_format_namespace,
+                full_layout_fingerprint=getattr(self, "full_layout_fingerprint", None),
+            )
+
+    def set_enabled(self, enabled: bool) -> bool:
+        """Toggle capture at runtime; refuse re-enabling a faulted/closed writer."""
+        desired = bool(enabled)
+        with self.lock:
+            if desired and (
+                self.error is not None
+                or getattr(self, "_closed", False)
+                or (getattr(self, "thread", None) is not None and not self.thread.is_alive())
+            ):
+                self.enabled = False
+                return False
+            self.enabled = desired
+            return True
+
+    def _disable_on_error(self, message: str, exc: BaseException | None = None):
+        if exc is not None:
+            logger.exception("Disabling Decode L3 writer after error: %s", message)
+        else:
+            logger.error("Disabling Decode L3 writer after error: %s", message)
+        with self.lock:
+            if self.error is None:
+                self.error = message
+            self.stats["errors"] += 1
+            self.enabled = False
+        if getattr(self, "strict", False):
+            if exc is not None:
+                raise RuntimeError(f"Decode L3 write failed: {message}") from exc
+            raise RuntimeError(f"Decode L3 write failed: {message}")
+
+    def _flush_pending_step_captures(self) -> None:
+        captures = getattr(self, "_step_captures", None)
+        if not captures:
+            return
+        pending = captures
+        self._step_captures = []
+        self._step_bytes = 0
+        self._step_flags = 0
+        self._flush_staged_captures(pending, copy_done=getattr(self, "_step_copy_done", None))
+
+    def _acquire_slot(
+        self,
+        *,
+        allow_wait: bool = False,
+        wait_budget_s: float | None = None,
+    ) -> Optional[int]:
+        if self.error:
+            if getattr(self, "strict", False):
+                raise RuntimeError(f"Decode L3 write failed: {self.error}")
+            return None
+        try:
+            return self.free.get_nowait()
+        except queue.Empty:
+            pass
+
+        should_block = allow_wait or getattr(self, "block_on_backpressure", False)
+        if should_block:
+            budget = BACKPRESSURE_WAIT_S if wait_budget_s is None else wait_budget_s
+        elif wait_budget_s is not None and wait_budget_s > 0:
+            budget = wait_budget_s
+        else:
+            return None
+
+        started = time.monotonic()
+        deadline = started + budget
+        stop_event = getattr(self, "_stop_event", None)
+        while time.monotonic() < deadline and (stop_event is None or not stop_event.is_set()):
+            if self.error:
+                if getattr(self, "strict", False):
+                    raise RuntimeError(f"Decode L3 write failed: {self.error}")
+                return None
+            try:
+                slot = self.free.get(timeout=min(0.02, max(0.001, deadline - time.monotonic())))
+            except queue.Empty:
+                continue
+            with self.lock:
+                self.stats["backpressure_events"] += 1
+                self.stats["backpressure_ms"] += (time.monotonic() - started) * 1000
+            return slot
+        with self.lock:
+            self.stats["backpressure_events"] += 1
+            self.stats["backpressure_ms"] += (time.monotonic() - started) * 1000
+        return None
+
+    def _slot(self) -> int:
+        """Acquire a host slot (blocking up to BACKPRESSURE_WAIT_S for legacy callers)."""
+        slot = self._acquire_slot(allow_wait=True)
+        if slot is None:
+            raise RuntimeError("Decode L3 timed out waiting for a free buffer slot")
+        return slot
+
+    def _next_gpu_slot(self) -> int:
+        gslot = self.gpu_cursor % self.gpu_slots
+        self.gpu_cursor += 1
+        return gslot
+
+    _hasher = staticmethod(namespace_hasher)
+
+    def _batch_exists(self, keys: list[str]) -> list[int]:
+        query_client = getattr(self, "probe_client", None) or self.client
+        lock = getattr(self, "_probe_client_lock", None) or getattr(self, "_client_lock", None)
+        if lock is None:
+            return query_client.batch_exists_impl(keys)
+        with lock:
+            return query_client.batch_exists_impl(keys)
+
+    def _batch_put(self, keys: list[str], ptrs: list[int], sizes: list[int]) -> list[bool]:
+        client_lock = getattr(self, "_client_lock", None)
+        if client_lock is None:
+            return self.client.batch_put(keys, ptrs, sizes)
+        with client_lock:
+            return self.client.batch_put(keys, ptrs, sizes)
+
+    def _probe_prompt(self, ids, namespace):
+        # This thread reads a stable prompt and never touches request/GPU state.
+        try:
+            if getattr(self, "_stop_event", None) is not None and self._stop_event.is_set():
+                return 0, None
+            ids = np.asarray(ids, dtype=np.int64)
+            hasher = self._hasher(namespace)
+            hashes = gen_hashes(ids, PAGE, hasher)
+            keys = [build_key(int(h), PoolKind.KV) for h in hashes]
+            statuses = self._batch_exists(keys)
+            if len(statuses) != len(keys):
+                return 0, None
+            hit = next((i for i, status in enumerate(statuses) if status != 1), len(keys))
+            if hit == 0:
+                return 0, None
+            if hit != len(hashes):
+                hasher = self._hasher(namespace)
+                hasher.update(ids[: hit * PAGE])
+            return hit, hasher
+        except Exception:
+            logger.exception("Decode L3 prompt probe failed; backfilling from GPU")
+            return 0, None
+        finally:
+            self.probe_slots.release()
+
+    @staticmethod
+    def _is_req_finished(req) -> bool:
+        finished_fn = getattr(req, "finished", None)
+        if callable(finished_fn):
+            return bool(finished_fn())
+        return getattr(req, "finished_reason", None) is not None
+
+    def begin_step(self, copy_done=None) -> None:
+        if self._step_captures:
+            for stale in self._step_captures:
+                if stale.slot is not None:
+                    self.free.put(stale.slot)
+            self._step_captures.clear()
+        self._step_bytes = 0
+        self._step_flags = 0
+        self._remaining_pages = self.pages_per_step
+        self._step_active = True
+        self._step_copy_done = copy_done
+
+    def finish_step(self) -> None:
+        if not getattr(self, "_step_active", False):
+            return
+        if self._step_captures:
+            self._flush_pending_step_captures()
+        self._step_copy_done = None
+        self._step_active = False
+
+    def _submit_prompt_probe(self, req, prefix: Prefix, prompt_pages: int) -> bool:
+        if (
+            prompt_pages < 1
+            or prefix.probed
+            or prefix.probe is not None
+            or getattr(self, "probes", None) is None
+            or getattr(self, "probe_slots", None) is None
+        ):
+            return False
+        if not self.probe_slots.acquire(blocking=False):
+            return False
+        timeout_s = getattr(self, "probe_timeout_s", DEFAULT_PROBE_TIMEOUT_S)
+        try:
+            prefix.probe_deadline = time.monotonic() + timeout_s
+            prefix.probe = self.probes.submit(
+                self._probe_prompt,
+                array("q", req.origin_input_ids[: prompt_pages * PAGE]),
+                prefix.namespace,
+            )
+            return True
+        except Exception:
+            self.probe_slots.release()
+            logger.exception("Failed to submit Decode L3 prompt probe")
+            return False
+
+    def _resolve_probe_if_ready(self, prefix: Prefix, *, req_finished: bool, crossed_prompt: bool) -> bool:
+        """Consume completed probe or enforce bounded wait; returns True if ready to capture."""
+        if prefix.probe is None:
+            prefix.probed = True
+            return True
+        if prefix.probe.done():
+            prefix.pages, prefix.hasher = prefix.probe.result()
+            prefix.probed = True
+            prefix.probe = None
+            if getattr(self, "lock", None) is not None:
+                with self.lock:
+                    self.stats["prompt_pages_already_in_l3"] += prefix.pages
+            return True
+        if not crossed_prompt:
+            return False
+        now = time.monotonic()
+        if (
+            not req_finished
+            and prefix.probe_defers < 1
+            and (prefix.probe_deadline <= 0.0 or now < prefix.probe_deadline)
+        ):
+            prefix.probe_defers += 1
+            if getattr(self, "lock", None) is not None:
+                with self.lock:
+                    self.stats["probe_defers"] += 1
+            return False
+        # Probe exceeded its single-step / wall-clock budget (or request finished):
+        # stop waiting and backfill from GPU so we never skip multiple checkpoints.
+        prefix.probed = True
+        prefix.probe = None
+        if getattr(self, "lock", None) is not None:
+            with self.lock:
+                self.stats["probe_timeouts"] += 1
+        return True
+
+    def _translate_pages_now(self, req_slot: int, start: int, end: int, swa: bool):
+        """Translate virtual page slots to physical rows immediately before any KV release."""
+        virtual = self.table[req_slot, start * PAGE : end * PAGE : PAGE].long()
+        rows = self.allocator.translate_kv_indices_for_transfer(virtual) // PAGE
+        tail = self.allocator.translate_swa_indices_for_transfer(virtual[-1:]) // PAGE if swa else None
+        return rows, tail
+
+    def _emit_range(
+        self,
+        req,
+        prefix: Prefix,
+        prompt: int,
+        target_end: int,
+        *,
+        allow_swa_at_end: bool,
+        req_finished: bool,
+    ) -> None:
+        export_swa = (
+            allow_swa_at_end
+            and getattr(self, "export_swa", True)
+            and (getattr(self, "swa", None) is not None or not hasattr(self, "free"))
+        )
+        swa_window = getattr(self, "sliding_window_size", DEFAULT_SWA_WINDOW)
+        step_active = getattr(self, "_step_active", False)
+        has_pool = hasattr(self, "free")
+        finish_wait_s = getattr(self, "finish_wait_s", DEFAULT_FINISH_WAIT_S)
+        allow_finish_wait = (
+            req_finished and finish_wait_s > 0 and (getattr(self, "block_on_backpressure", False) or self.strict)
+        )
+        finish_deadline = time.monotonic() + finish_wait_s if allow_finish_wait else 0.0
+        wrote_any = False
+
+        while prefix.pages < target_end:
+            start = prefix.pages
+            remaining = target_end - start
+            # Finished requests cannot retry. Live SWA tails also expire as
+            # decode advances, so the budget only limits deferrable FULL work.
+            budgeted = step_active and self.pages_per_step and not (req_finished or export_swa)
+            if budgeted and self._remaining_pages == 0:
+                with self.lock:
+                    self.stats["capture_budget_deferred"] += 1
+                return
+            if has_pool and remaining <= TAIL_PACK_MAX_FULL and self.free.qsize() <= 1:
+                end = target_end
+            else:
+                end = min(start + FULL_BATCH, target_end - int(export_swa and remaining > 1))
+            if budgeted:
+                end = min(end, start + self._remaining_pages)
+
+            swa = export_swa and (end == target_end)
+            if swa and end * PAGE - swa_window < req.kv.swa_evicted_seqlen:
+                if self.strict:
+                    raise RuntimeError("Decode L3 checkpoint missed the live SWA window")
+                swa = False
+                with self.lock:
+                    self.stats["swa_window_missed"] += 1
+
+            slot = None
+            if has_pool:
+                if step_active:
+                    item_bytes = (end - start) * self.full.size + (self.swa.size if swa else 0)
+                    item_flags = end - start + int(swa)
+                    if (
+                        self._step_bytes + item_bytes > self.capacity
+                        or self._step_flags + item_flags > self.max_valid_flags
+                    ):
+                        self._flush_pending_step_captures()
+                # The first item owns the slot until its entire chunk is published.
+                if not step_active or not self._step_captures:
+                    rem_wait = (
+                        max(0.0, finish_deadline - time.monotonic())
+                        if req_finished and wrote_any and finish_deadline > 0.0
+                        else None
+                    )
+                    slot = self._acquire_slot(wait_budget_s=rem_wait)
+                    if slot is None:
+                        with self.lock:
+                            key = "dropped_backpressure" if req_finished else "deferred_backpressure"
+                            self.stats[key] += 1
+                        return
+
+            lo, hi = start * PAGE, end * PAGE
+            tokens = array("q", req.origin_input_ids[lo : min(hi, prompt)])
+            tokens.extend(req.output_ids[max(0, lo - prompt) : max(0, hi - prompt)])
+
+            if has_pool:
+                try:
+                    rows, tail = self._translate_pages_now(req.kv.req_pool_idx, start, end, swa)
+                except Exception as exc:
+                    if slot is not None:
+                        self.free.put(slot)
+                    self._disable_on_error(str(exc), exc)
+                    return
+                staged = _StagedCapture(
+                    prefix=prefix,
+                    rows=rows,
+                    tail=tail,
+                    count=end - start,
+                    swa=swa,
+                    tokens=tokens,
+                    slot=slot,
+                    start=start,
+                    req=req,
+                    req_finished=req_finished,
+                )
+                if step_active:
+                    self._step_bytes += item_bytes
+                    self._step_flags += item_flags
+                    self._step_captures.append(staged)
+                    if len(self._step_captures) >= STORE_BATCH:
+                        self._flush_pending_step_captures()
+                else:
+                    self._flush_staged_captures([staged], copy_done=None)
+            else:
+                self._capture(prefix, req.kv.req_pool_idx, start, end, swa, tokens)
+
+            if budgeted:
+                self._remaining_pages -= end - start
+            prefix.pages = end
+            wrote_any = True
+
+    @staticmethod
+    def _is_multimodal_compatible(req):
+        if has_mm_features(req):
+            return False
+        mm = getattr(req, "multimodal_inputs", None)
+        if mm is None:
+            return True
+        ids = getattr(req, "origin_input_ids", None)
+        if ids is None:
+            return False
+        items = getattr(mm, "mm_items", None)
+        if not isinstance(items, (list, tuple)):
+            return False
+        item_keys = []
+        for item in items:
+            offsets = getattr(item, "offsets", None)
+            if not isinstance(offsets, (list, tuple)):
+                return False
+            item_keys.append(
+                (
+                    getattr(item, "pad_value", None),
+                    tuple(tuple(span) if isinstance(span, list) else span for span in offsets),
+                )
+            )
+        key = (id(ids), len(ids), id(mm), len(items), tuple(item_keys))
+        cached = getattr(req, "_decode_l3_mm_cache", None)
+        if cached is not None and cached[:-1] == key:
+            return cached[-1]
+        ok = is_multimodal_l3_compatible(req)
+        req._decode_l3_mm_cache = (*key, ok)
+        return ok
+
+    def checkpoint(self, req):
+        if self.error is not None:
+            if self.strict:
+                raise RuntimeError(f"Decode L3 write failed: {self.error}")
+            return
+        if not self.enabled:
+            # Stop all new captures immediately when hot-disabled, and mark any
+            # active request permanently off so re-enabling later cannot resume
+            # across a gap in its page chain. Already-enqueued jobs still drain.
+            req._decode_l3_recording = False
+            req._decode_l3_next_len = 0
+            return
+
+        # Fast path for the 255/256 decode steps that do not cross a page boundary.
+        # Only a recording request without prompt backfill sets this boundary.
+        next_len = getattr(req, "_decode_l3_next_len", 0)
+        if next_len and len(req.origin_input_ids) + len(req.output_ids) < next_len:
+            return
+        recording = getattr(req, "_decode_l3_recording", None)
+        if recording is None:
+            recording = req._decode_l3_recording = True
+        if not recording:
+            return
+        prefix = getattr(req, "_decode_l3_prefix", None)
+        if prefix is not None and prefix.broken:
+            req._decode_l3_recording = False
+            return
+        visible_output = len(req.output_ids) if req.finished_len is None else req.finished_len
+        prompt = len(req.origin_input_ids)
+        # The newest sampled ID has not been an input to either KV producer yet.
+        length = min(
+            req.owned_kv_len(),
+            prompt + visible_output,
+            prompt + len(req.output_ids) - 1,
+        )
+        complete = length // PAGE
+        prompt_pages = prompt // PAGE
+        backfill_prompt = self.backfill_prompt
+        if not backfill_prompt:
+            next_page_base = max(prompt_pages, prefix.pages if prefix else 0)
+            if complete <= next_page_base:
+                req._decode_l3_next_len = (next_page_base + 1) * PAGE + 1
+                return
+        elif complete <= max(prompt_pages, prefix.pages if prefix else 0):
+            if prefix is None and prompt_pages >= 1:
+                pass
+            elif (
+                prefix is not None
+                and hasattr(self, "free")
+                and prefix.pages < prompt_pages
+                and (prefix.probed or (prefix.probe is not None and prefix.probe.done()))
+            ):
+                # Progressive cold-prompt backfill while decode is still running
+                # inside the first partial page, preventing a burst at boundary.
+                pass
+            else:
+                return
+        if (
+            req.skip_radix_cache_insert
+            or req.input_embeds is not None
+            or not self._is_multimodal_compatible(req)
+            or getattr(req, "positional_embed_overrides", None) is not None
+            or req.beam_group is not None
+            or req.kv_rotation_base
+            or req.kv.req_pool_idx is None
+        ):
+            return
+        if prefix is None:
+            namespace = cache_namespace(self.cache_format_namespace, req.extra_key, req.cache_salt)
+            if not backfill_prompt:
+                # Prefill owns these pages. Seed their hash on the worker, with
+                # an eager snapshot only for sessions that can edit the prompt.
+                prompt_seed_len = prompt_pages * PAGE
+                prompt_seed_src = req.origin_input_ids if prompt_seed_len else None
+                if prompt_seed_len and getattr(req, "session", None) is not None:
+                    prompt_seed_src = prompt_seed_src[:prompt_seed_len]
+                prefix = Prefix(
+                    namespace,
+                    pages=prompt_pages,
+                    probed=True,
+                    prompt_seed_src=prompt_seed_src,
+                    prompt_seed_len=prompt_seed_len,
+                )
+                req._decode_l3_prefix = prefix
+            else:
+                prefix = Prefix(
+                    namespace,
+                    probed=(prompt_pages == 0),
+                )
+                req._decode_l3_prefix = prefix
+                if prompt_pages >= 1:
+                    self._submit_prompt_probe(req, prefix, prompt_pages)
+            if getattr(getattr(req, "multimodal_inputs", None), "mm_items", None):
+                with self.lock:
+                    self.stats["mm_requests_recorded"] += 1
+
+        req_finished = self._is_req_finished(req)
+        crossed_prompt = complete > prompt_pages
+        if backfill_prompt and not self._resolve_probe_if_ready(
+            prefix, req_finished=req_finished, crossed_prompt=crossed_prompt
+        ):
+            return
+
+        if not crossed_prompt:
+            # Opportunistically stream at most one FULL_BATCH of cold prompt gap
+            # per decode step when plenty of host slots are free.
+            if (
+                hasattr(self, "free")
+                and not req_finished
+                and prefix.pages < prompt_pages
+                and self.free.qsize() > max(1, getattr(self, "slots", 16) // 2)
+            ):
+                step_cap = min(prompt_pages, prefix.pages + FULL_BATCH)
+                self._emit_range(
+                    req,
+                    prefix,
+                    prompt,
+                    step_cap,
+                    allow_swa_at_end=False,
+                    req_finished=False,
+                )
+            return
+
+        self._emit_range(
+            req,
+            prefix,
+            prompt,
+            complete,
+            allow_swa_at_end=True,
+            req_finished=req_finished,
+        )
+        if not backfill_prompt:
+            req._decode_l3_next_len = (prefix.pages + 1) * PAGE + 1
+
+    def _capture(self, prefix, req_slot, start, end, swa, tokens):
+        slot = self._slot()
+        rows, tail = self._translate_pages_now(req_slot, start, end, swa)
+        self._flush_staged_captures(
+            [
+                _StagedCapture(
+                    prefix=prefix,
+                    rows=rows,
+                    tail=tail,
+                    count=end - start,
+                    swa=swa,
+                    tokens=tokens,
+                    slot=slot,
+                )
+            ],
+            copy_done=None,
+        )
+
+    def _flush_staged_captures(self, captures: list[_StagedCapture], *, copy_done=None) -> None:
+        try:
+            self._execute_capture_chunk(captures, copy_done=copy_done)
+        except Exception as exc:
+            self.free.put(captures[0].slot)
+            self._disable_on_error(str(exc), exc)
+
+    def _execute_capture_chunk(self, chunk: list[_StagedCapture], *, copy_done=None) -> None:
+        gslot = self._next_gpu_slot()
+        current = torch.cuda.current_stream(self.device)
+        swa_size = self.swa.size if self.swa is not None else 0
+
+        # Share ONE host slot for the entire coalesced chunk so N requests
+        # crossing a boundary together consume 1 host slot and issue 1 contiguous
+        # D2H DMA + 1 event record instead of N fragmented copies.
+        shared_slot = chunk[0].slot
+
+        # For a live FULL-only singleton, the producer has completed and the
+        # scheduler must order future slot reuse after the snapshot anyway.
+        # Enqueue it on the scheduler stream without two cross-stream fences.
+        inline = (
+            copy_done is not None
+            and len(chunk) == 1
+            and chunk[0].count == 1
+            and not chunk[0].swa
+            and not chunk[0].req_finished
+        )
+        capture_stream = current if inline else self.gather_stream
+        capture_context = nullcontext() if inline else torch.cuda.stream(capture_stream)
+        with capture_context:
+            if not inline:
+                capture_stream.wait_stream(current)
+            if copy_done is None:
+                capture_stream.wait_stream(self.forward)
+            capture_stream.wait_event(self.gpu_d2h_done[gslot])
+
+            dst, gvalid = self.gather_targets[gslot]
+            if len(chunk) == 1:
+                item = chunk[0]
+                rows = item.rows
+                full_pages = item.count
+                self.full.gather(rows, dst, gvalid[:full_pages])
+                full_bytes = full_pages * self.full.size
+                expected = None
+                if self.audit_remaining:
+                    expected = self.full.reference(rows)
+                    self.audit_remaining -= 1
+                if item.swa and self.swa is not None:
+                    tail = item.tail
+                    self.swa.gather(tail, dst[full_bytes:], gvalid[full_pages : full_pages + 1])
+                    if expected is not None:
+                        expected.extend(self.swa.reference(tail))
+                    total_bytes = full_bytes + swa_size
+                    swa_off = full_bytes
+                    swa_valid_idx = full_pages
+                else:
+                    total_bytes = full_bytes
+                    swa_off = -1
+                    swa_valid_idx = -1
+                chunk_items = [
+                    _ChunkItem(
+                        prefix=item.prefix,
+                        tokens=item.tokens,
+                        pages=full_pages,
+                        swa=item.swa and self.swa is not None,
+                        full_off=0,
+                        swa_off=swa_off,
+                        valid_off=0,
+                        swa_valid_idx=swa_valid_idx,
+                        expected=expected,
+                    )
+                ]
+            else:
+                rows = torch.cat([item.rows for item in chunk], dim=0)
+                total_full_pages = sum(item.count for item in chunk)
+                self.full.gather(rows, dst, gvalid[:total_full_pages])
+                total_full_bytes = total_full_pages * self.full.size
+
+                swa_tails = [item.tail for item in chunk if item.swa and self.swa is not None]
+                tails = None
+                if swa_tails:
+                    tails = torch.cat(swa_tails, dim=0)
+                    self.swa.gather(
+                        tails,
+                        dst[total_full_bytes:],
+                        gvalid[total_full_pages : total_full_pages + len(swa_tails)],
+                    )
+                total_bytes = total_full_bytes + len(swa_tails) * swa_size
+
+                chunk_items = []
+                page_offset = 0
+                swa_idx = 0
+                for item in chunk:
+                    c = item.count
+                    exp = None
+                    if self.audit_remaining:
+                        exp = self.full.reference(rows[page_offset : page_offset + c])
+                        self.audit_remaining -= 1
+                    full_off = page_offset * self.full.size
+                    if item.swa and self.swa is not None:
+                        if exp is not None:
+                            exp.extend(self.swa.reference(tails[swa_idx : swa_idx + 1]))
+                        swa_off = total_full_bytes + swa_idx * swa_size
+                        swa_valid_idx = total_full_pages + swa_idx
+                        swa_idx += 1
+                    else:
+                        swa_off = -1
+                        swa_valid_idx = -1
+                    chunk_items.append(
+                        _ChunkItem(
+                            prefix=item.prefix,
+                            tokens=item.tokens,
+                            pages=c,
+                            swa=item.swa and self.swa is not None,
+                            full_off=full_off,
+                            swa_off=swa_off,
+                            valid_off=page_offset,
+                            swa_valid_idx=swa_valid_idx,
+                            expected=exp,
+                        )
+                    )
+                    page_offset += c
+
+            # Every consumer enqueues its wait before this staging slot cycles.
+            gathered = self.gather_done[gslot]
+            gathered.record(capture_stream)
+
+        # The inline snapshot already precedes subsequent scheduler-side slot
+        # reuse. Always fence the forward stream against the gather event so
+        # subsequent finish/retract/abort/SWA-overwrite paths can never recycle
+        # or mutate source pages before the gather finishes.
+        if not inline:
+            current.wait_event(gathered)
+        self.forward.wait_event(gathered)
+        for item in chunk:
+            item.rows.record_stream(capture_stream)
+            if item.tail is not None:
+                item.tail.record_stream(capture_stream)
+
+        with torch.cuda.stream(self.stream):
+            self.stream.wait_event(gathered)
+            if total_bytes == self.full.size:
+                src = self.single_gpu_copy[gslot]
+                dst = self.single_host_copy[shared_slot]
+            else:
+                copy_bytes = self.header_bytes + total_bytes
+                src = self.gpu_storage[gslot, :copy_bytes]
+                dst = self.host_storage[shared_slot, :copy_bytes]
+            dst.copy_(src, non_blocking=True)
+            self.gpu_d2h_done[gslot].record(self.stream)
+            self.events[shared_slot].record(self.stream)
+
+        now = time.monotonic()
+        with self.lock:
+            self.stats["submitted"] += len(chunk_items)
+            self.stats["pending"] += 1
+            if len(chunk_items) > 1:
+                self.stats["coalesced_capture_chunks"] += 1
+            self.stats["high_water_slots"] = max(self.stats["high_water_slots"], self.stats["pending"])
+        self.pending.put(ChunkTransfer(shared_slot, chunk_items, now))
+
+    def _put(self, objects) -> set[str]:
+        items = list(objects)
+        if not items:
+            return set()
+        all_keys = {obj[0] for obj in items}
+        pending = items
+        max_retries = getattr(self, "max_retries", 3)
+        stop_event = getattr(self, "_stop_event", None)
+        delay = 0.05
+        attempt = 0
+        while pending:
+            try:
+                keys, ptrs, sizes = zip(*pending, strict=True)
+                result = self._batch_put(list(keys), list(ptrs), list(sizes))
+                pending = [obj for obj, ok in zip(pending, result, strict=True) if not ok]
+            except Exception:
+                logger.exception(
+                    "Decode L3 batch_put failed (attempt %d/%d, %d objects)",
+                    attempt + 1,
+                    max_retries + 1,
+                    len(pending),
+                )
+            if not pending:
+                return all_keys
+            if attempt >= max_retries or (stop_event is not None and stop_event.is_set()):
+                logger.warning(
+                    "Dropping %d Decode L3 cache objects after %d failed attempts",
+                    len(pending),
+                    attempt + 1,
+                )
+                with self.lock:
+                    self.stats["dropped_objects"] += len(pending)
+                failed = {obj[0] for obj in pending}
+                return all_keys - failed
+            attempt += 1
+            with self.lock:
+                self.stats["retry_objects"] += len(pending)
+            if stop_event is not None:
+                if stop_event.wait(delay):
+                    with self.lock:
+                        self.stats["dropped_objects"] += len(pending)
+                    failed = {obj[0] for obj in pending}
+                    return all_keys - failed
+            else:
+                time.sleep(delay)
+            delay = min(delay * 2, 2.0)
+        return all_keys
+
+    def _ensure_hasher(self, state: Prefix) -> Hasher:
+        if state.hasher is None:
+            state.hasher = self._hasher(state.namespace)
+            if state.prompt_seed_src is not None and state.prompt_seed_len > 0:
+                seed_arr = np.array(state.prompt_seed_src[: state.prompt_seed_len], dtype=np.int64, copy=True)
+                state.prompt_seed_src = None
+                state.prompt_seed_len = 0
+                state.hasher.update(seed_arr)
+        return state.hasher
+
+    def _publish(self, jobs):
+        full, swa = {}, {}
+        # Each receipt: (prefix, full_objs, swa_obj, expected, enqueued)
+        receipts = []
+        slots_to_release = []
+        swa_size = self.swa.size if self.swa is not None else 0
+        for job in jobs:
+            slots_to_release.append(job.slot)
+            base = self.host[job.slot].data_ptr()
+            if isinstance(job, ChunkTransfer):
+                valid_row = self.valid_pages[job.slot]
+                for item in job.items:
+                    state = item.prefix
+                    if state.broken:
+                        continue
+                    pages_ok = bool(valid_row[item.valid_off : item.valid_off + item.pages].all().item())
+                    if pages_ok and item.swa_valid_idx >= 0:
+                        pages_ok = bool(valid_row[item.swa_valid_idx].item())
+                    if not pages_ok:
+                        state.broken = True
+                        logger.error(
+                            "Skipping Decode L3 ChunkItem(slot=%d) with unbound physical page",
+                            job.slot,
+                        )
+                        with self.lock:
+                            self.stats["invalid_page_skips"] += 1
+                        if self.strict:
+                            raise RuntimeError("Refusing to publish an unbound physical page")
+                        continue
+                    hasher = self._ensure_hasher(state)
+                    hashes = gen_hashes(np.frombuffer(item.tokens, dtype=np.int64), PAGE, hasher)
+                    item_base = base + item.full_off
+                    full_objs = []
+                    for i, h in enumerate(hashes):
+                        key = build_key(int(h), PoolKind.KV)
+                        obj = (key, item_base + i * self.full.size, self.full.size)
+                        full.setdefault(key, obj)
+                        full_objs.append(obj)
+                    swa_obj = None
+                    if item.swa and swa_size > 0 and item.swa_off >= 0:
+                        key = build_key(int(hashes[-1]), PoolKind.SWA)
+                        swa_obj = (key, base + item.swa_off, swa_size)
+                        swa.setdefault(key, swa_obj)
+                    receipts.append((state, full_objs, swa_obj, item.expected, job.enqueued))
+            else:
+                state = job.prefix
+                if state.broken:
+                    continue
+                if not self.valid[job.slot, 0].item():
+                    state.broken = True
+                    logger.error(
+                        "Skipping Decode L3 Transfer(slot=%d) with unbound physical page",
+                        job.slot,
+                    )
+                    with self.lock:
+                        self.stats["invalid_page_skips"] += 1
+                    if self.strict:
+                        raise RuntimeError("Refusing to publish an unbound physical page")
+                    continue
+                hasher = self._ensure_hasher(state)
+                hashes = gen_hashes(np.frombuffer(job.tokens, dtype=np.int64), PAGE, hasher)
+                full_objs = []
+                for i, h in enumerate(hashes):
+                    key = build_key(int(h), PoolKind.KV)
+                    obj = (key, base + i * self.full.size, self.full.size)
+                    full.setdefault(key, obj)
+                    full_objs.append(obj)
+                swa_obj = None
+                if job.swa and swa_size > 0:
+                    key = build_key(int(hashes[-1]), PoolKind.SWA)
+                    swa_obj = (key, base + len(hashes) * self.full.size, swa_size)
+                    swa.setdefault(key, swa_obj)
+                receipts.append((state, full_objs, swa_obj, job.expected, job.enqueued))
+
+        if not receipts:
+            with self.lock:
+                self.stats["pending"] = max(0, self.stats["pending"] - len(slots_to_release))
+            for slot in slots_to_release:
+                self.free.put(slot)
+            return
+
+        acked_full = self._put(full.values())
+        if acked_full is None:
+            acked_full = set(full)
+
+        eligible_swa = {}
+        job_intact = []
+        for state, full_objs, swa_obj, _, _ in receipts:
+            if state.broken or any(obj[0] not in acked_full for obj in full_objs):
+                state.broken = True
+                job_intact.append(False)
+                continue
+            job_intact.append(True)
+            if swa_obj is not None:
+                eligible_swa.setdefault(swa_obj[0], swa_obj)
+
+        acked_swa = self._put(eligible_swa.values()) if eligible_swa else set()
+        if acked_swa is None:
+            acked_swa = set(eligible_swa)
+
+        now = time.monotonic()
+        total_full = 0
+        total_swa = 0
+        total_bytes = 0
+        max_ack = 0.0
+        for (state, full_objs, swa_obj, expected, enqueued), intact in zip(receipts, job_intact, strict=True):
+            objects = list(full_objs) + ([swa_obj] if swa_obj is not None else [])
+            acked_full_cnt = sum(1 for obj in full_objs if obj[0] in acked_full)
+            acked_swa_cnt = int(intact and swa_obj is not None and swa_obj[0] in acked_swa)
+            acked_bytes = acked_full_cnt * self.full.size + (acked_swa_cnt * swa_size if swa_obj is not None else 0)
+            total_full += acked_full_cnt
+            total_swa += acked_swa_cnt
+            total_bytes += acked_bytes
+            ack_ms = round(1000 * (now - enqueued), 2)
+            if ack_ms > max_ack:
+                max_ack = ack_ms
+            if expected is not None and intact:
+                with self.audit.open("a") as f:
+                    for (key, _, size), digest in zip(objects, expected, strict=True):
+                        if key in acked_full or key in acked_swa:
+                            print(
+                                json.dumps(dict(key=key, size=size, sha256=digest)),
+                                file=f,
+                            )
+        with self.lock:
+            self.stats["full_pages"] += total_full
+            self.stats["swa_pages"] += total_swa
+            self.stats["ack_bytes"] += total_bytes
+            self.stats["max_ack_ms"] = max(self.stats["max_ack_ms"], max_ack)
+            self.stats["pending"] = max(0, self.stats["pending"] - len(slots_to_release))
+            self.stats["store_batches"] += 1
+            self.stats["max_store_batch_jobs"] = max(self.stats["max_store_batch_jobs"], len(receipts))
+        for slot in slots_to_release:
+            self.free.put(slot)
+
+    def _write(self):
+        try:
+            torch.cuda.set_device(self.device)
+            while True:
+                first = self.pending.get()
+                if first is None:
+                    return
+                self.events[first.slot].synchronize()
+                jobs = [first]
+                closing = False
+                for _ in range(STORE_BATCH - 1):
+                    try:
+                        job = self.pending.get_nowait()
+                    except queue.Empty:
+                        break
+                    if job is None:
+                        closing = True
+                        break
+                    jobs.append(job)
+                if len(jobs) > 1 and not self.events[jobs[-1].slot].query():
+                    self.events[jobs[-1].slot].synchronize()
+                self._publish(jobs)
+                if closing:
+                    return
+        except Exception as exc:
+            logger.exception("Decode L3 worker stopped")
+            with self.lock:
+                self.error = str(exc)
+                self.enabled = False
+            while True:
+                try:
+                    job = self.pending.get_nowait()
+                except queue.Empty:
+                    break
+                if job is not None:
+                    with self.lock:
+                        self.stats["pending"] = max(0, self.stats["pending"] - 1)
+                    self.free.put(job.slot)

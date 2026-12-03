@@ -193,10 +193,15 @@ class MooncakeStoreConfig:
     # padding. Zero preserves unbounded batching for existing deployments.
     # Budget aggregate concurrent clients separately in the provider pool.
     max_get_batch_bytes: int = 0
+    # Optional per-client Get concurrency override (1..8). Zero falls back to
+    # $FLEXKV_MOONCAKE_GET_CONCURRENCY (default 1).
+    get_concurrency: int = 0
 
     def __post_init__(self) -> None:
         if self.max_get_batch_bytes < 0:
             raise ValueError("max_get_batch_bytes must be nonnegative")
+        if not 0 <= self.get_concurrency <= 8:
+            raise ValueError("get_concurrency must be 0 or in [1, 8]")
 
     @classmethod
     def from_file(
@@ -277,7 +282,11 @@ class MooncakeStoreClient:
         if self._bw_limit_bps > 0:
             self._bw_next_free_ts = 0.0
             self._bw_lock = threading.Lock()
-        concurrency = int(os.getenv("FLEXKV_MOONCAKE_GET_CONCURRENCY", "1"))
+        concurrency = (
+            config.get_concurrency
+            if getattr(config, "get_concurrency", 0) > 0
+            else int(os.getenv("FLEXKV_MOONCAKE_GET_CONCURRENCY", "1"))
+        )
         if not 1 <= concurrency <= 8:
             raise ValueError("FLEXKV_MOONCAKE_GET_CONCURRENCY must be in [1, 8]")
         self._get_concurrency = 1 if query_only else concurrency

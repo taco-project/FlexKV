@@ -108,6 +108,29 @@ def _recs_trace_writer(path, records, status):
         logger.exception("RECS trace writer failed for %s", path)
 
 
+def _dsv4_layer_group_specs(groups) -> List[LayerGroupSpec]:
+    specs = []
+    for group in groups:
+        sample = group["buffers"][0]
+        sub_page_size = group["sub_page_size"]
+        if sample.shape[1] % sub_page_size != 0:
+            raise RuntimeError(
+                f"FlexKV DSv4 group {group['name']!r} has page bytes "
+                f"{sample.shape[1]} not divisible by {sub_page_size}"
+            )
+        specs.append(
+            LayerGroupSpec(
+                num_layers=len(group["layer_ids"]),
+                num_kv_heads=1,
+                head_size=sample.shape[1] // sub_page_size,
+                layer_indices=list(group["layer_ids"]),
+                compress_ratio=group["ratio"],
+                dtype=group["dtype"],
+            )
+        )
+    return specs
+
+
 def _pack_dsv4_indexer_full_pages(
     buffers: Sequence[torch.Tensor],
     *,
@@ -3975,26 +3998,7 @@ class FlexKVConnector:
         )
 
     def _build_dsv4_layer_group_specs(self) -> List[LayerGroupSpec]:
-        specs = []
-        for group in self._dsv4_layer_groups:
-            sample = group["buffers"][0]
-            sub_page_size = group["sub_page_size"]
-            if sample.shape[1] % sub_page_size != 0:
-                raise RuntimeError(
-                    f"FlexKV DSv4 group {group['name']!r} has page bytes "
-                    f"{sample.shape[1]} not divisible by {sub_page_size}"
-                )
-            specs.append(
-                LayerGroupSpec(
-                    num_layers=len(group["layer_ids"]),
-                    num_kv_heads=1,
-                    head_size=sample.shape[1] // sub_page_size,
-                    layer_indices=list(group["layer_ids"]),
-                    compress_ratio=group["ratio"],
-                    dtype=group["dtype"],
-                )
-            )
-        return specs
+        return _dsv4_layer_group_specs(self._dsv4_layer_groups)
 
     def _build_indexer_layer_group_specs(
         self,
