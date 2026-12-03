@@ -4407,6 +4407,11 @@ def _append_mooncake_kv_segment(items, segment, mixed):
         items.append(segment[0] if len(segment) == 1 else segment)
         return
 
+    def _hash_key_iter(arr):
+        if isinstance(arr, np.ndarray) and arr.ndim == 2:
+            return map(tuple, arr.tolist())
+        return arr
+
     reads, writes = [], []
     write_hashes, write_sources = set(), set()
     for op in segment:
@@ -4414,13 +4419,13 @@ def _append_mooncake_kv_segment(items, segment, mixed):
             reads.append(op)
         else:
             writes.append(op)
-            write_hashes.update(op.mooncake_store_block_hashes)
+            write_hashes.update(_hash_key_iter(op.mooncake_store_block_hashes))
             source = getattr(op, "src_block_ids", None)
             if source is not None:
                 write_sources.update(source)
     for op in reads:
         destination = getattr(op, "dst_block_ids", None)
-        if (not write_hashes.isdisjoint(op.mooncake_store_block_hashes)
+        if (not write_hashes.isdisjoint(_hash_key_iter(op.mooncake_store_block_hashes))
                 or (destination is not None and not write_sources.isdisjoint(destination))):
             begin = 0
             for end in range(1, len(segment)):

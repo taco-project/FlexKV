@@ -44,6 +44,7 @@ from flexkv.cache.mempool import Mempool
 from flexkv.cache.radixtree import RadixTreeIndex, RadixNode, MatchResult
 from flexkv.cache.swa_cache_engine import SWAOpConstructor
 from flexkv.common.block import SequenceMeta, format_block_hash
+from flexkv.external.mooncake_store_keys import format_hash_key
 from flexkv.common.config import CacheConfig, ModelConfig, GLOBAL_CONFIG_FROM_ENV, SWAPoolConfig
 from flexkv.common import numa
 from flexkv.common.storage import KVCacheLayoutType
@@ -561,7 +562,7 @@ class CacheEngineAccel:
                     free_before = self.mempool.num_free_blocks
                     start_ns = time.perf_counter_ns()
                     target_blocks = torch.zeros(evict_block_num, dtype=torch.int64)
-                    evicted_block_hashes = torch.zeros(evict_block_num, dtype=torch.int64)
+                    evicted_block_hashes = torch.zeros((evict_block_num, 2), dtype=torch.int64)
                     # evict() resizes both tensors in-place to the actual freed count
                     # (which may EXCEED evict_block_num when the I2 tombstone cascade
                     # frees ancestors) and returns that count. Trust it, don't assume
@@ -569,7 +570,7 @@ class CacheEngineAccel:
                     num_evicted = self.index.evict(target_blocks, evicted_block_hashes, evict_block_num)
                     if target_blocks.numel() != num_evicted:
                         target_blocks.resize_(num_evicted)
-                        evicted_block_hashes.resize_(num_evicted)
+                        evicted_block_hashes.resize_((num_evicted, 2))
                     target_blocks = target_blocks.numpy()
                     self.mempool.recycle_blocks(target_blocks)
 
@@ -597,7 +598,7 @@ class CacheEngineAccel:
                     if flexkv_logger.is_enabled_for(batch_level):
                         sample_block_hashes = [
                             format_block_hash(value)
-                            for value in evicted_block_hashes[:3].tolist()
+                            for value in evicted_block_hashes[:3]
                         ]
                     eviction_log_aggregator.record(
                         tier=DEVICE_TYPE[self.device_type].lower(),
@@ -883,7 +884,7 @@ class CacheEngine:
                     if flexkv_logger.is_enabled_for(batch_level):
                         sample_block_hashes = [
                             format_block_hash(value)
-                            for value in evicted_block_hashes[:3].tolist()
+                            for value in evicted_block_hashes[:3]
                         ]
                     eviction_log_aggregator.record(
                         tier=DEVICE_TYPE[self.device_type].lower(),
@@ -2502,7 +2503,7 @@ class GlobalCacheEngine:
                     if remote_swa_exists is not None and tail_idx < len(remote_swa_exists):
                         repair_remote_swa = remote_swa_exists[tail_idx] == 0
                     else:
-                        tail_hash = str(sequence_meta.block_hashes[tail_idx])
+                        tail_hash = format_hash_key(sequence_meta.block_hashes[tail_idx])
                         status_fn = getattr(self.remote_cache_engine, "swa_tail_key_status", None)
                         if callable(status_fn):
                             tail_status = status_fn(tail_hash)
@@ -2619,7 +2620,7 @@ class GlobalCacheEngine:
                 if self.use_mooncake_store_backend:
                     if want_mooncake_swa_put:
                         tail_idx = block_mask_start + len(gpu_block_ids) - 1
-                        mooncake_swa_tail_hash = str(
+                        mooncake_swa_tail_hash = format_hash_key(
                             sequence_meta.block_hashes[tail_idx])
                 else:
                     remote_swa_slot = self.remote_cache_engine._alloc_swa_slot(
@@ -3687,7 +3688,7 @@ class GlobalCacheEngine:
                 assert sequence_meta is not None, (
                     "mooncake SWA source selection requires sequence_meta "
                     "for the tail hash")
-                tail_hash = str(sequence_meta.block_hashes[usable_end - 1])
+                tail_hash = format_hash_key(sequence_meta.block_hashes[usable_end - 1])
                 return usable_end, SWAReadSource(
                     hit_blocks=usable_end,
                     device_type=device_type,
@@ -4009,8 +4010,9 @@ class GlobalCacheEngine:
                         or not isinstance(spec.tokens_per_block, (int, np.integer))
                         or spec.tokens_per_block != self.tokens_per_block):
                     raise ValueError("probe page size differs from cache geometry")
-                if not isinstance(hashes, np.ndarray) or hashes.dtype != np.int64 or hashes.ndim != 1:
-                    raise ValueError("probe hashes must be a one-dimensional int64 array")
+                if (not isinstance(hashes, np.ndarray) or hashes.dtype != np.int64
+                        or hashes.ndim != 2 or hashes.shape[1] != 2):
+                    raise ValueError("probe hashes must be a two-dimensional (N, 2) int64 array")
                 if any(isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, np.integer)) for v in (begin, end)):
                     raise ValueError("probe bounds must be integers")
                 if not 0 <= begin <= end <= len(hashes):

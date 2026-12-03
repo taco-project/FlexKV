@@ -126,7 +126,7 @@ class MooncakeChunkPlanner:
             swa_aware=options.swa_aware,
             min_load_tokens=options.min_load_tokens,
             bootstrap=bootstrap_query is not None,
-            bootstrap_prefix=prepared_prefix if bootstrap_query is not None else None,
+            bootstrap_prefix=prepared_prefix,
         )
         # A retry of the data transfer (including a shorter byte reservation)
         # can reuse the original remote observation. The owner still validates
@@ -274,7 +274,7 @@ class MooncakeChunkPlanner:
             return self._bootstrap_lanes.setdefault(threading.current_thread(), SimpleNamespace())
 
     def _query(self, context: PrefetchContext) -> Tuple[Optional[SequenceMeta], int]:
-        from flexkv.external.mooncake_store_keys import PoolKind
+        from flexkv.external.mooncake_store_keys import PoolKind, format_hash_key
         from flexkv.external.mooncake_store_utils import (
             MooncakeStoreCacheEngine, run_client_bounded_metadata_rpc,
         )
@@ -321,13 +321,20 @@ class MooncakeChunkPlanner:
                     first_uncertain_block = matched
                 break
             hashes = sequence.block_hashes[begin : begin + 256]
-            keys = [remote._build_pool_key(str(h), PoolKind.KV) for h in hashes]
+            batch_key_fn = getattr(remote, "_build_pool_keys_batch", None)
+            if callable(batch_key_fn):
+                keys = batch_key_fn(hashes, PoolKind.KV)
+            else:
+                keys = [remote._build_pool_key(format_hash_key(h), PoolKind.KV) for h in hashes]
             stop_status = 1
             swa_err_idx = None
             if context.swa_aware:
-                swa_keys = [
-                    remote._build_pool_key(str(h), PoolKind.SWA) for h in hashes
-                ]
+                if callable(batch_key_fn):
+                    swa_keys = batch_key_fn(hashes, PoolKind.SWA)
+                else:
+                    swa_keys = [
+                        remote._build_pool_key(format_hash_key(h), PoolKind.SWA) for h in hashes
+                    ]
                 ok, exists = run_client_bounded_metadata_rpc(
                     client, client.batch_exists_impl, keys + swa_keys,
                     timeout_s=rpc_timeout_s, lane_owner=lane_owner,
@@ -578,6 +585,7 @@ class MooncakeChunkPlanner:
                 )
                 swa_op_id = None
                 if needs_snapshot:
+                    from flexkv.external.mooncake_store_keys import format_hash_key
                     swa_op_id = self.cache.swa_op_constructor.build_swa_op(
                         graph,
                         TransferType.REMOTE2H,
@@ -585,7 +593,7 @@ class MooncakeChunkPlanner:
                         dst_slot_ids=np.array([swa_slot], dtype=np.int64),
                         dp_client_id=context.client_id,
                         mooncake_tail_hashes=[
-                            str(context.sequence.block_hashes[end_block - 1])
+                            format_hash_key(context.sequence.block_hashes[end_block - 1])
                         ],
                     )
                     pending = replace(

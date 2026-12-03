@@ -326,7 +326,7 @@ def test_real_key_disappears_after_metadata_query(clean, monkeypatch):
     This is a control-plane failure injection. Metadata, allocation, transfer,
     success bitmap, publication, suffix recycling and H2D all remain real.
     """
-    from flexkv.external.mooncake_store_keys import PoolKind
+    from flexkv.external.mooncake_store_keys import PoolKind, format_hash_key
 
     c = clean
     planner = c.engine._prefetch_backend
@@ -338,7 +338,7 @@ def test_real_key_disappears_after_metadata_query(clean, monkeypatch):
         if not deleted:
             assert matched > 12
             remote = c.engine.cache_engine.remote_cache_engine
-            key = remote._build_pool_key(str(sequence.block_hashes[12]), PoolKind.KV)
+            key = remote._build_pool_key(format_hash_key(sequence.block_hashes[12]), PoolKind.KV)
             client = planner._query_client or remote.mooncake_store_client
             assert client._store.remove(key, True) == 0
             deleted = True

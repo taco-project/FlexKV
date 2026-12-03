@@ -31,6 +31,7 @@ from flexkv.common.hash_utils import Hasher, gen_hashes
 from flexkv.external.mooncake_store_keys import (
     PoolKind,
     build_key as build_mooncake_key,
+    build_keys_batch as build_mooncake_keys_batch,
 )
 from flexkv.external.mooncake_store_utils import (
     MooncakeStoreClient,
@@ -426,7 +427,7 @@ def _probe_prompt(
     ids = np.asarray(tokens, dtype=np.int64)
     hasher = DirectL3Publisher.make_hasher(namespace)
     hashes = gen_hashes(ids, page_size, hasher)
-    keys = [build_mooncake_key(int(h), PoolKind.KV) for h in hashes]
+    keys = build_mooncake_keys_batch(hashes, PoolKind.KV)
     statuses = _batch_exists(client, keys)
     if len(statuses) != len(keys) or any(status not in (0, 1) for status in statuses):
         return "error", 0, None
@@ -437,7 +438,7 @@ def _probe_prompt(
         return "miss", 0, None
     if existing < len(hashes):
         hasher = DirectL3Publisher.make_hasher(namespace)
-        hasher.update(ids[: existing * page_size])
+        gen_hashes(ids[: existing * page_size], page_size, hasher)
     return "hit", existing, hasher
 
 
@@ -976,7 +977,7 @@ class DirectL3Publisher:
                     )
                 else:
                     seed_arr = np.asarray(src[: state.prompt_seed_len], dtype=np.int64)
-                state.hasher.update(seed_arr)
+                gen_hashes(seed_arr, self.page_size, state.hasher)
                 state.prompt_seed_src = None
                 state.prompt_seed_len = 0
         return state.hasher
@@ -1133,7 +1134,7 @@ class DirectL3Publisher:
                         continue
                     full_objs = [
                         (
-                            build_mooncake_key(int(h), PoolKind.KV),
+                            build_mooncake_key(h, PoolKind.KV),
                             base + item.full_off + i * self.full_page_bytes,
                             self.full_page_bytes,
                         )
@@ -1144,7 +1145,7 @@ class DirectL3Publisher:
                     swa_obj = None
                     if item.swa and item.swa_off >= 0 and swa_size > 0:
                         swa_obj = (
-                            build_mooncake_key(int(hashes[len(hashes) - 1]), PoolKind.SWA),
+                            build_mooncake_key(hashes[len(hashes) - 1], PoolKind.SWA),
                             base + item.swa_off,
                             swa_size,
                         )

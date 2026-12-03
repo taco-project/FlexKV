@@ -43,7 +43,7 @@ import numpy as np
 import torch
 
 from flexkv.common.block import SequenceMeta
-from flexkv.common.hash_utils import HashType, Hasher
+from flexkv.common.hash_utils import HashType, Hasher, hash_row_to_int
 from flexkv.common.transfer import DeviceType
 
 
@@ -99,18 +99,20 @@ class RadixNode:
     _aborted: bool = field(default=False, init=False)
 
     def __post_init__(self) -> None:
-        assert self.block_hashes.ndim == 1
+        if self.block_hashes.ndim == 1 and self.block_hashes.size == 0:
+            self.block_hashes = np.empty((0, 2), dtype=np.uint64)
+        assert self.block_hashes.ndim in (1, 2)
         assert self.physical_blocks.ndim == 1
-        assert self.block_hashes.size == self.physical_blocks.size
+        assert len(self.block_hashes) == self.physical_blocks.size
 
     def __lt__(self, other: 'RadixNode') -> bool:
         return self.grace_time < other.grace_time
 
     def size(self) -> int:
-        return self.block_hashes.size
+        return len(self.block_hashes)
 
     def head_hash(self) -> HashType:
-        return HashType(int(self.block_hashes[0])) if self.size() > 0 else HashType(0)
+        return HashType(hash_row_to_int(self.block_hashes[0])) if self.size() > 0 else HashType(0)
 
     def num_children(self) -> int:
         return len(self.children)
@@ -450,7 +452,7 @@ class RadixTreeIndex:
                     right = cmp_length
                     while left < right:
                         mid = (left + right) // 2
-                        if current_node.block_hashes[mid] == sequence.get_hash(prefix_blocks_num+mid):
+                        if hash_row_to_int(current_node.block_hashes[mid]) == sequence.get_hash(prefix_blocks_num+mid):
                             left = mid + 1
                         else:
                             right = mid
@@ -613,7 +615,7 @@ class RadixTreeIndex:
         if last_node_matched_length < node_size:
             # A valid partial match diverges at the split point.  Equality means
             # that the supplied match result no longer describes this node.
-            if last_node.block_hashes[last_node_matched_length] == target_hash:
+            if hash_row_to_int(last_node.block_hashes[last_node_matched_length]) == target_hash:
                 raise RuntimeError(conflict)
         elif target_hash in last_node.children:
             raise RuntimeError(
@@ -661,7 +663,7 @@ class RadixTreeIndex:
     ) -> Tuple[np.ndarray, np.ndarray, Optional[RadixNode]]:
         """Reclaim consecutive aborted leaves and, with SWA, ready tombstones."""
         freed = np.array([], dtype=np.int64)
-        freed_hashes = np.array([], dtype=np.int64)
+        freed_hashes = np.empty((0, 2), dtype=np.uint64)
         while (node is not None and not node.is_root() and node.is_leaf()
                and not node.in_use()
                and (node._aborted or (swa_enabled and node.is_ready and node.swa_tombstone))):
@@ -718,7 +720,7 @@ class RadixTreeIndex:
                     candidates.append((priority, node))
         heapq.heapify(candidates)
         evicted_blocks = np.array([], dtype=np.int64)
-        evicted_block_hashes = np.array([], dtype=np.int64)
+        evicted_block_hashes = np.empty((0, 2), dtype=np.uint64)
         while len(evicted_blocks) < num_evicted and candidates:
             if use_aborted_priority:
                 dead_rank, priority, node = heapq.heappop(candidates)

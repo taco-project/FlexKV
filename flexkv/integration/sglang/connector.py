@@ -269,7 +269,7 @@ class _AdmissionPrefixWindow:
         if handle in self.hints:
             saved = self.hints.pop(handle)
             if saved is not None:
-                tokens, begin, end, namespace = query
+                tokens, begin, end, namespace = query[:4]
                 previous, hit = saved
                 expected_namespace = None if namespace is None else tuple(namespace)
                 if previous[1:] == (begin, end, expected_namespace) and np.array_equal(previous[0], tokens):
@@ -290,7 +290,7 @@ class _AdmissionPrefixWindow:
         for (candidate, spec), hit in zip(extras, hits[1:]):
             self.hints[candidate] = None
             if hit is not None and hit > 0:
-                tokens, begin, end, namespace = spec
+                tokens, begin, end, namespace = spec[:4]
                 # A later mutation must invalidate the observation even when the handle is unchanged.
                 snapshot = (
                     np.array(tokens, dtype=np.int64, copy=True),
@@ -5146,14 +5146,25 @@ class FlexKVConnector:
 
             specs = []
             positions = []
-            for i, (tokens, begin, end, namespace) in enumerate(queries):
+            for i, query in enumerate(queries):
                 try:
+                    if len(query) >= 5:
+                        tokens, begin, end, namespace, rid = query[:5]
+                    else:
+                        tokens, begin, end, namespace = query
+                        rid = None
                     if not 0 <= begin <= end <= len(tokens) or begin % self.page_size or end % self.page_size:
                         raise ValueError("observation range must be page-aligned")
-                    seq = SequenceMeta(np.asarray(tokens, dtype=np.int64), self.page_size, namespace)
+                    seq = None
+                    if rid is not None:
+                        prepared = self._prepared_prefix_for(rid)
+                        if prepared is not None:
+                            seq = prepared.match(tokens, self.page_size, namespace)
+                    if seq is None:
+                        seq = SequenceMeta(np.asarray(tokens, dtype=np.int64), self.page_size, namespace)
                     specs.append(
                         CpuPrefixProbeSpec(
-                            np.asarray(seq.block_hashes, dtype=np.int64),
+                            np.asarray(seq.block_hashes.view(np.int64), dtype=np.int64),
                             begin // self.page_size,
                             end // self.page_size,
                             self.page_size,

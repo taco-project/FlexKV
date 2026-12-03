@@ -223,11 +223,14 @@ def test_mooncake_cpu_hit_repairs_local_and_exact_remote_swa(remote_swa_end):
     assert [op.transfer_type for op in ops] == (
         [TransferType.D2H] if remote_swa_end == 4 else [TransferType.D2H, TransferType.H2REMOTE]
     )
+    from flexkv.external.mooncake_store_keys import format_hash_key
+
+    expected_tail = format_hash_key(prompt.block_hashes[-1])
     if len(ops) == 2:
         assert ops[1].predecessors == {ops[0].op_id}
-        assert ops[1].mooncake_store_swa_block_hashes == [str(prompt.block_hashes[prompt.num_blocks - 1])]
+        assert ops[1].mooncake_store_swa_block_hashes == [expected_tail]
     if remote_swa_end == 5:
-        remote.swa_tail_key_exists.assert_called_once_with(str(prompt.block_hashes[prompt.num_blocks - 1]))
+        remote.swa_tail_key_exists.assert_called_once_with(expected_tail)
     slot = ops[0].dst_block_ids[0]
     assert not boundary.has_swa()
     callbacks[ops[0].op_id]()
