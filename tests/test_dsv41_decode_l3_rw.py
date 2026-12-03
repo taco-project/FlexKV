@@ -60,29 +60,41 @@ class MemoryStore(MooncakeStoreClient):
         self.registered = None
         self.before_get = lambda: None
 
-    def register_buffer(self, tensor):
+    def register_buffer(self, tensor_or_ptr, size: int = 0):
         assert self.registered is None
-        self.registered = (tensor.data_ptr(), tensor.nbytes)
+        if isinstance(tensor_or_ptr, torch.Tensor):
+            self.registered = (tensor_or_ptr.data_ptr(), tensor_or_ptr.nbytes)
+        else:
+            self.registered = (int(tensor_or_ptr), int(size))
 
-    def unregister_buffer(self, tensor):
-        assert self.registered == (tensor.data_ptr(), tensor.nbytes)
+    def unregister_buffer(self, buffer_or_ptr):
+        ptr = (
+            buffer_or_ptr.data_ptr()
+            if isinstance(buffer_or_ptr, torch.Tensor)
+            else int(buffer_or_ptr)
+        )
+        assert self.registered is not None and self.registered[0] == ptr
         self.registered = None
 
-    def zero_copy_get_impl(self, keys, ptrs, sizes):
-        self.waves.append(list(keys))
+    def zero_copy_get_impl(self, keys_strs, buffer_ptrs, buffer_sizes):
+        self.waves.append(list(keys_strs))
         self.before_get()
         result = []
+        assert self.registered is not None
         base, capacity = self.registered
-        for key, ptr, size in zip(keys, ptrs, sizes, strict=True):
+        for key, ptr, size in zip(keys_strs, buffer_ptrs, buffer_sizes, strict=True):
             assert base <= ptr and ptr + size <= base + capacity
             data = self.data.get(key, b"")
             ctypes.memmove(ptr, data, min(size, len(data)))
             result.append(len(data) if data else -1)
         return result
 
-    def batch_put(self, keys, ptrs, sizes):
-        self.data.update((k, ctypes.string_at(p, s)) for k, p, s in zip(keys, ptrs, sizes, strict=True))
-        return [True] * len(keys)
+    def batch_put(self, key_strs, buffer_ptrs, buffer_sizes):
+        self.data.update(
+            (k, ctypes.string_at(p, s))
+            for k, p, s in zip(key_strs, buffer_ptrs, buffer_sizes, strict=True)
+        )
+        return [True] * len(key_strs)
 
 
 def pool(prefill, device="cpu"):

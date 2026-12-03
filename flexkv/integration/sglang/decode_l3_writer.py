@@ -489,6 +489,7 @@ class DecodeL3Writer:
     def begin_step(self, copy_done=None) -> None:
         if self._step_captures:
             for stale in self._step_captures:
+                stale.prefix.broken = True
                 if stale.slot is not None:
                     self.free.put(stale.slot)
             self._step_captures.clear()
