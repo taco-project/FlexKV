@@ -46,6 +46,9 @@ logger = logging.getLogger(__name__)
 DEFAULT_PAGE_SIZE = 256
 STORE_BATCH = 8
 FULL_CACHE_NAMESPACE_PREFIX = "sglang-full-cache-v1:"
+# A shared SDK may still reference the raw pointer after a publisher is dropped.
+# Release the pin only after a successful unregister.
+_failed_unregister_pins: dict[int, tuple[Any, torch.Tensor]] = {}
 
 
 def normalize_kv_dtype(dtype: Any) -> str | None:
@@ -338,6 +341,7 @@ class _DaemonProbeWorker:
         ] = queue.Queue()
         self._lock = threading.Lock()
         self._closed = False
+        self.drained = Future()
         self._thread = threading.Thread(target=self._run, daemon=True, name=name)
         self._thread.start()
 
@@ -351,18 +355,17 @@ class _DaemonProbeWorker:
 
     def shutdown(self, wait: bool = False, cancel_futures: bool = True) -> None:
         with self._lock:
-            if self._closed:
-                return
-            self._closed = True
-            if cancel_futures:
-                while True:
-                    try:
-                        item = self._queue.get_nowait()
-                    except queue.Empty:
-                        break
-                    if item is not None:
-                        item[0].cancel()
-            self._queue.put(None)
+            if not self._closed:
+                self._closed = True
+                if cancel_futures:
+                    while True:
+                        try:
+                            item = self._queue.get_nowait()
+                        except queue.Empty:
+                            break
+                        if item is not None:
+                            item[0].cancel()
+                self._queue.put(None)
         if wait and self._thread.ident is not None:
             self._thread.join()
 
@@ -370,14 +373,50 @@ class _DaemonProbeWorker:
         while True:
             item = self._queue.get()
             if item is None:
+                self.drained.set_result(None)
                 return
             fut, fn, args = item
             if not fut.set_running_or_notify_cancel():
                 continue
             try:
                 fut.set_result(fn(*args))
-            except Exception as exc:
+            except BaseException as exc:
                 fut.set_exception(exc)
+
+
+def _batch_exists(client, keys: list[str]) -> list[int]:
+    fn = getattr(client, "batch_exists_impl", None)
+    if fn is not None:
+        return fn(keys)
+    prefix = client.batch_exists(keys)
+    if isinstance(prefix, int):
+        if not 0 <= prefix <= len(keys):
+            raise ValueError("Mooncake batch_exists returned an invalid prefix length")
+        return [1] * prefix + [0] * (len(keys) - prefix)
+    return prefix
+
+
+def _probe_prompt(
+    client, namespace: list[str], tokens: array, page_size: int, stop_event: threading.Event
+):
+    if stop_event.is_set():
+        return 0, None
+    ids = np.asarray(tokens, dtype=np.int64)
+    hasher = DirectL3Publisher.make_hasher(namespace)
+    hashes = gen_hashes(ids, page_size, hasher)
+    keys = [build_mooncake_key(int(h), PoolKind.KV) for h in hashes]
+    statuses = _batch_exists(client, keys)
+    if len(statuses) != len(keys):
+        return 0, None
+    existing = next(
+        (i for i, status in enumerate(statuses) if status != 1), len(keys)
+    )
+    if existing == 0:
+        return 0, None
+    if existing < len(hashes):
+        hasher = DirectL3Publisher.make_hasher(namespace)
+        hasher.update(ids[: existing * page_size])
+    return existing, hasher
 
 
 class DirectL3Publisher:
@@ -454,13 +493,19 @@ class DirectL3Publisher:
         self.stats: Counter = Counter()
         self.lock = threading.Lock()
         self._client_lock = threading.Lock()
-        self._probe_client_lock = threading.Lock()
-        self._main_teardown_lock = threading.Lock()
+        self._close_cond = threading.Condition(self.lock)
+        self._syncing_closes = 0
+        self._failed_close_streams: list[Any] = []
+        self._cleanup_in_progress = False
+        self._cleanup_retry_requested = False
+        self._unregister_started = False
+        self._cleanup_on_writer_exit = False
+        self._writer_exited = False
+        self._cleanup_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._closed = False
         self._buffer_registered = False
-        self._main_client_torn_down = False
-        self._probe_client_torn_down = False
+        self._client_shutdown_requested = False
         self.error: str | None = None
         self.enabled = True
         self.client: Any = None
@@ -476,7 +521,6 @@ class DirectL3Publisher:
                 self._buffer_registered = True
 
             if self.backfill_prompt:
-                self.probe_client = client_factory(store_cfg, query_only=True)
                 self.probes = _DaemonProbeWorker(name="decode-l3-prefix")
                 self.probe_slots = threading.BoundedSemaphore(self.slots)
 
@@ -487,7 +531,8 @@ class DirectL3Publisher:
                 worker.start()
                 self.thread = worker
         except Exception:
-            self.close()
+            # No writes or probes have been submitted during construction.
+            self._finish_close()
             raise
 
     @staticmethod
@@ -505,21 +550,6 @@ class DirectL3Publisher:
             return self.client.batch_put(keys, ptrs, sizes)
         with lock:
             return self.client.batch_put(keys, ptrs, sizes)
-
-    def _batch_exists(self, keys: list[str]) -> list[int]:
-        probe_client = getattr(self, "probe_client", None) or self.client
-        lock = getattr(self, "_probe_client_lock", None) or getattr(
-            self, "_client_lock", None
-        )
-        fn = getattr(probe_client, "batch_exists_impl", None) or probe_client.batch_exists
-        try:
-            if lock is None:
-                return fn(keys)
-            with lock:
-                return fn(keys)
-        finally:
-            if getattr(self, "_closed", False) and getattr(self, "probe_client", None) is not None:
-                self._teardown_probe_client(wait_lock=False)
 
     def try_borrow_slot(
         self,
@@ -650,8 +680,10 @@ class DirectL3Publisher:
             return False
         tokens = array("q", prompt_tokens[: prompt_pages * self.page_size])
         try:
-            fut = self.probes.submit(self._probe, prefix.namespace, tokens)
-            fut.add_done_callback(lambda _: self.probe_slots.release())
+            fut = self.probes.submit(
+                _probe_prompt, self.client, prefix.namespace, tokens, self.page_size, self._stop_event
+            )
+            fut.add_done_callback(lambda _, slots=self.probe_slots: slots.release())
         except Exception:
             self.probe_slots.release()
             prefix.probed = True
@@ -711,26 +743,6 @@ class DirectL3Publisher:
         with self.lock:
             self.stats["probe_timeouts"] += 1
         return True
-
-    def _probe(self, namespace: list[str], tokens: array):
-        if getattr(self, "_stop_event", None) is not None and self._stop_event.is_set():
-            return 0, None
-        ids = np.asarray(tokens, dtype=np.int64)
-        hasher = self.make_hasher(namespace)
-        hashes = gen_hashes(ids, self.page_size, hasher)
-        keys = [build_mooncake_key(int(h), PoolKind.KV) for h in hashes]
-        statuses = self._batch_exists(keys)
-        if len(statuses) != len(keys):
-            return 0, None
-        existing = next(
-            (i for i, status in enumerate(statuses) if status != 1), len(keys)
-        )
-        if existing == 0:
-            return 0, None
-        if existing < len(hashes):
-            hasher = self.make_hasher(namespace)
-            hasher.update(ids[: existing * self.page_size])
-        return existing, hasher
 
     def _ensure_hasher(self, state: PrefixState) -> Hasher:
         if state.hasher is None:
@@ -1047,9 +1059,13 @@ class DirectL3Publisher:
                     for job in aborted:
                         if isinstance(job.slot, int) and not isinstance(job.slot, bool) and 0 <= job.slot < self.slots:
                             self.free.put(job.slot)
+
         finally:
-            if self._closed:
-                self._teardown_main_client()
+            with self.lock:
+                self._writer_exited = True
+                cleanup = self._cleanup_on_writer_exit
+            if cleanup:
+                self._finish_close()
 
     def set_enabled(self, enabled: bool) -> bool:
         """Toggle publishing at runtime; refuse re-enabling a faulted/closed publisher."""
@@ -1094,84 +1110,114 @@ class DirectL3Publisher:
                 buffer_slots=self.slots,
             )
 
-    def _teardown_main_client(self) -> None:
-        if self.client is None:
-            return
-        with self._main_teardown_lock:
-            if self._main_client_torn_down:
-                return
+    def _finish_close(self) -> None:
+        # The writer owns the registered buffer until its last batch_put returns.
+        if self.thread is not None and self.thread is not threading.current_thread():
+            self.thread.join()
+        while True:
             try:
-                with self._client_lock:
-                    if getattr(self, "_buffer_registered", False):
+                with self._close_cond:
+                    # The last close to finish synchronizing requests another pass.
+                    unregister = (
+                        self._buffer_registered
+                        and self._syncing_closes == 0
+                        and not self._failed_close_streams
+                    )
+                    if unregister:
+                        self._unregister_started = True
+                    self._cleanup_retry_requested = False
+                if unregister:
+                    with self._client_lock:
                         self.client.unregister_buffer(self.host_storage)
+                    with self._close_cond:
                         self._buffer_registered = False
-                    if not getattr(self, "_main_workers_shutdown", False):
+                    _failed_unregister_pins.pop(id(self.host_storage), None)
+            except Exception:
+                with self._close_cond:
+                    self._unregister_started = False
+                logger.exception("Direct L3 buffer unregister failed during close")
+            finally:
+                if self._buffer_registered:
+                    _failed_unregister_pins[id(self.host_storage)] = self.client, self.host_storage
+            try:
+                if self.client is not None and not self._client_shutdown_requested:
+                    if self.probes is None:
                         self.client.shutdown_get_workers()
-                        self._main_workers_shutdown = True
-                self._main_client_torn_down = True
+                    else:
+                        # A wedged probe can outlive the publisher and its storage.
+                        # Only the client is needed when the probe eventually drains.
+                        self.probes.shutdown(wait=False)
+                        self.probes.drained.add_done_callback(
+                            lambda _, client=self.client: client.shutdown_get_workers()
+                        )
+                    self._client_shutdown_requested = True
             except Exception:
                 logger.exception("Direct L3 client teardown failed during close")
-
-    def _teardown_probe_client(self, *, wait_lock: bool = True) -> None:
-        if self.probe_client is None or self._probe_client_torn_down:
-            return
-        timeout = max(0.05, min(0.5, self.probe_timeout_s)) if wait_lock else 0.0
-        acquired = (
-            self._probe_client_lock.acquire(timeout=timeout)
-            if wait_lock
-            else self._probe_client_lock.acquire(blocking=False)
-        )
-        if not acquired:
-            if wait_lock and not self._probe_client_torn_down:
-                logger.warning(
-                    "Skipping Direct L3 probe client teardown: "
-                    "probe RPC still in flight after %.3fs",
-                    timeout,
-                )
-            return
-        try:
-            if self._probe_client_torn_down:
-                return
-            shutdown_fn = getattr(self.probe_client, "shutdown_get_workers", None)
-            if callable(shutdown_fn):
-                shutdown_fn()
-            self._probe_client_torn_down = True
-        except Exception:
-            logger.exception("Direct L3 probe client teardown failed during close")
-        finally:
-            self._probe_client_lock.release()
+            with self._close_cond:
+                if not self._cleanup_retry_requested:
+                    self._cleanup_in_progress = False
+                    return
 
     def close(self, *, extra_streams: Sequence[Any] = ()) -> None:
-        with self.lock:
-            first_close = not self._closed
-            self._closed = True
-            self.enabled = False
-            if first_close:
+        deadline = time.monotonic() + self.close_timeout_s
+        with self._close_cond:
+            self._syncing_closes += 1
+            streams = [*self._failed_close_streams, *extra_streams]
+            self._failed_close_streams.clear()
+            if not self._closed:
+                self._closed = True
+                self.enabled = False
                 self._stop_event.set()
                 self.pending.put(None)
-        if first_close and self.probes is not None:
-            self.probes.shutdown(wait=False, cancel_futures=True)
-        thread_alive = False
+        failed_streams = []
         try:
-            if self.thread is not None and self.thread.ident is not None:
-                if self.thread.is_alive():
-                    self.thread.join(timeout=self.close_timeout_s)
-                thread_alive = self.thread.is_alive()
-            if self.strict and self.error:
-                raise RuntimeError(f"Direct L3 drain failed: {self.error}")
-            if self.strict and thread_alive:
-                raise RuntimeError("Direct L3 drain timed out with worker still active")
-        finally:
-            for stream in extra_streams:
+            for stream in streams:
                 try:
                     stream.synchronize()
                 except Exception:
+                    failed_streams.append(stream)
                     logger.exception("Direct L3 stream sync failed during close")
-            thread_alive = (
-                self.thread is not None
-                and self.thread.ident is not None
-                and self.thread.is_alive()
-            )
-            if not thread_alive:
-                self._teardown_main_client()
-            self._teardown_probe_client(wait_lock=True)
+        finally:
+            with self._close_cond:
+                self._failed_close_streams.extend(failed_streams)
+                self._syncing_closes -= 1
+        if self.probes is not None:
+            self.probes.shutdown(wait=False)
+
+        cleanup_inline = False
+        with self.lock:
+            cleanup = self._cleanup_thread
+            if self._cleanup_in_progress:
+                if (
+                    self._buffer_registered and not self._unregister_started
+                    and not self._syncing_closes and not self._failed_close_streams
+                ):
+                    self._cleanup_retry_requested = True
+            elif self._buffer_registered or not self._client_shutdown_requested:
+                self._cleanup_in_progress = True
+                cleanup = threading.Thread(
+                    target=self._finish_close,
+                    name="decode-l3-cleanup", daemon=True,
+                )
+                try:
+                    cleanup.start()
+                except (RuntimeError, OSError):
+                    cleanup = None
+                    if self.thread is not None and not self._writer_exited and self.thread.is_alive():
+                        self._cleanup_on_writer_exit = True
+                    else:
+                        cleanup_inline = True
+                self._cleanup_thread = cleanup
+
+        if cleanup_inline:
+            self._finish_close()
+        if self.thread is not None:
+            self.thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        if cleanup is not None:
+            # Let fast teardown finish synchronously. A wedged probe or native
+            # unregister must never hold the caller past this short grace period.
+            cleanup.join(timeout=max(0.0, min(0.05, deadline - time.monotonic())))
+        if self.strict and self.error:
+            raise RuntimeError(f"Direct L3 drain failed: {self.error}")
+        if self.strict and self.thread is not None and self.thread.is_alive():
+            raise RuntimeError("Direct L3 drain timed out with worker still active")

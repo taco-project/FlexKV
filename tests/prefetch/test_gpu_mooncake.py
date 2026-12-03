@@ -330,19 +330,21 @@ def test_real_key_disappears_after_metadata_query(clean, monkeypatch):
 
     c = clean
     planner = c.engine._prefetch_backend
-    query = planner._query
+    publish_query = planner._publish_query
+    deleted = False
 
-    def query_then_delete(context):
-        seq, matched = query(context)
-        assert matched == 512
-        key = c.engine.cache_engine.remote_cache_engine._build_pool_key(
-            str(seq.block_hashes[12]), PoolKind.KV
-        )
-        # Fault injection deliberately revokes the lease on this owned key.
-        assert planner._query_client._store.remove(key, True) == 0
-        return seq, matched
+    def delete_before_first_publication(context, sequence, matched, checkpoints):
+        nonlocal deleted
+        if not deleted:
+            assert matched > 12
+            remote = c.engine.cache_engine.remote_cache_engine
+            key = remote._build_pool_key(str(sequence.block_hashes[12]), PoolKind.KV)
+            client = planner._query_client or remote.mooncake_store_client
+            assert client._store.remove(key, True) == 0
+            deleted = True
+        publish_query(context, sequence, matched, checkpoints)
 
-    monkeypatch.setattr(planner, "_query", query_then_delete)
+    monkeypatch.setattr(planner, "_publish_query", delete_before_first_publication)
     h = start(c, chunk_max_blocks=8, max_inflight_chunks=2)
     snap = c.manager.wait_prefetch(h, 30)
     record("real_missing_key_after_query", snap)
