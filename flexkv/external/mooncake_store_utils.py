@@ -469,6 +469,7 @@ class MooncakeStoreClient:
         self._inflight_get_calls = 0
         self._escaped_get_calls = 0
         self._inflight_get_bytes = 0
+        self._escaped_get_bytes = 0
         self._active_outer_gets = 0
         self._escaped_outer_gets = 0
         self._next_outer_get_id = 0
@@ -477,6 +478,7 @@ class MooncakeStoreClient:
         self._active_get_calls: dict[int, List[Any]] = {}
         self._quarantined_peers: dict[str, int] = {}
         self._suspect_peers: dict[str, int] = {}
+        self._suspect_probing_peers: dict[str, int] = {}
         self._call_attributed_peers: dict[int, set[str]] = {}
         self._peer_wedged_calls: dict[str, set[int]] = {}
         read_lanes = int(os.getenv("FLEXKV_MOONCAKE_READ_LANES", "4"))
@@ -874,6 +876,7 @@ class MooncakeStoreClient:
             self._inflight_get_calls = 0
             self._escaped_get_calls = 0
             self._inflight_get_bytes = 0
+            self._escaped_get_bytes = 0
             self._active_outer_gets = 0
             self._escaped_outer_gets = 0
             self._next_outer_get_id = 0
@@ -882,6 +885,7 @@ class MooncakeStoreClient:
             self._active_get_calls = {}
             self._quarantined_peers = {}
             self._suspect_peers = {}
+            self._suspect_probing_peers = {}
             self._call_attributed_peers = {}
             self._peer_wedged_calls = {}
             self._max_outer_get_lanes = max(4, int(getattr(self, "_get_concurrency", 1)))
@@ -923,6 +927,7 @@ class MooncakeStoreClient:
             if now_ns >= due_ns:
                 rec[3] = True
                 self._escaped_get_calls += 1
+                self._escaped_get_bytes += rec[5]
                 outer_id = rec[4]
                 outer_rec = self._outer_get_calls.get(outer_id)
                 if outer_rec is not None and not outer_rec[1]:
@@ -1081,19 +1086,23 @@ class MooncakeStoreClient:
                     else None
                 )
                 healthy_active = self._inflight_get_calls - self._escaped_get_calls
+                healthy_inflight_bytes = max(
+                    0,
+                    self._inflight_get_bytes - getattr(self, "_escaped_get_bytes", 0),
+                )
                 bytes_blocked = (
                     enforce_budget
                     and max_bytes > 0
-                    and self._inflight_get_calls > 0
-                    and (self._inflight_get_bytes + batch_cost > max_bytes)
+                    and healthy_active > 0
+                    and (healthy_inflight_bytes + batch_cost > max_bytes)
                 )
                 lanes_blocked = self._inflight_get_calls >= max_lanes
                 conc_blocked = healthy_active >= max_concurrency
                 if not (bytes_blocked or lanes_blocked or conc_blocked):
                     break
                 # If every in-flight call is already wedged (escaped) and holds the
-                # remaining lane or byte budget, fail open rather than hanging forever.
-                if healthy_active == 0 and (lanes_blocked or bytes_blocked):
+                # remaining lane budget, fail open rather than hanging forever.
+                if healthy_active == 0 and lanes_blocked:
                     return [-1] * len(sub_keys)
                 if earliest_due is not None and now_ns:
                     wait_s = max(0.0005, (earliest_due - now_ns) / 1e9)
@@ -1107,7 +1116,14 @@ class MooncakeStoreClient:
             self._inflight_get_bytes += batch_cost
             call_id = self._next_get_call_id
             self._next_get_call_id += 1
-            self._active_get_calls[call_id] = [start_ns, tuple(sub_keys), 0, False, outer_id]
+            self._active_get_calls[call_id] = [
+                start_ns,
+                tuple(sub_keys),
+                0,
+                False,
+                outer_id,
+                batch_cost,
+            ]
             if self._active_outer_gets > 1:
                 cond.notify_all()
         ok_return = False
@@ -1124,6 +1140,9 @@ class MooncakeStoreClient:
                 rec = self._active_get_calls.pop(call_id, None)
                 if rec is not None and rec[3]:
                     self._escaped_get_calls = max(0, self._escaped_get_calls - 1)
+                    self._escaped_get_bytes = max(
+                        0, getattr(self, "_escaped_get_bytes", 0) - rec[5]
+                    )
                 attr_peers = getattr(self, "_call_attributed_peers", {}).pop(call_id, None)
                 if attr_peers:
                     wedged_map = getattr(self, "_peer_wedged_calls", {})
@@ -1295,6 +1314,7 @@ class MooncakeStoreClient:
             self._prune_peer_ttl_locked(now_ns)
             quarantined = set(self._quarantined_peers)
             suspect = set(self._suspect_peers)
+            probing = set(getattr(self, "_suspect_probing_peers", ()))
 
         max_bytes = int(getattr(self, "_get_max_inflight_bytes", 0) or 0)
         eff_limit = (min(limit, max_bytes) if limit else max_bytes) if max_bytes > 0 else limit
@@ -1304,65 +1324,110 @@ class MooncakeStoreClient:
             peers = peer_map.get(key) or ()
             # Skip missing/unattributed keys and any key touching a quarantined
             # replica (the SDK selects replicas internally and could pick the dead one).
+            # For multi-replica keys, also skip if any replica is a suspect peer that
+            # already has an active probe in flight.
             if not peers or any(p in quarantined for p in peers):
+                continue
+            if len(peers) > 1 and any(p in probing for p in peers):
                 continue
             group_key = peers[0] if len(peers) == 1 else ""
             peer_groups.setdefault(group_key, []).append(idx)
 
-        for peer, indices in peer_groups.items():
-            pos = 0
-            while pos < len(indices):
-                end_pos = pos
-                batch_cost = 0
-                while end_pos < len(indices) and (
-                    not eff_limit or batch_cost + costs[indices[end_pos]] <= eff_limit
-                ):
-                    batch_cost += costs[indices[end_pos]]
-                    end_pos += 1
-                if end_pos == pos:
-                    # Single object exceeds eff_limit under fault budget: skip safely.
-                    pos += 1
-                    continue
-                sub_idx = indices[pos:end_pos]
-                pos = end_pos
-                sub_keys = [keys[i] for i in sub_idx]
-                sub_ptrs = [pointers[i] for i in sub_idx]
-                sub_sizes = [sizes[i] for i in sub_idx]
-                try:
-                    raw = self._invoke_sdk_get(
-                        sub_keys,
-                        sub_ptrs,
-                        sub_sizes,
-                        batch_cost,
-                        outer_id,
-                        True,
-                    )
-                except Exception:
-                    if peer and self._peer_quarantine_ns > 0:
+        # Run known-healthy single-peer groups first, then multi-replica keys,
+        # then suspect peers last so a slow suspect probe cannot delay healthy peers
+        # in the same batch.
+        ordered_groups = sorted(
+            peer_groups.items(),
+            key=lambda item: (
+                0 if (item[0] and item[0] not in suspect) else (1 if not item[0] else 2)
+            ),
+        )
+
+        probing_map = getattr(self, "_suspect_probing_peers", None)
+        if probing_map is None:
+            probing_map = self._suspect_probing_peers = {}
+
+        for peer, indices in ordered_groups:
+            claimed_probe = False
+            if peer:
+                with cond:
+                    self._prune_peer_ttl_locked(time.perf_counter_ns())
+                    if peer in self._quarantined_peers:
+                        continue
+                    if peer in self._suspect_peers:
+                        # Cap concurrent probes per suspect peer to 1 so a dead peer
+                        # from an earlier mixed-peer batch cannot wedge multiple lanes.
+                        if probing_map.get(peer, 0) >= 1:
+                            continue
+                        probing_map[peer] = 1
+                        claimed_probe = True
+            try:
+                pos = 0
+                while pos < len(indices):
+                    end_pos = pos
+                    batch_cost = 0
+                    while end_pos < len(indices) and (
+                        not eff_limit or batch_cost + costs[indices[end_pos]] <= eff_limit
+                    ):
+                        batch_cost += costs[indices[end_pos]]
+                        end_pos += 1
+                    if end_pos == pos:
+                        # Single object exceeds eff_limit under fault budget: skip safely.
+                        pos += 1
+                        continue
+                    sub_idx = indices[pos:end_pos]
+                    pos = end_pos
+                    sub_keys = [keys[i] for i in sub_idx]
+                    sub_ptrs = [pointers[i] for i in sub_idx]
+                    sub_sizes = [sizes[i] for i in sub_idx]
+                    try:
+                        raw = self._invoke_sdk_get(
+                            sub_keys,
+                            sub_ptrs,
+                            sub_sizes,
+                            batch_cost,
+                            outer_id,
+                            True,
+                        )
+                    except Exception:
+                        if peer and self._peer_quarantine_ns > 0:
+                            with cond:
+                                self._quarantined_peers[peer] = (
+                                    time.perf_counter_ns() + self._peer_quarantine_ns
+                                )
+                                self._suspect_peers.pop(peer, None)
+                        raise
+                    if len(raw) != len(sub_idx):
+                        raise RuntimeError("Mooncake Get result count does not match request")
+                    sub_ok = [
+                        actual == expected
+                        for actual, expected in zip(raw, sub_sizes, strict=True)
+                    ]
+                    for idx_pos, ok in zip(sub_idx, sub_ok, strict=True):
+                        results[idx_pos] = ok
+                    if peer:
+                        stop_peer = False
                         with cond:
-                            self._quarantined_peers[peer] = (
-                                time.perf_counter_ns() + self._peer_quarantine_ns
-                            )
-                            self._suspect_peers.pop(peer, None)
-                    raise
-                if len(raw) != len(sub_idx):
-                    raise RuntimeError("Mooncake Get result count does not match request")
-                sub_ok = [
-                    actual == expected
-                    for actual, expected in zip(raw, sub_sizes, strict=True)
-                ]
-                for idx_pos, ok in zip(sub_idx, sub_ok, strict=True):
-                    results[idx_pos] = ok
-                if peer:
+                            if all(sub_ok):
+                                self._suspect_peers.pop(peer, None)
+                                self._quarantined_peers.pop(peer, None)
+                            elif peer in suspect and self._peer_quarantine_ns > 0:
+                                self._quarantined_peers[peer] = (
+                                    time.perf_counter_ns() + self._peer_quarantine_ns
+                                )
+                                self._suspect_peers.pop(peer, None)
+                                stop_peer = True
+                        if stop_peer:
+                            break
+            finally:
+                if claimed_probe:
                     with cond:
-                        if all(sub_ok):
-                            self._suspect_peers.pop(peer, None)
-                            self._quarantined_peers.pop(peer, None)
-                        elif peer in suspect and self._peer_quarantine_ns > 0:
-                            self._quarantined_peers[peer] = (
-                                time.perf_counter_ns() + self._peer_quarantine_ns
-                            )
-                            self._suspect_peers.pop(peer, None)
+                        rem = probing_map.get(peer, 0) - 1
+                        if rem > 0:
+                            probing_map[peer] = rem
+                        else:
+                            probing_map.pop(peer, None)
+                        cond.notify_all()
         return results
 
     def _parallel_get(self, keys, pointers, sizes, costs, limit, outer_id=0):

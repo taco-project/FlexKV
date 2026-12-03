@@ -855,3 +855,157 @@ def test_round2_swa_split_anchor_and_call_coupled_quarantine(monkeypatch):
     t_a.join(timeout=1.0)
     assert c.batch_get(["A_recovered"], [1], [64]) == [True]
     c.shutdown_get_workers()
+
+
+def test_oversize_wedged_first_get_does_not_starve_healthy_peer_b_budget(monkeypatch):
+    """P1: A single wedged serial GET exceeding _get_max_inflight_bytes must not block healthy Peer B."""
+    monkeypatch.setenv("FLEXKV_MOONCAKE_GET_CONCURRENCY", "1")
+    monkeypatch.setenv("FLEXKV_MOONCAKE_GET_MAX_INFLIGHT_BYTES", str(64 * 1024))
+    monkeypatch.setenv("FLEXKV_MOONCAKE_PEER_SUSPECT_MS", "20")
+    monkeypatch.setenv("FLEXKV_MOONCAKE_PEER_QUARANTINE_S", "5")
+    monkeypatch.setattr(MooncakeStoreClient, "setup", lambda self: setattr(self, "_is_setup", True))
+    monkeypatch.setattr(MooncakeStoreClient, "check_server", lambda self: None)
+    monkeypatch.setattr(MooncakeStoreClient, "warm_up", lambda self: None)
+
+    entered_a = threading.Event()
+    release_a = threading.Event()
+
+    class _FakeRep:
+        def __init__(self, ep):
+            self._ep = ep
+
+        def is_memory_replica(self):
+            return True
+
+        def get_memory_descriptor(self):
+            return SimpleNamespace(buffer_descriptor=SimpleNamespace(transport_endpoint=self._ep))
+
+    class _Store:
+        def batch_get_replica_desc(self, keys):
+            return {
+                k: [_FakeRep("10.0.0.1:15000" if k.startswith("A") else "10.0.0.2:15000")]
+                for k in keys
+            }
+
+        def batch_get_into(self, keys, ptrs, sizes):
+            del ptrs
+            if any(k.startswith("A") for k in keys):
+                entered_a.set()
+                release_a.wait(timeout=5.0)
+                return [-1 for _ in sizes]
+            return list(sizes)
+
+    c = MooncakeStoreClient(MooncakeStoreConfig())
+    c._store = _Store()
+
+    # First serial GET is 128 KiB (> 64 KiB aggregate byte budget) and hangs on Peer A.
+    t_a = threading.Thread(
+        target=lambda: c.batch_get(["A_big_0", "A_big_1"], [1, 2], [64 * 1024, 64 * 1024]),
+        daemon=True,
+    )
+    t_a.start()
+    assert entered_a.wait(timeout=1.0)
+
+    # While A's 128 KiB GET is still wedged, healthy Peer B reads must succeed cleanly!
+    assert c.batch_get(["B_small_0"], [3], [16 * 1024]) == [True]
+    assert c.batch_get(["B_small_1"], [4], [16 * 1024]) == [True]
+
+    release_a.set()
+    t_a.join(timeout=1.0)
+    assert c._inflight_get_bytes == 0
+    assert c._escaped_get_bytes == 0
+    c.shutdown_get_workers()
+
+
+def test_mixed_peer_initial_hang_bounds_suspect_probes_and_unblocks_healthy_peer_b(monkeypatch):
+    """P1: Mixed [A, B] initial hang caps suspect probes per peer to 1 and runs healthy peers first."""
+    monkeypatch.setenv("FLEXKV_MOONCAKE_GET_CONCURRENCY", "1")
+    monkeypatch.setenv("FLEXKV_MOONCAKE_READ_LANES", "4")
+    monkeypatch.setenv("FLEXKV_MOONCAKE_PEER_SUSPECT_MS", "20")
+    monkeypatch.setenv("FLEXKV_MOONCAKE_PEER_QUARANTINE_S", "5")
+    monkeypatch.setattr(MooncakeStoreClient, "setup", lambda self: setattr(self, "_is_setup", True))
+    monkeypatch.setattr(MooncakeStoreClient, "check_server", lambda self: None)
+    monkeypatch.setattr(MooncakeStoreClient, "warm_up", lambda self: None)
+
+    mixed_entered = threading.Event()
+    probe_a_entered = threading.Event()
+    release_a = threading.Event()
+    sdk_call_log: list[list[str]] = []
+    log_lock = threading.Lock()
+
+    class _FakeRep:
+        def __init__(self, ep):
+            self._ep = ep
+
+        def is_memory_replica(self):
+            return True
+
+        def get_memory_descriptor(self):
+            return SimpleNamespace(buffer_descriptor=SimpleNamespace(transport_endpoint=self._ep))
+
+    def _peer_for(k: str) -> str:
+        if k.startswith("A"):
+            return "10.0.0.1:15000"
+        if k.startswith("B"):
+            return "10.0.0.2:15000"
+        return "10.0.0.3:15000"
+
+    class _Store:
+        def batch_get_replica_desc(self, keys):
+            return {k: [_FakeRep(_peer_for(k))] for k in keys}
+
+        def batch_get_into(self, keys, ptrs, sizes):
+            del ptrs
+            with log_lock:
+                sdk_call_log.append(list(keys))
+            if any(k.startswith("A") for k in keys):
+                if any(k.startswith("B") for k in keys):
+                    mixed_entered.set()
+                else:
+                    probe_a_entered.set()
+                release_a.wait(timeout=5.0)
+                return [-1 for _ in sizes]
+            return list(sizes)
+
+    c = MooncakeStoreClient(MooncakeStoreConfig())
+    c._store = _Store()
+
+    # 1. Initial wedged batch mixes dead Peer A and healthy Peer B -> both become suspect.
+    t_mixed = threading.Thread(
+        target=lambda: c.batch_get(["A_0", "B_0"], [1, 2], [64, 64]),
+        daemon=True,
+    )
+    t_mixed.start()
+    assert mixed_entered.wait(timeout=1.0)
+    time.sleep(0.03)
+
+    # 2. First follow-up [A_1, C_1] has suspect A BEFORE known-healthy C:
+    #    healthy C must execute BEFORE suspect A is probed!
+    t_probe = threading.Thread(
+        target=lambda: c.batch_get(["A_1", "C_1"], [3, 4], [64, 64]),
+        daemon=True,
+    )
+    t_probe.start()
+    assert probe_a_entered.wait(timeout=1.0)
+    with log_lock:
+        c_idx = next(i for i, ks in enumerate(sdk_call_log) if ks == ["C_1"])
+        a_probe_idx = next(i for i, ks in enumerate(sdk_call_log) if ks == ["A_1"])
+    assert c_idx < a_probe_idx, f"Healthy peer C must run before suspect peer A: {sdk_call_log}"
+
+    # 3. Concurrent follow-ups [A_k, B_k] while A_1 probe is wedged must NOT send more probes to A,
+    #    and must succeed on healthy Peer B and clear B from _suspect_peers!
+    assert c.batch_get(["A_2", "B_2"], [5, 6], [64, 64]) == [False, True]
+    assert c.batch_get(["A_3", "B_3"], [7, 8], [64, 64]) == [False, True]
+
+    with log_lock:
+        a_calls = [ks for ks in sdk_call_log if any(k.startswith("A") for k in ks)]
+    # Only the initial mixed batch [A_0, B_0] and 1 single-peer disambiguation probe [A_1] ever hit A!
+    assert len(a_calls) == 2, f"Expected at most 2 calls touching A, got {a_calls}"
+    assert "10.0.0.2" not in c._suspect_peers
+    assert "10.0.0.1" in c._quarantined_peers
+
+    release_a.set()
+    t_mixed.join(timeout=1.0)
+    t_probe.join(timeout=1.0)
+    assert not c._suspect_probing_peers
+    c.shutdown_get_workers()
