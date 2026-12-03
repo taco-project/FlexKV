@@ -2,8 +2,10 @@
 
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+import base64
+from dataclasses import asdict, replace
 import gc
+import json
 import multiprocessing
 import os
 import queue
@@ -29,10 +31,13 @@ from flexkv.prefetch.types import PrefetchOptions
 
 
 _real_warm_up = mc.MooncakeStoreClient.warm_up
+_real_check_server = mc.MooncakeStoreClient.check_server
 
 
 @pytest.fixture
 def sdk(monkeypatch):
+    # Restore the original environment even when native setup binds a JSON-only ID.
+    monkeypatch.setenv("MC_STORE_CLUSTER_ID", "")
     monkeypatch.delenv("MC_STORE_CLUSTER_ID", raising=False)
     monkeypatch.delenv("FLEXKV_MOONCAKE_STRICT_SINGLE_CLIENT", raising=False)
     class Store:
@@ -53,7 +58,7 @@ def sdk(monkeypatch):
 
 @pytest.fixture
 def config():
-    return mc.MooncakeStoreConfig(master_addr="etcd://master:2379", cluster_id="test-ha")
+    return mc.MooncakeStoreConfig(master_addr="etcd://master:2379")
 
 
 @pytest.mark.parametrize("query_only", [True, False])
@@ -135,21 +140,27 @@ def test_sglang_startup_shares_store_only_when_colocated(sdk, config, monkeypatc
         disaggregation_mode=mode, enable_dp_attention=True,
         tp_size=1, dp_size=1, pp_size=1, attn_cp_size=1,
     )
-    prepared = bridge._prepare_shared_decode_l3_store(server_args)
+    bridge._prepare_shared_decode_l3_store(server_args)
     remote = mc.MooncakeStoreCacheEngine(bridge.cache_config)
     publisher = None
     colocated = mode == "decode" and not ipc
     try:
         if colocated:
-            assert prepared is not None
-            del prepared  # KVManager now owns the native store via its cache engine.
+            assert bridge._decode_l3_store_owner is not None
+            store_ref = weakref.ref(remote.mooncake_store_client._store)
+            remote.stop()
+            del remote
+            gc.collect()
+            # Simulate a gap before KVManager and the publisher attach again.
+            bridge._prepare_shared_decode_l3_store(server_args)
+            remote = mc.MooncakeStoreCacheEngine(bridge.cache_config)
             publisher = DirectL3Publisher(
                 store_cfg=publisher_config, device=torch.device("cpu"), full_page_bytes=16, capacity=64,
             )
-            assert remote.mooncake_store_client._store is publisher.client._store
+            assert store_ref() is remote.mooncake_store_client._store is publisher.client._store
             assert sdk.setup.call_args.args[2:5] == (0, mc.DEFAULT_LOCAL_BUFFER_SIZE, "rdma")
         else:
-            assert prepared is None
+            assert bridge._decode_l3_store_owner is None
             assert sdk.setup.call_args.args[4] == "rpc_only"
 
         sequence = SequenceMeta(np.arange(8, dtype=np.int64), 4)
@@ -159,6 +170,18 @@ def test_sglang_startup_shares_store_only_when_colocated(sdk, config, monkeypatc
         remote.stop()
         if publisher is not None:
             publisher.close()
+    del publisher, remote
+    gc.collect()
+    if colocated:
+        assert store_ref() is not None
+    bridge._sync_ctx = SimpleNamespace(is_sync_leader=True)
+    bridge._label = "decode-l3-test"
+    bridge._remote_process = bridge.kv_manager = None
+    bridge.shutdown()
+    assert bridge._decode_l3_store_owner is None
+    if colocated:
+        gc.collect()
+        assert store_ref() is None
 
 
 def test_failed_sdk_setup_is_retried(sdk, config):
@@ -220,9 +243,8 @@ def test_sglang_startup_accepts_enum_mode_and_whitespace_env(sdk, config, monkey
         disaggregation_mode=SimpleNamespace(value="decode"), enable_dp_attention=True,
         tp_size=1, dp_size=1, pp_size=1, attn_cp_size=1,
     )
-    prepared = bridge._prepare_shared_decode_l3_store(server_args)
-    assert prepared is not None
-    prepared.shutdown_get_workers()
+    bridge._prepare_shared_decode_l3_store(server_args)
+    assert bridge._decode_l3_store_owner is not None
     sdk.setup.assert_called_once()
 
 
@@ -261,15 +283,12 @@ def test_failed_readiness_can_be_retried_or_reclaimed(sdk, config, monkeypatch, 
     mc.MooncakeStoreClient.warm_up.assert_called_once()
 
 
-def test_registry_scopes_native_watch_and_keeps_readiness_config(sdk, config, monkeypatch):
+def test_registry_scopes_native_watch(sdk, config, monkeypatch):
     config = replace(config, master_addr=" etcd://b:2379/, a:2379/ ", metadata_server=" meta ")
-    canonical = replace(config, master_addr="etcd://a:2379,b:2379", metadata_server="meta",
-                        cluster_id="other-http-cluster")
+    canonical = replace(config, master_addr="etcd://a:2379,b:2379", metadata_server="meta")
     first = mc.MooncakeStoreClient(config)
     second = mc.MooncakeStoreClient(canonical)
     assert first._store is second._store
-    assert first._cluster_id() == config.cluster_id
-    assert second._cluster_id() == canonical.cluster_id
     assert sdk.setup.call_args.args[1] == "meta"
     assert sdk.setup.call_args.args[6] == canonical.master_addr
     assert list(mc._shared_stores) == [(os.getpid(), sdk, "etcd://", mc.DEFAULT_CLUSTER_ID)]
@@ -634,6 +653,78 @@ def test_bare_planner_shutdown_is_idempotent():
     assert planner._queries_closing
 
 
+@pytest.mark.parametrize("master", ["etcd://master:2379", "master:2379"])
+def test_json_cluster_drives_native_setup_and_etcd_probe(sdk, config, monkeypatch, tmp_path, master):
+    path = tmp_path / "mooncake.json"
+    path.write_text(json.dumps(dict(asdict(config), master_addr=master,
+                                    cluster_id="prod-ha/", global_segment_size=0)))
+    monkeypatch.setenv("FLEXKV_MOONCAKE_STORE_CONFIG_PATH", str(path))
+    cfg = mc.MooncakeStoreConfig.from_file(None)
+    observed = []
+
+    def native_setup(*args):
+        observed.append(os.environ.get("MC_STORE_CLUSTER_ID"))
+        return 0
+
+    sdk.setup.side_effect = native_setup
+    view = b'ha::MasterView{leader_address:"10.0.0.1:50051" view_version:7}'
+    response = Mock()
+    response.json.return_value = {"kvs": [{"value": base64.b64encode(view).decode()}]}
+    probe = Mock(return_value=response)
+    metrics = Mock(return_value=SimpleNamespace(text="mounted-segment"))
+    monkeypatch.setattr(mc.requests, "post", probe)
+    monkeypatch.setattr(mc.requests, "get", metrics)
+    monkeypatch.setattr(mc.time, "sleep", lambda _: pytest.fail("unexpected readiness retry"))
+    monkeypatch.setattr(mc.MooncakeStoreClient, "check_server", _real_check_server)
+    client = mc.MooncakeStoreClient(cfg)
+    assert observed == ["prod-ha/"]
+    probe.assert_called_once_with(
+        "http://master:2379/v3/kv/range",
+        json={"key": base64.b64encode(b"mooncake-store/prod-ha/master_view").decode()},
+        timeout=mc.ETCD_REQUEST_TIMEOUT,
+    )
+    metrics.assert_called_once_with("http://10.0.0.1:9003/get_all_segments", timeout=3)
+    assert mc.MooncakeStoreClient(replace(cfg, cluster_id="prod-ha"), query_only=True)._store is client._store
+    monkeypatch.setenv("MC_STORE_CLUSTER_ID", "another-cluster")
+    assert client._resolve_master_host() == "10.0.0.1"
+    assert probe.call_args == probe.call_args_list[0]
+    sdk.setup.assert_called_once()
+
+
+@pytest.mark.parametrize("value,host", [
+    ("leader.example:50051", "leader.example"),
+    ('{"leader_address":"[2001:db8::1]:50051"}', "[2001:db8::1]"),
+    ('{"master_address":"previous:50051"}', "previous"),
+    ('ha::MasterView{leader_address:"[::1]:50051", view_version:42}', "[::1]"),
+    ('ha::MasterView{view_version:7}', None),
+    ('ha::MasterView{leader_address:"" view_version:7}', None),
+    ("__mooncake_service_warming__:123", None),
+])
+def test_parse_master_view_for_readiness(value, host):
+    assert mc._parse_master_view_value(value) == host
+
+
+def test_conflicting_ha_cluster_fails_before_native_setup_or_reuse(sdk, config, monkeypatch):
+    monkeypatch.setenv("MC_STORE_CLUSTER_ID", "sdk-ha")
+    wrong = replace(config, cluster_id="json-ha")
+    with pytest.raises(ValueError, match="cluster_id='json-ha'.*MC_STORE_CLUSTER_ID='sdk-ha'"):
+        mc.MooncakeStoreClient(wrong)
+    sdk.setup.assert_not_called()
+    owner = mc.MooncakeStoreClient(config)
+    with pytest.raises(ValueError, match="cluster_id='json-ha'.*MC_STORE_CLUSTER_ID='sdk-ha'"):
+        mc.MooncakeStoreClient(wrong, query_only=True)
+    assert mc.MooncakeStoreClient(config, query_only=True)._store is owner._store
+    sdk.setup.assert_called_once()
+
+
+def test_json_cluster_cannot_redirect_an_existing_default_watch(sdk, config):
+    owner = mc.MooncakeStoreClient(config, query_only=True)
+    with pytest.raises(ValueError, match="cluster_id='prod-ha'.*MC_STORE_CLUSTER_ID='mooncake_cluster'"):
+        mc.MooncakeStoreClient(replace(config, cluster_id="prod-ha"))
+    assert mc.MooncakeStoreClient(config, query_only=True)._store is owner._store
+    sdk.setup.assert_called_once()
+
+
 @pytest.mark.parametrize("separator", [",", ";"])
 def test_canonical_etcd_tokens_share_store_and_readiness_urls(sdk, config, separator):
     config = replace(config, master_addr=f"etcd://b:2379/{separator}etcd://a:2379/")
@@ -698,11 +789,11 @@ def test_cluster_change_during_native_setup_does_not_publish(sdk, config, monkey
 
 def test_readiness_cached_per_http_target(sdk, config):
     first = mc.MooncakeStoreClient(config)
-    targets = [config, replace(config, cluster_id="other"), replace(config, master_metrics_port=9010)]
+    targets = [config, replace(config, master_metrics_port=9010)]
     for target in targets * 2:
         assert mc.MooncakeStoreClient(target)._shared_entry is first._shared_entry
     assert first._shared_entry.checked_targets == {
-        (target.cluster_id, target.master_metrics_port, False) for target in targets
+        (mc.DEFAULT_CLUSTER_ID, target.master_metrics_port, False) for target in targets
     }
     assert mc.MooncakeStoreClient.check_server.call_count == len(targets)
     mc.MooncakeStoreClient.warm_up.assert_called_once()

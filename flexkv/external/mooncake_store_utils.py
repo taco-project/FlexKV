@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import os
 import math
+import re
 import threading
 import weakref
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -56,6 +57,7 @@ DEFAULT_CLUSTER_ID = "mooncake_cluster"
 MASTER_VIEW_KEY_TEMPLATE = "mooncake-store/{cluster_id}/master_view"
 # Fields to probe when master_view holds a JSON document instead of "host:port".
 MASTER_VIEW_ADDRESS_FIELDS = (
+    "leader_address",
     "master_address",
     "address",
     "rpc_address",
@@ -95,11 +97,10 @@ def _split_host_port(addr: str) -> Tuple[str, str]:
 def _parse_master_view_value(raw: str) -> Optional[str]:
     """Extract the master host from a ``master_view`` value.
 
-    The value is either a plain ``host:port`` string or a JSON document; both
-    forms are accepted so the probe keeps working across mooncake versions.
+    Accept a plain endpoint, a JSON document, or a text-formatted MasterView.
     """
     raw = raw.strip()
-    if not raw:
+    if not raw or raw.startswith("__mooncake_service_warming__:"):
         return None
     if raw.startswith("{"):
         try:
@@ -115,8 +116,16 @@ def _parse_master_view_value(raw: str) -> Optional[str]:
                 break
         else:
             return None
-    host, _ = _split_host_port(raw)
-    return host or None
+    elif raw.startswith("ha::MasterView{"):
+        view = re.fullmatch(
+            r'ha::MasterView\{\s*leader_address:\s*"([^"]+)"\s*,?\s*view_version:\s*\d+\s*\}',
+            raw,
+        )
+        if not view:
+            return None
+        raw = view.group(1)
+    endpoint = re.fullmatch(r"(\[[\w:.%\-]+\]|[\w.-]+)(?::\d+)?", raw.strip())
+    return endpoint.group(1) if endpoint else None
 
 
 def _query_etcd_master_view(endpoint: str, key: str) -> Optional[str]:
@@ -179,8 +188,8 @@ class MooncakeStoreConfig:
         ""  # Address of the Mooncake master / etcd endpoint, e.g. "192.168.1.1:2379".
     )
 
-    # Cluster id used to locate the master_view key in etcd-based HA setups.
-    # Empty falls back to $MC_STORE_CLUSTER_ID, then to DEFAULT_CLUSTER_ID.
+    # etcd HA cluster for both the SDK watch and readiness probe. A configured
+    # ID initializes $MC_STORE_CLUSTER_ID if unset and must match it otherwise.
     cluster_id: str = ""
 
     metadata_server: str = (
@@ -667,15 +676,23 @@ class MooncakeStoreClient:
 
     def _acquire_shared_entry(self, store_cls) -> _SharedMooncakeStore:
         cfg = self._config
-        # The native SDK reads its cluster ID from the environment. The Python
-        # readiness probe separately uses _cluster_id(), which accepts a config override.
-        cluster_id = _sdk_cluster_id()
         pid = os.getpid()
         master_addr = _canonical_master_addr(cfg.master_addr)
         etcd = master_addr.startswith("etcd://")
-        # The SDK's etcd watch registry is keyed by prefix across endpoints.
-        key = (pid, store_cls, "etcd://" if etcd else master_addr, cluster_id)
         with _shared_stores_lock:
+            # Pin the first HA client's cluster before native setup. A later
+            # JSON-only client must not redirect an in-flight default watch.
+            if self._etcd_endpoints():
+                if not os.environ.get("MC_STORE_CLUSTER_ID"):
+                    os.environ["MC_STORE_CLUSTER_ID"] = cfg.cluster_id or DEFAULT_CLUSTER_ID
+                elif cfg.cluster_id and cfg.cluster_id.removesuffix("/") != _sdk_cluster_id():
+                    raise ValueError(
+                        f"Mooncake cluster_id={cfg.cluster_id!r} conflicts with "
+                        f"MC_STORE_CLUSTER_ID={os.environ['MC_STORE_CLUSTER_ID']!r}"
+                    )
+            cluster_id = _sdk_cluster_id()
+            # The SDK's etcd watch registry is keyed by prefix across endpoints.
+            key = (pid, store_cls, "etcd://" if etcd else master_addr, cluster_id)
             group = _shared_stores.get(key)
             if group is None:
                 group = _shared_stores[key] = _SharedMooncakeStores(cluster_id, master_addr)
@@ -753,11 +770,7 @@ class MooncakeStoreClient:
         return store
 
     def _cluster_id(self) -> str:
-        if self._config.cluster_id:
-            return self._config.cluster_id.removesuffix("/") or DEFAULT_CLUSTER_ID
-        if self._shared_entry is not None:
-            return self._shared_entry.group.cluster_id
-        return _sdk_cluster_id()
+        return self._shared_entry.group.cluster_id
 
     def _etcd_endpoints(self) -> List[str]:
         """Return etcd base URLs when ``master_addr`` points at etcd, else []."""
