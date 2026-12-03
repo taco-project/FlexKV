@@ -855,3 +855,312 @@ def test_round2_swa_split_anchor_and_call_coupled_quarantine(monkeypatch):
     t_a.join(timeout=1.0)
     assert c.batch_get(["A_recovered"], [1], [64]) == [True]
     c.shutdown_get_workers()
+
+
+def test_oversize_wedged_first_get_does_not_starve_healthy_peer_b_budget(monkeypatch):
+    """P1: A single wedged serial GET exceeding _get_max_inflight_bytes must not block healthy Peer B."""
+    monkeypatch.setenv("FLEXKV_MOONCAKE_GET_CONCURRENCY", "1")
+    monkeypatch.setenv("FLEXKV_MOONCAKE_GET_MAX_INFLIGHT_BYTES", str(64 * 1024))
+    monkeypatch.setenv("FLEXKV_MOONCAKE_PEER_SUSPECT_MS", "20")
+    monkeypatch.setenv("FLEXKV_MOONCAKE_PEER_QUARANTINE_S", "5")
+    monkeypatch.setattr(MooncakeStoreClient, "setup", lambda self: setattr(self, "_is_setup", True))
+    monkeypatch.setattr(MooncakeStoreClient, "check_server", lambda self: None)
+    monkeypatch.setattr(MooncakeStoreClient, "warm_up", lambda self: None)
+
+    entered_a = threading.Event()
+    release_a = threading.Event()
+
+    class _FakeRep:
+        def __init__(self, ep):
+            self._ep = ep
+
+        def is_memory_replica(self):
+            return True
+
+        def get_memory_descriptor(self):
+            return SimpleNamespace(buffer_descriptor=SimpleNamespace(transport_endpoint=self._ep))
+
+    class _Store:
+        def batch_get_replica_desc(self, keys):
+            return {
+                k: [_FakeRep("10.0.0.1:15000" if k.startswith("A") else "10.0.0.2:15000")]
+                for k in keys
+            }
+
+        def batch_get_into(self, keys, ptrs, sizes):
+            del ptrs
+            if any(k.startswith("A") for k in keys):
+                entered_a.set()
+                release_a.wait(timeout=5.0)
+                return [-1 for _ in sizes]
+            return list(sizes)
+
+    c = MooncakeStoreClient(MooncakeStoreConfig())
+    c._store = _Store()
+
+    # First serial GET is 128 KiB (> 64 KiB aggregate byte budget) and hangs on Peer A.
+    t_a = threading.Thread(
+        target=lambda: c.batch_get(["A_big_0", "A_big_1"], [1, 2], [64 * 1024, 64 * 1024]),
+        daemon=True,
+    )
+    t_a.start()
+    assert entered_a.wait(timeout=1.0)
+
+    # While A's 128 KiB GET is still wedged, healthy Peer B reads must succeed cleanly!
+    assert c.batch_get(["B_small_0"], [3], [16 * 1024]) == [True]
+    assert c.batch_get(["B_small_1"], [4], [16 * 1024]) == [True]
+
+    release_a.set()
+    t_a.join(timeout=1.0)
+    assert c._inflight_get_bytes == 0
+    assert c._escaped_get_bytes == 0
+    c.shutdown_get_workers()
+
+
+def test_mixed_peer_initial_hang_bounds_suspect_probes_and_unblocks_healthy_peer_b(monkeypatch):
+    """P1: Mixed [A, B] initial hang caps suspect probes per peer to 1 and runs healthy peers first."""
+    monkeypatch.setenv("FLEXKV_MOONCAKE_GET_CONCURRENCY", "1")
+    monkeypatch.setenv("FLEXKV_MOONCAKE_READ_LANES", "4")
+    monkeypatch.setenv("FLEXKV_MOONCAKE_PEER_SUSPECT_MS", "20")
+    monkeypatch.setenv("FLEXKV_MOONCAKE_PEER_QUARANTINE_S", "5")
+    monkeypatch.setattr(MooncakeStoreClient, "setup", lambda self: setattr(self, "_is_setup", True))
+    monkeypatch.setattr(MooncakeStoreClient, "check_server", lambda self: None)
+    monkeypatch.setattr(MooncakeStoreClient, "warm_up", lambda self: None)
+
+    mixed_entered = threading.Event()
+    probe_a_entered = threading.Event()
+    release_a = threading.Event()
+    sdk_call_log: list[list[str]] = []
+    log_lock = threading.Lock()
+
+    class _FakeRep:
+        def __init__(self, ep):
+            self._ep = ep
+
+        def is_memory_replica(self):
+            return True
+
+        def get_memory_descriptor(self):
+            return SimpleNamespace(buffer_descriptor=SimpleNamespace(transport_endpoint=self._ep))
+
+    def _peer_for(k: str) -> str:
+        if k.startswith("A"):
+            return "10.0.0.1:15000"
+        if k.startswith("B"):
+            return "10.0.0.2:15000"
+        return "10.0.0.3:15000"
+
+    class _Store:
+        def batch_get_replica_desc(self, keys):
+            return {k: [_FakeRep(_peer_for(k))] for k in keys}
+
+        def batch_get_into(self, keys, ptrs, sizes):
+            del ptrs
+            with log_lock:
+                sdk_call_log.append(list(keys))
+            if any(k.startswith("A") for k in keys):
+                if any(k.startswith("B") for k in keys):
+                    mixed_entered.set()
+                else:
+                    probe_a_entered.set()
+                release_a.wait(timeout=5.0)
+                return [-1 for _ in sizes]
+            return list(sizes)
+
+    c = MooncakeStoreClient(MooncakeStoreConfig())
+    c._store = _Store()
+
+    # 1. Initial wedged batch mixes dead Peer A and healthy Peer B -> both become suspect.
+    t_mixed = threading.Thread(
+        target=lambda: c.batch_get(["A_0", "B_0"], [1, 2], [64, 64]),
+        daemon=True,
+    )
+    t_mixed.start()
+    assert mixed_entered.wait(timeout=1.0)
+    time.sleep(0.03)
+
+    # 2. First follow-up [A_1, C_1] has suspect A BEFORE known-healthy C:
+    #    healthy C must execute BEFORE suspect A is probed!
+    t_probe = threading.Thread(
+        target=lambda: c.batch_get(["A_1", "C_1"], [3, 4], [64, 64]),
+        daemon=True,
+    )
+    t_probe.start()
+    assert probe_a_entered.wait(timeout=1.0)
+    with log_lock:
+        c_idx = next(i for i, ks in enumerate(sdk_call_log) if ks == ["C_1"])
+        a_probe_idx = next(i for i, ks in enumerate(sdk_call_log) if ks == ["A_1"])
+    assert c_idx < a_probe_idx, f"Healthy peer C must run before suspect peer A: {sdk_call_log}"
+
+    # 3. Concurrent follow-ups [A_k, B_k] while A_1 probe is wedged must NOT send more probes to A,
+    #    and must succeed on healthy Peer B and clear B from _suspect_peers!
+    assert c.batch_get(["A_2", "B_2"], [5, 6], [64, 64]) == [False, True]
+    assert c.batch_get(["A_3", "B_3"], [7, 8], [64, 64]) == [False, True]
+
+    with log_lock:
+        a_calls = [ks for ks in sdk_call_log if any(k.startswith("A") for k in ks)]
+    # Only the initial mixed batch [A_0, B_0] and 1 single-peer disambiguation probe [A_1] ever hit A!
+    assert len(a_calls) == 2, f"Expected at most 2 calls touching A, got {a_calls}"
+    assert "10.0.0.2" not in c._suspect_peers
+    assert "10.0.0.1" in c._quarantined_peers
+
+    release_a.set()
+    t_mixed.join(timeout=1.0)
+    t_probe.join(timeout=1.0)
+    assert not c._suspect_probing_peers
+    c.shutdown_get_workers()
+
+
+def test_multi_replica_keys_touching_suspect_peer_do_not_bypass_probe_cap(monkeypatch):
+    """MR !43 P1: Multi-replica keys containing a suspect peer must be skipped in fault mode."""
+    monkeypatch.setenv("FLEXKV_MOONCAKE_GET_CONCURRENCY", "1")
+    monkeypatch.setenv("FLEXKV_MOONCAKE_READ_LANES", "4")
+    monkeypatch.setenv("FLEXKV_MOONCAKE_PEER_SUSPECT_MS", "20")
+    monkeypatch.setenv("FLEXKV_MOONCAKE_PEER_QUARANTINE_S", "5")
+    monkeypatch.setattr(MooncakeStoreClient, "setup", lambda self: setattr(self, "_is_setup", True))
+    monkeypatch.setattr(MooncakeStoreClient, "check_server", lambda self: None)
+    monkeypatch.setattr(MooncakeStoreClient, "warm_up", lambda self: None)
+
+    mixed_entered = threading.Event()
+    release_a = threading.Event()
+    multi_sdk_calls = 0
+
+    class _FakeRep:
+        def __init__(self, ep):
+            self._ep = ep
+
+        def is_memory_replica(self):
+            return True
+
+        def get_memory_descriptor(self):
+            return SimpleNamespace(buffer_descriptor=SimpleNamespace(transport_endpoint=self._ep))
+
+    class _Store:
+        def batch_get_replica_desc(self, keys):
+            out = {}
+            for k in keys:
+                if k.startswith("M"):
+                    out[k] = [_FakeRep("10.0.0.1:15000"), _FakeRep("10.0.0.2:15000")]
+                elif k.startswith("A"):
+                    out[k] = [_FakeRep("10.0.0.1:15000")]
+                elif k.startswith("B"):
+                    out[k] = [_FakeRep("10.0.0.2:15000")]
+                else:
+                    out[k] = [_FakeRep("10.0.0.3:15000")]
+            return out
+
+        def batch_get_into(self, keys, ptrs, sizes):
+            nonlocal multi_sdk_calls
+            del ptrs
+            if any(k.startswith("M") for k in keys):
+                multi_sdk_calls += 1
+                release_a.wait(timeout=5.0)
+                return [-1 for _ in sizes]
+            if any(k.startswith("A") for k in keys):
+                mixed_entered.set()
+                release_a.wait(timeout=5.0)
+                return [-1 for _ in sizes]
+            return list(sizes)
+
+    c = MooncakeStoreClient(MooncakeStoreConfig())
+    c._store = _Store()
+
+    t_mixed = threading.Thread(
+        target=lambda: c.batch_get(["A_0", "B_0"], [1, 2], [64, 64]),
+        daemon=True,
+    )
+    t_mixed.start()
+    assert mixed_entered.wait(timeout=1.0)
+    time.sleep(0.03)
+
+    # 4 multi-replica GETs touching suspect peers [A, B] must skip safely instead of wedging lanes.
+    for i in range(4):
+        assert c.batch_get([f"M_{i}"], [10 + i], [64]) == [False]
+    assert multi_sdk_calls == 0
+    # Third healthy peer C still succeeds immediately!
+    assert c.batch_get(["C_ok"], [20], [64]) == [True]
+
+    release_a.set()
+    t_mixed.join(timeout=1.0)
+    c.shutdown_get_workers()
+
+
+@pytest.mark.parametrize("bootstrap", [False, True])
+def test_planner_adopts_late_completed_metadata_client_after_init_timeout(monkeypatch, bootstrap):
+    """MR !41 P1: A metadata client that finishes setup after timeout must be adopted on next query."""
+    from flexkv.prefetch.planner import MooncakeChunkPlanner, PrefetchContext
+    import flexkv.external.mooncake_store_utils as mc_mod
+    import numpy as np
+
+    init_calls = 0
+    exists_calls = 0
+
+    class _SlowQueryClient:
+        def __init__(self, config, query_only=True):
+            nonlocal init_calls
+            del config, query_only
+            init_calls += 1
+            time.sleep(0.06)
+
+        def batch_exists_impl(self, keys):
+            nonlocal exists_calls
+            exists_calls += 1
+            return [1] * len(keys)
+
+    monkeypatch.setattr(mc_mod, "MooncakeStoreClient", _SlowQueryClient)
+    monkeypatch.setattr(
+        mc_mod.MooncakeStoreConfig,
+        "from_file",
+        classmethod(lambda cls, *_a, **_kw: SimpleNamespace()),
+    )
+
+    remote_stub = SimpleNamespace(
+        _metadata_timeout_s=0.02,
+        _build_pool_key=lambda h, _kind: f"k_{h}",
+    )
+    planner = object.__new__(MooncakeChunkPlanner)
+    planner.block_size = 16
+    planner.cache = SimpleNamespace(remote_cache_engine=remote_stub)
+    planner.engine = SimpleNamespace(cache_config=SimpleNamespace())
+    planner._bootstrap_workers = 1
+    planner._bootstrap_client_local = threading.local()
+    planner._bootstrap_clients_lock = threading.Lock()
+    planner._bootstrap_clients = []
+    planner._bootstrap_query_client = None
+    planner._query_client = None
+    planner._client_setup_guards = {}
+    planner._bootstrap_executor = SimpleNamespace(shutdown=lambda **_kw: None)
+    planner.executor = SimpleNamespace(shutdown=lambda **_kw: None)
+
+    def _make_ctx():
+        ctx = object.__new__(PrefetchContext)
+        ctx.cancel_query = threading.Event()
+        ctx.sequence = None
+        ctx.bootstrap_prefix = None
+        ctx.tokens = np.arange(32, dtype=np.int64)
+        ctx.namespace = ["ns"]
+        ctx.bootstrap = bootstrap
+        ctx.swa_aware = False
+        ctx.confirmed_cover_tokens = 0
+        ctx.checkpoints = ()
+        ctx.query_lock = threading.Lock()
+        ctx.query_snapshot = None
+        return ctx
+
+    try:
+        # 1st query times out at 20ms while _SlowQueryClient takes 60ms.
+        _, matched_1 = planner._query(_make_ctx())
+        assert matched_1 == 0
+        assert init_calls == 1
+        assert exists_calls == 0
+
+        # Wait for background init to finish; 2nd & 3rd queries must adopt it without re-creating!
+        time.sleep(0.08)
+        _, matched_2 = planner._query(_make_ctx())
+        _, matched_3 = planner._query(_make_ctx())
+        assert matched_2 == 2
+        assert matched_3 == 2
+        assert init_calls == 1
+        assert exists_calls == 2
+    finally:
+        planner.shutdown()
