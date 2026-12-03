@@ -1,6 +1,7 @@
 """Byte-level Store and allocator ownership contracts, without an SGLang runtime."""
 
 import ctypes
+import fcntl
 import json
 import queue
 import re
@@ -1274,6 +1275,207 @@ def test_cost_model_calibration():
     assert model.ewma_h2d_mbps == 200000
 
 
+def test_pod_pressure_rejects_before_get_and_preserves_last_slot_for_large_prefix(cases, monkeypatch):
+    c = cases(cost_model=True, pod_max_inflight=2, pd_rdma_bw_mbps=1)
+    c.seed()
+    get = Mock(wraps=c.store.batch_get)
+    monkeypatch.setattr(c.store, "batch_get", get)
+    first, last = c.reader.pod_paths
+    with last.open("a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        assert not c.submit((1, 1), end=4)
+        with first.open("a") as other:
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            assert not c.submit((1, 2))
+        get.assert_not_called()
+        stats = c.reader.snapshot()
+        assert stats["skip_cost_pod_pressure"] == 2
+        assert stats["prefetched_bytes"] == stats["prefetch_attempts"] == stats["active_attempts"] == 0
+        assert len(c.reader.free) == c.reader.settings.host_slots
+        assert c.submit((1, 3))
+        c.wait_get((1, 3))
+        assert c.reader.ready_end(1, 3, 0, 7) == 7
+        assert c.reader.commit_h2d(1, 3, 0, list(range(1, 8)))
+    assert c.reader.snapshot()["cost_model"]["wasted_prefetched_pages"] == 0
+
+
+def test_adoption_feedback_tightens_admission_and_recovers():
+    model = DecodeL3CostModel(PullSettings(cost_model=True), slot_pages=1024)
+
+    def admit(pages, **hints):
+        return model.evaluate_admission(pages, 417_920, 3, 4, 1, 2, **hints)
+
+    assert model.snapshot()["ewma_adoption_rate"] == 0.9
+    assert admit(8) == (True, None)
+    model.observe_adoption(0, 8)
+    assert model.snapshot()["ewma_adoption_rate"] == pytest.approx(0.72)
+    assert admit(8) == (False, "skip_cost_low_roi")
+    assert admit(384, decode_load=0.9, pod_busy=7, pod_max_inflight=8) == (True, None)
+    before = model.snapshot()
+    model.observe_adoption(0, 0)
+    assert model.snapshot() == before
+    for _ in range(8):
+        model.observe_adoption(8, 8)
+    assert admit(8) == (True, None)
+    stats = model.snapshot()
+    assert stats["ewma_adoption_rate"] > 0.9
+    assert stats["wasted_prefetched_pages"] == 8 and stats["settled_prefetched_pages"] == 72
+
+
+@pytest.mark.parametrize(
+    "cold,adoption,expected",
+    [
+        (False, 0.90, [32, 64, 128]),
+        (True, 0.90, [16, 32, 96, 128]),
+        (False, 0.70, [16, 32, 96, 128]),
+    ],
+)
+def test_progressive_get_wave_sizes(cold, adoption, expected):
+    model = DecodeL3CostModel(PullSettings(cost_model=True), 1024)
+    model.ewma_adoption_rate = adoption
+    if cold:
+        model.zero_hit_streak = 2
+    ready = 0
+    for wave in expected:
+        assert model.select_get_wave_pages(128, ready) == wave
+        ready += wave
+    assert model.select_get_wave_pages(8, 0) == 8
+    assert model.select_get_wave_pages(8, ready) == 8
+    assert DecodeL3CostModel(PullSettings(), 1024).select_get_wave_pages(128, 0) == 128
+
+
+def test_commit_counts_late_and_noncontiguous_store_hits_once(cases):
+    c = cases(cost_model=True, pd_rdma_bw_mbps=1, get_wave_pages=4, host_slots=1, pod_max_inflight=1)
+    peer = cases(cost_model=True, pd_rdma_bw_mbps=1, pod_max_inflight=1)
+    keys = c.seed()
+    del c.store.data[keys[5]]
+    entered, release = threading.Event(), threading.Event()
+
+    def hold_second_wave():
+        if len(c.store.waves) == 2:
+            entered.set()
+            assert release.wait(3)
+
+    c.store.before_get = hold_second_wave
+    copied = threading.Event()
+    c.reader.scatter.events[0] = SimpleNamespace(query=copied.is_set)
+    try:
+        assert c.submit((1, 1)) and entered.wait(3)
+        assert c.reader.ready_end(1, 1, 0, 7) == 4
+        assert c.reader.commit_h2d(1, 1, 1, [1, 2])
+        until(lambda: c.reader.attempts[(1, 1)].event_recorded)
+        assert c.reader.poll_h2d(1, 1) == "PENDING"
+        assert not peer.submit((2, 1))
+        copied.set()
+        assert c.reader.poll_h2d(1, 1) == "READY"
+        assert peer.submit((2, 2))  # H2D is free before the scheduler finishes the remote handoff.
+        c.reader.finish(1, 1, None)
+        assert not c.reader.has_free_slot_and_accepting()  # The trailing GET still owns the host slot.
+        assert c.reader.snapshot()["cost_model"]["settled_prefetched_pages"] == 0
+    finally:
+        release.set()
+    until(lambda: c.reader.snapshot()["active_attempts"] == 0)
+    c.reader.cancel_prefetch(1, 1)
+    c.reader.close()
+    stats = c.reader.snapshot()
+    assert stats["prefetched_pages"] == 4 and stats["adopted_pages"] == 2
+    model = stats["cost_model"]
+    assert model["settled_prefetched_pages"] == 6 and model["wasted_prefetched_pages"] == 4
+    assert model["ewma_adoption_rate"] == pytest.approx(0.9 * 0.8 + 0.2 * (2 / 6))
+
+
+@pytest.mark.parametrize("elapsed_ms", [0, 8])
+def test_untimed_h2d_observes_wall_clock_only_on_first_ready(cases, monkeypatch, elapsed_ms):
+    from flexkv.integration.sglang import decode_l3_reader as reader_module
+
+    c = cases(cost_model=True, pd_rdma_bw_mbps=1)
+    c.seed()
+    assert c.submit((1, 1))
+    c.wait_get((1, 1))
+    now = [100.0]
+    monkeypatch.setattr(reader_module, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    assert c.reader.commit_h2d(1, 1, 0, [1, 2])
+    job = c.reader.attempts[(1, 1)]
+    until(lambda: job.event_recorded)
+    assert c.reader.scatter.copy_starts == [] and job.copy_submitted_at == now[0]
+    with monkeypatch.context() as m:
+        # Exercise untimed GPU polling after the CPU fixture completed the physical copy.
+        m.setattr(c.reader.scatter, "gpu", True)
+        m.setattr(c.reader.scatter.events[job.slot], "query", Mock(side_effect=[False, True, True]))
+        assert c.reader.poll_h2d(1, 1) == "PENDING"
+        assert c.reader.cost_model.ewma_h2d_mbps == 24000
+        now[0] += elapsed_ms / 1000
+        assert c.reader.poll_h2d(1, 1) == "READY"
+        expected = 24000 * 0.8 + 0.2 * 2 * c.target.size / (max(0.05, elapsed_ms) * 1000)
+        assert c.reader.cost_model.ewma_h2d_mbps == pytest.approx(expected)
+        assert c.reader.poll_h2d(1, 1) == "READY"
+        assert c.reader.cost_model.ewma_h2d_mbps == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_commit_retries_pod_slot_without_blocking_cancel(cases, monkeypatch, cancel):
+    from flexkv.integration.sglang import decode_l3_reader as reader_module
+
+    c = cases(cost_model=True, pd_rdma_bw_mbps=1, pod_max_inflight=1)
+    c.seed()
+    assert c.submit((1, 1))
+    c.wait_get((1, 1))
+    first_miss = threading.Event()
+    take_slot = c.reader._take_pod_slot
+
+    def probed_take():
+        fd = take_slot()
+        if fd is None:
+            first_miss.set()
+        return fd
+
+    monkeypatch.setattr(c.reader, "_take_pod_slot", probed_take)
+    # Leave enough real time for the peer thread to be scheduled on a busy CI host.
+    monkeypatch.setattr(reader_module, "time", SimpleNamespace(monotonic=lambda: time.monotonic() / 1000))
+    with c.reader.pod_paths[0].open("a") as peer:
+        fcntl.flock(peer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        def release():
+            assert first_miss.wait(3)
+            with c.reader.condition:
+                if cancel:
+                    c.reader.cancel_prefetch(1, 1)
+                fcntl.flock(peer, fcntl.LOCK_UN)
+
+        released = c.reader.get_workers.submit(release)
+        assert c.reader.commit_h2d(1, 1, 0, list(range(1, 8))) is (not cancel)
+        released.result(timeout=3)
+    stats = c.reader.snapshot()
+    assert stats["adopted_pages"] == (0 if cancel else 7)
+    assert stats["cost_model"]["wasted_prefetched_pages"] == (7 if cancel else 0)
+    assert stats.get("skip_pod_limit", 0) == 0
+
+
+def test_commit_pod_retry_expires_within_budget(cases, monkeypatch):
+    from flexkv.integration.sglang import decode_l3_reader as reader_module
+
+    c = cases(cost_model=True, pd_rdma_bw_mbps=1, pod_max_inflight=1)
+    c.seed()
+    assert c.submit((1, 1))
+    c.wait_get((1, 1))
+    now = [0.0]
+    waits = []
+
+    def advance(delay):
+        waits.append(delay)
+        now[0] += delay
+
+    monkeypatch.setattr(reader_module, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(c.reader.condition, "wait", advance)
+    with c.reader.pod_paths[0].open("a") as peer:
+        fcntl.flock(peer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert not c.reader.commit_h2d(1, 1, 0, [1, 2])
+    assert 0 < max(waits) <= 0.0002 and sum(waits) == pytest.approx(0.0015)
+    assert c.reader.snapshot()["skip_pod_limit"] == 1
+    c.reader.cancel_prefetch(1, 1)
+    assert c.reader.snapshot()["cost_model"]["wasted_prefetched_pages"] == 7
+
+
 def test_store_wave_island_hits_calibrate_bandwidth_without_resetting_discovery():
     model = DecodeL3CostModel(PullSettings(cost_model=True), 64)
     model.observe_attempt_result(0, 64)
@@ -1307,9 +1509,7 @@ def test_cost_model_rejects_nonfinite_samples_and_defaults_nonfinite_hints(inval
 
 
 def test_store_congestion_reduces_admission_and_wait_unless_prefill_can_overlap():
-    model = DecodeL3CostModel(
-        PullSettings(cost_model=True, pd_rdma_bw_mbps=12000.0, wait_budget_s=0.035), 64
-    )
+    model = DecodeL3CostModel(PullSettings(cost_model=True, pd_rdma_bw_mbps=12000.0, wait_budget_s=0.035), 64)
     args = (64, 417_920, 2, 2, 0, 1)
     job = SimpleNamespace(start=0, ready=16, target_end=64, decode_load=0.0, suffix_tokens=0)
     assert model.evaluate_admission(*args) == (True, None)
@@ -1319,6 +1519,10 @@ def test_store_congestion_reduces_admission_and_wait_unless_prefill_can_overlap(
     congested = model.compute_wait_budget_s(job, 417_920, 0, 1)
     assert 0 < congested < baseline / 20
     job.suffix_tokens = 150_000
+    # Overlap hides request latency. Wasted traffic on the slow Store still costs fabric time.
+    assert model.evaluate_admission(*args, suffix_tokens=job.suffix_tokens) == (False, "skip_cost_low_roi")
+    for _ in range(16):
+        model.observe_adoption(64, 64)
     assert model.evaluate_admission(*args, suffix_tokens=job.suffix_tokens) == (True, None)
     assert model.compute_wait_budget_s(job, 417_920, 0, 1) > baseline
 
@@ -1357,11 +1561,16 @@ def test_last_slot_and_load_use_actual_reader_occupancy(cases):
     assert not c.submit((2, 1), end=4)  # Last slot reserved for a full seven-page slot.
     assert c.reader.commit_h2d(1, 1, 0, [1, 2])
     hints = dict(mm_candidate_tokens=4 * PAGE, extra_key="model", cache_salt="tenant")
+    waves = len(c.store.waves)
     assert not c.reader.submit_prefetch(2, 2, c.tokens, 0, 4, decode_load=1, **hints)
-    assert c.reader.submit_prefetch(2, 3, c.tokens, 0, 4, decode_load=0, **hints)
-    c.wait_get((2, 3))
+    assert not c.reader.submit_prefetch(2, 3, c.tokens, 0, 4, decode_load=0, **hints)
+    assert len(c.store.waves) == waves
+    until(lambda: c.reader.poll_h2d(1, 1) == "READY")
+    c.reader.finish(1, 1, None)
+    assert c.reader.submit_prefetch(2, 4, c.tokens, 0, 4, decode_load=0, **hints)
+    c.wait_get((2, 4))
     stats = c.reader.snapshot()
-    assert stats["skip_cost_slot_reserve"] == stats["skip_cost_tpot_pressure"] == 1
+    assert stats["skip_cost_slot_reserve"] == 1 and stats["skip_cost_rank_busy"] == 2
     assert stats["prefetch_attempts"] == 2 and stats["mm_prefetch_attempts"] == 1
 
 
@@ -1422,6 +1631,8 @@ def test_cancelled_cold_probe_can_rediscover_hits_without_adopting_them(cases):
     stats = c.reader.snapshot()
     assert stats["prefetched_pages"] == stats["adopted_pages"] == 0
     assert stats["cost_model"]["zero_hit_streak"] == 0
+    assert stats["cost_model"]["wasted_prefetched_pages"] == stats["cost_model"]["settled_prefetched_pages"] == 2
+    assert stats["cost_model"]["ewma_adoption_rate"] == pytest.approx(0.72)
 
 
 @pytest.mark.parametrize("contended,misses", [(False, 100), (True, 10)])
@@ -1453,7 +1664,7 @@ def test_flash_default_cost_policy_recovers_after_cold_misses(tmp_path, monkeypa
             if not contended or i != misses - 1:
                 reader.cancel_prefetch(*key)
         assert reader.cost_model.ewma_hit_rate < 0.05
-        assert [len(wave) for wave in store.waves] == [64] * 2 + [16] * (misses - 2)
+        assert [len(wave) for wave in store.waves] == [32] * 2 + [16] * (misses - 2)
         for i in range(3 if contended else 0):
             assert not reader.submit_prefetch(2, i, tokens, 0, pages)
             assert reader.cost_model.snapshot()["cold_probe_skips"] == i + 1
@@ -1463,7 +1674,7 @@ def test_flash_default_cost_policy_recovers_after_cold_misses(tmp_path, monkeypa
         assert reader.submit_prefetch(2, 3, tokens, 0, pages)
         wait_get((2, 3))
         assert reader.ready_end(2, 3, 0, pages) == pages
-        assert [len(wave) for wave in store.waves[misses:]] == [16, 48]
+        assert [len(wave) for wave in store.waves[misses:]] == [16, 32, 16]
         stats = reader.snapshot()["cost_model"]
         assert stats["zero_hit_streak"] == stats["cold_probe_skips"] == 0
         assert stats["cost_cold_probes"] == misses - 1 and not reader.cost_model.is_cold()
@@ -1479,16 +1690,16 @@ def test_cold_probes_recover_in_one_wave(cases):
         assert c.submit((1, attempt), end=pages)
         c.wait_get((1, attempt))
         c.reader.cancel_prefetch(1, attempt)
-    assert [len(w) for w in c.store.waves] == [64, 64] + [16] * 10
+    assert [len(w) for w in c.store.waves] == [32, 32] + [16] * 10
     assert c.reader.cost_model.ewma_hit_rate < 0.025
     hashes = SequenceMeta(c.tokens, PAGE, cache_namespace(c.ns, "model", "tenant")).block_hashes
     c.store.data = {build_key(int(h), PoolKind.KV): bytes(c.target.size) for h in hashes}
     assert c.submit((2, 1), end=pages)
     c.wait_get((2, 1))
-    assert [len(w) for w in c.store.waves[-3:]] == [16, 64, 64]
+    assert [len(w) for w in c.store.waves[12:]] == [16, 32, 64, 32]
     snap = c.reader.snapshot()["cost_model"]
     assert snap["zero_hit_streak"] == 0 and snap["ewma_hit_rate"] >= 0.25
-    assert snap["cost_probe_waves"] == 11 and snap["cost_full_waves"] == 4
+    assert snap["cost_probe_waves"] == 13 and snap["cost_ramp_waves"] == 1 and snap["cost_full_waves"] == 2
     assert c.reader.commit_h2d(2, 1, 0, [1, 2])
     until(lambda: c.reader.poll_h2d(2, 1) == "READY")
     bandwidth = c.reader.cost_model.ewma_h2d_mbps

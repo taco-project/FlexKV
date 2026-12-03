@@ -34,10 +34,19 @@ class DecodeL3CostModel:
         self.ewma_store_rpc_ms = 0.8
         self.ewma_h2d_mbps = 24000.0
         self.ewma_hit_rate = 0.65
+        self.ewma_adoption_rate = 0.90
+        self.wasted_prefetched_pages = 0
         self.zero_hit_streak = 0
         self.cold_probe_skips = 0
         self.last_dynamic_wait_ms = 0.0
-        self.stats = Counter(cost_cold_probes=0, cost_probe_waves=0, cost_full_waves=0, cost_wait_checks=0)
+        self.stats = Counter(
+            cost_cold_probes=0,
+            cost_probe_waves=0,
+            cost_ramp_waves=0,
+            cost_full_waves=0,
+            cost_wait_checks=0,
+            settled_prefetched_pages=0,
+        )
 
     def observe_store_wave(
         self,
@@ -82,6 +91,12 @@ class DecodeL3CostModel:
             else:
                 self.zero_hit_streak += 1
 
+    def observe_adoption(self, adopted_pages: int, prefetched_pages: int) -> None:
+        if prefetched_pages > 0:
+            self.stats["settled_prefetched_pages"] += prefetched_pages
+            self.ewma_adoption_rate = _ewma(self.ewma_adoption_rate, adopted_pages / prefetched_pages, 0.2, 0.0, 1.0)
+            self.wasted_prefetched_pages += prefetched_pages - adopted_pages
+
     def is_cold(self) -> bool:
         return self.ewma_hit_rate < self.settings.cold_hit_threshold or self.zero_hit_streak >= 2
 
@@ -96,6 +111,9 @@ class DecodeL3CostModel:
         decode_load: float = 0.0,
         suffix_tokens: int = 0,
         mm_candidate_tokens: int = 0,
+        *,
+        pod_busy: int = 0,
+        pod_max_inflight: int | None = None,
     ) -> tuple[bool, str | None]:
         settings = self.settings
         if not settings.cost_model:
@@ -103,6 +121,14 @@ class DecodeL3CostModel:
         if candidate_pages < settings.min_pull_pages:
             return False, "skip_cost_min_pages"
         small = candidate_pages < self.reserve_pages
+        pod_limit = settings.pod_max_inflight if pod_max_inflight is None else pod_max_inflight
+        last_pod_slot = pod_busy > 0 and pod_busy == pod_limit - 1
+        if pod_busy >= pod_limit:
+            return False, "skip_cost_pod_pressure"
+        if active_h2d >= max_inflight and free_slots <= 1:
+            return False, "skip_cost_rank_busy"
+        if last_pod_slot and small:
+            return False, "skip_cost_pod_pressure"
         if total_slots >= 2 and free_slots <= 1 and small and mm_candidate_tokens < settings.min_pull_pages * PAGE:
             return False, "skip_cost_slot_reserve"
         load = min(max(_finite(decode_load, 0.0), 0.0), 1.5)
@@ -117,13 +143,16 @@ class DecodeL3CostModel:
         store_ms = self.ewma_store_rpc_ms + nbytes / (self.ewma_store_mbps * 1e3)
         prefill_slack_ms = suffix_tokens * 0.002
         store_drag_ms = 0.25 * max(0.0, store_ms - 2.0 * pd_save_ms - prefill_slack_ms)
-        penalty_ms = h2d_ms * (1.0 + 2.5 * max(0.0, load - 0.5) ** 2 + 0.5 * h2d_util) + 0.15 * load + store_drag_ms
-        warm_net_gain_ms = pd_save_ms - penalty_ms
-        if warm_net_gain_ms < settings.min_net_gain_ms:
+        effective_yield = max(0.35, self.ewma_hit_rate) * max(0.25, self.ewma_adoption_rate)
+        # Only adopted pages save P->D and incur H2D. Discarded GETs still occupy the shared fabric.
+        copy_ms = h2d_ms * (1.0 + 2.5 * max(0.0, load - 0.5) ** 2 + 0.5 * h2d_util)
+        waste_contention_ms = 0.10 * (1.0 - self.ewma_adoption_rate) * store_ms
+        net_gain_ms = effective_yield * (pd_save_ms - copy_ms) - 0.15 * load - store_drag_ms - waste_contention_ms
+        if net_gain_ms < settings.min_net_gain_ms:
             return False, "skip_cost_low_roi"
+        if last_pod_slot and net_gain_ms < 2 * settings.min_net_gain_ms:
+            return False, "skip_cost_pod_pressure"
         if not self.is_cold():
-            if max(0.5, self.ewma_hit_rate) * warm_net_gain_ms < settings.min_net_gain_ms:
-                return False, "skip_cost_low_roi"
             return True, None
         if free_slots >= 2 or self.cold_probe_skips >= 3:
             self.cold_probe_skips = 0
@@ -133,12 +162,16 @@ class DecodeL3CostModel:
         return False, "skip_cost_low_roi"
 
     def select_get_wave_pages(self, get_wave_pages: int, ready_pages: int) -> int:
-        if self.settings.cost_model:
-            if ready_pages == 0 and self.is_cold():
-                self.stats["cost_probe_waves"] += 1
-                return min(get_wave_pages, self.settings.probe_wave_pages)
-            self.stats["cost_full_waves"] += 1
-        return get_wave_pages
+        if not self.settings.cost_model:
+            return get_wave_pages
+        probe = self.settings.probe_wave_pages
+        if ready_pages == 0:
+            self.stats["cost_probe_waves"] += 1
+            first = probe if self.is_cold() or self.ewma_adoption_rate < 0.75 else max(probe, 32)
+            return min(get_wave_pages, first)
+        wave = min(get_wave_pages, max(probe * 2, ready_pages * 2))
+        self.stats["cost_full_waves" if wave == get_wave_pages else "cost_ramp_waves"] += 1
+        return wave
 
     def compute_wait_budget_s(
         self, job: _Attempt, page_bytes: int, active_h2d: int, max_inflight: int, decode_load: float | None = None
@@ -185,6 +218,8 @@ class DecodeL3CostModel:
             ewma_store_rpc_ms=self.ewma_store_rpc_ms,
             ewma_h2d_mbps=self.ewma_h2d_mbps,
             ewma_hit_rate=self.ewma_hit_rate,
+            ewma_adoption_rate=self.ewma_adoption_rate,
+            wasted_prefetched_pages=self.wasted_prefetched_pages,
             zero_hit_streak=self.zero_hit_streak,
             cold_probe_skips=self.cold_probe_skips,
             last_dynamic_wait_ms=self.last_dynamic_wait_ms,

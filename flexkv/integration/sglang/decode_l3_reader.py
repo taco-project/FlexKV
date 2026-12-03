@@ -153,6 +153,8 @@ class _Attempt:
     in_store: bool = False
     store_failed: bool = False
     get_done: bool = False
+    fetched_pages: int = 0  # Includes completed Store hits after a hole or stop.
+    adopted_pages: int = 0
     pod_fd: int | None = None
     submitted: bool = False
     event_recorded: bool = False
@@ -162,6 +164,7 @@ class _Attempt:
     h2d_deadline: float = 0.0
     copy_ms: float = 0.0
     copy_sample_bytes: int = 0
+    copy_submitted_at: float = 0.0
 
 
 class DecodeL3Reader:
@@ -210,6 +213,8 @@ class DecodeL3Reader:
                     "mm_prefetch_attempts",
                     "skip_cost_min_pages",
                     "skip_cost_slot_reserve",
+                    "skip_cost_pod_pressure",
+                    "skip_cost_rank_busy",
                     "skip_cost_tpot_pressure",
                     "skip_cost_low_roi",
                     "skip_cost_min_commit_pages",
@@ -379,6 +384,8 @@ class DecodeL3Reader:
                 decode_load=decode_load,
                 suffix_tokens=suffix_tokens,
                 mm_candidate_tokens=mm_candidate_tokens,
+                pod_busy=self._pod_busy_slots() if self.settings.cost_model else 0,
+                pod_max_inflight=self.settings.pod_max_inflight,
             )
             if not admit:
                 self.stats[reason] += 1
@@ -446,8 +453,10 @@ class DecodeL3Reader:
                     with self.condition:
                         job.in_store = False
                         if self.settings.cost_model:
+                            transfer_hits = sum(ok)
+                            job.fetched_pages += transfer_hits
                             self.cost_model.observe_store_wave(
-                                len(keys) * size, count, len(keys), elapsed, transfer_hit_pages=sum(ok)
+                                len(keys) * size, count, len(keys), elapsed, transfer_hit_pages=transfer_hits
                             )
                         if time.monotonic() >= job.deadline:
                             self.stats["discarded_late_waves"] += 1
@@ -482,6 +491,8 @@ class DecodeL3Reader:
                         self.cost_model.observe_attempt_result(hit_pages, end - job.start)
                 job.in_store = False
                 job.get_done = True
+                if job.stop and self.settings.cost_model:
+                    self.cost_model.observe_adoption(job.adopted_pages, job.fetched_pages)
                 if job.retired:
                     self._recycle(key, job)
                 self.condition.notify_all()
@@ -517,19 +528,81 @@ class DecodeL3Reader:
                 return start_page
             return max(start_page, min(max_end_page, job.ready))
 
+    @staticmethod
+    def _try_pod_slot(path):
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return None
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    def _pod_busy_slots(self):
+        busy = 0
+        for path in self.pod_paths:
+            try:
+                fd = self._try_pod_slot(path)
+            except OSError:
+                logger.exception("Cannot probe Decode pull Pod slot")
+                return len(self.pod_paths)
+            if fd is None:
+                busy += 1
+            else:
+                os.close(fd)  # Release the probe immediately. Only a commit holds a slot.
+        return busy
+
     def _take_pod_slot(self):
         for path in self.pod_paths:
-            fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                os.close(fd)
-                continue
-            except BaseException:
-                os.close(fd)
-                raise
-            return fd
+            fd = self._try_pod_slot(path)
+            if fd is not None:
+                return fd
         return None
+
+    def _release_pod_slot(self, job):
+        if job.pod_fd is not None:
+            self.pod_fds.remove(job.pod_fd)
+            os.close(job.pod_fd)
+            job.pod_fd = None
+
+    def _take_commit_slot(self, key, job):
+        deadline = time.monotonic() + 0.0015
+        while True:
+            if len(self.pod_fds) >= self.settings.max_inflight:
+                self.stats["skip_rank_limit"] += 1
+                return None
+            try:
+                fd = self._take_pod_slot()
+            except OSError:
+                logger.exception("Cannot acquire Decode pull Pod slot")
+                break
+            if fd is not None:
+                return fd
+            remaining = deadline - time.monotonic()
+            if not self.settings.cost_model or remaining <= 0:
+                break
+            # The Pod slot can be released by another process. Let local GET,
+            # cancellation and drain progress while waiting between probes.
+            self.condition.wait(min(0.0002, remaining))
+            if job.stop or not self.enabled or self.attempts.get(key) is not job:
+                return None
+            if time.monotonic() >= deadline:
+                break
+        self.stats["skip_pod_limit"] += 1
+        return None
+
+    def _stop_prefetch(self, job, adopted_pages=0):
+        # The later of stop and GET completion knows the final transfer and commit
+        # counts. Both transitions run under the condition and occur once per job.
+        if not job.stop:
+            job.stop = True
+            job.adopted_pages = adopted_pages
+            if job.get_done and self.settings.cost_model:
+                self.cost_model.observe_adoption(adopted_pages, job.fetched_pages)
+            self.condition.notify_all()
 
     def allocation_fence(self, room, attempt_id, stream):
         job = self.attempts[(room, attempt_id)]
@@ -563,36 +636,28 @@ class DecodeL3Reader:
                 return False
             if not count:
                 return False
-            if len(self.pod_fds) >= self.settings.max_inflight:
-                self.stats["skip_rank_limit"] += 1
-                return False
-            try:
-                fd = self._take_pod_slot()
-            except OSError:
-                logger.exception("Cannot acquire Decode pull Pod slot")
-                fd = None
+            fd = self._take_commit_slot(key, job)
             if fd is None:
-                self.stats["skip_pod_limit"] += 1
                 return False
-            job.stop = job.submitted = True
-            self.condition.notify_all()
             job.pod_fd = fd
             self.pod_fds.add(fd)
             source = self.host[job.slot, start_page - job.start : start_page - job.start + count]
+            submitted_at = time.monotonic()
             if self.settings.cost_model:
                 job.copy_sample_bytes = source.nbytes
-            job.h2d_deadline = time.monotonic() + self.settings.h2d_timeout_s
+                job.copy_submitted_at = submitted_at
+            job.h2d_deadline = submitted_at + self.settings.h2d_timeout_s
             try:
                 self.copy_worker.submit(self._copy, job, source, dst_full_pages, fence_event)
             except RuntimeError:
                 # The prestarted executor rejected this submission, so no DMA can reference the pages.
-                job.submitted = False
-                self.pod_fds.remove(fd)
-                os.close(fd)
-                job.pod_fd = None
+                self._stop_prefetch(job)
+                self._release_pod_slot(job)
                 self.stats["skip_copy_submission"] += 1
                 self._h2d_error(job)
                 return False
+            job.submitted = True
+            self._stop_prefetch(job, count)
             self.stats["adopted_pages"] += count
             self.stats["adopted_bytes"] += count * self.layout.size
             return True
@@ -652,20 +717,20 @@ class DecodeL3Reader:
             if job is None or not job.submitted or job.copy_failed or job.cancel_copy.is_set():
                 return "FAILED"
             try:
-                ready = job.event_recorded and self.scatter.events[job.slot].query()
+                ready = self._copy_event_ready(job)
             except Exception:
                 self._h2d_error(job)
                 return "FAILED"
             if ready:
                 if job.copy_sample_bytes:
-                    if not self.scatter.gpu:
-                        self.cost_model.observe_h2d_copy(job.copy_sample_bytes, job.copy_ms)
-                    elif self.scatter.copy_starts:
+                    if self.scatter.copy_starts:
                         try:
                             elapsed = self.scatter.copy_starts[job.slot].elapsed_time(self.scatter.events[job.slot])
                         except RuntimeError:
                             elapsed = 0.0
-                        self.cost_model.observe_h2d_copy(job.copy_sample_bytes, elapsed)
+                    else:
+                        elapsed = max(0.05, (time.monotonic() - job.copy_submitted_at) * 1000.0)
+                    self.cost_model.observe_h2d_copy(job.copy_sample_bytes, elapsed)
                     job.copy_sample_bytes = 0
                 return "READY"
             if time.monotonic() >= job.h2d_deadline:
@@ -673,6 +738,15 @@ class DecodeL3Reader:
                 job.cancel_copy.set()
                 return "FAILED"
             return "PENDING"
+
+    def _copy_event_ready(self, job):
+        if not job.event_recorded or not self.scatter.events[job.slot].query():
+            return False
+        if self.settings.cost_model:
+            # Admission measures live H2D occupancy. Remote ACK and an outstanding
+            # Store GET may still hold this attempt and host slot after local DMA.
+            self._release_pod_slot(job)
+        return True
 
     def finish(self, room, attempt_id, forward_stream):
         key = (room, attempt_id)
@@ -695,18 +769,15 @@ class DecodeL3Reader:
         if not job.submitted:
             return True
         try:
-            return job.event_recorded and self.scatter.events[job.slot].query()
+            return self._copy_event_ready(job)
         except Exception:
             self._h2d_error(job)
             return False
 
     def _recycle(self, key, job):
-        if not job.get_done or not self._h2d_drained(job):
+        if not self._h2d_drained(job) or not job.get_done:
             return False
-        if job.pod_fd is not None:
-            self.pod_fds.remove(job.pod_fd)
-            os.close(job.pod_fd)
-            job.pod_fd = None
+        self._release_pod_slot(job)
         del self.attempts[key]
         self.free.append(job.slot)
         return True
@@ -739,9 +810,9 @@ class DecodeL3Reader:
             job = self.attempts.get(key)
             if job is None:
                 return True
-            job.retired = job.stop = True
+            job.retired = True
+            self._stop_prefetch(job)
             job.cancel_copy.set()
-            self.condition.notify_all()
             if gpu_only and not job.get_done:
                 return self._h2d_drained(job)
             return self._recycle(key, job)
@@ -766,8 +837,7 @@ class DecodeL3Reader:
             self.enabled = bool(enabled)
             if not enabled:
                 for job in self.attempts.values():
-                    job.stop = True
-                self.condition.notify_all()
+                    self._stop_prefetch(job)
             return True
 
     def snapshot(self):
