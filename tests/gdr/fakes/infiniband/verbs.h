@@ -52,7 +52,7 @@ struct ibv_qp_attr {
  int qp_state,pkey_index,port_num,qp_access_flags,path_mtu,dest_qp_num,rq_psn;
  int max_dest_rd_atomic,min_rnr_timer,sq_psn,timeout,retry_cnt,rnr_retry,max_rd_atomic;
  struct { int port_num,sl,is_global,dlid;
-   struct {ibv_gid dgid; int sgid_index,hop_limit;} grh;
+   struct {ibv_gid dgid; int sgid_index,hop_limit,traffic_class;} grh;
  } ah_attr;
 };
 enum {IBV_ACCESS_LOCAL_WRITE=1,IBV_ACCESS_REMOTE_WRITE=2,IBV_ACCESS_REMOTE_READ=4,

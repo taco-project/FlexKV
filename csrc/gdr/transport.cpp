@@ -246,6 +246,25 @@ struct Transport::Impl {
     a.qp_access_flags=IBV_ACCESS_LOCAL_WRITE|IBV_ACCESS_REMOTE_WRITE|IBV_ACCESS_REMOTE_READ;
     modify(q,a,IBV_QP_STATE|IBV_QP_PKEY_INDEX|IBV_QP_PORT|IBV_QP_ACCESS_FLAGS,"INIT");
   }
+  // 8-bit RoCEv2 Traffic Class (DSCP in the high 6 bits). Unset stays 0, which
+  // is the zero-initialized GRH this path used before the knob existed.
+  static uint8_t rdma_tos() {
+    static const int tos=[] {
+      const char *v=std::getenv("FLEXKV_RDMA_TOS");
+      if(!v || !*v) return 0;
+      char *end=nullptr;
+      errno=0;
+      const long n=std::strtol(v,&end,10);
+      if(errno || end==v || *end || n<0 || n>255) {
+        std::ostringstream error;
+        error << "FLEXKV_RDMA_TOS must be an integer 0..255, got '" << v << "'";
+        throw std::invalid_argument(error.str());
+      }
+      FLEXKV_LOG_INFO("[GDR-QOS] traffic_class=%ld source=FLEXKV_RDMA_TOS",n);
+      return int(n);
+    }();
+    return static_cast<uint8_t>(tos);
+  }
   void connect(ibv_qp *q,uint32_t peer,bool initialized=false) {
     require(peer>0 && peer<=0xffffff,"invalid peer QPN");
     if(!initialized) init_qp(q);
@@ -254,6 +273,7 @@ struct Transport::Impl {
     if(port.link_layer==IBV_LINK_LAYER_ETHERNET) {
       a.ah_attr.is_global=1;a.ah_attr.grh.dgid=gid;
       a.ah_attr.grh.sgid_index=gid_index;a.ah_attr.grh.hop_limit=1;
+      a.ah_attr.grh.traffic_class=rdma_tos();
     } else a.ah_attr.dlid=port.lid;
     modify(q,a,IBV_QP_STATE|IBV_QP_AV|IBV_QP_PATH_MTU|IBV_QP_DEST_QPN|IBV_QP_RQ_PSN|IBV_QP_MAX_DEST_RD_ATOMIC|IBV_QP_MIN_RNR_TIMER,"RTR");
     a={};a.qp_state=IBV_QPS_RTS;a.timeout=14;a.retry_cnt=7;a.rnr_retry=7;a.max_rd_atomic=read_depth;
