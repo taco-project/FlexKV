@@ -1058,19 +1058,16 @@ class PrefetchCoordinator:
                     else chunk.nbytes * (end - chunk.begin) // (chunk.end - chunk.begin)
                 )
             result = getattr(chunk, "completion", None)
-            clean_cache_miss = (
-                getattr(result, "clean_cache_miss", False)
-                or getattr(getattr(chunk, "swa_completion", None), "clean_cache_miss", False)
-            )
+            full_clean_miss = getattr(result, "clean_cache_miss", False)
             read_failed = self._chunk_read_failed(chunk)
-            if not discard and end < chunk.end and not clean_cache_miss:
+            if not discard and end < chunk.end and not full_clean_miss:
                 read_failed = True
             visible_at = float(self.clock() if committed_bytes else read.completed_at)
             self.storage.record_chunk(
                 chunk.nbytes, visible_at - read.submitted_at, committed_bytes=committed_bytes,
                 expected_s=read.expected_s, native_bw_bps=getattr(result, "native_bw_bps", 0.0),
                 read_failed=read_failed, timed_out=session.reason == "deadline",
-                stall_observed=read.stalled, now=visible_at, clean_cache_miss=clean_cache_miss,
+                stall_observed=read.stalled, now=visible_at, clean_cache_miss=full_clean_miss,
             )
             if session.is_canary:
                 if read_failed or session.reason == "deadline" or read.stalled:

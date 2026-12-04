@@ -624,6 +624,35 @@ def test_canary_distinguishes_clean_miss_from_short_read(bitmap, miss, expected_
     assert not coord._active_canaries
 
 
+@pytest.mark.parametrize("committed_pages", [1, 3])
+def test_swa_miss_does_not_change_full_publication_or_bandwidth(monkeypatch, committed_pages):
+    clock = _Clock()
+    backend = _FakeBackend(target=3, chunk_tokens=3)
+    monkeypatch.setattr(backend, "commit", lambda _context, chunk: chunk.begin + committed_pages)
+    coord = PrefetchCoordinator(backend, clock=clock)
+    coord._open_breaker(clock.now)
+    handle = coord.start(np.arange(3, dtype=np.int64), PrefetchOptions(policy="dynamic_etc"))
+    coord.tick()
+    chunk = backend.submitted[0]
+    clock.now += 0.01
+    coord.on_completion(CompletedOp(
+        chunk.graph.graph_id, 1, block_results=(True, True, True), native_bw_bps=4e9,
+    ))
+    chunk.swa_completion = CompletedOp(
+        chunk.graph.graph_id, 2, block_results=(False,), clean_cache_miss=True,
+    )
+    coord.on_completion(CompletedOp.completed_graph(chunk.graph.graph_id))
+    coord.tick()
+
+    assert coord.snapshot(handle).loaded_tokens == committed_pages
+    if committed_pages == 3:
+        assert coord.circuit_breaker_state == "closed"
+        assert coord.storage.native_bw_bps == 4e9
+    else:
+        assert coord.circuit_breaker_state == "open"
+        assert coord.storage.stall_ewma > 0
+
+
 def test_breaker_stale_wedge_escape_retrips_on_new_stalls_and_cooldown_zero_disables(monkeypatch):
     # Part A: After stale wedge escape closes breaker, NEW stalls can still trip it again.
     monkeypatch.setenv("FLEXKV_PREFETCH_CIRCUIT_BREAKER_MIN_STALLED", "2")
