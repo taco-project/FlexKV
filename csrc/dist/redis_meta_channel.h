@@ -41,6 +41,9 @@ public:
   // For arrays: returns vector of bulk strings; for integers: one element with decimal string; for simple strings: as one element.
   bool command(const std::vector<std::string> &argv, std::vector<std::string> &out);
 
+  // Returns a reply owned by the caller, or nullptr on transport failure.
+  redisReply* command_raw(const std::vector<std::string> &argv);
+
   // Sends multiple RESP array commands in a single pipeline and collects replies in order.
   // replies[i] corresponds to batch[i]. Returns false if send/receive fails at any point.
   bool pipeline(const std::vector<std::vector<std::string>> &batch,
