@@ -990,8 +990,7 @@ def test_mixed_peer_initial_hang_bounds_suspect_probes_and_unblocks_healthy_peer
         a_probe_idx = next(i for i, ks in enumerate(sdk_call_log) if ks == ["A_1"])
     assert c_idx < a_probe_idx, f"Healthy peer C must run before suspect peer A: {sdk_call_log}"
 
-    # 3. Concurrent follow-ups [A_k, B_k] while A_1 probe is wedged must NOT send more probes to A,
-    #    and must succeed on healthy Peer B and clear B from _suspect_peers!
+    # Follow-ups can read B, but the mixed call still implicates B until it drains.
     assert c.batch_get(["A_2", "B_2"], [5, 6], [64, 64]) == [False, True]
     assert c.batch_get(["A_3", "B_3"], [7, 8], [64, 64]) == [False, True]
 
@@ -999,12 +998,15 @@ def test_mixed_peer_initial_hang_bounds_suspect_probes_and_unblocks_healthy_peer
         a_calls = [ks for ks in sdk_call_log if any(k.startswith("A") for k in ks)]
     # Only the initial mixed batch [A_0, B_0] and 1 single-peer disambiguation probe [A_1] ever hit A!
     assert len(a_calls) == 2, f"Expected at most 2 calls touching A, got {a_calls}"
-    assert "10.0.0.2" not in c._suspect_peers
+    assert "10.0.0.2" in c._suspect_peers
     assert "10.0.0.1" in c._quarantined_peers
 
     release_a.set()
     t_mixed.join(timeout=1.0)
     t_probe.join(timeout=1.0)
+    assert not t_mixed.is_alive() and not t_probe.is_alive()
+    assert c.batch_get(["B_after_drain"], [9], [64]) == [True]
+    assert "10.0.0.2" not in c._suspect_peers
     assert not c._suspect_probing_peers
     c.shutdown_get_workers()
 
