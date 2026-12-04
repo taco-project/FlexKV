@@ -24,19 +24,22 @@ from flexkv.external.mooncake_store_utils import MooncakeStoreClient
 
 from .decode_l3_cost_model import DecodeL3CostModel
 from .dsv41_decode_l3_common import PAGE, PageLayout, cache_namespace, namespace_hasher
-from .dsv41_decode_l3_scatter import PageScatter
+from .dsv41_decode_l3_scatter import PageScatter, _HostEvent
 
 logger = logging.getLogger(__name__)
 _retained_registrations: list[tuple[MooncakeStoreClient, torch.Tensor]] = []
+_undrained_readers = set()
 
 
-def _unregister_arena(client, host):
+def _unregister_arena(client, host) -> bool:
     try:
         client.unregister_buffer(host)
     except BaseException:
         # The SDK may still use the raw pointer after the reader is gone.
         _retained_registrations.append((client, host))
         logger.exception("Decode L3 reader could not unregister its host arena")
+        return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -68,10 +71,24 @@ class PullSettings:
     pd_rdma_bw_mbps: float = 5000.0
     min_net_gain_ms: float = 0.25
     max_decode_load: float = 0.90
+    max_wedged_slots: int = 2
+    max_wedged_workers: int | None = None
 
     def __post_init__(self):
         if not isinstance(self.cost_model, bool):
             raise ValueError("cost_model must be a boolean")
+        if (
+            not isinstance(self.max_wedged_slots, int)
+            or isinstance(self.max_wedged_slots, bool)
+            or self.max_wedged_slots < 0
+        ):
+            raise ValueError("max_wedged_slots must be a non-negative integer")
+        if self.max_wedged_workers is not None and (
+            not isinstance(self.max_wedged_workers, int)
+            or isinstance(self.max_wedged_workers, bool)
+            or self.max_wedged_workers < 0
+        ):
+            raise ValueError("max_wedged_workers must be None or a non-negative integer")
         for name in ("min_pull_pages", "min_commit_pages", "slot_reserve_pages", "probe_wave_pages"):
             value = getattr(self, name)
             if not isinstance(value, int) or isinstance(value, bool) or value < 1:
@@ -175,6 +192,9 @@ class _Attempt:
     copy_ms: float = 0.0
     copy_sample_bytes: int = 0
     copy_submitted_at: float = 0.0
+    wedged: bool = False
+    executor: ThreadPoolExecutor | None = None
+    future: object = None
 
 
 class DecodeL3Reader:
@@ -212,6 +232,18 @@ class DecodeL3Reader:
         self.get_wave_pages = min(self.slot_pages, raw_get_wave)
         self.enabled = True
         self.closed = self.quarantined = self.stale = False
+        self.quarantine_permanent = False
+        self.quarantine_until = 0.0
+        self._manual_disabled = False
+        self._max_wedged_workers = (
+            settings.max_wedged_slots if settings.max_wedged_workers is None else settings.max_wedged_workers
+        )
+        self._wedged_slots: set[int] = set()
+        self._overflow_hosts: dict[int, torch.Tensor] = {}
+        self._overflow_allocating = 0
+        self._retained_overflow_slots = 0
+        self._escaped_get_workers: list[tuple[ThreadPoolExecutor, list]] = []
+        self._wedged_executors: set[ThreadPoolExecutor] = set()
         self.stats = Counter(
             dict.fromkeys(
                 (
@@ -240,6 +272,12 @@ class DecodeL3Reader:
                     "h2d_ms_max",
                     "quarantines",
                     "quarantined_private_pages",
+                    "quarantine_recoveries",
+                    "wedged_gets",
+                    "escaped_get_workers",
+                    "wedged_worker_cap_hits",
+                    "overflow_slots_allocated",
+                    "overflow_slot_errors",
                 ),
                 0,
             )
@@ -325,8 +363,183 @@ class DecodeL3Reader:
             raise
         return host, client
 
+    def _slot_host(self, slot: int) -> torch.Tensor:
+        if slot < self.settings.host_slots:
+            return self.host[slot]
+        return self._overflow_hosts[slot]
+
+    def _maybe_recover_quarantine_locked(self, now: float) -> bool:
+        if (
+            not self.quarantined
+            or self.quarantine_permanent
+            or self.closed
+            or self.stale
+            or now < self.quarantine_until
+        ):
+            return False
+        self.quarantined = False
+        self.quarantine_until = 0.0
+        self.stats["quarantine_recoveries"] += 1
+        if not self._manual_disabled:
+            self.enabled = True
+        return True
+
+    def _prune_escaped_workers_locked(self):
+        if not self._escaped_get_workers:
+            return
+        still_active = []
+        for executor, futures in self._escaped_get_workers:
+            if all(f.done() for f in futures):
+                self._wedged_executors.discard(executor)
+            else:
+                still_active.append((executor, futures))
+        self._escaped_get_workers = still_active
+
+    def _detach_current_get_worker_locked(self):
+        old_executor = self.get_workers
+        futures = [
+            attempt.future
+            for attempt in self.attempts.values()
+            if attempt.executor is old_executor and attempt.future is not None
+        ]
+        old_executor.shutdown(wait=False)
+        self._escaped_get_workers.append((old_executor, futures))
+        self.stats["escaped_get_workers"] += 1
+        self.get_workers = ThreadPoolExecutor(
+            1, thread_name_prefix="decode-l3-get", initializer=self._bind_worker
+        )
+
+    def _handle_wedged_get_locked(self, job):
+        if not job.store_failed:
+            self.stats["store_timeouts"] += 1
+            self._store_error(job, trip_breaker=True)
+        elif job.executor is self.get_workers and time.monotonic() >= self.cooldown_until:
+            # Keep admissions paused while the active GET worker is stuck.
+            self._trip_breaker("store", count_trip=False)
+        if job.wedged:
+            self._prune_escaped_workers_locked()
+            if (
+                not self.closed
+                and job.executor is self.get_workers
+                and len(self._escaped_get_workers) < self._max_wedged_workers
+            ):
+                self._detach_current_get_worker_locked()
+            return
+        job.wedged = True
+        self._wedged_slots.add(job.slot)
+        self.stats["wedged_gets"] += 1
+        if job.executor is not None:
+            self._wedged_executors.add(job.executor)
+        self._prune_escaped_workers_locked()
+        if not self.closed and job.executor is self.get_workers:
+            if len(self._escaped_get_workers) < self._max_wedged_workers:
+                self._detach_current_get_worker_locked()
+            else:
+                self.stats["wedged_worker_cap_hits"] += 1
+                logger.warning(
+                    "Decode L3 wedged GET worker cap reached (%d/%d); deferring detachment",
+                    len(self._escaped_get_workers),
+                    self._max_wedged_workers,
+                )
+
+    def _reap_wedged_gets_locked(self, now: float):
+        for job in list(self.attempts.values()):
+            if job.in_store and now >= job.deadline:
+                self._handle_wedged_get_locked(job)
+
+    def _remaining_overflow_capacity_locked(self) -> int:
+        if not self._wedged_slots or self.settings.max_wedged_slots <= 0:
+            return 0
+        target = min(len(self._wedged_slots), self.settings.max_wedged_slots)
+        used = len(self._overflow_hosts) + self._overflow_allocating + self._retained_overflow_slots
+        return max(0, target - used)
+
+    def _current_get_worker_available_locked(self) -> bool:
+        if self.get_workers not in self._wedged_executors:
+            return True
+        self._prune_escaped_workers_locked()
+        if not self.closed and len(self._escaped_get_workers) < self._max_wedged_workers:
+            self._detach_current_get_worker_locked()
+            return True
+        return False
+
+    def _allocate_overflow_host_tensor(self) -> torch.Tensor:
+        buf = torch.empty(
+            (self.slot_pages, self.layout.size),
+            dtype=torch.uint8,
+            pin_memory=self.scatter.gpu,
+        )
+        if self.numa_node is not None:
+            buf.numpy().reshape(-1)[:: os.sysconf("SC_PAGE_SIZE")] = 0
+        return buf
+
+    def _queue_overflow_slot_locked(self) -> None:
+        if self.closed or self._overflow_allocating or not self._remaining_overflow_capacity_locked():
+            return
+        self._overflow_allocating = 1
+        slot = self.settings.host_slots + len(self._overflow_hosts)
+        try:
+            threading.Thread(
+                target=self._allocate_overflow_slot, args=(slot,), name="decode-l3-overflow", daemon=True
+            ).start()
+        except RuntimeError:
+            self._overflow_allocating = 0
+            self.stats["overflow_slot_errors"] += 1
+            logger.exception("Decode L3 could not start overflow slot allocator")
+
+    def _allocate_overflow_slot(self, slot: int) -> None:
+        host = None
+        registered = False
+        published = False
+        try:
+            self._bind_worker()
+            host = self._allocate_overflow_host_tensor()
+            self.client.register_buffer(host)
+            registered = True
+            scatter = self.scatter
+            event = torch.cuda.Event(enable_timing=False) if scatter.gpu else _HostEvent()
+            fence = torch.cuda.Event() if scatter.gpu else None
+            copy_start = torch.cuda.Event(enable_timing=True) if scatter.copy_starts else None
+            new_rows = (
+                torch.empty((slot + 1, self.slot_pages), dtype=torch.int64, pin_memory=scatter.gpu)
+                if scatter.backend == "triton" else None
+            )
+            with self.condition:
+                if self.closed:
+                    return
+                self._overflow_hosts[slot] = host
+                scatter.events.append(event)
+                scatter.fences.append(fence)
+                if copy_start is not None:
+                    scatter.copy_starts.append(copy_start)
+                if new_rows is not None:
+                    scatter.host_rows = new_rows
+                self.free.append(slot)
+                published = True
+                self.stats["overflow_slots_allocated"] += 1
+        except Exception:
+            logger.warning("Decode L3 failed to initialize overflow host slot", exc_info=True)
+            with self.condition:
+                self.stats["overflow_slot_errors"] += 1
+        finally:
+            retained = False
+            try:
+                if not published and host is not None and (
+                    registered or host.data_ptr() in getattr(self.client, "_registered_buffers", {})
+                ):
+                    retained = not _unregister_arena(self.client, host)
+            finally:
+                with self.condition:
+                    self._retained_overflow_slots += int(retained)
+                    self._overflow_allocating = 0
+                    self.condition.notify_all()
+
     def accepting(self, *, count_skip=False):
-        accepting = self.enabled and time.monotonic() >= self.cooldown_until
+        now = time.monotonic()
+        if self.quarantined and not self.quarantine_permanent and now >= self.quarantine_until:
+            with self.condition:
+                self._maybe_recover_quarantine_locked(now)
+        accepting = self.enabled and now >= self.cooldown_until
         if count_skip and not accepting:
             with self.condition:
                 self.stats["skip_disabled_or_breaker"] += 1
@@ -335,9 +548,17 @@ class DecodeL3Reader:
     def has_free_slot_and_accepting(self):
         with self.condition:
             if not self.free:
+                self._reap_wedged_gets_locked(time.monotonic())
+            if not self._current_get_worker_available_locked():
                 self.stats["skip_host_slots"] += 1
                 return False
-            return self.accepting(count_skip=True)
+            if not self.accepting(count_skip=True):
+                return False
+            if not self.free:
+                self._queue_overflow_slot_locked()
+                self.stats["skip_host_slots"] += 1
+                return False
+            return True
 
     def _trip_breaker(self, lane="store", *, count_trip=True):
         self.cooldown_until = max(self.cooldown_until, time.monotonic() + self.settings.cooldown_s)
@@ -388,6 +609,12 @@ class DecodeL3Reader:
             if key in self.attempts:
                 return False
             if not self.free:
+                self._reap_wedged_gets_locked(time.monotonic())
+            if not self._current_get_worker_available_locked():
+                self.stats["skip_host_slots"] += 1
+                return False
+            if not self.free:
+                self._queue_overflow_slot_locked()
                 self.stats["skip_host_slots"] += 1
                 return False
             end = min(max_end_page, len(token_ids) // PAGE, start_page + self.slot_pages)
@@ -396,10 +623,11 @@ class DecodeL3Reader:
                 return False
             pages = end - start_page
             mm_candidate_tokens = min(max(0, mm_candidate_tokens), pages * PAGE)
+            effective_free = min(len(self.free), self.settings.host_slots)
             admit, reason = self.cost_model.evaluate_admission(
                 pages,
                 self.layout.size,
-                len(self.free),
+                effective_free,
                 self.settings.host_slots,
                 len(self.pod_fds),
                 self.settings.max_inflight,
@@ -414,20 +642,23 @@ class DecodeL3Reader:
                 return False
             # The session can resize or rewrite its prompt while GET is pending.
             token_snapshot = np.array(token_ids[: end * PAGE], dtype=np.int64, copy=True)
+            slot = self.free.pop()
             self.stats["prefetch_attempts"] += 1
             if mm_candidate_tokens:
                 self.stats["mm_prefetch_attempts"] += 1
+            executor = self.get_workers
             job = _Attempt(
-                slot=self.free.pop(),
+                slot=slot,
                 start=start_page,
                 ready=start_page,
                 target_end=end,
                 deadline=time.monotonic() + self.settings.prefetch_timeout_s,
                 decode_load=decode_load,
                 suffix_tokens=suffix_tokens,
+                executor=executor,
             )
             self.attempts[key] = job
-            self.get_workers.submit(self._prefetch, key, job, token_snapshot, extra_key, cache_salt)
+            job.future = executor.submit(self._prefetch, key, job, token_snapshot, extra_key, cache_salt)
             return True
 
     def _prefetch(self, key, job, token_snapshot, extra_key, salt):
@@ -435,7 +666,7 @@ class DecodeL3Reader:
         end = job.target_end
         observed_end = None
         search_completed = False
-        base = self.host[job.slot].data_ptr()
+        base = self._slot_host(job.slot).data_ptr()
         try:
             for namespace in self.namespaces:
                 if job.stop:
@@ -524,6 +755,14 @@ class DecodeL3Reader:
                         self.cost_model.observe_attempt_result(hit_pages, end - job.start)
                 job.in_store = False
                 job.get_done = True
+                if job.wedged:
+                    self._wedged_slots.discard(job.slot)
+                    if job.executor is not None and not any(
+                        a.wedged and not a.get_done and a.executor is job.executor
+                        for a in self.attempts.values()
+                    ):
+                        self._wedged_executors.discard(job.executor)
+                self._prune_escaped_workers_locked()
                 if job.stop and self.settings.cost_model:
                     self.cost_model.observe_adoption(job.adopted_pages, job.fetched_pages)
                 if job.retired:
@@ -674,7 +913,7 @@ class DecodeL3Reader:
                 return False
             job.pod_fd = fd
             self.pod_fds.add(fd)
-            source = self.host[job.slot, start_page - job.start : start_page - job.start + count]
+            source = self._slot_host(job.slot)[start_page - job.start : start_page - job.start + count]
             submitted_at = time.monotonic()
             if self.settings.cost_model:
                 job.copy_sample_bytes = source.nbytes
@@ -808,31 +1047,36 @@ class DecodeL3Reader:
             return False
 
     def _recycle(self, key, job):
-        if not self._h2d_drained(job) or not job.get_done:
+        h2d_drained = self._h2d_drained(job)
+        if h2d_drained:
+            # Release the pod-wide H2D flock as soon as local H2D finishes;
+            # never hold a cross-rank flock waiting on a wedged remote GET.
+            self._release_pod_slot(job)
+        if not h2d_drained or not job.get_done:
             return False
-        self._release_pod_slot(job)
         del self.attempts[key]
+        self._wedged_slots.discard(job.slot)
         self.free.append(job.slot)
         return True
 
     def poll_local_resources(self):
         # Also runs after remote quarantine. Only local DMA can own this arena.
-        if not self.attempts:
+        if not self.attempts and not self.quarantined and not self._escaped_get_workers:
             return
         with self.condition:
             if self.closed:
                 return
             now = time.monotonic()
+            if self.quarantined and not self.quarantine_permanent:
+                self._maybe_recover_quarantine_locked(now)
+            self._prune_escaped_workers_locked()
             for key, job in list(self.attempts.items()):
                 if job.in_store and now >= job.deadline:
-                    if not job.store_failed:
-                        self.stats["store_timeouts"] += 1
-                        self._store_error(job, trip_breaker=True)
-                    elif now >= self.cooldown_until:
-                        # Keep the breaker explicitly open while the single get worker remains wedged.
-                        self._trip_breaker("store", count_trip=False)
+                    self._handle_wedged_get_locked(job)
                 if job.retired:
                     self._recycle(key, job)
+                elif job.wedged and job.pod_fd is not None and self._h2d_drained(job):
+                    self._release_pod_slot(job)
 
     def cancel_prefetch(self, room, attempt_id):
         with self.condition:
@@ -851,8 +1095,13 @@ class DecodeL3Reader:
             job.retired = True
             self._stop_prefetch(job)
             job.cancel_copy.set()
+            if job.in_store and time.monotonic() >= job.deadline:
+                self._handle_wedged_get_locked(job)
             if gpu_only and not job.get_done:
-                return self._h2d_drained(job)
+                drained = self._h2d_drained(job)
+                if drained:
+                    self._release_pod_slot(job)
+                return drained
             return self._recycle(key, job)
 
     def invalidate_namespace(self):
@@ -861,37 +1110,78 @@ class DecodeL3Reader:
             self.stale = True
             self.set_enabled(False)
 
-    def quarantine(self, pages=0):
+    def quarantine(self, pages=0, *, cooldown_s: float | None = None):
+        if cooldown_s is not None and (
+            isinstance(cooldown_s, bool)
+            or not isinstance(cooldown_s, (int, float))
+            or not math.isfinite(cooldown_s)
+            or cooldown_s < 0
+        ):
+            raise ValueError("Invalid quarantine cooldown")
         with self.condition:
             self.stats["quarantines"] += 1
             self.stats["quarantined_private_pages"] += pages
             self.quarantined = True
-            self.set_enabled(False)
+            if cooldown_s is None:
+                self.quarantine_permanent = True
+                self.quarantine_until = 0.0
+            elif not self.quarantine_permanent:
+                until = time.monotonic() + float(cooldown_s)
+                self.quarantine_until = max(self.quarantine_until, until)
+                self.cooldown_until = max(self.cooldown_until, self.quarantine_until)
+            self.enabled = False
+            for job in self.attempts.values():
+                self._stop_prefetch(job)
 
     def set_enabled(self, enabled):
         with self.condition:
-            if enabled and (self.closed or self.quarantined or self.stale):
-                return False
-            self.enabled = bool(enabled)
-            if not enabled:
-                for job in self.attempts.values():
-                    self._stop_prefetch(job)
+            if enabled:
+                if self.closed or self.stale:
+                    return False
+                if self.quarantined:
+                    if self.quarantine_permanent or time.monotonic() < self.quarantine_until:
+                        return False
+                    self.quarantined = False
+                    self.quarantine_until = 0.0
+                    self.stats["quarantine_recoveries"] += 1
+                self._manual_disabled = False
+                self.enabled = True
+                return True
+            self._manual_disabled = True
+            self.enabled = False
+            for job in self.attempts.values():
+                self._stop_prefetch(job)
             return True
 
     def snapshot(self):
         with self.condition:
+            now = time.monotonic()
+            if self.quarantined and not self.quarantine_permanent:
+                self._maybe_recover_quarantine_locked(now)
+            self._prune_escaped_workers_locked()
+            quarantine_remaining = (
+                0.0
+                if not self.quarantined or self.quarantine_permanent
+                else max(0.0, self.quarantine_until - now)
+            )
             return dict(
                 self.stats,
                 enabled=self.enabled,
                 quarantined=self.quarantined,
+                quarantine_permanent=self.quarantine_permanent,
+                quarantine_remaining_s=quarantine_remaining,
                 stale_namespace=self.stale,
-                cooldown_remaining_s=max(0, self.cooldown_until - time.monotonic()),
+                cooldown_remaining_s=max(0, self.cooldown_until - now),
                 namespace=self.namespace,
                 device_name=self.device_name,
                 numa_node=self.numa_node,
-                host_bytes=self.host.nbytes,
+                host_bytes=self.host.nbytes + sum(buf.nbytes for buf in self._overflow_hosts.values()),
                 active_h2d=len(self.pod_fds),
                 active_attempts=len(self.attempts),
+                wedged_slots=len(self._wedged_slots),
+                overflow_slots=len(self._overflow_hosts),
+                retained_overflow_slots=self._retained_overflow_slots,
+                active_escaped_get_workers=len(self._escaped_get_workers),
                 scatter_backend=self.scatter.copy_method,
                 requested_scatter_backend=self.settings.scatter_backend,
                 get_wave_pages=self.get_wave_pages,
@@ -915,19 +1205,44 @@ class DecodeL3Reader:
         cleanup.start()
         cleanup.join(timeout=0.25)
         if cleanup.is_alive():
-            logger.warning("Decode L3 close deferred until local DMA drains")
+            logger.warning("Decode L3 close deferred until outstanding transfers or registrations drain")
 
     def _close_after_drain(self):
-        self.get_workers.shutdown(wait=True)
+        # Local DMA owns the Pod flock. Drain it independently of remote
+        # GET and MR registration, which may never return from the SDK.
         self.copy_worker.shutdown(wait=True)
         if self.scatter.gpu:
-            self.scatter.stream.synchronize()
+            try:
+                with self.scatter.context():
+                    self.scatter.stream.synchronize()
+            except Exception:
+                _undrained_readers.add(self)
+                logger.exception("Decode L3 H2D drain failed; retaining the arenas and active Pod locks")
+                with self.condition:
+                    for job in self.attempts.values():
+                        if self._h2d_drained(job):
+                            self._release_pod_slot(job)
+                return
+        with self.condition:
+            for job in self.attempts.values():
+                self._release_pod_slot(job)
+            self.condition.wait_for(lambda: self._overflow_allocating == 0)
+            current_get = self.get_workers
+            escaped = [executor for executor, _ in self._escaped_get_workers]
+        current_get.shutdown(wait=True)
+        for executor in escaped:
+            executor.shutdown(wait=True)
         self.client.shutdown_get_workers()
+        with self.condition:
+            overflow_hosts = list(self._overflow_hosts.values())
+            self._overflow_hosts.clear()
         try:
             _unregister_arena(self.client, self.host)
+            for extra_host in overflow_hosts:
+                _unregister_arena(self.client, extra_host)
         finally:
             with self.condition:
-                for fd in self.pod_fds:
-                    os.close(fd)
-                self.pod_fds.clear()
                 self.attempts.clear()
+                self._escaped_get_workers.clear()
+                self._wedged_slots.clear()
+                self._wedged_executors.clear()

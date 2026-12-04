@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,7 +19,9 @@ from flexkv.common.storage import KVCacheLayout, KVCacheLayoutType
 from flexkv.integration.sglang.connector import _dsv4_layer_group_specs, _pack_dsv4_indexer_full_pages
 from flexkv.integration.sglang.draft_cache import _group, build_draft_cache_plan
 
-from .weights_identity import weights_digest
+from .weights_identity import CanonicalModelIdentityError, resolve_canonical_model_identity, weights_digest
+
+logger = logging.getLogger(__name__)
 
 PAGE = 256
 TILE_BYTES = 8192
@@ -264,9 +267,13 @@ def _target_full_groups(target):
     return groups
 
 
-def full_cache_identity(full_groups, resolved_dtype, args, *, target=None):
+def full_cache_identity(
+    full_groups, resolved_dtype, args, *, target=None, page_size=PAGE, weights_digest_str=None
+):
     """Return the physical fingerprint and the namespace advertised to peers."""
-    from .direct_l3_publisher import extract_pool_kv_dtype, resolve_kv_cache_dtype
+    from .direct_l3_publisher import (
+        extract_pool_kv_dtype, full_cache_format_namespace, resolve_kv_cache_dtype,
+    )
 
     pool_dtype = extract_pool_kv_dtype(target) if target is not None else None
     canon_dtype = resolve_kv_cache_dtype(resolved_dtype, pool_dtype)
@@ -274,11 +281,17 @@ def full_cache_identity(full_groups, resolved_dtype, args, *, target=None):
         canon_dtype = pool_dtype
     if canon_dtype is None:
         canon_dtype = str(resolved_dtype)
+    model_path = getattr(args, "model_path", None)
+    # Fingerprint the original checkpoint path before resolving its canonical alias.
+    generation = weights_digest(model_path) if weights_digest_str is None else weights_digest_str.strip() or None
+    model_path, revision = resolve_canonical_model_identity(
+        model_path, getattr(args, "revision", None), weights_digest_str=generation
+    )
     payload = {
-        "page_size": PAGE,
+        "page_size": int(page_size),
         "resolved_kv_cache_dtype": canon_dtype,
-        "model_path": getattr(args, "model_path", None),
-        "revision": getattr(args, "revision", None),
+        "model_path": model_path,
+        "revision": revision,
         "groups": [
             {
                 "name": g["name"],
@@ -298,15 +311,11 @@ def full_cache_identity(full_groups, resolved_dtype, args, *, target=None):
             if g is not None
         ],
     }
-    generation = weights_digest(payload["model_path"])
     if generation is not None:
         payload["weights_digest"] = generation
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     fingerprint = hashlib.sha256(encoded).hexdigest()[:16]
-    namespace = "sglang-full-cache-v1:" + fingerprint
-    if generation is not None:
-        namespace += ":weights:" + hashlib.sha256(generation.encode()).hexdigest()
-    return fingerprint, namespace
+    return fingerprint, full_cache_format_namespace(fingerprint, weights_digest_str=generation)
 
 
 def _full_layout_fingerprint(full_groups, resolved_dtype, args) -> str:
@@ -326,7 +335,13 @@ def try_compute_full_cache_namespace(target, resolved_dtype, args) -> str | None
     except (AttributeError, KeyError, TypeError, ValueError, RuntimeError):
         return None
     # A malformed checkpoint must never fall back to writing unversioned KV.
-    return full_cache_identity(full_groups, canon_dtype, args, target=target)[1]
+    try:
+        return full_cache_identity(full_groups, canon_dtype, args, target=target)[1]
+    except CanonicalModelIdentityError:
+        raise
+    except (RuntimeError, ValueError, OSError) as exc:
+        logger.warning("Failed to compute FULL cache namespace from weights identity (%s)", exc)
+        return None
 
 
 def _draft_plan(target, draft, args, peer, resolved_dtype):

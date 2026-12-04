@@ -20,6 +20,7 @@ from pathlib import Path
 import queue
 import threading
 import time
+from types import SimpleNamespace
 from typing import Any, Callable, Sequence
 
 import numpy as np
@@ -40,7 +41,6 @@ from flexkv.integration.sglang.draft_cache import (
     _group,
     _normalize_pool_dtype,
 )
-from flexkv.integration.sglang.weights_identity import weights_digest
 
 logger = logging.getLogger(__name__)
 
@@ -184,35 +184,15 @@ def full_layout_fingerprint(
         raise ValueError(
             f"Concrete KV cache dtype required for FULL cache fingerprint, got {resolved_dtype!r}"
         )
-    payload = {
-        "page_size": int(page_size),
-        "resolved_kv_cache_dtype": canon_dtype,
-        "model_path": model_path,
-        "revision": revision,
-        "groups": [
-            {
-                "name": g["name"],
-                "layer_ids": list(g["layer_ids"]),
-                "sub_page_size": int(g["sub_page_size"]),
-                "ratio": int(g["ratio"]),
-                "bytes_per_token": int(g["bytes_per_token"]),
-                "buffers": [
-                    {
-                        "row_shape": [int(d) for d in b.shape[1:]],
-                        "dtype": str(b.dtype),
-                    }
-                    for b in g["buffers"]
-                ],
-            }
-            for g in full_groups
-            if g is not None
-        ],
-    }
-    generation = weights_digest(model_path) if weights_digest_str is None else weights_digest_str
-    if generation is not None:
-        payload["weights_digest"] = generation
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()[:16]
+    from .dsv41_decode_l3_common import full_cache_identity
+
+    return full_cache_identity(
+        full_groups,
+        canon_dtype,
+        SimpleNamespace(model_path=model_path, revision=revision),
+        page_size=page_size,
+        weights_digest_str=weights_digest_str,
+    )[0]
 
 
 def full_cache_format_namespace(
@@ -251,18 +231,9 @@ def try_compute_full_cache_namespace(
         )
     except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
         return None
-    model_path = getattr(args, "model_path", None)
-    # A malformed checkpoint must never fall back to writing unversioned KV.
-    generation = weights_digest(model_path)
-    fp = full_layout_fingerprint(
-        full_groups,
-        canon_dtype,
-        page_size=page_size,
-        model_path=model_path,
-        revision=getattr(args, "revision", None),
-        weights_digest_str=generation,
-    )
-    return full_cache_format_namespace(fp, weights_digest_str=generation)
+    from .dsv41_decode_l3_common import full_cache_identity
+
+    return full_cache_identity(full_groups, canon_dtype, args, target=target, page_size=page_size)[1]
 
 
 def load_mooncake_store_config_and_settings() -> tuple[MooncakeStoreConfig, dict]:
