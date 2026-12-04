@@ -15,6 +15,17 @@ from flexkv.integration.sglang.layer_split import (
 )
 
 
+@pytest.fixture(autouse=True)
+def layer_split_capability_for_cpu_tests(monkeypatch):
+    from flexkv import c_ext
+    from tests.flexkv_cpu_test_support import Hasher
+
+    # These tests validate CPU layout and mocked registration. Leave native
+    # scatter tests and production capability detection on the real extension.
+    if c_ext.Hasher is Hasher:
+        monkeypatch.setattr(c_ext, "supports_layer_sharded_kv", True, raising=False)
+
+
 def make_pool(rank, cp, count=78, device="cpu", blocks=8, owners=None):
     page = 64
     active = [i for i in range(count) if i in (0, 1) or (i >= 5 and i % 4 == 1)]
@@ -166,7 +177,7 @@ def test_real_client_registration_accepts_owner_plan(monkeypatch, explicit, rank
                 handles_per_group=reg.buffers,
             )
 
-    bad_plan = reg.owner_ranks[:-1]
+    bad_plan = reg.owner_ranks[: len(reg.owner_ranks) - 1]
     with pytest.raises(ValueError, match="owner plan"):
         client.register_to_server(
             [t for group in reg.buffers for t in group],
@@ -230,9 +241,10 @@ def test_cp_draft_cannot_reference_a_smaller_slot_space(member):
     reg = build_layer_split_registration(pool, make_rank(0, 4), CacheConfig(), 64)
     draft = make_draft()
     if member == "kv":
-        draft.kv_buffer[0] = draft.kv_buffer[0][:-64]
+        draft.kv_buffer[0] = draft.kv_buffer[0][: len(draft.kv_buffer[0]) - 64]
     else:
-        draft.index_k_with_scale_buffer[0] = draft.index_k_with_scale_buffer[0][:-1]
+        rows = draft.index_k_with_scale_buffer[0]
+        draft.index_k_with_scale_buffer[0] = rows[: len(rows) - 1]
     with pytest.raises(ValueError, match="physical slot space"):
         append_layer_split_drafts(reg, pool, [draft], make_rank(0, 4), 64, {})
 
@@ -281,3 +293,37 @@ def test_cp_draft_sidecar_uses_production_client_owner_validation(monkeypatch, r
     request = client.send_to_server.send_pyobj.call_args.args[0]
     assert request.layer_groups == reg.groups
     assert request.gpu_layout.num_layer == 82
+
+
+@pytest.mark.parametrize("role", ["target", "draft"])
+def test_cp_draft_keys_include_raw_weight_generations(tmp_path, monkeypatch, role):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "memo"))
+    monkeypatch.setenv("FLEXKV_CANONICAL_MODEL_ID", "canonical-target")
+    monkeypatch.setenv("FLEXKV_CANONICAL_MODEL_REVISION", "immutable-v1")
+    monkeypatch.delenv("SGLANG_MODEL_WEIGHTS_DIGEST", raising=False)
+    monkeypatch.delenv("SGLANG_DRAFT_MODEL_WEIGHTS_DIGEST", raising=False)
+    pool = make_pool(0, 4)
+    rank = make_rank(0, 4)
+    reg = build_layer_split_registration(pool, rank, CacheConfig(), 64)
+    draft = make_draft()
+    paths = {}
+    for name in ("target", "draft"):
+        root = tmp_path / name
+        root.mkdir()
+        (root / "config.json").write_text("{}")
+        paths[name] = root / "model.safetensors"
+        paths[name].write_bytes(b"generation 1")
+    identity = dict(
+        model_path=str(paths["target"].parent),
+        revision=None,
+        speculative_draft_model_path=str(paths["draft"].parent),
+    )
+
+    def fingerprint():
+        _, plan = append_layer_split_drafts(reg, pool, [draft], rank, 64, identity)
+        return plan.fingerprint
+
+    before = fingerprint()
+    paths[role].write_bytes(b"generation 2 with changed bytes")
+    assert fingerprint() != before
+    assert identity["model_path"] == str(paths["target"].parent)

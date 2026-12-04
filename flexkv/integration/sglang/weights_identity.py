@@ -1,5 +1,7 @@
 """Portable weight-generation identity for persisted KV. Used only at startup."""
 
+from __future__ import annotations
+
 import fcntl
 import hashlib
 import json
@@ -12,6 +14,36 @@ _FULL_HASH_LIMIT = 64 << 20
 _SAMPLE_WINDOW = 1 << 20
 _SAMPLE_COUNT = 32
 _MAX_HEADER_BYTES = 16 << 20
+_MUTABLE_REVISIONS = {"main", "master", "head", "latest", "default", "dev", "nightly", "beta", "release"}
+
+
+class CanonicalModelIdentityError(ValueError):
+    """A canonical model ID needs a weight generation or checkpoint revision."""
+
+
+def resolve_canonical_model_identity(
+    model_path: str | None,
+    revision: str | None,
+    *,
+    weights_digest_str: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Resolve cache-key identity after digesting weights at the original path."""
+    canonical = os.getenv("FLEXKV_CANONICAL_MODEL_ID", "").strip()
+    if not canonical:
+        return model_path, revision
+    checkpoint = os.getenv("FLEXKV_CANONICAL_MODEL_REVISION", "").strip() or (revision or "").strip()
+    revision_name = checkpoint.casefold()
+    if not weights_digest_str and (
+        not checkpoint
+        or revision_name in _MUTABLE_REVISIONS
+        or revision_name.startswith(("refs/heads/", "refs/remotes/", "origin/"))
+    ):
+        raise CanonicalModelIdentityError(
+            "FLEXKV_CANONICAL_MODEL_ID requires a weights digest or an immutable "
+            "checkpoint revision. Set FLEXKV_CANONICAL_MODEL_REVISION to a unique "
+            "value for these weights or supply the model revision."
+        )
+    return canonical, checkpoint or None
 
 
 def _sha256(path):
@@ -87,8 +119,32 @@ def weights_digest(model_path, *, draft=False):
         manifest[config.name] = _sha256(config)
     for pattern in ("*.safetensors", "*.bin", "*.pt", "*.pth", "*.gguf"):
         shards.update(p.name for p in root.glob(pattern))
+    if not draft and not shards and os.getenv("FLEXKV_CANONICAL_MODEL_ID", "").strip():
+        # Metadata alone does not identify which weights a canonical ID refers to.
+        return None
     for name in sorted(shards):
         manifest[name] = _shard_digest(root / name)
     if not manifest:
         raise ValueError(f"No checkpoint metadata found in {root}. Set an explicit weights digest.")
     return hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
+
+
+def draft_cache_identity(identity):
+    """Bind the raw target and draft weight generations before fingerprinting their layout."""
+    identity = dict(identity)
+    for field, key, is_draft in (
+        ("model_path", "weights_digest", False),
+        ("speculative_draft_model_path", "draft_weights_digest", True),
+    ):
+        generation = weights_digest(identity.get(field), draft=is_draft)
+        if generation is not None:
+            identity[key] = generation
+    if "model_path" in identity:
+        model_path, revision = resolve_canonical_model_identity(
+            identity["model_path"],
+            identity.get("revision"),
+            weights_digest_str=identity.get("weights_digest"),
+        )
+        if model_path != identity["model_path"] or revision != identity.get("revision"):
+            identity.update(model_path=model_path, revision=revision)
+    return identity

@@ -12,7 +12,7 @@ import hashlib
 import json
 
 
-from flexkv.integration.sglang.weights_identity import weights_digest
+from flexkv.integration.sglang.weights_identity import draft_cache_identity
 
 
 def _normalize_pool_dtype(dtype) -> str | None:
@@ -221,17 +221,9 @@ def build_draft_cache_plan(*, target_pool, draft_pools, target_layers, page_size
     target_device = full[0]["buffers"][0].device
     if any(b.device != target_device for group in full + swa for b in group["buffers"]):
         raise ValueError("Draft and target buffers must belong to the same rank device")
-    identity = dict(identity)
-    for field, key, is_draft in (
-        ("model_path", "weights_digest", False),
-        ("speculative_draft_model_path", "draft_weights_digest", True),
-    ):
-        generation = weights_digest(identity.get(field), draft=is_draft)
-        if generation is not None:
-            identity[key] = generation
     description = {
         "version": 1,
-        "identity": identity,
+        "identity": draft_cache_identity(identity),
         "target_layers": target_layers,
         "transfer_layers": tail,
         "full": [],

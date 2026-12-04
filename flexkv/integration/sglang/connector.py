@@ -65,6 +65,11 @@ from flexkv.common.request import KVResponseStatus
 from flexkv.common.storage import KVCacheLayout, KVCacheLayoutType
 from flexkv.common.type import MatchResultAccel, PutTokenRange, PreparedStoreMatch, StoreMatch
 from flexkv.integration.config import FlexKVConfig
+from flexkv.integration.sglang.direct_l3_publisher import (
+    DEFAULT_PAGE_SIZE as _DIRECT_L3_PAGE_SIZE,
+    load_mooncake_store_config_and_settings,
+    pack_dsv4_indexer_full_pages as _pack_dsv4_indexer_full_pages,
+)
 from flexkv.prefetch.queued import QueuedPrefetchResult
 from flexkv.prefetch.recs import RECSPrefetchAdvisor, RECSPrefetchCandidate
 
@@ -94,10 +99,17 @@ def _recs_trace_writer(path, records, status):
                 except queue.Empty:
                     record = None
                 if record is not None:
-                    clean = lambda value: None if isinstance(value, float) and not math.isfinite(value) else value
-                    values = [clean(value) for value in record[:-1]]
-                    values.append([dict(zip(_RECS_DECISION_KEYS, map(clean, item))) for item in record[-1]])
-                    stream.write(json.dumps(dict(zip(_RECS_TRACE_KEYS, values)), separators=(",", ":"), allow_nan=False) + "\n")
+                    def clean(value):
+                        return None if isinstance(value, float) and not math.isfinite(value) else value
+
+                    *values, decisions = record
+                    values = [clean(value) for value in values]
+                    values.append([
+                        dict(zip(_RECS_DECISION_KEYS, map(clean, item), strict=True))
+                        for item in decisions
+                    ])
+                    row = dict(zip(_RECS_TRACE_KEYS, values, strict=True))
+                    stream.write(json.dumps(row, separators=(",", ":"), allow_nan=False) + "\n")
                     count += 1
                 if count >= 32 or time.monotonic() >= deadline:
                     if count:
@@ -130,13 +142,6 @@ def _dsv4_layer_group_specs(groups) -> List[LayerGroupSpec]:
             )
         )
     return specs
-
-
-from flexkv.integration.sglang.direct_l3_publisher import (
-    DEFAULT_PAGE_SIZE as _DIRECT_L3_PAGE_SIZE,
-    load_mooncake_store_config_and_settings,
-    pack_dsv4_indexer_full_pages as _pack_dsv4_indexer_full_pages,
-)
 
 
 @dataclass
@@ -756,11 +761,9 @@ class FlexKVConnector:
         from flexkv.integration.sglang.direct_l3_publisher import (
             build_dsv4_full_groups,
             extract_pool_kv_dtype,
-            full_cache_format_namespace,
-            full_layout_fingerprint,
             resolve_kv_cache_dtype,
         )
-        from flexkv.integration.sglang.weights_identity import weights_digest
+        from flexkv.integration.sglang.dsv41_decode_l3_common import full_cache_identity
 
         resolved_dtype = resolve_kv_cache_dtype(
             extract_pool_kv_dtype(kvcache),
@@ -790,18 +793,8 @@ class FlexKVConnector:
                 exc,
             )
             return
-        model_path = getattr(server_args, "model_path", None)
-        generation = weights_digest(model_path)
-        fp = full_layout_fingerprint(
-            full_groups,
-            resolved_dtype,
-            page_size=self.page_size,
-            model_path=model_path,
-            revision=getattr(server_args, "revision", None),
-            weights_digest_str=generation,
-        )
-        self.cache_format_namespace = full_cache_format_namespace(
-            fp, weights_digest_str=generation
+        _, self.cache_format_namespace = full_cache_identity(
+            full_groups, resolved_dtype, server_args, target=kvcache, page_size=self.page_size
         )
         logger.info(
             "[FlexKV] FULL-only DSv4 cache format=%s (dtype=%s groups=%d)",

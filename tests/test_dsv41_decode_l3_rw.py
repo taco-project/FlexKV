@@ -136,11 +136,11 @@ def pool(prefill, device="cpu"):
 
 
 class Case:
-    def __init__(self, tmp_path, *, device="cpu", **options):
+    def __init__(self, tmp_path, *, device="cpu", args=None, reader_args=None, **options):
         self.src, self.dst = pool(True, device), pool(False, device)
         self.source = PageLayout.full(_target_full_groups(self.src))
         self.target = PageLayout.full(_target_full_groups(self.dst))
-        self.args = SimpleNamespace(model_path="flash", revision="v1")
+        self.args = args or SimpleNamespace(model_path="flash", revision="v1")
         self.ns = try_compute_full_cache_namespace(self.src, "fp8_e4m3", self.args)
         self.tokens = np.arange(PAGE * 7, dtype=np.int64)
         self.store = MemoryStore()
@@ -149,7 +149,9 @@ class Case:
             **(dict(slot_bytes=7 * self.target.size, pod_lock_dir=str(tmp_path), wave_pages=2) | options),
         )
         self.reader = DecodeL3Reader(
-            self.target, self.ns, self.store._config, settings, client_factory=lambda cfg: self.store
+            self.target, self.ns if reader_args is None else try_compute_full_cache_namespace(
+                self.dst, "fp8_e4m3", reader_args
+            ), self.store._config, settings, client_factory=lambda cfg: self.store
         )
 
     def seed(self, namespace=None, salt="tenant"):
@@ -300,7 +302,8 @@ def test_failed_mooncake_initialization_is_retried(mooncake_sdk, failure):
     assert abandoned() is None
     assert not mooncake_store_utils._shared_stores
     client = MooncakeStoreClient(cfg)
-    assert MooncakeStoreClient(cfg)._store is client._store is mooncake_sdk.instances[-1]
+    instances = mooncake_sdk.instances
+    assert MooncakeStoreClient(cfg)._store is client._store is instances[len(instances) - 1]
     assert mooncake_sdk.setup.call_count == 2
     assert MooncakeStoreClient.check_server.call_count == (1 if failure == "setup" else 2)
     assert MooncakeStoreClient.warm_up.call_count == (2 if failure == "warm_up" else 1)
@@ -704,8 +707,13 @@ def cpu_writer(monkeypatch, tmp_path):
     monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
     monkeypatch.setattr(DecodeL3Writer, "_allocate_staging", cpu_staging)
     monkeypatch.setattr(DecodeL3Writer, "_prewarm_kernels", lambda self: None)
-    return lambda: DecodeL3Writer(scheduler, envs=envs, resolved_dtype="fp8_e4m3",
-                                  strip_thinking_cache=False, rank=0, ib_device="nic0")
+    def make(**model_args):
+        for name, value in model_args.items():
+            setattr(args, name, value)
+        return DecodeL3Writer(scheduler, envs=envs, resolved_dtype="fp8_e4m3",
+                              strip_thinking_cache=False, rank=0, ib_device="nic0")
+
+    return make
 
 
 @pytest.mark.parametrize("reader_first", [True, False])
@@ -801,7 +809,8 @@ def test_writer_prompt_probe_overlaps_put_and_close(mooncake_sdk, cpu_writer, mo
             release_put.set()
             release_probe.set()
             writer.close()
-    hit, hasher = prefix.probe.result(timeout=3)
+    status, hit, hasher = prefix.probe.result(timeout=3)
+    assert status == "hit"
     assert hit == 1 and hasher.digest() == int(prompt_hash)
     writer.probes._thread.join(timeout=3)
     assert not writer.probes._thread.is_alive()
@@ -881,7 +890,7 @@ def test_strict_close_drains_even_if_final_capture_fails(mooncake_sdk, cpu_write
     writer = cpu_writer()
     writer.strict = True
     writer.begin_step()
-    writer._step_captures.append(SimpleNamespace(slot=writer.free.get_nowait()))
+    writer._step_captures.append(SimpleNamespace(slot=writer.free.get_nowait(), prefix=Prefix([])))
     monkeypatch.setattr(writer, "_execute_capture_chunk", Mock(side_effect=ValueError("final capture failed")))
     with pytest.raises(RuntimeError, match="final capture failed"):
         writer.close()
@@ -1139,7 +1148,8 @@ def test_hole_truncates_even_if_later_page_arrives(cases, short):
     c = cases(wave_pages=4)
     keys = c.seed()
     if short:
-        c.store.data[keys[2]] = c.store.data[keys[2]][:-1]
+        data = c.store.data[keys[2]]
+        c.store.data[keys[2]] = data[:len(data) - 1]
     else:
         del c.store.data[keys[2]]
     assert c.submit((7, 1), 1)
@@ -1237,7 +1247,7 @@ def test_prefetch_cancel_holds_registration_and_slot(cases):
         assert c.reader.ready_end(1, 1, 0, 7) == 0
         assert not c.reader.cancel_and_poll_quiescent(1, 1)
         assert not c.submit((1, 2))
-        del req.origin_input_ids[-2:]
+        del req.origin_input_ids[len(req.origin_input_ids) - 2 :]
         req.origin_input_ids.extend([1, 2, 3, 4])
         assert len(req.origin_input_ids) == 7 * PAGE + 2
     finally:
@@ -2041,7 +2051,7 @@ def test_writer_hashes_prompt_snapshot_without_locking_request_array(session):
 
     def update(seed):
         assert state.prompt_seed_src is None
-        del prompt[-2:]
+        del prompt[len(prompt) - 2 :]
         prompt.extend([1, 2, 3, 4])
         hasher.update(seed)
 
@@ -2051,14 +2061,45 @@ def test_writer_hashes_prompt_snapshot_without_locking_request_array(session):
 
 
 @pytest.mark.parametrize("backfill", [False, True])
-def test_image_prefill_reader_writer_keys_and_full_payload(cases, monkeypatch, backfill):
+@pytest.mark.parametrize("canonical", [False, True])
+def test_image_prefill_reader_writer_keys_and_full_payload(
+    cases, monkeypatch, backfill, canonical, mooncake_sdk, cpu_writer
+):
+    from flexkv.common.hash_utils import gen_hashes
     from flexkv.integration.sglang import decode_l3_writer as writer_module
+    from flexkv.integration.sglang import direct_l3_publisher as publisher
+    from flexkv.integration.sglang.connector import FlexKVConnector
 
-    c = cases()
+    if canonical:
+        monkeypatch.setenv("FLEXKV_CANONICAL_MODEL_ID", "flash-release")
+        monkeypatch.setenv("FLEXKV_CANONICAL_MODEL_REVISION", "immutable-v1")
+        monkeypatch.delenv("SGLANG_MODEL_WEIGHTS_DIGEST", raising=False)
+    args = SimpleNamespace(model_path="prefill/flash" if canonical else "flash", revision=None if canonical else "v1")
+    decode_args = SimpleNamespace(**vars(args))
+    if canonical:
+        decode_args.model_path = "decode/flash"
+    c = cases(args=args, reader_args=decode_args)
+    connector = FlexKVConnector.__new__(FlexKVConnector)
+    connector.cache_format_namespace = None
+    connector._is_dsv4, connector._dsv4_layer_groups, connector._swa_kv_pool = True, [object()], None
+    connector.page_size = PAGE
+    config = SimpleNamespace(kv_cache_dtype="fp8_e4m3")
+    connector._maybe_bind_dsv4_full_only_namespace(c.src, config, args)
+    publisher_ns = publisher.try_compute_full_cache_namespace(c.src, "fp8_e4m3", args)
+    reader_ns = try_compute_full_cache_namespace(c.dst, "fp8_e4m3", decode_args)
+    identity_writer = cpu_writer(**vars(decode_args))
+    try:
+        writer_ns = identity_writer.cache_format_namespace
+    finally:
+        identity_writer.close()
+    assert connector.cache_format_namespace == publisher_ns == reader_ns == writer_ns == c.reader.namespace
     prompt = 5 * PAGE
     req = image_request(c.tokens[:prompt], (MM_PAD_SHIFT_VALUE, [(250, 270)]), (MM_PAD_MAX_VALUE, [(911, 1200)]))
     c.tokens[:prompt] = req.origin_input_ids
-    keys = c.seed()
+    keys = c.seed(connector.cache_format_namespace)
+    publisher_hasher = publisher.DirectL3Publisher.make_hasher(cache_namespace(publisher_ns, "model", "tenant"))
+    publisher_hashes = gen_hashes(c.tokens, PAGE, publisher_hasher)
+    assert keys == [build_key(int(h), PoolKind.KV) for h in publisher_hashes]
     reference = c.store.data.copy()
     assert c.reader.submit_prefetch(
         5, 1, req.origin_input_ids, 0, 5, extra_key="model", cache_salt="tenant", mm_candidate_tokens=311
@@ -2075,7 +2116,7 @@ def test_image_prefill_reader_writer_keys_and_full_payload(cases, monkeypatch, b
 
     writer = DecodeL3Writer.__new__(DecodeL3Writer)
     writer.backfill_prompt, writer.export_swa = backfill, False
-    writer.cache_format_namespace, writer.client = c.ns, c.store
+    writer.cache_format_namespace, writer.client = writer_ns, c.store
     writer.full, writer.swa = c.target, None
     writer.lock, writer.stats, writer.free = threading.Lock(), Counter(), queue.Queue()
     writer.free.put(0)
@@ -2691,7 +2732,10 @@ def test_wedged_get_immediately_trips_breaker_and_holds_open_until_unblocked(cas
     # Default failure_threshold=3 and host_slots=2: a single wedged batch_get past
     # prefetch_timeout_s must immediately trip the breaker so subsequent requests skip
     # via skip_disabled_or_breaker rather than consuming the remaining host slots.
-    c = cases(host_slots=2, prefetch_timeout_s=1.0, failure_threshold=3, cooldown_s=0.05)
+    c = cases(
+        host_slots=2, prefetch_timeout_s=1.0, failure_threshold=3,
+        cooldown_s=0.05, max_wedged_workers=0,
+    )
     c.seed()
     entered = threading.Event()
     release = threading.Event()
@@ -2748,3 +2792,13 @@ def test_batch_get_with_errors_flags_quarantined_peer_and_transport_codes():
     assert hits == [False]
     assert err is True
     store.unregister_buffer(buf)
+
+
+def test_full_identity_rejects_unqualified_canonical_checkpoint(monkeypatch):
+    monkeypatch.setenv("FLEXKV_CANONICAL_MODEL_ID", "shared")
+    monkeypatch.delenv("FLEXKV_CANONICAL_MODEL_REVISION", raising=False)
+    monkeypatch.delenv("SGLANG_MODEL_WEIGHTS_DIGEST", raising=False)
+    target = pool(False)
+    for path in ("model/a", "model/b"):
+        with pytest.raises(ValueError, match="FLEXKV_CANONICAL_MODEL_REVISION"):
+            try_compute_full_cache_namespace(target, "fp8_e4m3", SimpleNamespace(model_path=path, revision=None))
