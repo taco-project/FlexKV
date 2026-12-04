@@ -1609,8 +1609,9 @@ class FlexKVWorkerConnector:
                 "use_layerwise needs a model whose attention waits for every "
                 "layer it reads (wait_for_layer_load); this one does not. For "
                 "DeepSeek-V4.1 or DeepSeek-V3.2/GLM-5 apply the deepseek-v41- or "
-                "deepseek-v32-layerwise patch for your vLLM version in "
-                "examples/vllm_adaption/, otherwise set use_layerwise to false")
+                "deepseek-v32-layerwise patch in examples/vllm_adaption/ (on "
+                "vLLM main, adapt the 0.33.0 one), otherwise set use_layerwise "
+                "to false")
         pool = LayerwiseCounterPool(layer_names)
         swa = self.flexkv_config.vllm_kv_group and self.flexkv_config.vllm_kv_group.swa
         if swa is not None:

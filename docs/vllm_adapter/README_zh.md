@@ -6,7 +6,7 @@
 
 从 **vLLM v0.17.2rc0**（commit [`8cb24d3`](https://github.com/vllm-project/vllm/commit/8cb24d3aedb9f431fb15a636a3e11a00262f5991)）起，`FlexKVConnectorV1` 已内置于 vLLM，**无需再手动打 patch**。
 
-> **推荐做法**：安装 vLLM v0.17.2 ~ v0.28.x，或 v0.33.0、v0.34.1 并打上[对应 patch](#给-vllm-打-patch)。从 v0.29.0 起，内置 connector 已无法启动 FlexKV。
+> **推荐做法**：安装 vLLM v0.17.2 ~ v0.28.x，或 v0.33.0 并打上[对应 patch](#给-vllm-打-patch)，或使用 [`9b772c3`](https://github.com/vllm-project/vllm/commit/9b772c33503bedbe458bb9a3dc2a45ce93a0e21c) 及之后的 vLLM main。v0.29.0 起各 release 的内置 connector 无法启动 FlexKV，vLLM main 已通过 PR [#70788](https://github.com/vllm-project/vllm/pull/70788) 修复。
 
 ---
 
@@ -26,7 +26,7 @@
 - FlexKV >= `1.0.0`
 - vLLM `0.17.2` ~ `0.28.x`：内置 FlexKVConnectorV1，无需打 patch，直接使用
 - vLLM `0.33.0`：需给内置 FlexKVConnectorV1 打 patch，参见[给 vLLM 打 patch](#给-vllm-打-patch)
-- vLLM `0.34.1`（main [`d51a514`](https://github.com/vllm-project/vllm/commit/d51a5147112a31dfbed08cfa4b774c27c34ce90d)，nightly `0.34.1rc1.dev96`；不是 0.34.0）：需给内置 FlexKVConnectorV1 打 patch，参见[给 vLLM 打 patch](#给-vllm-打-patch)
+- vLLM main [`9b772c3`](https://github.com/vllm-project/vllm/commit/9b772c33503bedbe458bb9a3dc2a45ce93a0e21c) 及之后（PR [#70788](https://github.com/vllm-project/vllm/pull/70788)，nightly `0.35.0rc1.dev201` 及之后；尚未进入任何 release）：内置 FlexKVConnectorV1，无需打 patch
 
 ### 配置
 
@@ -62,9 +62,8 @@ export FLEXKV_ENABLE_RADIXSHMEM=1
 1. 安装 vLLM，所用版本需要时再打 patch（参见[给 vLLM 打 patch](#给-vllm-打-patch)）
 ```bash
 pip install 'vllm==0.33.0'
-# 或 0.34.1：其 patch 对应的 nightly wheel
-pip install 'vllm==0.34.1rc1.dev96+g249e65290' \
-    --extra-index-url https://wheels.vllm.ai/249e652909228b61bba2c409ca5ae6c84d236783
+# 或 vLLM main：9b772c3 及之后构建的 nightly wheel
+pip install -U --pre vllm --extra-index-url https://wheels.vllm.ai/nightly
 ```
 
 2. 安装 FlexKV
@@ -109,8 +108,8 @@ VLLM_USE_V1=1 python -m vllm.entrypoints.cli.main serve MODEL \
 
 必须设置 `use_layerwise=true`，使 vLLM 选择 PIECEWISE CUDA Graph 模式；
 逐层 eventfd 等待无法在完整 CUDA Graph 捕获/回放中正确执行。为保证安全，
-仅设置 `FLEXKV_ENABLE_LAYERWISE_TRANSFER=1` 会被 vLLM adapter 忽略。需打 vLLM 0.33.0
-或 0.34.1 的 patch。
+仅设置 `FLEXKV_ENABLE_LAYERWISE_TRANSFER=1` 会被 vLLM adapter 忽略。需使用 vLLM main，
+或打 vLLM 0.33.0 的 patch。
 
 当前仅对 GET/H2D 做逐层流水；PUT 仍是请求级异步。
 当前暂不支持 Context Parallel（`context_parallel_size > 1`），因为 vLLM
@@ -119,32 +118,30 @@ VLLM_USE_V1=1 python -m vllm.entrypoints.cli.main serve MODEL \
 不是直接 `DISK2D`。如果某一层在
 `FLEXKV_LAYERWISE_WAIT_TIMEOUT_S`（默认 `60` 秒）内未就绪，forward 会失败，
 而不是永久卡住。模型的 attention 必须在读每一层之前等待该层加载，否则 FlexKV
-拒绝启动；下列模型需再打 `examples/vllm_adaption/` 中对应 vLLM 0.33.0（`vllm_0_33_0-*`）
-或 0.34.1（`vllm_0_34_1-*`）的 patch：
+拒绝启动；下列模型需再打 `examples/vllm_adaption/` 中 vLLM 0.33.0 的 patch：
 
 | 模型 | patch |
 |---|---|
-| DeepSeek-V4.1 | `vllm_<版本>-deepseek-v41-layerwise.patch` |
-| DeepSeek-V3.2、GLM-5.x（`GlmMoeDsaForCausalLM`，如 GLM-5.3） | `vllm_<版本>-deepseek-v32-layerwise.patch` |
+| DeepSeek-V4.1 | `vllm_0_33_0-deepseek-v41-layerwise.patch` |
+| DeepSeek-V3.2、GLM-5.x（`GlmMoeDsaForCausalLM`，如 GLM-5.3） | `vllm_0_33_0-deepseek-v32-layerwise.patch` |
+
+vLLM main 一直在变，FlexKV 不提供它的 layer-wise patch；请参考 0.33.0 的 patch，在所用 main
+的模型代码中做同样的改动：attention 读某层 KV cache 之前，先调用 connector 的 `wait_for_layer_load`。
 
 ### 给 vLLM 打 patch
 
-请 apply 与 vLLM 版本对应的 patch：
-
-| vLLM 版本 | patch 文件 |
-|---|---|
-| 0.33.0 | `examples/vllm_adaption/vllm_0_33_0-flexkv-connector.patch` |
-| 0.34.1 | `examples/vllm_adaption/vllm_0_34_1-flexkv-connector.patch` |
+vLLM 0.33.0 需打 `examples/vllm_adaption/vllm_0_33_0-flexkv-connector.patch`；
+vLLM main 自 `9b772c3` 起已内置这些改动。
 
 ```bash
 cd vllm
-# 设置 FLEXKV_DIR，并选择与 vLLM 版本匹配的 patch。
-PATCH_FILE=vllm_0_34_1-flexkv-connector.patch
+# 先设置 FLEXKV_DIR。
+PATCH_FILE=vllm_0_33_0-flexkv-connector.patch
 git apply "$FLEXKV_DIR/examples/vllm_adaption/$PATCH_FILE"
 pip install -e .
 ```
 
-0.33.0 与 0.34.1 的 patch 让内置 connector 把 vLLM 的 `KVCacheConfig` 传给 FlexKV，
+0.33.0 的 patch 与 vLLM main 的内置 connector 一样，让 connector 把 vLLM 的 `KVCacheConfig` 传给 FlexKV，
 并转发缓存清空、sleep/wake 和逐层加载；还让 connector 支持 vLLM 的 hybrid KV cache
 manager（DeepSeek-V4.1 需要）。加 `--no-swa-bounded-replay` 时，FlexKV 还会在每个 prompt
 和每个回答的最后一个 block 边界处存下滑动窗口 KV，多轮对话的下一轮可以命中到上一轮回答的末尾；
@@ -155,7 +152,7 @@ Full KV 也要重新计算。FlexKV 配置中的 `swa.num_cpu_slots`（默认 10
 决定 CPU、SSD 层各保留多少份窗口。
 FlexKV 所存各层的 page 大小可以不同：所有 TP rank 的 page 相同时（MLA，或 vLLM 的
 `kv_tp_replicas` 如此判定），CPU/SSD block 只存一份；否则（如 head 被 TP 切分的
-GQA/MHA）每个 TP rank 各存一份。在 0.34.1 上，patch 还会关闭 vLLM 的 extensible
+GQA/MHA）每个 TP rank 各存一份。在 vLLM main 上，connector 还会关闭 vLLM 的 extensible
 KV cache，因为 FlexKV 的传输引擎经 CUDA IPC 打开 KV cache。patch 也可以直接打到已安装的
 wheel 上：
 ```bash
@@ -163,7 +160,7 @@ cd "$(python -c 'import os, vllm; print(os.path.dirname(os.path.dirname(vllm.__f
 git apply --include='vllm/*' "$FLEXKV_DIR/examples/vllm_adaption/$PATCH_FILE"
 ```
 
-打了 0.33.0 或 0.34.1 的 patch 后，FlexKV 加载失败会作为 failed receive 报给 vLLM，由 vLLM 按
+在 vLLM main 上或打了 0.33.0 的 patch 后，FlexKV 加载失败会作为 failed receive 报给 vLLM，由 vLLM 按
 `kv_load_failure_policy` 处理：默认（`"fail"`）该请求以错误结束；设为 `"recompute"`
 则 vLLM 不经 FlexKV 重算该请求。在 `--kv-transfer-config` 里设置，例如
 `'{"kv_connector":"FlexKVConnectorV1","kv_role":"kv_both","kv_load_failure_policy":"recompute"}'`。
