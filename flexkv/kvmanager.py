@@ -156,17 +156,20 @@ class KVManager:
 
     def shutdown(self) -> None:
         flexkv_logger.info("[FLEXKV] KVManager.shutdown begin.")
-        eviction_log_aggregator.flush()
         if self.server_client_mode:
-            if self.server_launch_mode == "external":
-                self.dp_client.unregister()
-            else:
-                self.dp_client.shutdown()
-                # Wait for the server process to exit after sending shutdown request
+            try:
+                eviction_log_aggregator.flush()
+                if self.server_launch_mode == "external":
+                    self.dp_client.unregister()
+                else:
+                    self.dp_client.shutdown()
+            finally:
+                self.dp_client.close()
                 if self.server_handle is not None:
                     self.server_handle.shutdown()
                     self.server_handle = None
         else:
+            eviction_log_aggregator.flush()
             self.kv_task_engine.shutdown()
 
         if self.owns_mps and not getattr(torch.version, "hip", None):

@@ -7,8 +7,7 @@ Covers:
   - Split PRESERVES the SWA on the suffix half (the half that still owns the
     original last page), rather than freeing it (I0/I4 — node-mount design).
 
-Requires a real flexkv.c_ext built with FLEXKV_ENABLE_P2P=1 (LocalRadixTree).
-Skips cleanly if the C extension or LocalRadixTree is unavailable.
+Requires the native radix tree and SWA bindings in flexkv.c_ext.
 """
 import numpy as np
 import pytest
@@ -42,7 +41,8 @@ def _insert(tree: c_ext.CRadixTreeIndex, token_ids: np.ndarray, base_block: int)
     """Insert a fresh sequence; return the new leaf CRadixNode."""
     num_blocks = len(token_ids) // TPB
     block_hashes = _block_hashes(token_ids)
-    phys = torch.arange(base_block, base_block + num_blocks, dtype=torch.int64)
+    matched = tree.match_prefix(block_hashes, num_blocks, False).num_matched_blocks
+    phys = torch.arange(base_block, base_block + num_blocks - matched, dtype=torch.int64)
     node = tree.insert(phys, block_hashes, num_blocks, -1, True)
     return node, block_hashes
 

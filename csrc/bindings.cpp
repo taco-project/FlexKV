@@ -1048,6 +1048,10 @@ PYBIND11_MODULE(c_ext, m) {
       .def("reset", &flexkv::CRadixTreeIndex::reset)
       .def("lock", &flexkv::CRadixTreeIndex::lock, py::arg("node"))
       .def("unlock", &flexkv::CRadixTreeIndex::unlock, py::arg("node"))
+      .def("unlock_and_prune", &flexkv::CRadixTreeIndex::unlock_and_prune, py::arg("node"))
+      .def("prune_aborted_prefix", &flexkv::CRadixTreeIndex::prune_aborted_prefix,
+           py::arg("block_hashes"), py::arg("num_blocks"))
+      .def("drain_pruned_blocks", &flexkv::CRadixTreeIndex::drain_pruned_blocks)
       .def("set_ready", &flexkv::CRadixTreeIndex::set_ready, py::arg("node"),
            py::arg("ready"), py::arg("ready_length"))
       .def("insert", &flexkv::CRadixTreeIndex::insert,

@@ -1,3 +1,4 @@
+from threading import Lock
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -5,7 +6,7 @@ import pytest
 from flexkv.common.config import CacheConfig, GLOBAL_CONFIG_FROM_ENV, ModelConfig
 from flexkv.kvmanager import KVManager
 from flexkv.server.client import KVDPClient
-from flexkv.server.request import UnregisterDPClientRequest
+from flexkv.server.request import Response, UnregisterDPClientRequest
 from flexkv.server.server import KVServer
 
 
@@ -22,7 +23,8 @@ def test_embedded_mode_preserves_server_owner_behavior(server_client_config):
     dp_client = MagicMock()
 
     with patch("flexkv.kvmanager.KVServer.create_server", return_value=server_handle) as create_server, \
-         patch("flexkv.kvmanager.KVDPClient", return_value=dp_client):
+         patch("flexkv.kvmanager.KVDPClient", return_value=dp_client), \
+         patch("flexkv.kvmanager.subprocess.run"):
         manager = KVManager(model_config, cache_config, dp_client_id=0)
         manager.start()
         manager.shutdown()
@@ -31,6 +33,7 @@ def test_embedded_mode_preserves_server_owner_behavior(server_client_config):
     dp_client.start_server_and_register.assert_called_once()
     dp_client.shutdown.assert_called_once()
     dp_client.unregister.assert_not_called()
+    dp_client.close.assert_called_once()
     server_handle.shutdown.assert_called_once()
 
 
@@ -53,6 +56,7 @@ def test_external_mode_never_starts_or_stops_shared_server(
     dp_client.start_server_and_register.assert_called_once()
     dp_client.unregister.assert_called_once()
     dp_client.shutdown.assert_not_called()
+    dp_client.close.assert_called_once()
 
 
 def test_external_mode_requires_server_client_mode(monkeypatch):
@@ -66,13 +70,21 @@ def test_external_mode_requires_server_client_mode(monkeypatch):
 def test_unregister_request_does_not_use_global_shutdown():
     client = object.__new__(KVDPClient)
     client.dp_client_id = 7
-    client.send_to_server = MagicMock()
+    client._registration = (3, "test-instance")
+    client._closed = False
+    client._send_lock = Lock()
+    client._registration_lock = Lock()
+    client._task_id_lock = Lock()
+    client._call_rpc = MagicMock(return_value=Response(dp_client_id=7))
 
     client.unregister()
 
-    request = client.send_to_server.send_pyobj.call_args.args[0]
+    request, operation = client._call_rpc.call_args.args
     assert isinstance(request, UnregisterDPClientRequest)
     assert request.dp_client_id == 7
+    assert operation == "unregister"
+    assert client._registration == (0, "")
+    assert client._call_rpc.call_args.kwargs["timeout_ms"] > 0
 
 
 def test_server_unregisters_only_the_requesting_client():

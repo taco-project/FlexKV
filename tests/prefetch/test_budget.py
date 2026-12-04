@@ -1,6 +1,7 @@
 """Automatic pool budget and production planner/engine wiring, without native DMA."""
 
 import ast
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from copy import copy
 from dataclasses import dataclass, fields
@@ -151,7 +152,8 @@ def test_task_engine_initializes_the_real_planner_with_automatic_budget(geometry
                and n.name == "KVTaskEngine")
     cls.body = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "__init__"]
     scope = dict(KVTaskManager=Base, FlexKVTracer=lambda: NS(trace_config=lambda *a, **kw: None),
-                 get_global_collector=lambda: None, os=os, threading=threading, SimpleNamespace=NS)
+                 get_global_collector=lambda: None, os=os, threading=threading, SimpleNamespace=NS,
+                 OrderedDict=OrderedDict)
     engine_type = execute([cls], path, scope)["KVTaskEngine"]
     engine = engine_type(model, cache)
     try:
