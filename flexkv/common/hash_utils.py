@@ -30,25 +30,42 @@ def _as_c_tensor_no_warn(array: np.ndarray) -> torch.Tensor:
     return torch.frombuffer(buf, dtype=torch_dtype).view(array.shape)
 
 
-def get_hash_size() -> int:
-    from flexkv import c_ext
+@lru_cache(maxsize=1)
+def _native_hash_module():
+    from importlib import import_module
 
-    return int(c_ext.get_hash_size())
+    try:
+        return import_module("flexkv.c_ext")
+    except ModuleNotFoundError as exc:
+        if exc.name != "flexkv.c_ext":
+            raise
+        return None
+
+
+def get_hash_size() -> int:
+    native = _native_hash_module()
+    return int(native.get_hash_size()) if native is not None else 8
 
 class Hasher:
     def __init__(self) -> None:
-        from flexkv import c_ext
+        native = _native_hash_module()
+        self.native = native is not None
+        if self.native:
+            self.hasher = native.Hasher()
+        else:
+            # CPU-only SDK: identical XXH64(seed=0) over int64 token bytes.
+            from xxhash import xxh64
 
-        self.hasher = c_ext.Hasher()
+            self.hasher = xxh64(seed=0)
 
     def reset(self) -> None:
         self.hasher.reset()
 
     def update(self, array: np.ndarray) -> None:
-        self.hasher.update(_as_c_tensor_no_warn(array))
+        self.hasher.update(_as_c_tensor_no_warn(array) if self.native else np.ascontiguousarray(array))
 
     def digest(self) -> HashType:
-        return HashType(self.hasher.digest())
+        return HashType(self.hasher.digest() if self.native else self.hasher.intdigest())
 
 @lru_cache(maxsize=1)
 def _shared_hasher() -> Hasher:
@@ -81,11 +98,15 @@ def _gen_hashes_nogil():
     return gen_hashes_nogil
 
 def gen_hashes(token_ids: np.ndarray, tokens_per_block: int, hasher: Optional[Hasher] = None) -> np.ndarray:
-    from flexkv import c_ext
-
+    c_ext = _native_hash_module()
     block_hashes = np.zeros(token_ids.size // tokens_per_block, dtype=np.uint64)
     if hasher is None:
         hasher = Hasher()
+    if c_ext is None:
+        for i in range(len(block_hashes)):
+            hasher.update(token_ids[i * tokens_per_block:(i + 1) * tokens_per_block])
+            block_hashes[i] = hasher.digest()
+        return block_hashes
     t_in = _as_c_tensor_no_warn(token_ids)
     hash_blocks = (
         _gen_hashes_nogil()

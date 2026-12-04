@@ -40,6 +40,7 @@ from flexkv.integration.sglang.draft_cache import (
     _group,
     _normalize_pool_dtype,
 )
+from flexkv.integration.sglang.weights_identity import weights_digest
 
 logger = logging.getLogger(__name__)
 
@@ -175,6 +176,7 @@ def full_layout_fingerprint(
     page_size: int = DEFAULT_PAGE_SIZE,
     model_path: str | None = None,
     revision: str | None = None,
+    weights_digest_str: str | None = None,
 ) -> str:
     """Compute a deterministic 16-hex digest covering model identity and physical FULL layout."""
     canon_dtype = resolve_kv_cache_dtype(resolved_dtype)
@@ -206,12 +208,20 @@ def full_layout_fingerprint(
             if g is not None
         ],
     }
+    generation = weights_digest(model_path) if weights_digest_str is None else weights_digest_str
+    if generation is not None:
+        payload["weights_digest"] = generation
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()[:16]
 
 
-def full_cache_format_namespace(fingerprint: str) -> str:
-    return FULL_CACHE_NAMESPACE_PREFIX + fingerprint
+def full_cache_format_namespace(
+    fingerprint: str, *, weights_digest_str: str | None = None
+) -> str:
+    namespace = FULL_CACHE_NAMESPACE_PREFIX + fingerprint
+    if weights_digest_str is not None:
+        namespace += ":weights:" + hashlib.sha256(weights_digest_str.encode()).hexdigest()
+    return namespace
 
 
 def try_compute_full_cache_namespace(
@@ -239,16 +249,20 @@ def try_compute_full_cache_namespace(
             page_size=page_size,
             allow_request_window=allow_request_window,
         )
-        fp = full_layout_fingerprint(
-            full_groups,
-            canon_dtype,
-            page_size=page_size,
-            model_path=getattr(args, "model_path", None),
-            revision=getattr(args, "revision", None),
-        )
     except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
         return None
-    return full_cache_format_namespace(fp)
+    model_path = getattr(args, "model_path", None)
+    # A malformed checkpoint must never fall back to writing unversioned KV.
+    generation = weights_digest(model_path)
+    fp = full_layout_fingerprint(
+        full_groups,
+        canon_dtype,
+        page_size=page_size,
+        model_path=model_path,
+        revision=getattr(args, "revision", None),
+        weights_digest_str=generation,
+    )
+    return full_cache_format_namespace(fp, weights_digest_str=generation)
 
 
 def load_mooncake_store_config_and_settings() -> tuple[MooncakeStoreConfig, dict]:
@@ -335,7 +349,7 @@ def _align_up(value: int, alignment: int = 256) -> int:
 class _DaemonProbeWorker:
     """Single-daemon-thread executor without ThreadPoolExecutor's blocking atexit join."""
 
-    def __init__(self, name: str = "decode-l3-prefix") -> None:
+    def __init__(self, name: str = "decode-l3-prefix", *, auto_start: bool = True) -> None:
         self._queue: queue.Queue[
             tuple[Future, Callable[..., Any], tuple[Any, ...]] | None
         ] = queue.Queue()
@@ -343,7 +357,12 @@ class _DaemonProbeWorker:
         self._closed = False
         self.drained = Future()
         self._thread = threading.Thread(target=self._run, daemon=True, name=name)
-        self._thread.start()
+        if auto_start:
+            self._thread.start()
+
+    def start(self) -> None:
+        if self._thread.ident is None:
+            self._thread.start()
 
     def submit(self, fn: Callable[..., Any], *args: Any) -> Future:
         with self._lock:
@@ -354,34 +373,45 @@ class _DaemonProbeWorker:
             return fut
 
     def shutdown(self, wait: bool = False, cancel_futures: bool = True) -> None:
+        cancelled = []
         with self._lock:
-            if not self._closed:
-                self._closed = True
-                if cancel_futures:
-                    while True:
-                        try:
-                            item = self._queue.get_nowait()
-                        except queue.Empty:
-                            break
-                        if item is not None:
-                            item[0].cancel()
+            if cancel_futures:
+                while True:
+                    try:
+                        item = self._queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if item is not None:
+                        cancelled.append(item[0])
+            if not self._closed or cancel_futures:
                 self._queue.put(None)
+            self._closed = True
+        for future in cancelled:
+            future.cancel()
         if wait and self._thread.ident is not None:
             self._thread.join()
 
     def _run(self) -> None:
-        while True:
-            item = self._queue.get()
-            if item is None:
+        try:
+            while True:
+                item = self._queue.get()
+                if item is None:
+                    return
+                fut, fn, args = item
+                if not fut.set_running_or_notify_cancel():
+                    continue
+                try:
+                    result = fn(*args)
+                except BaseException as exc:
+                    fut.set_exception(exc)
+                    if not isinstance(exc, Exception):
+                        return
+                else:
+                    fut.set_result(result)
+        finally:
+            self.shutdown(wait=False, cancel_futures=True)
+            if not self.drained.done():
                 self.drained.set_result(None)
-                return
-            fut, fn, args = item
-            if not fut.set_running_or_notify_cancel():
-                continue
-            try:
-                fut.set_result(fn(*args))
-            except BaseException as exc:
-                fut.set_exception(exc)
 
 
 def _batch_exists(client, keys: list[str]) -> list[int]:

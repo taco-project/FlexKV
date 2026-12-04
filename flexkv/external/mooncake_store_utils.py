@@ -217,10 +217,15 @@ class MooncakeStoreConfig:
     # padding. Zero preserves unbounded batching for existing deployments.
     # Budget aggregate concurrent clients separately in the provider pool.
     max_get_batch_bytes: int = 0
+    # Optional per-client Get concurrency override (1..8). Zero falls back to
+    # $FLEXKV_MOONCAKE_GET_CONCURRENCY (default 1).
+    get_concurrency: int = 0
 
     def __post_init__(self) -> None:
         if self.max_get_batch_bytes < 0:
             raise ValueError("max_get_batch_bytes must be nonnegative")
+        if not 0 <= self.get_concurrency <= 8:
+            raise ValueError("get_concurrency must be 0 or in [1, 8]")
 
     @classmethod
     def from_file(
@@ -282,6 +287,24 @@ class MooncakeStoreConfig:
 # ---------------------------------------------------------------------------
 # Client
 # ---------------------------------------------------------------------------
+
+
+# Mooncake C++ ErrorCode values that represent benign cache miss / eviction
+# rather than a transport, RPC, etcd, or engine fault (see mooncake-store/include/types.h).
+_MOONCAKE_GET_MISS_CODES = frozenset({
+    -703,   # REPLICA_IS_NOT_READY
+    -704,   # OBJECT_NOT_FOUND
+    -707,   # LEASE_EXPIRED
+    -710,   # REPLICA_NOT_FOUND
+    -712,   # REPLICA_IS_GONE
+    -713,   # REPLICA_NOT_IN_LOCAL_MEMORY
+    -1100,  # FILE_NOT_FOUND
+})
+
+
+def _is_mooncake_get_transport_error(actual: int, expected: int) -> bool:
+    """Return True when a raw batch_get_into code indicates a transport/store error or short read."""
+    return actual != expected and actual not in _MOONCAKE_GET_MISS_CODES
 
 
 def _default_metadata_timeout_s() -> float:
@@ -553,7 +576,11 @@ class MooncakeStoreClient:
         if self._bw_limit_bps > 0:
             self._bw_next_free_ts = 0.0
             self._bw_lock = threading.Lock()
-        concurrency = int(os.getenv("FLEXKV_MOONCAKE_GET_CONCURRENCY", "1"))
+        concurrency = (
+            config.get_concurrency
+            if getattr(config, "get_concurrency", 0) > 0
+            else int(os.getenv("FLEXKV_MOONCAKE_GET_CONCURRENCY", "1"))
+        )
         if not 1 <= concurrency <= 8:
             raise ValueError("FLEXKV_MOONCAKE_GET_CONCURRENCY must be in [1, 8]")
         self._get_concurrency = 1 if query_only else concurrency
@@ -1365,8 +1392,18 @@ class MooncakeStoreClient:
     def batch_get(
         self, key_strs: List[str], buffer_ptrs: List[int], buffer_sizes: List[int]
     ) -> List[bool]:
+        results, _ = self.batch_get_with_errors(key_strs, buffer_ptrs, buffer_sizes)
+        return results
+
+    def batch_get_with_errors(
+        self, key_strs: List[str], buffer_ptrs: List[int], buffer_sizes: List[int]
+    ) -> Tuple[List[bool], bool]:
+        """Like ``batch_get``, plus a bool flagging non-miss transport/store errors or peer fail-open."""
         self._ensure_setup()
-        results = self._batch_get_bounded(key_strs, buffer_ptrs, buffer_sizes)
+        error_flag = [False]
+        results = self._batch_get_bounded(
+            key_strs, buffer_ptrs, buffer_sizes, error_flag=error_flag
+        )
         if self._bw_limit_bps > 0:
             if not self._query_only:
                 total_bytes = sum(size for size, ok in zip(buffer_sizes, results) if ok)
@@ -1379,10 +1416,15 @@ class MooncakeStoreClient:
                         sleep_s = target - time.monotonic()
                     if sleep_s > 0:
                         time.sleep(sleep_s)
-        return results
+        return results, error_flag[0]
 
     def _batch_get_bounded(
-        self, key_strs: List[str], buffer_ptrs: List[int], buffer_sizes: List[int]
+        self,
+        key_strs: List[str],
+        buffer_ptrs: List[int],
+        buffer_sizes: List[int],
+        *,
+        error_flag: Optional[List[bool]] = None,
     ) -> List[bool]:
         """Bounded reads with ordered byte-exact results and fault-only peer isolation.
 
@@ -1420,6 +1462,8 @@ class MooncakeStoreClient:
                 if healthy_outer == 0:
                     break
                 if self._active_outer_gets >= max_outer and self._escaped_outer_gets >= max_outer:
+                    if error_flag is not None:
+                        error_flag[0] = True
                     return [False] * len(key_strs)
                 now_ns = time.perf_counter_ns() if suspect_ns > 0 else 0
                 earliest_due = self._promote_stuck_calls_locked(now_ns) if now_ns else None
@@ -1448,11 +1492,26 @@ class MooncakeStoreClient:
                 now_ns = time.perf_counter_ns()
                 if self._refresh_peer_fault_state(now_ns):
                     return self._batch_get_peer_isolated(
-                        key_strs, buffer_ptrs, buffer_sizes, costs, limit, now_ns, outer_id
+                        key_strs,
+                        buffer_ptrs,
+                        buffer_sizes,
+                        costs,
+                        limit,
+                        now_ns,
+                        outer_id,
+                        error_flag=error_flag,
                     )
 
             if self._get_executor is not None:
-                return self._parallel_get(key_strs, buffer_ptrs, buffer_sizes, costs, limit, outer_id)
+                return self._parallel_get(
+                    key_strs,
+                    buffer_ptrs,
+                    buffer_sizes,
+                    costs,
+                    limit,
+                    outer_id,
+                    error_flag=error_flag,
+                )
             enforce_budget = self._escaped_get_calls > 0
             eff_limit = (
                 (min(limit, max_bytes) if limit else max_bytes)
@@ -1467,6 +1526,8 @@ class MooncakeStoreClient:
                     cost += costs[end]
                     end += 1
                 if end == start:
+                    if error_flag is not None:
+                        error_flag[0] = True
                     return [False] * len(key_strs)
                 batches.append((start, end, cost))
                 start = end
@@ -1482,9 +1543,15 @@ class MooncakeStoreClient:
                 )
                 if len(raw) != end - begin:
                     raise RuntimeError("Mooncake Get result count does not match request")
+                expected_sizes = buffer_sizes[begin:end]
+                if error_flag is not None and any(
+                    _is_mooncake_get_transport_error(actual, expected)
+                    for actual, expected in zip(raw, expected_sizes, strict=True)
+                ):
+                    error_flag[0] = True
                 results.extend(
                     actual == expected
-                    for actual, expected in zip(raw, buffer_sizes[begin:end], strict=True)
+                    for actual, expected in zip(raw, expected_sizes, strict=True)
                 )
             return results
         finally:
@@ -1504,11 +1571,15 @@ class MooncakeStoreClient:
         limit: int,
         now_ns: int,
         outer_id: int,
+        *,
+        error_flag: Optional[List[bool]] = None,
     ) -> List[bool]:
         peer_map = self._lookup_key_peers(keys)
         if peer_map is None:
             # Fault state is active and Master replica metadata is unreachable:
             # fail open so callers never enter blind C++ Get on a dead peer/Master.
+            if error_flag is not None:
+                error_flag[0] = True
             return [False] * len(keys)
         cond = self._ensure_get_state()
         with cond:
@@ -1527,9 +1598,15 @@ class MooncakeStoreClient:
             # For multi-replica keys, also skip if any replica is suspect because
             # batch_get_into cannot pin a healthy replica and would bypass the
             # single-peer suspect probe cap.
-            if not peers or any(p in quarantined for p in peers):
+            if not peers:
+                continue
+            if any(p in quarantined for p in peers):
+                if error_flag is not None:
+                    error_flag[0] = True
                 continue
             if len(peers) > 1 and any(p in suspect for p in peers):
+                if error_flag is not None:
+                    error_flag[0] = True
                 continue
             group_key = peers[0] if len(peers) == 1 else ""
             peer_groups.setdefault(group_key, []).append(idx)
@@ -1554,11 +1631,15 @@ class MooncakeStoreClient:
                 with cond:
                     self._prune_peer_ttl_locked(time.perf_counter_ns())
                     if peer in self._quarantined_peers:
+                        if error_flag is not None:
+                            error_flag[0] = True
                         continue
                     if peer in self._suspect_peers:
                         # Cap concurrent probes per suspect peer to 1 so a dead peer
                         # from an earlier mixed-peer batch cannot wedge multiple lanes.
                         if probing_map.get(peer, 0) >= 1:
+                            if error_flag is not None:
+                                error_flag[0] = True
                             continue
                         probing_map[peer] = 1
                         claimed_probe = True
@@ -1600,6 +1681,11 @@ class MooncakeStoreClient:
                         raise
                     if len(raw) != len(sub_idx):
                         raise RuntimeError("Mooncake Get result count does not match request")
+                    if error_flag is not None and any(
+                        _is_mooncake_get_transport_error(actual, expected)
+                        for actual, expected in zip(raw, sub_sizes, strict=True)
+                    ):
+                        error_flag[0] = True
                     sub_ok = [
                         actual == expected
                         for actual, expected in zip(raw, sub_sizes, strict=True)
@@ -1631,7 +1717,9 @@ class MooncakeStoreClient:
                         cond.notify_all()
         return results
 
-    def _parallel_get(self, keys, pointers, sizes, costs, limit, outer_id=0):
+    def _parallel_get(
+        self, keys, pointers, sizes, costs, limit, outer_id=0, *, error_flag: Optional[List[bool]] = None
+    ):
         if not keys:
             return []
         largest = max(costs)
@@ -1681,9 +1769,15 @@ class MooncakeStoreClient:
                     raw = future.result()
                     if len(raw) != end - begin:
                         raise RuntimeError("Mooncake Get result count does not match request")
+                    expected_sizes = sizes[begin:end]
+                    if error_flag is not None and any(
+                        _is_mooncake_get_transport_error(actual, expected)
+                        for actual, expected in zip(raw, expected_sizes, strict=True)
+                    ):
+                        error_flag[0] = True
                     results[begin:end] = [
                         actual == expected
-                        for actual, expected in zip(raw, sizes[begin:end], strict=True)
+                        for actual, expected in zip(raw, expected_sizes, strict=True)
                     ]
         except BaseException:
             # No accepted SDK writer may outlive a failed batch_get call.

@@ -109,6 +109,29 @@ def _recs_trace_writer(path, records, status):
         logger.exception("RECS trace writer failed for %s", path)
 
 
+def _dsv4_layer_group_specs(groups) -> List[LayerGroupSpec]:
+    specs = []
+    for group in groups:
+        sample = group["buffers"][0]
+        sub_page_size = group["sub_page_size"]
+        if sample.shape[1] % sub_page_size != 0:
+            raise RuntimeError(
+                f"FlexKV DSv4 group {group['name']!r} has page bytes "
+                f"{sample.shape[1]} not divisible by {sub_page_size}"
+            )
+        specs.append(
+            LayerGroupSpec(
+                num_layers=len(group["layer_ids"]),
+                num_kv_heads=1,
+                head_size=sample.shape[1] // sub_page_size,
+                layer_indices=list(group["layer_ids"]),
+                compress_ratio=group["ratio"],
+                dtype=group["dtype"],
+            )
+        )
+    return specs
+
+
 from flexkv.integration.sglang.direct_l3_publisher import (
     DEFAULT_PAGE_SIZE as _DIRECT_L3_PAGE_SIZE,
     load_mooncake_store_config_and_settings,
@@ -679,19 +702,35 @@ class FlexKVConnector:
             return
         mode = getattr(server_args, "disaggregation_mode", None)
         mode = getattr(mode, "value", mode)
-        enabled = os.getenv("SGLANG_DSV41_DECODE_L3", "1" if mode == "decode" else "0")
-        if mode not in ("decode", "null") or enabled.strip().lower() not in {"true", "1", "yes", "y"}:
+        write_enabled = os.getenv("SGLANG_DSV41_DECODE_L3", "1" if mode == "decode" else "0")
+        pull_enabled = os.getenv("SGLANG_DSV41_DECODE_L3_PULL", "0")
+        truthy = {"true", "1", "yes", "y"}
+        if mode not in ("decode", "null") or (
+            write_enabled.strip().lower() not in truthy
+            and pull_enabled.strip().lower() not in truthy
+        ):
             return
 
         from flexkv.external.mooncake_store_utils import (
             MooncakeStoreClient, MooncakeStoreConfig, _canonical_master_addr,
+        )
+        from flexkv.integration.sglang.direct_l3_publisher import (
+            load_mooncake_store_config_and_settings as _default_load_store_config,
+        )
+        from flexkv.integration.sglang.dsv41_decode_l3_common import (
+            _load_store_config_and_settings,
         )
         try:
             query_config = MooncakeStoreConfig.from_file(self.cache_config)
             query_master = _canonical_master_addr(query_config.master_addr)
             if not query_master.startswith("etcd://"):
                 return
-            publisher_config, _ = load_mooncake_store_config_and_settings()
+            if load_mooncake_store_config_and_settings is _default_load_store_config:
+                local_rank = getattr(getattr(self, "rank_info", None), "local_rank", 0)
+                ib_device = getattr(server_args, "disaggregation_ib_device", None)
+                publisher_config, _ = _load_store_config_and_settings(local_rank, ib_device)
+            else:
+                publisher_config, _ = load_mooncake_store_config_and_settings()
             if query_master == _canonical_master_addr(publisher_config.master_addr):
                 owner = MooncakeStoreClient(publisher_config)
                 # This wrapper only owns the store. Each consumer has its own GET workers.
@@ -721,6 +760,7 @@ class FlexKVConnector:
             full_layout_fingerprint,
             resolve_kv_cache_dtype,
         )
+        from flexkv.integration.sglang.weights_identity import weights_digest
 
         resolved_dtype = resolve_kv_cache_dtype(
             extract_pool_kv_dtype(kvcache),
@@ -742,13 +782,6 @@ class FlexKVConnector:
                 page_size=self.page_size,
                 allow_request_window=True,
             )
-            fp = full_layout_fingerprint(
-                full_groups,
-                resolved_dtype,
-                page_size=self.page_size,
-                model_path=getattr(server_args, "model_path", None),
-                revision=getattr(server_args, "revision", None),
-            )
         except (AttributeError, KeyError, RuntimeError, TypeError, ValueError) as exc:
             logger.warning(
                 "[FlexKV] Failed to bind FULL-only DSv4 cache_format_namespace "
@@ -757,7 +790,19 @@ class FlexKVConnector:
                 exc,
             )
             return
-        self.cache_format_namespace = full_cache_format_namespace(fp)
+        model_path = getattr(server_args, "model_path", None)
+        generation = weights_digest(model_path)
+        fp = full_layout_fingerprint(
+            full_groups,
+            resolved_dtype,
+            page_size=self.page_size,
+            model_path=model_path,
+            revision=getattr(server_args, "revision", None),
+            weights_digest_str=generation,
+        )
+        self.cache_format_namespace = full_cache_format_namespace(
+            fp, weights_digest_str=generation
+        )
         logger.info(
             "[FlexKV] FULL-only DSv4 cache format=%s (dtype=%s groups=%d)",
             self.cache_format_namespace,
@@ -4184,26 +4229,7 @@ class FlexKVConnector:
         )
 
     def _build_dsv4_layer_group_specs(self) -> List[LayerGroupSpec]:
-        specs = []
-        for group in self._dsv4_layer_groups:
-            sample = group["buffers"][0]
-            sub_page_size = group["sub_page_size"]
-            if sample.shape[1] % sub_page_size != 0:
-                raise RuntimeError(
-                    f"FlexKV DSv4 group {group['name']!r} has page bytes "
-                    f"{sample.shape[1]} not divisible by {sub_page_size}"
-                )
-            specs.append(
-                LayerGroupSpec(
-                    num_layers=len(group["layer_ids"]),
-                    num_kv_heads=1,
-                    head_size=sample.shape[1] // sub_page_size,
-                    layer_indices=list(group["layer_ids"]),
-                    compress_ratio=group["ratio"],
-                    dtype=group["dtype"],
-                )
-            )
-        return specs
+        return _dsv4_layer_group_specs(self._dsv4_layer_groups)
 
     def _build_indexer_layer_group_specs(
         self,
