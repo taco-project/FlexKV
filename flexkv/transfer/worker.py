@@ -4938,12 +4938,12 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
                 flexkv_logger.warning(f"Mooncake-store batch put partially failed: {put_results}")
             return put_results, False
         elif transfer_type == TransferType.REMOTE2H:
-            read_with_errors = getattr(self.mooncake_client, "batch_get_with_errors", None)
-            if read_with_errors is None:
+            if hasattr(type(self.mooncake_client), "batch_get_with_errors"):
+                get_results, transport_error = self.mooncake_client.batch_get_with_errors(
+                    keys, cpu_ptrs, block_sizes)
+            else:
                 get_results = self.mooncake_client.batch_get(keys, cpu_ptrs, block_sizes)
                 transport_error = True  # This client cannot attest that a failed block was a miss.
-            else:
-                get_results, transport_error = read_with_errors(keys, cpu_ptrs, block_sizes)
 
             if is_mooncake_fault_inject_enabled():
                 injected_results = inject_mooncake_fault(get_results, transfer_type)
