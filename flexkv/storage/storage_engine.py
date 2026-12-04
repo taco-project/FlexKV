@@ -224,7 +224,7 @@ class StorageEngine:
                 self._swa_cpu_layout = KVCacheLayout(
                     type=GLOBAL_CONFIG_FROM_ENV.cpu_layout_type,
                     num_layer=swa_cfg.num_swa_layers,
-                    num_block=swa_cfg.num_slots,
+                    num_block=swa_cfg.num_slots * swa_cfg.pages_per_slot,
                     tokens_per_block=swa_tokens_per_block,
                     num_head=1,
                     head_size=swa_cfg.bytes_per_token_per_layer,
@@ -258,7 +258,7 @@ class StorageEngine:
                 self._swa_ssd_layout = KVCacheLayout(
                     type=GLOBAL_CONFIG_FROM_ENV.ssd_layout_type,
                     num_layer=swa_cfg.num_swa_layers,
-                    num_block=swa_cfg.num_ssd_slots,
+                    num_block=swa_cfg.num_ssd_slots * swa_cfg.pages_per_slot,
                     tokens_per_block=swa_tokens_per_block,
                     num_head=1,
                     head_size=swa_cfg.bytes_per_token_per_layer,
@@ -295,7 +295,7 @@ class StorageEngine:
                     self._swa_remote_layout = KVCacheLayout(
                         type=GLOBAL_CONFIG_FROM_ENV.remote_layout_type,
                         num_layer=swa_cfg.num_swa_layers,
-                        num_block=swa_cfg.num_remote_slots,
+                        num_block=swa_cfg.num_remote_slots * swa_cfg.pages_per_slot,
                         tokens_per_block=swa_tokens_per_block,
                     num_head=1,
                     head_size=swa_cfg.bytes_per_token_per_layer,
@@ -329,11 +329,12 @@ class StorageEngine:
         """CPU pool from the radix-server's SlotStore (radixshmem mode).
 
         The FULL pool backs the main KV blocks, the SWA pool the SWA pages; a
-        slot is one block, so the pool viewed as a tensor has exactly the layout
-        FlexKV's own allocation would have had. Slot count and stride are
-        re-checked against ``layout`` here: a mismatch would otherwise become a
-        misaddressed transfer, not an error. Workers re-attach the pool by name
-        through the ``SlotStoreTensorHandle`` in ``worker_data``.
+        FULL slot is one block and an SWA slot ``pages_per_slot`` pages, so the
+        pool viewed as a tensor has exactly the layout FlexKV's own allocation
+        would have had. Slot count and stride are re-checked against ``layout``
+        here: a mismatch would otherwise become a misaddressed transfer, not an
+        error. Workers re-attach the pool by name through the
+        ``SlotStoreTensorHandle`` in ``worker_data``.
         """
         from radixshmem import ComponentType
         from flexkv.server.shm_radix_bootstrap import layout_block_bytes
@@ -345,8 +346,9 @@ class StorageEngine:
                 f"radix-server SlotStore {store.name} has no {kind.name} pool but the "
                 f"FlexKV configuration needs one")
         pool = store.pool(kind)
-        block_bytes = layout_block_bytes(layout, dtype)
-        if int(pool.num_slots) != int(layout.num_block):
+        pages = self._cache_config.swa.pages_per_slot if is_swa else 1
+        block_bytes = layout_block_bytes(layout, dtype) * pages
+        if int(pool.num_slots) * pages != int(layout.num_block):
             raise ValueError(
                 f"radix-server {kind.name} pool has {pool.num_slots} slots, FlexKV's CPU "
                 f"layout has {layout.num_block} blocks; the bootstrap and the TE disagree "
@@ -523,10 +525,18 @@ class StorageEngine:
             else:
                 if not cache_dir:
                     raise ValueError("cache_dir is required for SSD allocator")
-                server_recv_port = GLOBAL_CONFIG_FROM_ENV.server_recv_port
-                hash_value = hashlib.md5(server_recv_port.encode()).hexdigest()
-                rand_suffix = f"{hash_value[:6]}"
-                file_prefix = f"flexkv_ssdcache_{rand_suffix}"
+                marker = None
+                if GLOBAL_CONFIG_FROM_ENV.enable_radixshmem and GLOBAL_CONFIG_FROM_ENV.radixshmem_ssd_server_name:
+                    # Every FlexKV of the node maps the same files, which the SSD
+                    # index outlives (see shm_radix_bootstrap.claim_ssd_files).
+                    from flexkv.server.shm_radix_bootstrap import SSD_FILE_PREFIX, ssd_marker_path
+                    file_prefix = SSD_FILE_PREFIX
+                    marker = ssd_marker_path(cache_dir)
+                else:
+                    server_recv_port = GLOBAL_CONFIG_FROM_ENV.server_recv_port
+                    hash_value = hashlib.md5(server_recv_port.encode()).hexdigest()
+                    rand_suffix = f"{hash_value[:6]}"
+                    file_prefix = f"flexkv_ssdcache_{rand_suffix}"
                 # Physically separate each non-default pool's SSD cache files
                 # from the main-KV ones: without this, both share the same
                 # prefix (server_recv_port is identical in-process) and
@@ -540,7 +550,8 @@ class StorageEngine:
                     dtype=dtype,
                     cache_dir=cache_dir,
                     file_prefix=file_prefix,
-                    max_file_size_gb=max_file_size_gb
+                    max_file_size_gb=max_file_size_gb,
+                    marker=marker,
                 )
         elif device_type == DeviceType.REMOTE:
             file_path = kwargs.get('file_path')

@@ -18,18 +18,17 @@ between, say, what the D2H worker writes and what the SSD worker later reads
 back from the same CPU block.
 
 This module owns the formula once.  ``compile_host_regions`` returns the
-host-side (CPU or SSD) geometry, ``compile_gpu_regions`` the device side, and
-``compile_template`` pairs them into a ``TransferTemplate`` describing a whole
-edge.  Nothing here touches CUDA, a tensor handle, or a worker: it is pure
+host-side (CPU or SSD) geometry and ``compile_gpu_regions`` the device side.
+Nothing here touches CUDA, a tensor handle, or a worker: it is pure
 arithmetic over ``LayerGroupSpec`` + ``KVCacheLayout``, so it is testable
 without a GPU and reusable by any backend.
 """
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 import torch
 
-from flexkv.common.config import LayerGroupSpec, build_layer_member_map
+from flexkv.common.config import LayerGroupSpec
 from flexkv.common.storage import KVCacheLayout, KVCacheLayoutType
 
 
@@ -64,27 +63,6 @@ class GpuRegion:
     kv_stride: int
     block_stride: int
     layer_stride: int
-
-
-@dataclass(frozen=True)
-class TransferTemplate:
-    """One compiled edge: host geometry, device geometry, layer milestones.
-
-    ``layer_milestones[i]`` lists the ``(group_index, local_layer_id)`` members
-    that must land before original layer ``i`` is complete.  An original layer
-    with no cached state has an empty tuple, which a completion check must
-    treat as already satisfied rather than as never-satisfied.
-    """
-    host_regions: Tuple[HostRegion, ...]
-    gpu_regions: Tuple[GpuRegion, ...]
-    layer_milestones: Tuple[Tuple[Tuple[int, int], ...], ...]
-    # Total bytes one logical block occupies across every group. For
-    # BLOCKFIRST this equals the layout's block stride; kept here so callers
-    # can assert the two agree instead of trusting one of them.
-    total_span_bytes: int
-
-    def gpu_regions_for_device(self, device_index: int) -> Tuple[GpuRegion, ...]:
-        return tuple(r for r in self.gpu_regions if r.device_index == device_index)
 
 
 def group_dtype_size(group: LayerGroupSpec, default_dtype: torch.dtype) -> int:
@@ -240,6 +218,7 @@ def compile_gpu_regions(
         chunk = group_chunk_bytes(g, tokens_per_block, default_dtype)
         for d, layout in enumerate(gpu_layouts_per_group[gi]):
             measured = None
+            t = None
             if tensors_per_group_device is not None:
                 t = tensors_per_group_device[gi][d]
                 if t is not None:
@@ -250,6 +229,12 @@ def compile_gpu_regions(
                 kv_s = layout.get_kv_stride() * dtype_size
                 blk_s = layout.get_block_stride() * dtype_size
                 layer_s = layout.get_layer_stride() * dtype_size
+                if (t is not None and kv_dim == 1 and t.ndim >= 2
+                        and t.shape[0] == layout.num_block):
+                    # A single-region cache led by its block dim: blocks sit
+                    # where the framework put them, e.g. vLLM's block-outermost
+                    # layouts pack every layer's page of a block together.
+                    blk_s = t.stride(0) * t.element_size()
             regions.append(GpuRegion(
                 group_index=gi,
                 device_index=d,
@@ -260,58 +245,3 @@ def compile_gpu_regions(
                 layer_stride=layer_s,
             ))
     return tuple(regions)
-
-
-def compile_template(
-    layer_groups: Sequence[LayerGroupSpec],
-    host_layout: KVCacheLayout,
-    kv_dim: int,
-    default_dtype: torch.dtype,
-    num_original_layers: int,
-    *,
-    gpu_layouts_per_group: Optional[Sequence[Sequence[KVCacheLayout]]] = None,
-    tensors_per_group_device: Optional[Sequence[Sequence[Optional[torch.Tensor]]]] = None,
-    block_stride_bytes: Optional[int] = None,
-) -> TransferTemplate:
-    """Compile one edge's geometry.  Pure arithmetic; no CUDA, no handles."""
-    host_regions = compile_host_regions(
-        layer_groups, host_layout, kv_dim, default_dtype,
-        block_stride_bytes=block_stride_bytes,
-    )
-    if gpu_layouts_per_group is None:
-        gpu_regions: Tuple[GpuRegion, ...] = ()
-    else:
-        gpu_regions = compile_gpu_regions(
-            layer_groups, gpu_layouts_per_group, host_layout.tokens_per_block,
-            kv_dim, default_dtype,
-            tensors_per_group_device=tensors_per_group_device,
-        )
-    member_map = build_layer_member_map(list(layer_groups), num_original_layers)
-    return TransferTemplate(
-        host_regions=host_regions,
-        gpu_regions=gpu_regions,
-        layer_milestones=member_map.members,
-        total_span_bytes=sum(r.span_bytes for r in host_regions),
-    )
-
-
-def host_regions_as_group_params(
-    regions: Sequence[HostRegion],
-    key_prefix: str,
-) -> List[Dict[str, int]]:
-    """Adapter: HostRegion -> the ``{prefix}_kv_stride`` dicts workers use.
-
-    Exists so a worker can adopt the compiler without also rewriting the dict
-    keys its ``_transfer_impl`` already reads.
-    """
-    return [
-        {
-            f"{key_prefix}_kv_stride": r.kv_stride,
-            f"{key_prefix}_layer_stride": r.layer_stride,
-            f"{key_prefix}_block_stride": r.block_stride,
-            f"{key_prefix}_offset_bytes": r.base_offset,
-            "chunk_size": r.chunk_bytes,
-            "num_layers": r.num_layers,
-        }
-        for r in regions
-    ]
