@@ -155,7 +155,13 @@ def full_queue(module, sender):
     assert begun.wait(1)
     for i in [1, 2, 3]:
         h.submit_transfer(op(module, module.TransferType.H2REMOTE, 4, i))
-    assert q.get(timeout=1) == (3, False, None) and q.empty()
+    failed_item = q.get(timeout=1)
+    assert (
+        isinstance(failed_item, module.WorkerTransferResult)
+        and failed_item.transfer_op_id == 3
+        and failed_item.block_results == (False,) * 4
+        and q.empty()
+    )
     h._remote_sender.close()
     release.set()
     assert h._remote_sender.join(3)
@@ -171,7 +177,13 @@ def broken_pipe(module):
     for i in range(8):
         h.submit_transfer(op(module, module.TransferType.H2REMOTE, 1117, i))
     failed = [q.get(timeout=3) for _ in range(8)]
-    assert sorted(x[0] for x in failed) == list(range(8)) and all(x[1:] == (False, None) for x in failed)
+    assert (
+        sorted(x.transfer_op_id for x in failed) == list(range(8))
+        and all(
+            isinstance(x, module.WorkerTransferResult) and x.block_results == (False,) * 1117
+            for x in failed
+        )
+    )
     assert q.empty() and h._remote_sender.join(3)
     try:
         h.control("barrier", timeout=0.1)
@@ -219,7 +231,13 @@ def real_shutdown(module, force):
     assert not p.is_alive() and h._remote_sender.join(1)
     if force:
         failed = [failures.get(timeout=3) for _ in range(4)]
-        assert sorted(x[0] for x in failed) == list(range(4)) and all(x[1:] == (False, None) for x in failed)
+        assert (
+            sorted(x.transfer_op_id for x in failed) == list(range(4))
+            and all(
+                isinstance(x, module.WorkerTransferResult) and x.block_results == (False,) * 1117
+                for x in failed
+            )
+        )
         assert p.exitcode != 0 and failures.empty()
     else:
         assert p.exitcode == 0 and result.get(timeout=2) == list(range(4)) and failures.empty()

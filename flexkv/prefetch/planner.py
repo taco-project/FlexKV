@@ -275,7 +275,9 @@ class MooncakeChunkPlanner:
 
     def _query(self, context: PrefetchContext) -> Tuple[Optional[SequenceMeta], int]:
         from flexkv.external.mooncake_store_keys import PoolKind
-        from flexkv.external.mooncake_store_utils import run_client_bounded_metadata_rpc
+        from flexkv.external.mooncake_store_utils import (
+            MooncakeStoreCacheEngine, run_client_bounded_metadata_rpc,
+        )
 
         if context.cancel_query.is_set():
             return None, 0
@@ -296,17 +298,20 @@ class MooncakeChunkPlanner:
             return sequence, 0
         client = self._bootstrap_query_client if context.bootstrap else self._query_client
         if client is None:
-            client = getattr(remote, "mooncake_store_client", None)
+            if isinstance(remote, MooncakeStoreCacheEngine):
+                client = remote.get_query_client()
+            else:
+                client = getattr(remote, "mooncake_store_client", None)
+                if client is None:
+                    client = self._fallback_client
+                if client is None:
+                    _, client = run_client_bounded_metadata_rpc(
+                        lane_owner, self._setup_fallback_client, timeout_s=rpc_timeout_s,
+                    )
         if client is None:
-            client = self._fallback_client
-        if client is None:
-            ok, client = run_client_bounded_metadata_rpc(
-                lane_owner, self._setup_fallback_client, timeout_s=rpc_timeout_s,
-            )
-            if not ok or client is None:
-                context.confirmed_cover_tokens = 0
-                context.checkpoints = ()
-                return sequence, 0
+            context.confirmed_cover_tokens = 0
+            context.checkpoints = ()
+            return sequence, 0
         matched = 0
         checkpoints = []
         first_uncertain_block: Optional[int] = None

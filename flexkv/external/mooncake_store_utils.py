@@ -37,6 +37,7 @@ import uuid
 import numpy as np
 
 from flexkv.common.block import SequenceMeta
+from flexkv.common.config import isolate_remote_worker_faults, remote_worker_init_timeout_s
 from flexkv.common.debug import flexkv_logger
 from flexkv.common.type import MatchResultAccel
 
@@ -1332,6 +1333,16 @@ class MooncakeStoreClient:
             self._promote_stuck_calls_locked(now_ns)
             return self._escaped_get_calls >= max(1, int(max_lanes))
 
+    def oldest_active_get_age(self) -> Optional[Tuple[int, float]]:
+        """Return the SDK call ID and age in seconds for the watchdog."""
+        if not self._active_get_calls:
+            return None
+        with self._get_cond:
+            if not self._active_get_calls:
+                return None
+            call_id, record = min(self._active_get_calls.items(), key=lambda call: call[1][0])
+            return call_id, (time.perf_counter_ns() - record[0]) / 1e9
+
     def shutdown_get_workers(self) -> None:
         """Drain all SDK calls before the worker unregisters destination MRs."""
         if self._init_pid != os.getpid():
@@ -1470,7 +1481,8 @@ class MooncakeStoreClient:
                     cond.wait()
             if self._get_closed:
                 raise RuntimeError("Mooncake Get workers are closed")
-            start_ns = time.perf_counter_ns() if suspect_ns > 0 else 0
+            # The watchdog also uses this timestamp when peer isolation is disabled.
+            start_ns = time.perf_counter_ns()
             call_suspect_ns = (
                 self._effective_suspect_ns(
                     sum(sub_sizes) if raw_bytes is None else raw_bytes
@@ -2074,14 +2086,23 @@ class MooncakeStoreCacheEngine:
         self._metadata_timeout_s = _default_metadata_timeout_s()
         self._init_metadata_lanes()
 
-        mooncake_store_config = MooncakeStoreConfig.from_file(cache_config)
-        if mooncake_store_config is None:
+        self._query_store_config = MooncakeStoreConfig.from_file(cache_config)
+        if self._query_store_config is None:
             raise ValueError(
                 "[MooncakeStoreCacheEngine] MooncakeStoreConfig is not found in cache config"
             )
-        self.mooncake_store_client = MooncakeStoreClient(
-            mooncake_store_config, query_only=True
-        )
+        if isolate_remote_worker_faults():
+            timeout = remote_worker_init_timeout_s()
+            init_thread = self._start_query_client_init()
+            if init_thread is not None:
+                init_thread.join(timeout)
+                if init_thread.is_alive():
+                    flexkv_logger.warning(
+                        "Mooncake query client exceeded its %.2fs init deadline; bypassing remote metadata",
+                        timeout,
+                    )
+        else:
+            self.mooncake_store_client = MooncakeStoreClient(self._query_store_config, query_only=True)
 
         flexkv_logger.info(
             f"[MooncakeStoreCacheEngine] swa_enabled={self._swa_enabled}"
@@ -2092,10 +2113,56 @@ class MooncakeStoreCacheEngine:
         return self._swa_enabled
 
     def _init_metadata_lanes(self) -> None:
+        self.mooncake_store_client: Optional[MooncakeStoreClient] = None
+        self._query_init_thread: Optional[threading.Thread] = None
+        self._query_retry_at = 0.0
         self._fg_rpc_lane = SimpleNamespace()
         self._legacy_query_clients = {}
         self._meta_lock = threading.Lock()
         self._meta_closing = False
+
+    def _start_query_client_init(self) -> Optional[threading.Thread]:
+        with self._meta_lock:
+            if self._meta_closing or self.mooncake_store_client is not None:
+                return None
+            if self._query_init_thread is not None and self._query_init_thread.is_alive():
+                return self._query_init_thread
+            if time.monotonic() < self._query_retry_at:
+                return None
+            thread = threading.Thread(
+                target=self._init_query_client, name="flexkv-mooncake-query-init", daemon=True,
+            )
+            try:
+                thread.start()
+            except RuntimeError as exc:
+                self._query_retry_at = time.monotonic() + 1.0
+                flexkv_logger.warning("Could not start Mooncake query client setup: %s", exc)
+                return None
+            self._query_init_thread = thread
+            return thread
+
+    def _init_query_client(self) -> None:
+        # The xMooncake setup binding releases the GIL during native setup.
+        # Keep one attempt in flight so late success can reuse the same SDK store.
+        try:
+            client = MooncakeStoreClient(self._query_store_config, query_only=True)
+        except Exception as exc:
+            with self._meta_lock:
+                self._query_retry_at = time.monotonic() + 1.0
+            flexkv_logger.warning("Mooncake query client init failed; bypassing remote metadata: %s", exc)
+            return
+        with self._meta_lock:
+            if not self._meta_closing:
+                self.mooncake_store_client = client
+
+    def get_query_client(self) -> Optional[MooncakeStoreClient]:
+        """Use the shared client or trigger a lazy retry without waiting for SDK setup."""
+        if self._meta_closing:
+            return None
+        client = self.mooncake_store_client
+        if client is None:
+            self._start_query_client_init()
+        return client
 
     def _build_pool_key(self, block_hash: str, kind: PoolKind) -> str:
         return build_key(
@@ -2124,6 +2191,8 @@ class MooncakeStoreCacheEngine:
         if n_blocks == 0:
             return 0, 0, 0, (), () if self._swa_enabled else None
         client = self.mooncake_store_client if query_client is None else query_client
+        if client is None:
+            raise RuntimeError("Mooncake query client is unavailable")
         kv_keys = [self._build_pool_key(h, PoolKind.KV) for h in block_hashes]
         if not self._swa_enabled:
             raw = client.batch_exists_impl(kv_keys)
@@ -2187,10 +2256,11 @@ class MooncakeStoreCacheEngine:
         """Return True/False when known, or None when remote metadata is unavailable."""
         if not self._swa_enabled:
             return False
+        client = self.get_query_client()
+        if client is None:
+            return None
         key = self._build_pool_key(str(tail_hash), PoolKind.SWA)
-        ok, raw = self._run_bounded_metadata_rpc(
-            self.mooncake_store_client, self.mooncake_store_client.batch_exists_impl, [key]
-        )
+        ok, raw = self._run_bounded_metadata_rpc(client, client.batch_exists_impl, [key])
         if not ok or raw is None or len(raw) != 1:
             return None
         status = int(raw[0])
@@ -2253,13 +2323,15 @@ class MooncakeStoreCacheEngine:
             )
 
         block_hashes = [str(sequence_meta.block_hashes[i]) for i in range(n_blocks)]
-        client = self.mooncake_store_client if query_client is None else query_client
-        ok, outcome = self._run_bounded_metadata_rpc(
-            client,
-            lambda hashes: self._joint_match_with_status(hashes, query_client=client),
-            block_hashes,
-            lane_owner=rpc_lane_owner,
-        )
+        client = self.get_query_client() if query_client is None else query_client
+        ok, outcome = False, None
+        if client is not None:
+            ok, outcome = self._run_bounded_metadata_rpc(
+                client,
+                lambda hashes: self._joint_match_with_status(hashes, query_client=client),
+                block_hashes,
+                lane_owner=rpc_lane_owner,
+            )
         if not ok:
             return MatchResultAccel(
                 num_ready_matched_blocks=0,
