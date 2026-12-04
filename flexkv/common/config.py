@@ -1,4 +1,5 @@
 import os
+import math
 import json
 import yaml
 from dataclasses import dataclass, field, fields, replace
@@ -16,6 +17,19 @@ from flexkv.prefetch.budget import DEFAULT_PREFETCH_MAX_PINNED_BYTES
 
 
 DEFAULT_CPU_SWA_CACHE_RATIO = 0.2
+
+
+def isolate_remote_worker_faults() -> bool:
+    return os.getenv("FLEXKV_ISOLATE_REMOTE_WORKER_FAULTS", "1").strip().lower() not in {
+        "0", "false", "no", "off",
+    }
+
+
+def remote_worker_init_timeout_s() -> float:
+    timeout = float(os.getenv("FLEXKV_REMOTE_WORKER_INIT_TIMEOUT_S", "30.0"))
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("FLEXKV_REMOTE_WORKER_INIT_TIMEOUT_S must be finite and positive")
+    return timeout
 
 
 def _is_rocm_runtime() -> bool:

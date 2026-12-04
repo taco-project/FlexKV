@@ -16,6 +16,8 @@ import queue
 import threading
 import time
 import multiprocessing as mp
+import pickle
+import struct
 import selectors
 import os
 from typing import Dict, List, Optional, Set, Tuple, Union
@@ -43,6 +45,7 @@ from flexkv.transfer.worker import (
     NixlTransferWorker,
     PEER2CPUTransferWorker,
     MooncakeStoreTransferWorker,
+    remote_failure_result,
 )
 from flexkv.external.mooncake_store_keys import PoolKind
 from flexkv.transfer.compression import build_compressors
@@ -53,8 +56,48 @@ from flexkv.transfer.layerwise import (
 from flexkv.transfer.worker_op import TransferWorkerError, WorkerTransferResult
 from flexkv.common.config import (
     CacheConfig, LayerGroupSpec, ModelConfig, GLOBAL_CONFIG_FROM_ENV,
+    remote_worker_init_timeout_s,
 )
 from flexkv.common.ring_buffer import SharedOpPool
+
+
+class _RemoteCompletionReader:
+    """Incrementally decode the frames written by multiprocessing.Connection."""
+
+    def __init__(self, completions):
+        self.queue = completions
+        self.fd = completions._reader.fileno()
+        os.set_blocking(self.fd, False)
+        self.buffer = bytearray()
+        self.offset = 0
+
+    def get_nowait(self):
+        while True:
+            available = len(self.buffer) - self.offset
+            if available >= 4:
+                size, = struct.unpack_from("!i", self.buffer, self.offset)
+                header = 4
+                if size < -1:
+                    raise OSError("Invalid Mooncake completion frame length")
+                if size == -1 and available >= 12:
+                    size, = struct.unpack_from("!Q", self.buffer, self.offset + 4)
+                    header = 12
+                if size >= 0 and available >= header + size:
+                    start = self.offset + header
+                    self.offset = start + size
+                    # Match Queue.get(): return the capacity token once per frame.
+                    self.queue._sem.release()
+                    return pickle.loads(self.buffer[start:self.offset])
+            if self.offset:
+                del self.buffer[:self.offset]
+                self.offset = 0
+            try:
+                chunk = os.read(self.fd, 65536)
+            except BlockingIOError:
+                raise queue.Empty from None
+            if not chunk:
+                raise EOFError
+            self.buffer.extend(chunk)
 
 
 def register_op_to_buffer(op: TransferOp, pin_buffer: SharedOpPool) -> None:
@@ -102,6 +145,7 @@ def _te_bounded_cuda_sync(device_ids: List[int], timeout_s: float) -> bool:
 
 class TransferEngine:
     _fatal_error: Optional[TransferWorkerError] = None
+    _degraded_remote_workers = frozenset()
 
     def check_health(self) -> None:
         if self._fatal_error is not None:
@@ -157,6 +201,7 @@ class TransferEngine:
 
         # Create shutdown pipe for zero-latency selector
         self.shutdown_read_fd, self.shutdown_write_fd = os.pipe()
+        os.set_blocking(self.shutdown_write_fd, False)
         self.gpu_handle_groups = gpu_handles  # WorkerKey -> list of GPU handles for that TP group
         self._cpu_handle = cpu_handle
         self._ssd_handle = ssd_handle
@@ -426,6 +471,7 @@ class TransferEngine:
     def _init_workers(self) -> None:
         if self._running:
             return
+        self._init_remote_recovery()
         self._worker_map: Dict[TransferType, Union[WorkerHandle, Dict[WorkerKey, WorkerHandle]]] = {}
 
         assert self._cpu_handle is not None
@@ -1023,11 +1069,37 @@ class TransferEngine:
             transfer_type: TransferType,
             worker_key: Optional[WorkerKey] = None,
         ) -> None:
-            """Wait for ready_event, but fail fast if the process already died."""
+            """Wait for readiness and degrade recoverable Mooncake routes on failure."""
             label = (
                 f"{transfer_type.name} worker {worker.worker_id}"
                 + (f" key={worker_key}" if worker_key is not None else "")
             )
+            if getattr(worker, "private_completions", False):
+                if worker in self._degraded_remote_workers:
+                    return
+                # All Mooncake workers initialize in parallel. Bound each wait
+                # from its spawn time, including when two routes share a worker.
+                remaining = worker.init_started_at + self._remote_init_timeout - time.monotonic()
+                try:
+                    if worker.ready_event.wait(timeout=max(0.0, remaining)):
+                        flexkv_logger.debug(f"{label} is ready")
+                        return
+                except EOFError as exc:
+                    error = RuntimeError(f"{label}: {exc}")
+                else:
+                    exitcode = worker.process.exitcode
+                    if exitcode is not None:
+                        error = RuntimeError(f"{label} died during init (exitcode={exitcode})")
+                    else:
+                        error = TimeoutError(
+                            f"{label} exceeded its {self._remote_init_timeout:.2f}s init deadline"
+                        )
+                self._terminate_uninstalled_remote(worker)
+                if worker.respawn is None:
+                    raise error
+                self._degraded_remote_workers.add(worker)
+                flexkv_logger.warning("%s; degrading its routes", error)
+                return
             while not worker.ready_event.wait(timeout=5.0):
                 if not worker.process.is_alive():
                     raise RuntimeError(
@@ -1066,9 +1138,12 @@ class TransferEngine:
                 "LAYERWISE worker must exist when layerwise transfer is enabled"
 
         # Start scheduler thread
+        degraded_at_startup = tuple(self._degraded_remote_workers)
         self._running = True
         self._scheduler_thread = threading.Thread(target=self._scheduler_loop)
         self._scheduler_thread.start()
+        for handle in degraded_at_startup:
+            self._start_respawn(handle)
 
     def _collect_worker_handles(self) -> List[WorkerHandle]:
         handles: List[WorkerHandle] = []
@@ -1107,18 +1182,21 @@ class TransferEngine:
                     f"Error shutting down worker {handle.worker_id}: {e}"
                 )
 
-        threads = [
-            threading.Thread(
-                target=_shutdown_one,
-                args=(h,),
-                name=f"flexkv-worker-shutdown-{h.worker_id}",
-            )
-            for h in handles
-        ]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
+        threads = []
+        for handle in handles:
+            try:
+                thread = threading.Thread(target=_shutdown_one, args=(handle,),
+                                          name=f"flexkv-worker-shutdown-{handle.worker_id}")
+                thread.start()
+                threads.append(thread)
+            except Exception:
+                flexkv_logger.exception("Could not start shutdown thread for worker %s", handle.worker_id)
+                _shutdown_one(handle)
+        for thread in threads:
+            try:
+                thread.join()
+            except Exception:
+                flexkv_logger.exception("Error joining %s", thread.name)
 
     def _rollback_init_workers(self, err: BaseException) -> None:
         """Best-effort cleanup when spawn/ready fails before engine is running."""
@@ -1145,6 +1223,163 @@ class TransferEngine:
                 self._rollback_init_workers(e)
             raise
 
+    def _init_remote_recovery(self) -> None:
+        self._stop_event = threading.Event()
+        self._respawn_lock = threading.Lock()
+        self._respawn_stop_pipe = None
+        self._remote_init_timeout = remote_worker_init_timeout_s()
+        self._degraded_remote_workers = set()
+        self._respawn_threads = set()
+        self._ready_replacements = queue.SimpleQueue()
+        self._respawn_base_s = min(30.0, max(0.0, float(os.getenv(
+            "FLEXKV_REMOTE_WORKER_RESPAWN_BASE_S", "2.0"))))
+
+    @staticmethod
+    def _register_worker(sel, handle):
+        sel.register(handle.process.sentinel, selectors.EVENT_READ, data=handle)
+        if getattr(handle, "private_completions", False):
+            try:
+                sel.register(handle.finished_ops_queue._reader, selectors.EVENT_READ,
+                             data=_RemoteCompletionReader(handle.finished_ops_queue))
+            except Exception:
+                sel.unregister(handle.process.sentinel)
+                raise
+
+    @staticmethod
+    def _terminate_uninstalled_remote(handle):
+        # No graph can have reached this generation. Native init may be
+        # wedged, so force exit and confirm it before closing its pipes.
+        if handle.process.is_alive():
+            handle.process.kill()
+        handle.process.join(timeout=5)
+        if handle.process.exitcode is None:
+            raise TimeoutError(f"Mooncake worker {handle.worker_id} did not exit after SIGKILL")
+        handle.close_exited_worker()
+
+    @staticmethod
+    def _stop_replacement(handle):
+        try:
+            TransferEngine._terminate_uninstalled_remote(handle)
+        except Exception:
+            flexkv_logger.exception("Error cleaning up Mooncake replacement %s", handle.worker_id)
+
+    def _start_respawn(self, dead, rejected=None):
+        with self._respawn_lock:
+            if self._stop_event.is_set():
+                return False
+            if self._respawn_stop_pipe is None:
+                # Closing the write end at shutdown wakes every waiting attempt.
+                self._respawn_stop_pipe = mp.Pipe(duplex=False)
+            self._respawn_threads = {t for t in self._respawn_threads if t.is_alive()}
+            thread = threading.Thread(target=self._respawn_remote_worker, args=(dead, rejected),
+                                      name=f"flexkv-respawn-{dead.worker_id}", daemon=True)
+            thread.start()
+            self._respawn_threads.add(thread)
+            return True
+
+    def _respawn_remote_worker(self, dead, rejected):
+        if rejected is None:
+            try:
+                dead.close_exited_worker()
+            except Exception:
+                flexkv_logger.exception("Error closing exited Mooncake worker %s", dead.worker_id)
+        else:
+            self._stop_replacement(rejected)
+        delay = self._respawn_base_s
+        if time.monotonic() < getattr(dead, "_backoff_reset_at", 0):
+            delay = dead._next_respawn_delay
+        while not self._stop_event.wait(delay):
+            candidate = None
+            try:
+                deadline = time.monotonic() + self._remote_init_timeout
+                candidate = dead.respawn()
+                if self._stop_event.is_set():
+                    return
+                remaining = deadline - time.monotonic()
+                if remaining > 0 and candidate.ready_event.wait(remaining, self._respawn_stop_pipe[0]):
+                    with self._respawn_lock:
+                        if self._stop_event.is_set():
+                            return
+                        candidate._backoff_reset_at = time.monotonic() + 30.0
+                        candidate._next_respawn_delay = min(30.0, max(0.01, delay * 2))
+                        self._ready_replacements.put((dead, candidate))
+                        candidate = None  # Owned by the scheduler or shutdown.
+                        with contextlib.suppress(BlockingIOError):  # Already readable.
+                            os.write(self.shutdown_write_fd, b"r")
+                    return
+                if not self._stop_event.is_set():
+                    flexkv_logger.warning("Mooncake replacement %s exited or exceeded its %.2fs init deadline",
+                                          candidate.worker_id, self._remote_init_timeout)
+            except Exception:
+                flexkv_logger.exception("Failed to respawn Mooncake worker %s", dead.worker_id)
+            finally:
+                if candidate is not None:
+                    self._stop_replacement(candidate)
+            delay = min(30.0, max(0.01, delay * 2))
+
+    def _install_replacements(self, sel):
+        while True:
+            try:
+                dead, worker = self._ready_replacements.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                self._register_worker(sel, worker)
+            except Exception:
+                flexkv_logger.exception("Could not register Mooncake replacement %s", worker.worker_id)
+                if not self._start_respawn(dead, rejected=worker):
+                    self._stop_replacement(worker)
+                continue
+            for mapping in (self._worker_map, self._swa_worker_map):
+                for direction, handle in mapping.items():
+                    if handle is dead:
+                        mapping[direction] = worker
+            # Keep the named KV/SWA handles consistent with the routing maps,
+            # including the legacy shared read/write aliases.
+            for name in (
+                "mooncake_store_worker", "mooncake_store_read_worker", "mooncake_store_write_worker",
+                "swa_mooncake_store_worker", "swa_mooncake_store_read_worker", "swa_mooncake_store_write_worker",
+            ):
+                if getattr(self, name, None) is dead:
+                    setattr(self, name, worker)
+            self._degraded_remote_workers.remove(dead)
+            flexkv_logger.info("Mooncake worker %s replaced by %s", dead.worker_id, worker.worker_id)
+
+    def _reject_degraded_op(self, op):
+        mapping = self._swa_worker_map if op.is_swa else self._worker_map
+        worker = mapping.get(op.transfer_type)
+        if isinstance(worker, dict) or worker not in self._degraded_remote_workers:
+            return False
+        # This submission bypasses SharedOpPool registration entirely.
+        op.src_slot_id = op.dst_slot_id = -1
+        op.pending_count += 1
+        self._report_unavailable_op(op)
+        return True
+
+    def _report_unavailable_op(self, op):
+        self.finished_ops_queue.put(remote_failure_result(
+            op.op_id, op.transfer_type, op.mooncake_store_swa_block_hashes if op.is_swa else None,
+            len(op.src_block_ids)))
+
+    def _remote_worker_exited(self, sel, handle):
+        # A readable pipe (including EOF) alone is not a DMA fence.
+        if handle.process.exitcode is None:
+            return
+        handle.process.join()
+        self._degraded_remote_workers.add(handle)
+        sel.unregister(handle.process.sentinel)
+        with contextlib.suppress(KeyError):
+            sel.unregister(handle.finished_ops_queue._reader)
+        flexkv_logger.error("Mooncake worker %s exited (code=%s); degrading its routes",
+                            handle.worker_id, handle.process.exitcode)
+        # The scheduler is the sole owner of both maps. Resolve leases only
+        # on failure to avoid a second per-operation tracking structure.
+        for op in self.op_id_to_op.values():
+            mapping = self._swa_worker_map if op.is_swa else self._worker_map
+            if mapping.get(op.transfer_type) is handle:
+                self._report_unavailable_op(op)
+        self._start_respawn(handle)
+
     def _scheduler_loop(self) -> None:
         """Event-driven scheduler loop using selectors (ZERO LATENCY with shutdown pipe)"""
         from flexkv.common.debug import flexkv_logger
@@ -1160,8 +1395,8 @@ class TransferEngine:
         sel.register(self.shutdown_read_fd, selectors.EVENT_READ, data="shutdown")
         for handle in self._collect_worker_handles():
             process = getattr(handle, "process", None)
-            if process is not None:
-                sel.register(process.sentinel, selectors.EVENT_READ, data=handle)
+            if process is not None and not (self._degraded_remote_workers and handle in self._degraded_remote_workers):
+                self._register_worker(sel, handle)
 
         flexkv_logger.info("TransferEngine scheduler loop started with ZERO-LATENCY selector (timeout=None)")
 
@@ -1175,6 +1410,10 @@ class TransferEngine:
                 for key, _ in events:
                     if isinstance(key.data, WorkerHandle):
                         handle = key.data
+                        if handle.respawn is not None:
+                            if not self._stop_event.is_set():
+                                self._remote_worker_exited(sel, handle)
+                            continue
                         raise TransferWorkerError(
                             f"worker {handle.worker_id} exited unexpectedly "
                             f"(pid={handle.process.pid}, code={handle.process.exitcode})"
@@ -1187,7 +1426,10 @@ class TransferEngine:
                 # Process events from selector
                 for key, mask in events:
                     if key.data == "shutdown":
-                        # Shutdown signal received via pipe
+                        signals = os.read(self.shutdown_read_fd, 4096)
+                        if signals and not signals.strip(b"r"):
+                            self._install_replacements(sel)
+                            continue
                         flexkv_logger.info("Scheduler loop received shutdown signal via pipe")
                         should_shutdown = True
                         break
@@ -1208,13 +1450,29 @@ class TransferEngine:
                                 break
                         nvtx.end_range(nvtx_r1)
 
-                    elif key.data == "finished_op":
-                        # Collect finished ops from main KV worker (batch get all available)
+                    elif not isinstance(key.data, WorkerHandle):
+                        completion_queue = (self.finished_ops_queue if key.data == "finished_op"
+                                            else key.data)
+                        # A sentinel in this select batch may have retired the pipe.
+                        if completion_queue is not self.finished_ops_queue:
+                            try:
+                                if sel.get_key(key.fd).data is not completion_queue:
+                                    continue
+                            except KeyError:
+                                continue
                         nvtx_r2 = nvtx.start_range(message="transfer scheduler. collect finished ops", color="orange")
                         # Get all available ops in one go to reduce system calls
                         while True:
                             try:
-                                payload = self.finished_ops_queue.get_nowait()
+                                try:
+                                    payload = completion_queue.get_nowait()
+                                except (EOFError, OSError):
+                                    if completion_queue is self.finished_ops_queue:
+                                        raise
+                                    # Truncated final frame: only the process sentinel
+                                    # may synthesize completions for this generation.
+                                    sel.unregister(key.fd)
+                                    break
                                 if isinstance(payload, TransferWorkerError):
                                     raise payload
                                 # Payload forms:
@@ -1244,10 +1502,14 @@ class TransferEngine:
                                         op_id = first
                                 else:
                                     op_id = payload
+                                # A local rejection (including a failure bitmap) can
+                                # race the exit accounting of the same generation.
+                                if op_id not in self.op_id_to_op and op_id not in self._child_to_parent_op_id:
+                                    continue
                                 if not op_succeeded:
                                     # Keep trace state consistent even on failure.
-                                    trace.dec_inflight()
-                                    trace.consume_submit_ns(op_id)
+                                    if trace._TRACE_ON and trace.consume_submit_ns(op_id):
+                                        trace.dec_inflight()
                                     self._handle_failed_op(op_id)
                                     continue
                                 if op_id in self._child_to_parent_op_id:
@@ -1308,9 +1570,20 @@ class TransferEngine:
                             # dict-keyed entries (H2D/D2H), each replica is
                             # registered inside _assign_op_to_worker /
                             # _assign_swa_op_to_worker per PP sibling.
-                            if self._op_buffer_registered_here(op):
-                                register_op_to_buffer(op, self.pin_buffer)
-                            self._assign_op_to_worker(op)
+                            try:
+                                if self._degraded_remote_workers and self._reject_degraded_op(op):
+                                    continue
+                                if self._op_buffer_registered_here(op):
+                                    register_op_to_buffer(op, self.pin_buffer)
+                                self._assign_op_to_worker(op)
+                            except Exception:
+                                flexkv_logger.exception("Failed to dispatch transfer op %s", op.op_id)
+                                # pending_count counts accepted sends only. Account
+                                # for this unsent failure without retiring live replicas.
+                                if trace._TRACE_ON and trace.consume_submit_ns(op.op_id):
+                                    trace.dec_inflight()
+                                op.pending_count += 1
+                                self._handle_failed_op(op.op_id)
                     # Handle completed graphs
                     for graph_id in completed_graph_ids:
                         self.completed_queue.put(CompletedOp.completed_graph(graph_id))
@@ -1538,13 +1811,7 @@ class TransferEngine:
                 dp_client_id=op.dp_client_id,
                 counter_id=op.counter_id,
             )
-            self._register_replica_op(replica, op)
-            self.op_id_to_nvtx_range[replica.op_id] = nvtx.start_range(
-                f"schedule {replica.transfer_type.name}_REPLICA op_id: {replica.op_id}, "
-                f"graph_id: {replica.graph_id}, worker_key={wk}",
-                color=get_nvtx_range_color(replica.graph_id))
-            op.pending_count += 1
-            worker_map[wk].submit_transfer(replica)
+            self._submit_replica(replica, op, worker_map[wk], wk)
             flexkv_logger.debug(
                 f"[TransferEngine] LAYERWISE fan-out: "
                 f"parent_op_id={op.op_id}, replica_op_id={replica.op_id}, "
@@ -1589,14 +1856,7 @@ class TransferEngine:
                         list(op.mooncake_store_swa_block_hashes)
                         if op.mooncake_store_swa_block_hashes is not None else None),
                 )
-                self._register_replica_op(replica, op)
-                self.op_id_to_nvtx_range[replica.op_id] = nvtx.start_range(
-                    f"schedule SWA_{op.transfer_type.name}_REPLICA op_id: {replica.op_id}, "
-                    f"graph_id: {replica.graph_id}, worker_key={wk}",
-                    color=get_nvtx_range_color(replica.graph_id),
-                )
-                op.pending_count += 1
-                worker_entry[wk].submit_transfer(replica)
+                self._submit_replica(replica, op, worker_entry[wk], wk, "SWA_")
                 flexkv_logger.debug(
                     f"[TransferEngine] SWA_{op.transfer_type.name} fan-out: "
                     f"parent_op_id={op.op_id}, replica_op_id={replica.op_id}, "
@@ -1608,13 +1868,32 @@ class TransferEngine:
                 f"graph_id: {op.graph_id}, successors: {op.successors}",
                 color=get_nvtx_range_color(op.graph_id),
             )
-            op.pending_count += 1
             worker_entry.submit_transfer(op)
+            op.pending_count += 1
             flexkv_logger.debug(
                 f"[TransferEngine] Submitted SWA op {op.op_id}: "
                 f"type={op.transfer_type.name}, single-worker, "
                 f"blocks={op.src_block_ids.size}, pending_count={op.pending_count}"
             )
+
+    def _submit_replica(self, replica, parent, worker, worker_key, prefix=""):
+        try:
+            self._register_replica_op(replica, parent)
+            self.op_id_to_nvtx_range[replica.op_id] = nvtx.start_range(
+                f"schedule {prefix}{replica.transfer_type.name}_REPLICA op_id: {replica.op_id}, "
+                f"graph_id: {replica.graph_id}, worker_key={worker_key}",
+                color=get_nvtx_range_color(replica.graph_id))
+            worker.submit_transfer(replica)
+        except Exception:
+            if trace._TRACE_ON and trace.consume_submit_ns(replica.op_id):
+                trace.dec_inflight()
+            self._child_id_to_child.pop(replica.op_id, None)
+            self._child_to_parent_op_id.pop(replica.op_id, None)
+            if replica.op_id in self.op_id_to_nvtx_range:
+                nvtx.end_range(self.op_id_to_nvtx_range.pop(replica.op_id))
+            free_op_from_buffer(replica, self.pin_buffer)
+            raise
+        parent.pending_count += 1
 
     def _register_replica_op(self, replica: TransferOp, parent: TransferOp) -> None:
         """Give every fan-out replica an ID disjoint from all graph op IDs.
@@ -1669,13 +1948,7 @@ class TransferEngine:
                         op.mooncake_store_block_hashes.copy()
                         if op.mooncake_store_block_hashes is not None else None),
                 )
-                self._register_replica_op(replica, op)
-                self.op_id_to_nvtx_range[replica.op_id] = nvtx.start_range(
-                    f"schedule {replica.transfer_type.name}_REPLICA op_id: {replica.op_id}, "
-                    f"graph_id: {replica.graph_id}, worker_key={wk}",
-                    color=get_nvtx_range_color(replica.graph_id))
-                op.pending_count += 1
-                worker[wk].submit_transfer(replica)
+                self._submit_replica(replica, op, worker[wk], wk)
                 flexkv_logger.debug(
                     f"[TransferEngine] MAIN_KV_{op.transfer_type.name} fan-out: "
                     f"parent_op_id={op.op_id}, replica_op_id={replica.op_id}, "
@@ -1687,8 +1960,8 @@ class TransferEngine:
                 f"successors: {op.successors}",
                 color=get_nvtx_range_color(op.graph_id),
             )
-            op.pending_count += 1
             worker.submit_transfer(op)
+            op.pending_count += 1
 
     def submit_transfer_graph(self, transfer_graph: Union[TransferOpGraph, List[TransferOpGraph]]) -> None:
         """Submit a transfer graph for execution"""
@@ -1788,10 +2061,20 @@ class TransferEngine:
 
     def shutdown(self) -> None:
         """Shutdown the transfer engine"""
+        if not self._running:
+            return
+        owns_shutdown = False
         try:
-            if not self._running:
-                return
-            self._running = False
+            with self._respawn_lock:
+                if self._stop_event.is_set():
+                    return
+                self._stop_event.set()
+                owns_shutdown = True
+                self._running = False
+                threads = list(self._respawn_threads)
+                if self._respawn_stop_pipe is not None:
+                    with contextlib.suppress(OSError):
+                        self._respawn_stop_pipe[1].close()
 
             # Send shutdown signal via pipe to wake up selector immediately
             try:
@@ -1800,25 +2083,30 @@ class TransferEngine:
                 # Pipe already closed, that's ok
                 flexkv_logger.debug(f"Shutdown pipe already closed during write: {e}")
 
-            self._scheduler_thread.join(timeout=5)
+            for thread in [self._scheduler_thread, *threads]:
+                try:
+                    thread.join(timeout=10)
+                    if thread.is_alive():
+                        flexkv_logger.error("Thread %s did not stop during shutdown", thread.name)
+                except Exception:
+                    flexkv_logger.exception("Error joining thread %r", thread)
+            while not self._ready_replacements.empty():
+                _, candidate = self._ready_replacements.get_nowait()
+                self._stop_replacement(candidate)
+            self._respawn_threads.clear()
+            if self._respawn_stop_pipe is not None:
+                with contextlib.suppress(OSError):
+                    self._respawn_stop_pipe[0].close()
+                self._respawn_stop_pipe = None
 
-            # Close shutdown pipe
-            try:
-                os.close(self.shutdown_read_fd)
-                os.close(self.shutdown_write_fd)
-            except OSError as e:
-                # Only ignore EBADF (bad file descriptor, already closed)
-                if e.errno != 9:  # errno.EBADF = 9
-                    flexkv_logger.warning(f"Unexpected error closing shutdown pipes: {e}")
-                else:
-                    flexkv_logger.debug(f"Shutdown pipes already closed: {e}")
-
-            # Shutdown all workers in parallel so large cudaHostUnregister
-            # work overlaps across processes instead of stacking timeouts.
-            self._shutdown_worker_handles(self._collect_worker_handles())
-        except Exception as e:
-            flexkv_logger.error(f"Error during shutdown: {e}")
+            for fd in (self.shutdown_read_fd, self.shutdown_write_fd):
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+        except Exception:
+            flexkv_logger.exception("Error stopping transfer scheduler or respawn threads")
         finally:
+            if owns_shutdown:
+                self._shutdown_worker_handles(self._collect_worker_handles())
             with contextlib.suppress(Exception):
                 while not self.finished_ops_queue.empty():
                     self.finished_ops_queue.get_nowait()
