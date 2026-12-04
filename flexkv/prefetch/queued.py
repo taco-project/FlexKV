@@ -269,7 +269,7 @@ class QueuedPrefetch:
     def publish(self):
         """Publish an immutable view when the owner changes session state."""
         coordinator = self._coordinator
-        now = coordinator.clock()
+        now = float(coordinator.clock())
         circuit_open = bool(
             not getattr(coordinator, "_breaker_shadow", False)
             and getattr(coordinator, "is_circuit_open", lambda _now=None: False)(now)
@@ -376,6 +376,7 @@ class QueuedPrefetch:
             formal_queries > self.formal_query_backlog_limit,
             MappingProxyType(jobs_progress),
             coordinator.storage.metrics(
+                snapshot_risk=True,
                 reserved_bytes=coordinator.reserved_bytes,
                 query_p90_s=query_p90 if query_p90 is not None else max(coordinator.query_latency, default=None),
                 stalled_chunks=coordinator.stalled_chunks,
