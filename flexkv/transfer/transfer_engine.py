@@ -1484,10 +1484,12 @@ class TransferEngine:
                                 metrics = None
                                 block_results = None
                                 native_bw_bps = 0.0
+                                clean_cache_miss = False
                                 if isinstance(payload, WorkerTransferResult):
                                     op_id = payload.transfer_op_id
                                     block_results = payload.block_results
                                     native_bw_bps = payload.native_bw_bps
+                                    clean_cache_miss = payload.clean_cache_miss
                                 elif isinstance(payload, tuple):
                                     if len(payload) >= 3:
                                         first, op_succeeded, metrics = (
@@ -1498,6 +1500,7 @@ class TransferEngine:
                                         op_id = first.transfer_op_id
                                         block_results = first.block_results
                                         native_bw_bps = first.native_bw_bps
+                                        clean_cache_miss = first.clean_cache_miss
                                     else:
                                         op_id = first
                                 else:
@@ -1517,7 +1520,7 @@ class TransferEngine:
                                     # pending_count and finalize parent when all replicas done.
                                     parent_op_id = self._child_to_parent_op_id.pop(op_id)
                                     child_op = self._child_id_to_child.pop(op_id)
-                                    self._merge_block_results(child_op, block_results)
+                                    self._merge_block_results(child_op, block_results, clean_cache_miss)
                                     free_op_from_buffer(child_op, self.pin_buffer)
                                     if op_id in self.op_id_to_nvtx_range:
                                         nvtx.end_range(self.op_id_to_nvtx_range.pop(op_id))
@@ -1525,7 +1528,7 @@ class TransferEngine:
                                     parent_op = self.op_id_to_op[parent_op_id]
                                     parent_op.native_bw_bps = max(parent_op.native_bw_bps, native_bw_bps)
                                     self._merge_block_results(
-                                        parent_op, child_op.block_results)
+                                        parent_op, child_op.block_results, child_op.clean_cache_miss)
                                     parent_op.pending_count -= 1
                                     if parent_op.pending_count == 0:
                                         self._finalize_or_discard(parent_op, finished_ops)
@@ -1535,7 +1538,7 @@ class TransferEngine:
                                 else:
                                     op = self.op_id_to_op[op_id]
                                     op.native_bw_bps += native_bw_bps
-                                    self._merge_block_results(op, block_results)
+                                    self._merge_block_results(op, block_results, clean_cache_miss)
                                     op.pending_count -= 1
                                     self._emit_xfer_trace(op_id, metrics)
                                     if op.pending_count == 0:
@@ -1740,6 +1743,7 @@ class TransferEngine:
             num_bytes=num_bytes,
             block_results=op.block_results,
             native_bw_bps=op.native_bw_bps,
+            clean_cache_miss=op.clean_cache_miss,
         ))
         finished_ops.append(op)
         del self.op_id_to_op[op.op_id]
@@ -1748,6 +1752,7 @@ class TransferEngine:
     def _merge_block_results(
         op: TransferOp,
         block_results: Optional[Tuple[bool, ...]],
+        clean_cache_miss: bool = False,
     ) -> None:
         """Accumulate per-worker outcomes; every participating worker must win."""
         if block_results is None:
@@ -1758,9 +1763,15 @@ class TransferEngine:
                 f"Completion result length mismatch for op {op.op_id}: "
                 f"results={len(normalized)}, blocks={len(op.src_block_ids)}")
             normalized = (False,) * len(op.src_block_ids)
+            clean_cache_miss = False
         if op.block_results is None:
             op.block_results = normalized
+            op.clean_cache_miss = clean_cache_miss and not all(normalized)
         else:
+            if not all(normalized):
+                # Every unsuccessful bitmap must report a clean miss. A
+                # successful bitmap leaves earlier miss/failure status alone.
+                op.clean_cache_miss = clean_cache_miss and (op.clean_cache_miss or all(op.block_results))
             op.block_results = tuple(
                 old and new for old, new in zip(op.block_results, normalized))
 

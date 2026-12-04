@@ -22,7 +22,7 @@ from flexkv.common.storage import KVCacheLayout, KVCacheLayoutType
 from flexkv.common.transfer import TransferOp, TransferOpGraph, TransferType, WorkerKey
 from flexkv.external import mooncake_store_utils
 from flexkv.external.mooncake_store_keys import PoolKind
-from flexkv.transfer.worker_op import TransferWorkerError, WorkerTransferOp
+from flexkv.transfer.worker_op import TransferWorkerError, WorkerTransferOp, WorkerTransferResult
 
 pytestmark = pytest.mark.unit
 
@@ -96,7 +96,13 @@ class _Store(mooncake_store_utils.MooncakeStoreClient):
         return self._access(key_strs, buffer_ptrs, buffer_sizes)
 
     def batch_get_into(self, keys, ptrs, sizes):
-        return [size if ok else 0 for size, ok in zip(sizes, self._access(keys, ptrs, sizes), strict=True)]
+        result = []
+        for key, size, ok in zip(keys, sizes, self._access(keys, ptrs, sizes), strict=True):
+            if key.startswith("98_"):
+                result.append(size - 1)
+            else:
+                result.append(size if ok else -704)
+        return result
 
 
 class _CpuMooncake(worker_mod.MooncakeStoreTransferWorker):
@@ -203,6 +209,59 @@ def _success(engine, kind, *, swa=False):
     assert (first.op_id, first.graph_id) == (op.op_id, graph.graph_id)
     assert engine.completed_queue.get(timeout=2).is_graph_completed()
     return first.block_results
+
+
+def test_remote_get_completion_preserves_cache_miss_vs_short_read(tmp_path):
+    with _engine(tmp_path, TransferType.REMOTE2H) as (engine, _, _):
+        for key, expected in ((99, True), (98, False)):
+            graph, op = _graph(TransferType.REMOTE2H, key)
+            engine.submit_transfer_graph(graph)
+            result = engine.completed_queue.get(timeout=2)
+            assert result.to_tuple() == (graph.graph_id, op.op_id)
+            assert result.block_results == (False,)
+            assert result.clean_cache_miss is expected
+            assert engine.completed_queue.get(timeout=2).is_graph_completed()
+
+
+@pytest.mark.parametrize("fan_out", [False, True])
+@pytest.mark.parametrize(("completions", "expected_miss"), [
+    ((((False,), True), ((True,), False)), True),
+    ((((True,), False), ((False,), True)), True),
+    ((((False,), True), ((False,), False)), False),
+    ((((False,), False), ((False,), True)), False),
+    ((((), True), ((False,), True)), False),
+])
+def test_remote_completion_merge_preserves_faults(tmp_path, fan_out, completions, expected_miss):
+    kind = TransferType.REMOTE2H
+    with _engine(tmp_path, kind) as (engine, _, worker):
+        accepted = queue.Queue()
+        if fan_out:
+            engine._worker_map[kind] = {
+                WorkerKey(pp_rank=rank): SimpleNamespace(submit_transfer=accepted.put)
+                for rank in range(2)
+            }
+        else:
+            def submit_twice(op):
+                op.pending_count += 1
+                accepted.put(op)
+                accepted.put(op)
+
+            engine._worker_map[kind] = SimpleNamespace(submit_transfer=submit_twice)
+        try:
+            graph, op = _graph(kind)
+            engine.submit_transfer_graph(graph)
+            for bitmap, clean_miss in completions:
+                replica = accepted.get(timeout=2)
+                engine.finished_ops_queue.put(
+                    WorkerTransferResult(replica.op_id, bitmap, clean_cache_miss=clean_miss)
+                )
+            result = engine.completed_queue.get(timeout=2)
+            assert result.to_tuple() == (graph.graph_id, op.op_id)
+            assert result.block_results == (False,)
+            assert result.clean_cache_miss is expected_miss
+            assert engine.completed_queue.get(timeout=2).is_graph_completed()
+        finally:
+            engine._worker_map[kind] = worker
 
 
 @pytest.mark.parametrize("kind,swa,shared", [

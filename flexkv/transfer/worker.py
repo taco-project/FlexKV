@@ -680,13 +680,8 @@ class TransferWorkerBase(ABC):
                     flexkv_logger.error(f"[worker {worker_id}] final shutdown error: {e}")
 
     @abstractmethod
-    def _transfer_impl(
-        self,
-        src_block_ids: torch.Tensor,
-        dst_block_ids: torch.Tensor,
-        transfer_type: TransferType,
-        **kwargs: Any
-    ) -> None:
+    def _transfer_impl(self, *args: Any, **kwargs: Any) -> Any:
+        """Backend-specific transfer. Callers use the shared launch_transfer interface."""
         pass
 
     def get_transfer_block_ids(self,
@@ -4621,6 +4616,7 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
         sizes: List[int] = []
         keys: List[str] = []
         results: List[bool] = []
+        read_completed_cleanly = False
         try:
             for op in ops:
                 cpu_ptrs, block_sizes, op_keys = self._preprocess_kv(op)
@@ -4633,7 +4629,8 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
                 sizes.extend(block_sizes)
                 keys.extend(op_keys)
             native_start_ns = time.perf_counter_ns() if is_read else 0
-            raw = self._transfer_impl(pointers, sizes, keys, ops[0].transfer_type)
+            raw, read_completed_cleanly = self._transfer_impl(
+                pointers, sizes, keys, ops[0].transfer_type)
             native_elapsed_ns = max(1, time.perf_counter_ns() - native_start_ns) if is_read else 1
             if len(raw) != len(keys):
                 raise ValueError(
@@ -4649,6 +4646,7 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
                 exc_info=True,
             )
             results = []
+            read_completed_cleanly = False
         reported = set()
         total_bytes = sum(sizes)
         offset = 0
@@ -4663,6 +4661,7 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
                 WorkerTransferResult(
                     transfer_op_id=op.transfer_op_id,
                     block_results=block_results,
+                    clean_cache_miss=read_completed_cleanly and not all(block_results),
                     native_bw_bps=(
                         native_bw_bps * sum(sizes[offset - count:offset]) / total_bytes
                         if total_bytes else 0.0
@@ -4926,7 +4925,7 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
         return int(cpu_kv_layout.get_elements_per_block() * dtype.itemsize)
 
     def _transfer_impl(self, cpu_ptrs, block_sizes, keys,
-                       transfer_type: TransferType) -> List[bool]:
+                       transfer_type: TransferType) -> Tuple[List[bool], bool]:
         if transfer_type == TransferType.H2REMOTE:
             self._put_started_at = time.monotonic()
             try:
@@ -4937,18 +4936,25 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
                     self._put_overdue.value = False
             if not all(put_results):
                 flexkv_logger.warning(f"Mooncake-store batch put partially failed: {put_results}")
-            return put_results
+            return put_results, False
         elif transfer_type == TransferType.REMOTE2H:
-            get_results = self.mooncake_client.batch_get(keys, cpu_ptrs, block_sizes)
+            read_with_errors = getattr(self.mooncake_client, "batch_get_with_errors", None)
+            if read_with_errors is None:
+                get_results = self.mooncake_client.batch_get(keys, cpu_ptrs, block_sizes)
+                transport_error = True  # This client cannot attest that a failed block was a miss.
+            else:
+                get_results, transport_error = read_with_errors(keys, cpu_ptrs, block_sizes)
 
             if is_mooncake_fault_inject_enabled():
-                get_results = inject_mooncake_fault(get_results, transfer_type)
+                injected_results = inject_mooncake_fault(get_results, transfer_type)
+                transport_error |= injected_results != get_results
+                get_results = injected_results
                 flexkv_logger.info(f"Mooncake-store batch get results after fault injection: {get_results}")
 
             if not all(get_results):
                 flexkv_logger.warning(
                     f"Mooncake-store batch get partially failed: {get_results}")
-            return get_results
+            return get_results, not transport_error
         else:
             raise ValueError(
                 f"MooncakeStoreTransferWorker only supports H2REMOTE/REMOTE2H, got {transfer_type}")
@@ -4958,6 +4964,7 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
         is_read = transfer_op.transfer_type == TransferType.REMOTE2H
         block_sizes: List[int] = []
         native_bw_bps = 0.0
+        read_completed_cleanly = False
         start_time = time.time()
         try:
             if self.pool_kind == PoolKind.SWA:
@@ -4969,7 +4976,7 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
                     "Mooncake key count does not match transfer block count: "
                     f"keys={len(keys)}, blocks={expected_blocks}")
             native_start_ns = time.perf_counter_ns() if is_read else 0
-            block_results = self._transfer_impl(
+            block_results, read_completed_cleanly = self._transfer_impl(
                 cpu_ptrs, block_sizes, keys, transfer_op.transfer_type)
             native_elapsed_ns = max(1, time.perf_counter_ns() - native_start_ns) if is_read else 1
             if len(block_results) != expected_blocks:
@@ -4988,6 +4995,7 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
                 exc_info=True,
             )
             normalized_results = (False,) * expected_blocks
+            read_completed_cleanly = False
         end_time = time.time()
         try:
             transfer_size = sum(block_sizes)
@@ -5010,6 +5018,7 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
             )
             native_bw_bps = 0.0
             normalized_results = (False,) * expected_blocks
+            read_completed_cleanly = False
         if not all(normalized_results):
             flexkv_logger.warning(
                 "Mooncake transfer partially failed: "
@@ -5019,6 +5028,7 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
             transfer_op_id=transfer_op.transfer_op_id,
             block_results=normalized_results,
             native_bw_bps=native_bw_bps,
+            clean_cache_miss=read_completed_cleanly and not all(normalized_results),
         )
 
     def _preprocess_kv(self, transfer_op: WorkerTransferOp):
