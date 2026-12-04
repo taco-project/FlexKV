@@ -163,8 +163,20 @@ class FlexKVConfig:
     # model config
     model_config: ModelConfig = field(default_factory=ModelConfig)
 
-    # user configKV/flexkv/transfer/worker.py", line 1303, in _transfer_impl
+    # user config
     user_config: UserConfig = field(default_factory=UserConfig)
+
+    # vLLM HMA (Hybrid Memory Allocator) unified-pool metadata for hybrid models (e.g. DSv4)
+    hma_unified_pool: bool = False
+    hma_full_attn_group_idx: int = 0
+    hma_block_stride_bytes: int = 0
+    hma_num_blocks: int = 0
+    hma_target_layer_name: str = ""
+    # Non-full-attention prefix-cacheable sliding-window/compressor groups:
+    # list of (group_idx, block_size, sliding_window) whose tail window blocks
+    # must be offloaded/restored alongside the full-attention group when
+    # bounded_replay is disabled (prefix_replay_tokens == 0).
+    hma_swa_groups: list[tuple[int, int, int]] = field(default_factory=list)
 
     def __post_init__(self):
         if self.server_recv_port == "":
@@ -503,6 +515,95 @@ class FlexKVConfig:
     ) -> None:
         """Populate the packed storage layout from vLLM resolved KV specs."""
         from vllm.v1.kv_cache_interface import AttentionSpec, MLAAttentionSpec, iter_layer_specs
+
+        # Hybrid Memory Allocator (HMA) path (e.g. DeepSeek-V4-Flash with full-attn + SWA/compressor groups).
+        # All groups share vLLM's unified physical block pool [num_blocks, block_stride] uint8.
+        # FlexKV offloads/restores the full-attention group blocks as a 1-layer uint8 tensor
+        # [num_blocks, tokens_per_block, block_stride // tokens_per_block], AND for any
+        # prefix-cacheable SWA/compressor groups (bounded_replay=False, prefix_replay_tokens==0)
+        # also offloads/restores their trailing sliding-window blocks in the same unified pool.
+        if len(kv_cache_config.kv_cache_groups) > 1:
+            full_attn_group_idx = None
+            full_attn_block_size = 0
+            for idx, group in enumerate(kv_cache_config.kv_cache_groups):
+                specs = list(iter_layer_specs(group.kv_cache_spec))
+                if not specs:
+                    continue
+                has_sw = any(getattr(s, "sliding_window", None) is not None for s in specs)
+                bs = int(getattr(group.kv_cache_spec, "block_size", specs[0].block_size))
+                if not has_sw and bs >= full_attn_block_size:
+                    full_attn_group_idx = idx
+                    full_attn_block_size = bs
+            if full_attn_group_idx is None:
+                raise ValueError(
+                    "FlexKV HMA could not find a full-attention group in "
+                    f"{len(kv_cache_config.kv_cache_groups)} kv_cache_groups"
+                )
+            prefix_cacheable_ids = set(
+                getattr(
+                    kv_cache_config,
+                    "prefix_cacheable_group_ids",
+                    range(len(kv_cache_config.kv_cache_groups)),
+                )
+            )
+            hma_swa_groups: list[tuple[int, int, int]] = []
+            for idx, group in enumerate(kv_cache_config.kv_cache_groups):
+                if idx == full_attn_group_idx or idx not in prefix_cacheable_ids:
+                    continue
+                specs = list(iter_layer_specs(group.kv_cache_spec))
+                if not specs:
+                    continue
+                sw_vals = [
+                    int(getattr(s, "sliding_window", 0) or 0)
+                    for s in specs
+                    if getattr(s, "sliding_window", None) is not None
+                ]
+                sw = max(sw_vals) if sw_vals else 0
+                bs = int(getattr(group.kv_cache_spec, "block_size", specs[0].block_size))
+                if sw > 0 and bs > 0:
+                    hma_swa_groups.append((idx, bs, sw))
+            self.cache_config.tokens_per_block = full_attn_block_size
+            target_group = kv_cache_config.kv_cache_groups[full_attn_group_idx]
+            target_layer_set = set(target_group.layer_names)
+            block_stride = 0
+            for kv_tensor in kv_cache_config.kv_cache_tensors:
+                if any(ln in target_layer_set for ln in kv_tensor.layers):
+                    block_stride = int(kv_tensor.block_stride)
+                    break
+            if block_stride <= 0 or block_stride % self.cache_config.tokens_per_block != 0:
+                raise ValueError(
+                    f"FlexKV HMA requires block_stride ({block_stride}) divisible by "
+                    f"tokens_per_block ({self.cache_config.tokens_per_block})"
+                )
+            target_specs = list(iter_layer_specs(target_group.kv_cache_spec))
+            kv_shared_across_ranks = all(
+                isinstance(s, MLAAttentionSpec) or getattr(s, "num_heads", 0) == 1
+                for s in target_specs
+            )
+            self.hma_unified_pool = True
+            self.hma_full_attn_group_idx = full_attn_group_idx
+            self.hma_block_stride_bytes = block_stride
+            self.hma_num_blocks = int(kv_cache_config.num_blocks)
+            self.hma_target_layer_name = target_group.layer_names[0]
+            self.hma_swa_groups = hma_swa_groups
+
+            self.model_config.num_layers = 1
+            self.model_config.dtype = torch.uint8
+            self.model_config.kv_dim = 1
+            self.model_config.head_size = block_stride // self.cache_config.tokens_per_block
+            self.model_config.num_kv_heads = (
+                1 if kv_shared_across_ranks else self.model_config.tp_size
+            )
+            logger.info(
+                f"[FlexKV vllm HMA] unified pool layout: "
+                f"full_attn_group_idx={full_attn_group_idx}/{len(kv_cache_config.kv_cache_groups)}, "
+                f"hma_swa_groups={hma_swa_groups}, "
+                f"num_blocks={self.hma_num_blocks}, block_stride={block_stride}, "
+                f"tokens_per_block={self.cache_config.tokens_per_block}, "
+                f"head_size={self.model_config.head_size}, "
+                f"num_kv_heads={self.model_config.num_kv_heads}, dtype=uint8"
+            )
+            return
 
         layouts = set()
         for group in kv_cache_config.kv_cache_groups:
