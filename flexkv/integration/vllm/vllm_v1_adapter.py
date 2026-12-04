@@ -1,4 +1,6 @@
+import hashlib
 import os
+import struct
 import threading
 import time
 from typing import TYPE_CHECKING, Optional, Literal, Iterable, Any, List
@@ -178,6 +180,12 @@ class FlexKVTask(ABC):
     slot_mapping: Optional[np.ndarray] = None
     # block ids for tracking errors
     block_ids: list[int] = field(default_factory=list)
+    # Extra FlexKV tasks attached to this vLLM request (e.g. HMA SWA/compressor tail window)
+    extra_task_ids: list[int] = field(default_factory=list)
+    extra_slot_mappings: list[np.ndarray] = field(default_factory=list)
+    extra_block_ids: list[int] = field(default_factory=list)
+    pinned_gpu_blocks: list[Any] = field(default_factory=list)
+    tail_boundary_tokens: int = 0
 
     # timer
     match_start_time: float = 0
@@ -253,6 +261,11 @@ class FlexKVSchedulerConnector:
         self.block_size = flexkv_config.cache_config.tokens_per_block
         self.cache_config = flexkv_config.cache_config
         self.rank_info = rank_info
+        self.full_attn_group_idx = getattr(flexkv_config, "hma_full_attn_group_idx", 0)
+        self.hma_swa_groups: list[tuple[int, int, int]] = list(
+            getattr(flexkv_config, "hma_swa_groups", []) or []
+        )
+        self._gpu_block_pool: Any = None
 
         if os.getenv('DYNAMO_USE_FLEXKV', '0') == '1':
             self.collector = KVEventCollector()
@@ -268,6 +281,9 @@ class FlexKVSchedulerConnector:
 
         # request_id -> task_id
         self.req_id_to_task_dict: dict[str, int] = {}
+        # request_id -> set of launched FlexKV task ids still in flight
+        self.req_pending_launched_ids: dict[str, set[int]] = {}
+        self.req_failed_flags: dict[str, bool] = {}
         # launched but unfinished tasks
         self.get_tasks: dict[int, list[FlexKVGetTask]] = {}
         self.put_tasks: dict[int, list[FlexKVPutTask]] = {}
@@ -316,6 +332,98 @@ class FlexKVSchedulerConnector:
         if self.collector is not None:
             self.collector.close()
 
+    def bind_gpu_block_pool(self, gpu_block_pool: Any) -> None:
+        self._gpu_block_pool = gpu_block_pool
+
+    def _release_pinned_gpu_blocks(self, task: FlexKVTask) -> None:
+        if task.pinned_gpu_blocks and self._gpu_block_pool is not None:
+            self._gpu_block_pool.free_blocks(task.pinned_gpu_blocks)
+        task.pinned_gpu_blocks.clear()
+
+    def _hma_tail_group_ranges(self, boundary_tokens: int) -> list[tuple[int, int, int]]:
+        """Return (group_idx, start_block_idx, end_block_idx) for every HMA SWA/compressor group
+        covering the active sliding window ending at `boundary_tokens`."""
+        ranges: list[tuple[int, int, int]] = []
+        for group_idx, bs_g, sw_g in self.hma_swa_groups:
+            skipped_blocks = max(0, boundary_tokens - sw_g + 1) // bs_g
+            end_blocks = boundary_tokens // bs_g
+            if end_blocks > skipped_blocks:
+                ranges.append((group_idx, skipped_blocks, end_blocks))
+        return ranges
+
+    def _build_hma_tail_key(
+        self,
+        token_ids: Any,
+        boundary_tokens: int,
+        num_tail_blocks: int,
+        namespace: Optional[List[str]],
+    ) -> tuple[np.ndarray, List[str]]:
+        arr = np.asarray(token_ids[:boundary_tokens], dtype=np.int64)
+        digest = hashlib.blake2b(arr.tobytes(), digest_size=16).digest()
+        u0, u1 = struct.unpack("<QQ", digest)
+        h0 = int(u0 & 0x7FFFFFFFFFFFFFFF)
+        h1 = int(u1 & 0x7FFFFFFFFFFFFFFF)
+        key = np.zeros((num_tail_blocks, self.block_size), dtype=np.int64)
+        key[:, 0] = h0
+        key[:, 1] = h1
+        key[:, 2] = boundary_tokens
+        key[:, 3] = np.arange(num_tail_blocks, dtype=np.int64)
+        tail_ns = list(namespace) if namespace else []
+        tail_ns.append("__hma_swa_tail__")
+        return key.reshape(-1), tail_ns
+
+    def _collect_hma_tail_put_blocks(
+        self,
+        request: "Request",
+        block_ids: tuple[list[int], ...],
+        boundary_tokens: int,
+    ) -> tuple[Optional[list[int]], list[Any]]:
+        ranges = self._hma_tail_group_ranges(boundary_tokens)
+        if not ranges:
+            return None, []
+        bs_by_group = {g: bs_g for g, bs_g, _ in self.hma_swa_groups}
+        tail_block_ids: list[int] = []
+        pinned_blocks: list[Any] = []
+        resolve_fn = None
+        hash_block_size = 0
+        if self._gpu_block_pool is not None:
+            from vllm.v1.core.kv_cache_utils import resolve_block_hashes
+            resolve_fn = resolve_block_hashes
+            hash_block_size = getattr(self._gpu_block_pool, "hash_block_size", 0)
+
+        for group_idx, start_idx, end_idx in ranges:
+            g_ids = block_ids[group_idx] if group_idx < len(block_ids) else []
+            resolved_hashes = None
+            for idx in range(start_idx, end_idx):
+                bid = g_ids[idx] if idx < len(g_ids) else 0
+                if bid != 0:
+                    tail_block_ids.append(bid)
+                    continue
+                if resolve_fn is None or hash_block_size <= 0:
+                    if pinned_blocks and self._gpu_block_pool is not None:
+                        self._gpu_block_pool.free_blocks(pinned_blocks)
+                    return None, []
+                if resolved_hashes is None:
+                    resolved_hashes = resolve_fn(
+                        request.block_hashes, hash_block_size, bs_by_group[group_idx]
+                    )
+                if idx >= len(resolved_hashes):
+                    if pinned_blocks and self._gpu_block_pool is not None:
+                        self._gpu_block_pool.free_blocks(pinned_blocks)
+                    return None, []
+                cached = self._gpu_block_pool.get_cached_block(
+                    resolved_hashes[idx], [group_idx]
+                )
+                if not cached:
+                    if pinned_blocks and self._gpu_block_pool is not None:
+                        self._gpu_block_pool.free_blocks(pinned_blocks)
+                    return None, []
+                blk = cached[0]
+                self._gpu_block_pool.touch([blk])
+                pinned_blocks.append(blk)
+                tail_block_ids.append(blk.block_id)
+        return tail_block_ids, pinned_blocks
+
     def reset_cache(self) -> bool:
         """Invalidate the FlexKV cache: drop the radix tree + mempool on every
         tier, so KV computed against stale weights can no longer be matched.
@@ -330,8 +438,15 @@ class FlexKVSchedulerConnector:
         after a reset those task_ids reference dropped cache, so we clear them to
         avoid dangling references (they are normally empty at a reset boundary).
         """
+        for task in list(self.tasks_to_launch.values()) + list(self.tasks_to_cancel.values()):
+            self._release_pinned_gpu_blocks(task)
+        for tasks in list(self.put_tasks.values()) + list(self.get_tasks.values()):
+            for task in tasks:
+                self._release_pinned_gpu_blocks(task)
         self.flexkv_manager.reset()
         self.req_id_to_task_dict.clear()
+        self.req_pending_launched_ids.clear()
+        self.req_failed_flags.clear()
         self.get_tasks.clear()
         self.put_tasks.clear()
         self.tasks_to_launch.clear()
@@ -446,13 +561,43 @@ class FlexKVSchedulerConnector:
         match_end_time = time.perf_counter()
         # logger.debug(f"Get match cost {(match_end_time-match_start_time)*1000:.2f} ms.")
         if num_new_matched_tokens > 0:
+            extra_task_ids: list[int] = []
+            tail_boundary = num_computed_tokens + num_new_matched_tokens
+            if self.hma_swa_groups:
+                ranges = self._hma_tail_group_ranges(tail_boundary)
+                num_tail_blocks = sum(e - s for _, s, e in ranges)
+                if num_tail_blocks > 0:
+                    tail_tokens, tail_ns = self._build_hma_tail_key(
+                        np_token_ids, tail_boundary, num_tail_blocks, namespace
+                    )
+                    tail_mask_in = np.ones(num_tail_blocks * self.block_size, dtype=bool)
+                    tail_task_id, tail_matched_mask = self.flexkv_manager.get_match(
+                        token_ids=tail_tokens,
+                        token_mask=tail_mask_in,
+                        namespace=tail_ns,
+                    )
+                    if int(np.count_nonzero(tail_matched_mask)) != num_tail_blocks * self.block_size:
+                        logger.warning(
+                            "FlexKV HMA SWA tail miss at boundary=%d (matched %d/%d blocks) "
+                            "for req %s; cancelling main GET to prevent stale SWA blocks.",
+                            tail_boundary,
+                            int(np.count_nonzero(tail_matched_mask)) // self.block_size,
+                            num_tail_blocks,
+                            request.request_id,
+                        )
+                        self.flexkv_manager.cancel(task_ids=[task_id, tail_task_id])
+                        return -1, 0
+                    extra_task_ids.append(tail_task_id)
+            match_end_time = time.perf_counter()
             self.req_id_to_task_dict[request.request_id] = task_id
             self.tasks_to_cancel[task_id] = FlexKVGetTask(task_id=task_id,
                                                         request=request,
                                                         num_computed_tokens=num_computed_tokens,
                                                         num_new_matched_tokens=num_new_matched_tokens,
                                                         match_start_time=match_start_time,
-                                                        match_end_time=match_end_time)
+                                                        match_end_time=match_end_time,
+                                                        extra_task_ids=extra_task_ids,
+                                                        tail_boundary_tokens=tail_boundary)
 
             # logger.debug(f"FlexKV create get task: {self.tasks_to_cancel[task_id]}")
         else:
@@ -500,10 +645,27 @@ class FlexKVSchedulerConnector:
         # compute slot_mapping
         num_computed_blocks = task.num_computed_tokens // self.block_size
         num_blocks_to_get = num_new_matched_tokens // self.block_size
-        all_block_ids = blocks.get_block_ids()[0]
+        all_block_ids_by_group = blocks.get_block_ids()
+        all_block_ids = all_block_ids_by_group[self.full_attn_group_idx]
         block_ids_to_get = all_block_ids[num_computed_blocks:num_computed_blocks+num_blocks_to_get]
         task.block_ids = block_ids_to_get
-        task.slot_mapping = np.array(block_ids_to_get).repeat(self.block_size)*self.block_size
+        task.slot_mapping = np.array(block_ids_to_get, dtype=np.int64).repeat(self.block_size)*self.block_size
+
+        if task.extra_task_ids and self.hma_swa_groups:
+            ranges = self._hma_tail_group_ranges(task.tail_boundary_tokens)
+            tail_block_ids: list[int] = []
+            for group_idx, start_idx, end_idx in ranges:
+                g_ids = all_block_ids_by_group[group_idx][start_idx:end_idx]
+                if len(g_ids) != (end_idx - start_idx) or any(bid == 0 for bid in g_ids):
+                    raise RuntimeError(
+                        f"FlexKV HMA GET tail blocks invalid for req {request.request_id} "
+                        f"group={group_idx} range=[{start_idx},{end_idx}) got={g_ids}"
+                    )
+                tail_block_ids.extend(g_ids)
+            task.extra_block_ids = tail_block_ids
+            task.extra_slot_mappings = [
+                np.array(tail_block_ids, dtype=np.int64).repeat(self.block_size) * self.block_size
+            ]
 
     def wait_for_all_get_tasks(self) -> list[FlexKVResponse]:
         """
@@ -517,6 +679,149 @@ class FlexKVSchedulerConnector:
     ####################
     #### Put Method ####
     ####################
+
+    def request_finished_all_groups(
+        self,
+        request: "Request",
+        block_ids: tuple[list[int], ...],
+    ) -> bool:
+        if not self.hma_swa_groups:
+            return self.request_finished(request, block_ids[self.full_attn_group_idx])
+
+        fa_block_ids = block_ids[self.full_attn_group_idx]
+        if request.request_id in self.req_id_to_task_dict:
+            if self.enable_layerwise_transfer:
+                self.deferred_layerwise_puts[request.request_id] = (
+                    request, list(fa_block_ids))
+            return True
+
+        finish_reason = request.get_finished_reason()
+        normal_finish = finish_reason in (FinishReason.STOP, FinishReason.LENGTH)
+        requested_abort_offload = (
+            finish_reason == FinishReason.ABORT
+            and bool(getattr(request, "offload_kv_on_finish", False))
+        )
+        should_put = request.is_finished() and (normal_finish or requested_abort_offload)
+        if not should_put:
+            return False
+
+        if self.maybe_skip_put and os.path.exists('/tmp/flexkv_skip_put'):
+            return False
+
+        max_backed_tokens = len(fa_block_ids) * self.block_size
+        num_tokens_to_put = min(
+            ((request.num_tokens - 1) // self.block_size) * self.block_size,
+            max_backed_tokens,
+        )
+        if num_tokens_to_put == 0:
+            return False
+
+        # 1) Full-attention group (G2) put_match
+        main_task_id, num_matched_tokens, num_unmatched_tokens = self._put_match(
+            request=request,
+            num_tokens_to_put=num_tokens_to_put,
+        )
+        self.flexkv_stats.record_put(
+            num_all_tokens=num_tokens_to_put,
+            num_unmatched_tokens=num_unmatched_tokens,
+        )
+        main_task: Optional[FlexKVPutTask] = None
+        if self._need_to_put(
+            num_all_tokens=num_tokens_to_put,
+            num_matched_tokens=num_matched_tokens,
+            num_unmatched_tokens=num_unmatched_tokens,
+        ):
+            num_matched_blocks = num_matched_tokens // self.block_size
+            num_unmatched_blocks = num_unmatched_tokens // self.block_size
+            block_ids_to_put = fa_block_ids[
+                num_matched_blocks : num_matched_blocks + num_unmatched_blocks
+            ]
+            if len(block_ids_to_put) != num_unmatched_blocks:
+                logger.warning(
+                    "FlexKV put for req %s expects %d blocks but vLLM provided %d "
+                    "(total %d); cancelling put.",
+                    request.request_id, num_unmatched_blocks,
+                    len(block_ids_to_put), len(fa_block_ids))
+                return False
+            main_task = self.tasks_to_cancel.pop(main_task_id)
+            main_task.slot_mapping = (
+                np.array(block_ids_to_put, dtype=np.int64).repeat(self.block_size)
+                * self.block_size
+            )
+
+        # 2) SWA/Compressor tail-window blocks (G0/G1/G3/G4) at prompt_boundary (and end boundary if different)
+        prompt_boundary = min(
+            ((request.num_prompt_tokens - 1) // self.block_size) * self.block_size,
+            max_backed_tokens,
+        )
+        boundaries = [b for b in dict.fromkeys([prompt_boundary, num_tokens_to_put]) if b > 0]
+        namespace = self._extract_namespace(request)
+        tail_entries: list[tuple[int, np.ndarray, list[Any]]] = []
+        for boundary in boundaries:
+            tail_block_ids, pinned_blocks = self._collect_hma_tail_put_blocks(
+                request, block_ids, boundary
+            )
+            if not tail_block_ids:
+                logger.warning(
+                    "FlexKV HMA could not collect SWA tail blocks at boundary=%d for req %s; skipping tail put.",
+                    boundary, request.request_id,
+                )
+                continue
+            num_tail_blocks = len(tail_block_ids)
+            tail_tokens, tail_ns = self._build_hma_tail_key(
+                request.all_token_ids, boundary, num_tail_blocks, namespace
+            )
+            tail_task_id, tail_unmatched_mask = self.flexkv_manager.put_match(
+                token_ids=tail_tokens,
+                namespace=tail_ns,
+            )
+            tail_unmatched_tokens = int(np.count_nonzero(tail_unmatched_mask))
+            if tail_unmatched_tokens == 0:
+                self.flexkv_manager.cancel(task_ids=[tail_task_id])
+                if pinned_blocks and self._gpu_block_pool is not None:
+                    self._gpu_block_pool.free_blocks(pinned_blocks)
+                continue
+            tail_matched_blocks = (num_tail_blocks * self.block_size - tail_unmatched_tokens) // self.block_size
+            tail_unmatched_blocks = tail_unmatched_tokens // self.block_size
+            selected_tail_ids = tail_block_ids[
+                tail_matched_blocks : tail_matched_blocks + tail_unmatched_blocks
+            ]
+            tail_slot_mapping = (
+                np.array(selected_tail_ids, dtype=np.int64).repeat(self.block_size)
+                * self.block_size
+            )
+            tail_entries.append((tail_task_id, tail_slot_mapping, pinned_blocks))
+
+        if main_task is not None:
+            for tid, sm, pinned in tail_entries:
+                main_task.extra_task_ids.append(tid)
+                main_task.extra_slot_mappings.append(sm)
+                main_task.pinned_gpu_blocks.extend(pinned)
+            self.tasks_to_launch[main_task.task_id] = main_task
+            return True
+
+        if tail_entries:
+            first_tid, first_sm, first_pinned = tail_entries[0]
+            now = time.perf_counter()
+            tail_only_task = FlexKVPutTask(
+                task_id=first_tid,
+                request=request,
+                slot_mapping=first_sm,
+                num_matched_tokens=num_matched_tokens,
+                num_unmatched_tokens=0,
+                match_start_time=now,
+                match_end_time=now,
+                pinned_gpu_blocks=list(first_pinned),
+            )
+            for tid, sm, pinned in tail_entries[1:]:
+                tail_only_task.extra_task_ids.append(tid)
+                tail_only_task.extra_slot_mappings.append(sm)
+                tail_only_task.pinned_gpu_blocks.extend(pinned)
+            self.req_id_to_task_dict[request.request_id] = first_tid
+            self.tasks_to_launch[first_tid] = tail_only_task
+            return True
+
+        return False
 
     def request_finished(
         self,
@@ -690,10 +995,14 @@ class FlexKVSchedulerConnector:
         # TODO: check if this method is inproc.
         if len(self.tasks_to_cancel) == 0:
             return
+        ids_to_cancel: list[int] = []
         for task in self.tasks_to_cancel.values():
-            del self.req_id_to_task_dict[task.request.request_id]
+            self.req_id_to_task_dict.pop(task.request.request_id, None)
+            self._release_pinned_gpu_blocks(task)
+            ids_to_cancel.append(task.task_id)
+            ids_to_cancel.extend(task.extra_task_ids)
             logger.info(f"FlexKV Cancel task: {task}")
-        self.flexkv_manager.cancel(task_ids=list(self.tasks_to_cancel.keys()))
+        self.flexkv_manager.cancel(task_ids=ids_to_cancel)
         self.tasks_to_cancel.clear()
 
     def launch_tasks(self) -> LayerwiseLoadMetadata:
@@ -706,21 +1015,33 @@ class FlexKVSchedulerConnector:
         task_launch_time = time.perf_counter()
         get_task_ids: list[int] = []
         get_slot_mappings: list[np.ndarray] = []
-        get_tasks_to_launch: list[FlexKVGetTask] = []
+        get_tasks_expanded: list[FlexKVGetTask] = []
+        get_tasks_unique: list[FlexKVGetTask] = []
         put_task_ids: list[int] = []
         put_slot_mappings: list[np.ndarray] = []
-        put_tasks_to_launch: list[FlexKVPutTask] = []
+        put_tasks_expanded: list[FlexKVPutTask] = []
+        put_tasks_unique: list[FlexKVPutTask] = []
 
         for task_id, task in self.tasks_to_launch.items():
             task.task_launch_time = task_launch_time
             if isinstance(task, FlexKVGetTask):
+                get_tasks_unique.append(task)
                 get_task_ids.append(task_id)
                 get_slot_mappings.append(task.slot_mapping)
-                get_tasks_to_launch.append(task)
+                get_tasks_expanded.append(task)
+                for extra_tid, extra_sm in zip(task.extra_task_ids, task.extra_slot_mappings, strict=True):
+                    get_task_ids.append(extra_tid)
+                    get_slot_mappings.append(extra_sm)
+                    get_tasks_expanded.append(task)
             else:
+                put_tasks_unique.append(task)
                 put_task_ids.append(task_id)
                 put_slot_mappings.append(task.slot_mapping)
-                put_tasks_to_launch.append(task)
+                put_tasks_expanded.append(task)
+                for extra_tid, extra_sm in zip(task.extra_task_ids, task.extra_slot_mappings, strict=True):
+                    put_task_ids.append(extra_tid)
+                    put_slot_mappings.append(extra_sm)
+                    put_tasks_expanded.append(task)
         if get_task_ids:
             layerwise_metadata = self.layerwise_steps.build_metadata(True)
             layerwise_launch = self.layerwise_steps.launch_kwargs(
@@ -736,26 +1057,42 @@ class FlexKVSchedulerConnector:
                                                "layerwise_transfer"]),
                                        counter_id=int(
                                            layerwise_launch["counter_id"]))
-            if len(launched_get_task_ids) == 1 and len(get_tasks_to_launch) > 1:
-                self.get_tasks[launched_get_task_ids[0]] = get_tasks_to_launch
-            elif len(launched_get_task_ids) == len(get_tasks_to_launch):
+            if len(launched_get_task_ids) == 1 and len(get_tasks_expanded) > 1:
+                batch_tid = launched_get_task_ids[0]
+                self.get_tasks[batch_tid] = get_tasks_unique
+                for task in get_tasks_unique:
+                    self.req_pending_launched_ids.setdefault(
+                        task.request.request_id, set()
+                    ).add(batch_tid)
+            elif len(launched_get_task_ids) == len(get_tasks_expanded):
                 for launched_task_id, task in zip(
-                    launched_get_task_ids, get_tasks_to_launch, strict=True
+                    launched_get_task_ids, get_tasks_expanded, strict=True
                 ):
                     self.get_tasks[launched_task_id] = [task]
+                    self.req_pending_launched_ids.setdefault(
+                        task.request.request_id, set()
+                    ).add(launched_task_id)
             else:
                 raise ValueError("KVTaskManager returned unexpected number of launched get task ids.")
         if put_task_ids:
             launched_put_task_ids = self.flexkv_manager.launch(task_ids=put_task_ids,
                                        slot_mappings=put_slot_mappings,
                                        as_batch=self.enable_batch and len(put_task_ids) > 1)
-            if len(launched_put_task_ids) == 1 and len(put_tasks_to_launch) > 1:
-                self.put_tasks[launched_put_task_ids[0]] = put_tasks_to_launch
-            elif len(launched_put_task_ids) == len(put_tasks_to_launch):
+            if len(launched_put_task_ids) == 1 and len(put_tasks_expanded) > 1:
+                batch_tid = launched_put_task_ids[0]
+                self.put_tasks[batch_tid] = put_tasks_unique
+                for task in put_tasks_unique:
+                    self.req_pending_launched_ids.setdefault(
+                        task.request.request_id, set()
+                    ).add(batch_tid)
+            elif len(launched_put_task_ids) == len(put_tasks_expanded):
                 for launched_task_id, task in zip(
-                    launched_put_task_ids, put_tasks_to_launch, strict=True
+                    launched_put_task_ids, put_tasks_expanded, strict=True
                 ):
                     self.put_tasks[launched_task_id] = [task]
+                    self.req_pending_launched_ids.setdefault(
+                        task.request.request_id, set()
+                    ).add(launched_task_id)
             else:
                 raise ValueError("KVTaskManager returned unexpected number of launched put task ids.")
         self.tasks_to_launch.clear()
@@ -783,29 +1120,40 @@ class FlexKVSchedulerConnector:
         num_failed_tasks = 0
         for task_id, response in responses_from_manager.items():
             success = (response.status == KVResponseStatus.SUCCESS)
-            if task_id in self.get_tasks:
+            is_get = task_id in self.get_tasks
+            if is_get:
                 tasks = self.get_tasks.pop(task_id)
-                if not self.enable_layerwise_transfer:
-                    finished_recving.update(
-                        task.request.request_id for task in tasks)
             else:
                 tasks = self.put_tasks.pop(task_id)
-                finished_sending.update(task.request.request_id for task in tasks)
             for task in tasks:
-                del self.req_id_to_task_dict[task.request.request_id]
-                task.task_finished_time = task_finished_time
+                req_id = task.request.request_id
                 if not success:
                     logger.error(f"{task} failed, status: {response.status}.")
+                    self.req_failed_flags[req_id] = True
+                pending = self.req_pending_launched_ids.get(req_id)
+                if pending is not None:
+                    pending.discard(task_id)
+                    if pending:
+                        continue
+                    self.req_pending_launched_ids.pop(req_id, None)
+                req_failed = self.req_failed_flags.pop(req_id, False)
+                self.req_id_to_task_dict.pop(req_id, None)
+                self._release_pinned_gpu_blocks(task)
+                task.task_finished_time = task_finished_time
+                if req_failed:
                     num_failed_tasks += 1
                     if isinstance(task, FlexKVGetTask):
                         self.failed_block_ids.update(task.block_ids)
-                # responses_to_return.append(FlexKVResponse(task_id=task_id, task_type=task.task_type,
-                #                                             request=task.request, success=success))
-                deferred = self.deferred_layerwise_puts.pop(
-                    task.request.request_id, None)
+                        self.failed_block_ids.update(task.extra_block_ids)
+                if is_get:
+                    if not self.enable_layerwise_transfer:
+                        finished_recving.add(req_id)
+                else:
+                    finished_sending.add(req_id)
+                deferred = self.deferred_layerwise_puts.pop(req_id, None)
                 if deferred is not None:
                     request, block_ids = deferred
-                    if (not success
+                    if (req_failed
                             or not self.request_finished(request, block_ids)):
                         # No PUT was needed (or the request ended abnormally);
                         # release the blocks that vLLM deferred for the GET.
@@ -857,7 +1205,15 @@ class FlexKVSchedulerConnector:
             success = (response.status == KVResponseStatus.SUCCESS)
             tasks = task_dict.pop(task_id)
             for task in tasks:
-                del self.req_id_to_task_dict[task.request.request_id]
+                req_id = task.request.request_id
+                pending = self.req_pending_launched_ids.get(req_id)
+                if pending is not None:
+                    pending.discard(task_id)
+                    if pending:
+                        continue
+                    self.req_pending_launched_ids.pop(req_id, None)
+                self.req_id_to_task_dict.pop(req_id, None)
+                self._release_pinned_gpu_blocks(task)
                 task.task_finished_time = task_finished_time
                 if not success:
                     logger.error(f"{task} failed, status: {response.status}.")
@@ -918,6 +1274,48 @@ class FlexKVWorkerConnector:
         self, kv_caches: dict[str, torch.Tensor], *, resume: bool = False
     ):
         logger.info("Start register kv_caches")
+
+        if getattr(self.flexkv_config, "hma_unified_pool", False):
+            target_name = self.flexkv_config.hma_target_layer_name
+            sample_tensor = kv_caches.get(target_name)
+            if sample_tensor is None:
+                sample_tensor = next(iter(kv_caches.values()))
+            if isinstance(sample_tensor, list):
+                sample_tensor = sample_tensor[0]
+            block_stride = self.flexkv_config.hma_block_stride_bytes
+            num_blocks = self.flexkv_config.hma_num_blocks
+            block_size = self.flexkv_config.cache_config.tokens_per_block
+            head_size = block_stride // block_size
+            raw_u8 = torch.empty(
+                0, dtype=torch.uint8, device=sample_tensor.device
+            ).set_(
+                sample_tensor.untyped_storage(),
+                0,
+                (num_blocks, block_size, head_size),
+                (block_stride, head_size, 1),
+            )
+            gpu_layout = KVCacheLayout(
+                type=KVCacheLayoutType.LAYERFIRST,
+                num_layer=1,
+                num_block=num_blocks,
+                tokens_per_block=block_size,
+                num_head=1,
+                head_size=head_size,
+                kv_dim=1,
+                num_kv_heads=self.flexkv_config.model_config.num_kv_heads,
+            )
+            logger.info(
+                f"[FlexKV vllm HMA] Registering unified pool tensor: "
+                f"shape={tuple(raw_u8.shape)}, dtype={raw_u8.dtype}, "
+                f"is_contiguous={raw_u8.is_contiguous()}, "
+                f"data_ptr=0x{raw_u8.data_ptr():x}, layout={gpu_layout}"
+            )
+            self.tp_client.register_to_server(
+                kv_caches=[raw_u8],
+                kv_layout=gpu_layout,
+                resume=resume,
+            )
+            return
 
         # Separate main KV caches from indexer caches by layer name.
         main_kv_caches: dict[str, torch.Tensor] = {}
@@ -1537,6 +1935,17 @@ class FlexKVConnectorV1Impl:
         connector_output.finished_sending = finished_sending
         connector_output.finished_recving = finished_recving
 
+
+    def bind_gpu_block_pool(self, gpu_block_pool: Any) -> None:
+        if self.role == KVConnectorRole.SCHEDULER:
+            self.connector.bind_gpu_block_pool(gpu_block_pool)
+
+    def request_finished_all_groups(
+        self,
+        request: "Request",
+        block_ids: tuple[list[int], ...],
+    ) -> tuple[bool, Optional[dict[str, Any]]]:
+        return self.connector.request_finished_all_groups(request, block_ids), None
 
     def request_finished(
         self,
