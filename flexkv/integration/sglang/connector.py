@@ -61,7 +61,7 @@ from flexkv.common.config import (
     LayerGroupSpec,
     recompute_cache_block_counts,
 )
-from flexkv.common.request import KVResponseStatus
+from flexkv.common.request import KVLaunchPreDispatchError, KVResponseStatus
 from flexkv.common.storage import KVCacheLayout, KVCacheLayoutType
 from flexkv.common.type import MatchResultAccel, PutTokenRange, PreparedStoreMatch, StoreMatch
 from flexkv.integration.config import FlexKVConfig
@@ -72,13 +72,36 @@ from flexkv.integration.sglang.direct_l3_publisher import (
 )
 from flexkv.prefetch.queued import QueuedPrefetchResult
 from flexkv.prefetch.recs import RECSPrefetchAdvisor, RECSPrefetchCandidate
+from flexkv.prefetch.queued import QueuedPrefetchState
 
 logger = logging.getLogger(__name__)
 
 _SGLANG_REQ_ID_UNSET = object()
 _EMPTY_RECS_DELTA = MappingProxyType({})
+_UNAVAILABLE_QUEUED_PREFETCH = QueuedPrefetchState(
+    ("unavailable", 0), 0, frozenset(), MappingProxyType({}), circuit_open=True
+)
 _INFO_STATUSES = {"hit", "miss", "skipped", "success"}
 _WARNING_STATUSES = {"cancelled", "failed", "missing", "not_found", "timeout"}
+_DEFAULT_STORE_ERROR_COOLDOWN_S = 5.0
+_FAIL_OPEN_LOG_INTERVAL_S = 5.0
+
+
+def _fail_open_on_cache_error() -> bool:
+    """Return True when FlexKV should fail open (recompute on GPU) on cache faults."""
+    return os.getenv("FLEXKV_FAIL_OPEN_ON_CACHE_ERROR", "1").strip().lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
+
+
+def _store_error_cooldown_s() -> float:
+    raw = os.getenv("FLEXKV_STORE_ERROR_COOLDOWN_S")
+    if raw is None or not raw.strip():
+        return _DEFAULT_STORE_ERROR_COOLDOWN_S
+    return max(0.0, float(raw.strip()))
 
 _RECS_TRACE_KEYS = ("ts", "mono_ts", "bw_eff_mbps", "reserved_mb", "tail_excess_ms",
                     "stall_ewma", "stalled_chunks", "gpu_queue_wait_ms", "pd_inflight_mb", "pd_stall_ms", "decisions")
@@ -640,6 +663,8 @@ class FlexKVConnector:
         # Stores
         self._inflight_stores: Dict[str, int] = {}  # rid -> fkv_task_id
         self._store_batch_error: Optional[str] = None
+        self._store_cooldown_until: float = 0.0
+        self._store_cooldown_reason: Optional[str] = None
         self._inflight_store_contexts: Dict[str, _CacheOpContext] = {}
         # GPU ownership ends at the PUT task-end (all D2H lanes). Storage
         # tails retain their engine-owned host buffers until the graph drains.
@@ -802,6 +827,50 @@ class FlexKVConnector:
             resolved_dtype,
             sum(1 for g in full_groups if g is not None),
         )
+
+    def _log_fail_open_warning(self, op: str, exc: Any) -> None:
+        now = time.monotonic()
+        last_map = self.__dict__.setdefault("_fail_open_log_ts", {})
+        suppressed_map = self.__dict__.setdefault("_fail_open_log_suppressed", {})
+        last = last_map.get(op, 0.0)
+        if now - last >= _FAIL_OPEN_LOG_INTERVAL_S:
+            suppressed = suppressed_map.pop(op, 0)
+            last_map[op] = now
+            if suppressed:
+                logger.warning(
+                    "[FlexKV] fail-open on %s error (%d suppressed): %s",
+                    op,
+                    suppressed,
+                    exc,
+                )
+            else:
+                logger.warning("[FlexKV] fail-open on %s error: %s", op, exc)
+        else:
+            suppressed_map[op] = suppressed_map.get(op, 0) + 1
+
+    def _is_store_in_cooldown(self) -> bool:
+        until = getattr(self, "_store_cooldown_until", 0.0)
+        if until <= 0.0:
+            return False
+        if time.monotonic() < until:
+            return True
+        self._store_cooldown_until = 0.0
+        self._store_cooldown_reason = None
+        return False
+
+    def _enter_store_cooldown(self, reason: str) -> None:
+        cooldown_s = _store_error_cooldown_s()
+        if cooldown_s <= 0.0:
+            return
+        self._store_cooldown_until = time.monotonic() + cooldown_s
+        self._store_cooldown_reason = reason
+        self._log_fail_open_warning(
+            "store_cooldown", f"{reason} (cooldown={cooldown_s:.1f}s)"
+        )
+
+    def _clear_store_cooldown(self) -> None:
+        self._store_cooldown_until = 0.0
+        self._store_cooldown_reason = None
 
     def _new_op_context(
         self,
@@ -1232,6 +1301,8 @@ class FlexKVConnector:
                 raise RuntimeError("Cannot cancel a layerwise batch with unknown launch status")
             if self._sync_ctx.is_sync_leader and prepared.task_id >= 0:
                 self.kv_manager.cancel([prepared.task_id])
+            if self._sync_ctx.should_send_slot_mapping_to_remote:
+                self._clear_remote_slot_mapping(prepared.task_id)
             if prepared.producer_id >= 0:
                 self.layer_done_counter.rollback_prepared_transfer(
                     prepared.task_id, prepared.producer_id, transfer_added=True
@@ -1265,6 +1336,8 @@ class FlexKVConnector:
         responsible for having allocated ``slot_mapping`` of length
         equal to ``hit_length`` from a prior ``lookup_kv``.
         """
+        if getattr(self, "_sync_load_error", None):
+            raise RuntimeError(self._sync_load_error)
         fkv_task_id = self._pending_lookups.pop(rid, -1)
         if fkv_task_id < 0:
             return 0
@@ -1273,19 +1346,58 @@ class FlexKVConnector:
         )
         load_start_ns = time.perf_counter_ns()
 
-        n = 0
-        outcome = {"ok": False, "error": ""}
-        load_error: Optional[Exception] = None
-        stage = "launch"
+        preflight_error = ""
+        swa_slot_mapping = None
+        n = slot_mapping.numel()
+        leader = self._sync_ctx.is_sync_leader
+        remote = self._sync_ctx.should_send_slot_mapping_to_remote
+        cross_node_pp = remote or getattr(self._sync_ctx, "is_cross_node_pp", False)
         try:
-            slot_mapping_cpu = self._to_cpu_int64(slot_mapping)
-            n = slot_mapping_cpu.numel()
-            if self._sync_ctx.should_send_slot_mapping_to_remote:
-                self._send_slot_mapping_to_remote(fkv_task_id, slot_mapping_cpu)
             self._release_prefetch_result(rid)
-            if self._sync_ctx.is_sync_leader and self.kv_manager is not None:
+            if leader and self.kv_manager is None:
+                raise RuntimeError("FlexKV task owner is unavailable")
+            if leader or remote:
+                slot_mapping_cpu = self._to_cpu_int64(slot_mapping)
                 swa_slot_mapping = self._build_swa_slot_mapping(slot_mapping)
-                swa_slots = 0 if swa_slot_mapping is None else swa_slot_mapping.numel()
+        except Exception as exc:
+            if not (leader or cross_node_pp):
+                raise
+            preflight_error = str(exc) or repr(exc)
+
+        if cross_node_pp:
+            # SGLang already voted on allocation. Only cross-node PP has
+            # preparation on multiple nodes that must finish before dispatch.
+            all_prepared = self.sync_load_ready(not preflight_error)
+            if all_prepared and remote:
+                try:
+                    self._send_slot_mapping_to_remote(fkv_task_id, slot_mapping_cpu, swa_slot_mapping)
+                except Exception as exc:
+                    preflight_error = str(exc) or repr(exc)
+            if not all_prepared or not self.sync_load_ready(not preflight_error):
+                if remote:
+                    self._clear_remote_slot_mapping(fkv_task_id)
+                if leader and self.kv_manager is not None:
+                    with suppress(Exception):
+                        self.kv_manager.cancel([fkv_task_id])
+                error = preflight_error or "restore preparation failed on another rank"
+                self._log_cache_op(
+                    context, "complete", "failed", start_ns=load_start_ns,
+                    direction="H2D", transfer_mode="no-layerwise",
+                    stage="preflight", error=error,
+                )
+                if self.sync_load_ready(_fail_open_on_cache_error()):
+                    self._log_fail_open_warning("retrieve_kv.preflight", error)
+                    return 0
+                raise RuntimeError(f"[FlexKV] load preflight failed: {error}")
+
+        outcome = {"ok": False, "error": "", "dma_unknown": False}
+        if leader:
+            swa_slots = 0 if swa_slot_mapping is None else swa_slot_mapping.numel()
+            stage = "preflight"
+            try:
+                if preflight_error:
+                    raise KVLaunchPreDispatchError(preflight_error)
+                stage = "launch"
                 self.kv_manager.launch(
                     task_ids=[fkv_task_id],
                     slot_mappings=[slot_mapping_cpu],
@@ -1293,37 +1405,53 @@ class FlexKVConnector:
                     as_batch=True,
                     layerwise_transfer=False,
                 )
+                stage = "wait"
                 self._log_cache_op(
                     context, "launch", "running", direction="H2D",
                     transfer_mode="no-layerwise", slots=n, swa_slots=swa_slots,
                 )
-                stage = "wait"
-                responses = self.kv_manager.wait([fkv_task_id], timeout=30.0) or {}
+                responses = self.kv_manager.wait(
+                    [fkv_task_id], timeout=30.0, completely=True
+                ) or {}
                 status = _status_value(responses.get(fkv_task_id))
+                if not _is_terminal_status(status):
+                    raise RuntimeError(f"restore returned {status} without confirming H2D drain")
                 outcome["ok"] = status == KVResponseStatus.SUCCESS.value
                 self._log_cache_op(
                     context, "complete", status, start_ns=load_start_ns,
                     direction="H2D", transfer_mode="no-layerwise",
                     slots=n, swa_slots=swa_slots,
                 )
-        except Exception as exc:
-            if stage == "launch" and self._sync_ctx.is_sync_leader and self.kv_manager is not None:
-                with suppress(Exception):
-                    self.kv_manager.cancel([fkv_task_id])
-            load_error = exc
-            outcome["error"] = str(exc) or repr(exc)
-            self._log_cache_op(
-                context, "complete", "failed", start_ns=load_start_ns,
-                direction="H2D", transfer_mode="no-layerwise",
-                stage=stage, error=outcome["error"],
-            )
-        finally:
-            if self._sync_ctx.needs_sync:
-                outcome = self._sync_ctx.scatter(
-                    outcome, channel=FlexKVScatterChannel.LOAD_COMPLETION
+            except Exception as exc:
+                error = str(exc) or repr(exc)
+                pre_dispatch = stage in ("preflight", "launch") and isinstance(exc, KVLaunchPreDispatchError)
+                if pre_dispatch:
+                    with suppress(Exception):
+                        self.kv_manager.cancel([fkv_task_id])
+                    if _fail_open_on_cache_error():
+                        self._log_fail_open_warning("retrieve_kv.launch", error)
+                    else:
+                        outcome["error"] = error
+                else:
+                    outcome["dma_unknown"] = True
+                    outcome["error"] = (
+                        f"Task owner failed; destination buffers retained "
+                        f"(task {fkv_task_id}, {stage}): {error}"
+                    )
+                    self._sync_load_error = outcome["error"]
+                self._log_cache_op(
+                    context, "complete", "failed", start_ns=load_start_ns,
+                    direction="H2D", transfer_mode="no-layerwise",
+                    stage=stage, error=error,
                 )
-        if load_error is not None:
-            raise load_error
+        if self._sync_ctx.needs_sync:
+            outcome = self._sync_ctx.scatter(
+                outcome, channel=FlexKVScatterChannel.LOAD_COMPLETION
+            )
+        if remote and not outcome["ok"] and not outcome["dma_unknown"]:
+            self._clear_remote_slot_mapping(fkv_task_id)
+        if outcome["dma_unknown"]:
+            self._sync_load_error = outcome["error"]
         if outcome["error"]:
             raise RuntimeError(f"[FlexKV] load failed: {outcome['error']}")
         return n if outcome["ok"] else 0
@@ -1525,7 +1653,7 @@ class FlexKVConnector:
         # rank reports that it is ready to consume the leader's counter.
         if local_ok and self._sync_ctx.should_send_slot_mapping_to_remote:
             try:
-                self._send_slot_mapping_to_remote(fkv_task_id, slot_mapping_cpu)
+                self._send_slot_mapping_to_remote(fkv_task_id, slot_mapping_cpu, swa_slot_mapping)
             except Exception as exc:  # noqa: BLE001
                 local_ok = 0
                 local_error = f"remote slot metadata failed: {exc}"
@@ -1560,6 +1688,8 @@ class FlexKVConnector:
             else local_ok
         )
         if all_ranks_ok == 0:
+            if self._sync_ctx.should_send_slot_mapping_to_remote:
+                self._clear_remote_slot_mapping(fkv_task_id)
             cleanup_ok = 1
             cleanup_error = None
             try:
@@ -2021,12 +2151,41 @@ class FlexKVConnector:
         )
         if start is None:
             return -1
-        self._launch_store_tasks(launches)
+        sync = self._sync_ctx
+        remote_task_id = -1
+        if getattr(sync, "is_cross_node_pp", False):
+            # Share the plan and vote on stage-local mappings before D2H can
+            # read from any rank's source pages.
+            start["active"] = bool(launches)
+            start = sync.scatter(start, channel=FlexKVScatterChannel.STORE_START)
+            remote_task_id = self._validate_store_start(rid, indices, start)
+            if remote_task_id < 0:
+                return -1
+            error = ""
+            if sync.should_send_slot_mapping_to_remote:
+                try:
+                    self._send_remote_store_slots(remote_task_id, indices, swa_indices, start["unmatched_mask"])
+                except Exception as exc:
+                    error = str(exc) or repr(exc)
+            if not sync.all_reduce_min(int(not error)):
+                if sync.should_send_slot_mapping_to_remote:
+                    self._clear_remote_slot_mapping(remote_task_id)
+                if sync.is_sync_leader:
+                    self.kv_manager.cancel([remote_task_id])
+                error = error or "another rank rejected its remote slot mapping"
+                if sync.all_reduce_min(int(_fail_open_on_cache_error())):
+                    self._log_fail_open_warning("store_kv.preflight", error)
+                    return -1
+                raise RuntimeError(f"[FlexKV] store preflight failed: {error}")
+
+        self._launch_store_tasks(launches, allow_fail_open=True)
         if self._sync_ctx.needs_sync:
             with self._store_profile_scope("flexkv.connector.store.scatter_start"):
                 start = self._sync_ctx.scatter(start, channel=FlexKVScatterChannel.STORE_START)
+        if remote_task_id >= 0 and sync.should_send_slot_mapping_to_remote and not start.get("active"):
+            self._clear_remote_slot_mapping(remote_task_id)
         task_id = self._validate_store_start(rid, indices, start)
-        return self._accept_store_start(rid, indices, context, start, task_id)
+        return self._accept_store_start(rid, context, task_id)
 
     def store_kv_many(self, members: Iterable[StoreKVRequest]) -> List[int]:
         """Launch the ordered STORE_READY prefix and replicate a single start frame.
@@ -2106,8 +2265,8 @@ class FlexKVConnector:
         if not accepted:
             self._store_batch_error += ": " + (error or "rejected on another rank")
             raise RuntimeError(self._store_batch_error)
-        for (rid, indices, context), start, task_id in zip(entries, starts, task_ids):
-            self._accept_store_start(rid, indices, context, start, task_id)
+        for (rid, _, context), task_id in zip(entries, task_ids, strict=True):
+            self._accept_store_start(rid, context, task_id)
         self._store_batch_error = None
         return task_ids
 
@@ -2164,6 +2323,16 @@ class FlexKVConnector:
             "error": "",
         }
         if self._sync_ctx.is_sync_leader and self.kv_manager is not None:
+            if self._is_store_in_cooldown() and _fail_open_on_cache_error():
+                self._log_cache_op(
+                    context,
+                    "complete",
+                    "skipped",
+                    direction="D2H",
+                    reason="store_cooldown",
+                    tokens=0,
+                )
+                return context, kv_indices, store_start
             with self._store_profile_scope("flexkv.connector.store.tokens_to_numpy"):
                 if isinstance(prepared_remote_match, PreparedStoreMatch):
                     token_ids_np = prepared_remote_match.sequence.token_ids
@@ -2190,6 +2359,8 @@ class FlexKVConnector:
                 match_error = exc
                 res = None
             if res is None:
+                if match_error is not None and _fail_open_on_cache_error():
+                    self._enter_store_cooldown(str(match_error) or repr(match_error))
                 self._log_cache_op(
                     context,
                     "complete",
@@ -2264,7 +2435,9 @@ class FlexKVConnector:
 
         return context, kv_indices, store_start
 
-    def _launch_store_tasks(self, launches: List[_StoreLaunch]) -> None:
+    def _launch_store_tasks(
+        self, launches: List[_StoreLaunch], *, allow_fail_open: bool = False
+    ) -> None:
         if not launches:
             return
         try:
@@ -2279,8 +2452,28 @@ class FlexKVConnector:
                     layerwise_transfer=False,
                 )
         except Exception as exc:
+            err_msg = str(exc) or repr(exc)
+            fail_open = (
+                allow_fail_open
+                and len(launches) == 1
+                and isinstance(exc, KVLaunchPreDispatchError)
+                and _fail_open_on_cache_error()
+            )
+            if fail_open:
+                self._log_fail_open_warning("store_kv.launch", err_msg)
+                self._enter_store_cooldown(err_msg)
             for plan in launches:
-                plan.start["error"] = str(exc) or repr(exc)
+                if isinstance(exc, KVLaunchPreDispatchError):
+                    plan.start["active"] = False
+                if fail_open:
+                    task_id = int(plan.start.get("task_id", -1))
+                    if task_id >= 0:
+                        with suppress(Exception):
+                            self.kv_manager.cancel([task_id])
+                    plan.start["task_id"] = -1
+                    plan.start["error"] = ""
+                else:
+                    plan.start["error"] = err_msg
                 self._log_cache_op(
                     plan.context,
                     "complete",
@@ -2288,7 +2481,7 @@ class FlexKVConnector:
                     direction="D2H",
                     transfer_mode="no-layerwise",
                     stage="launch",
-                    error=plan.start["error"],
+                    error=err_msg,
                 )
             return
         for plan in launches:
@@ -2329,25 +2522,24 @@ class FlexKVConnector:
 
         return fkv_task_id
 
-    def _accept_store_start(self, rid, kv_indices, context, store_start, fkv_task_id):
+    def _send_remote_store_slots(self, task_id, kv_indices, swa_indices, unmatched_mask):
+        if len(unmatched_mask) != len(kv_indices):
+            raise RuntimeError(
+                "[FlexKV] invalid cross-node store mask: "
+                f"mask_len={len(unmatched_mask)}, slot_len={len(kv_indices)}"
+            )
+        mask = torch.as_tensor(unmatched_mask, dtype=torch.bool, device=kv_indices.device)
+        if swa_indices is not None:
+            swa = self._mapped_swa_tail(swa_indices[:len(kv_indices)])
+        elif getattr(getattr(self, "cache_config", None), "enable_swa_transfer", True) is not False:
+            swa = self._build_swa_slot_mapping(kv_indices[len(kv_indices) - self.page_size:])
+        else:
+            swa = None
+        self._send_slot_mapping_to_remote(task_id, self._to_cpu_int64(kv_indices[mask]), swa)
+
+    def _accept_store_start(self, rid, context, fkv_task_id):
         if fkv_task_id < 0:
             return fkv_task_id
-        mask_list = store_start.get("unmatched_mask", [])
-        # Cross-node PP needs the local PP stage's physical slot mapping.
-        if self._sync_ctx.should_send_slot_mapping_to_remote:
-            if len(mask_list) != len(kv_indices):
-                raise RuntimeError(
-                    "[FlexKV] invalid cross-node store mask: "
-                    f"mask_len={len(mask_list)}, slot_len={len(kv_indices)}"
-                )
-            unmatched_mask = torch.as_tensor(
-                mask_list, dtype=torch.bool, device=kv_indices.device
-            )
-            filtered = kv_indices[unmatched_mask]
-            self._send_slot_mapping_to_remote(
-                fkv_task_id, self._to_cpu_int64(filtered)
-            )
-
         # This is deliberately done on every rank. SGLang uses the returned
         # positive task id to keep radix-node locks (and GPU slots) alive.
         context.task_id = fkv_task_id
@@ -2460,7 +2652,12 @@ class FlexKVConnector:
                     flexkv_task_ids=list(fk_to_rid),
                     error=str(exc),
                 )
-                completed_dict = {}
+                if _fail_open_on_cache_error():
+                    self._log_fail_open_warning("collect_completed_stores", exc)
+                    self._enter_store_cooldown(str(exc) or repr(exc))
+                # A wait error establishes no D2H completion. Retain the
+                # tasks and let a later poll or reset confirm that they drained.
+                return completed_rids, completed_by_rid
             for fk_tid, response in completed_dict.items():
                 status = _status_value(response)
                 if not _is_terminal_status(status):
@@ -2625,7 +2822,13 @@ class FlexKVConnector:
     @property
     def tokenizer_prefetch_state(self):
         # Reading the immutable snapshot must not consume the scheduler's ack.
-        return self._queued_prefetch.state
+        try:
+            return self._queued_prefetch.state
+        except (RuntimeError, OSError) as exc:
+            if not _fail_open_on_cache_error():
+                raise
+            self._log_fail_open_warning("tokenizer_prefetch_state", exc)
+            return _UNAVAILABLE_QUEUED_PREFETCH
 
     def prepare_bootstrap_prefetch(self, job, prefix_tokens, *, prepared_prefix=None):
         """Attach a nonblocking metadata receipt to an already budgeted L3 job."""
@@ -2684,8 +2887,15 @@ class FlexKVConnector:
                     if fut.done():
                         try:
                             completed_sets.append(fut.result())
-                        except BaseException:
+                        except Exception as exc:
+                            if _fail_open_on_cache_error():
+                                self._log_fail_open_warning("observe_queued_prefetch", exc)
+                                completed.append(fut)
+                                continue
                             # Leave successful acknowledgements available to the next poll.
+                            del futures[index]
+                            raise
+                        except BaseException:
                             del futures[index]
                             raise
                         completed.append(fut)
@@ -2700,11 +2910,15 @@ class FlexKVConnector:
                 ))
             can_submit = len(self._queued_prefetch_futures) < self._MAX_INFLIGHT_QUEUED_PREFETCH_CMDS
         considered = frozenset().union(*completed_sets) if completed_sets else None
+        state = self.tokenizer_prefetch_state
+        if state is _UNAVAILABLE_QUEUED_PREFETCH:
+            return state, considered, False, 0
+        batch_limit = self._queued_prefetch.batch_limit
         return (
-            self._queued_prefetch.state,
+            state,
             considered,
             can_submit,
-            self._queued_prefetch.batch_limit,
+            batch_limit,
         )
 
     def submit_queued_prefetch(self, candidates, releases):
@@ -2730,7 +2944,13 @@ class FlexKVConnector:
                 kwargs["seal_jobs"] = seal_jobs
             if cap_targets:
                 kwargs["cap_targets"] = cap_targets
-            future = self._queued_prefetch.submit(candidates, released, **kwargs)
+            try:
+                future = self._queued_prefetch.submit(candidates, released, **kwargs)
+            except Exception as exc:
+                if _fail_open_on_cache_error():
+                    self._log_fail_open_warning("submit_queued_prefetch", exc)
+                    return False
+                raise
             if future is None:
                 return False
             futures.append((future, sent_job_ids))
@@ -2778,7 +2998,7 @@ class FlexKVConnector:
         return rid in self._queued_prefetch_waiting
 
     def queued_prefetch_query_p90(self):
-        return self._queued_prefetch.state.query_p90_s
+        return self.tokenizer_prefetch_state.query_p90_s
 
     supports_recs_pd_stall = True
 
@@ -2940,107 +3160,152 @@ class FlexKVConnector:
 
     def recs_refresh_due(self, state, visible_jobs, submitted, now=None):
         """Read-only bootstrap vote; defer seals/caps until current link pressure is known."""
-        return not (
-            state is getattr(self, "_recs_last_state_obj", None)
-            and self._recs_advisor._signals_version == self._recs_last_signals_ver
-            and visible_jobs == self._recs_last_visible
-            and submitted == self._recs_last_submitted
-            and (time.monotonic() if now is None else now) < self._recs_next_eval_ts
-        )
-
-    def queued_prefetch_delta(self, state, visible_jobs, submitted):
-        advisor = getattr(self, "_recs_advisor", None)
-        recs_enabled = advisor is not None and self._sync_ctx.is_sync_leader
-        if recs_enabled:
-            now = time.monotonic()
-            if not self.recs_refresh_due(state, visible_jobs, submitted, now):
-                return _EMPTY_RECS_DELTA
-        # Only publish attempts whose original request is still waiting.
-        pending, ready, request_context = {}, {}, {}
-        for job in visible_jobs:
-            job_id, rid = job[:2]
-            if job_id in state.pending or (job_id in submitted and job_id not in state.ready):
-                pending[rid] = job_id
-                if len(job) == 4:
-                    request_context[rid] = job[2:]
-            if job_id in state.ready:
-                ready[rid] = (job_id, state.ready[job_id])
-        previous = self._queued_prefetch_ready
-        delta = {}
-        if recs_enabled:
-            delta.update(self._recs_prefetch_delta(state, pending, ready, now, request_context))
-        else:
-            fallbacks = {
-                rid: job_id for rid, job_id in pending.items()
-                if (progress := state.jobs_progress.get(job_id)) is not None and progress.fallback
-            }
-            if fallbacks != getattr(self, "_queued_prefetch_fallback_jobs", {}):
-                delta["fallback_jobs"] = fallbacks
-        if not recs_enabled and getattr(self, "_queued_prefetch_wait_ms", 0):
-            now = time.monotonic()
-            deadlines = self._queued_prefetch_wait_deadlines
-            for rid in deadlines.keys() - pending.keys():
-                del deadlines[rid]
-            waiting = set()
-            for rid, job_id in pending.items():
-                reading = state.reading.get(job_id)
-                if reading is None:
-                    continue
-                ready_at, benefit_tokens = reading
-                budget = min(
-                    self._queued_prefetch_wait_ms / 1000,
-                    benefit_tokens / self._queued_prefetch_throughput,
-                )
-                deadline = deadlines.setdefault(rid, now + budget)
-                if now <= ready_at <= deadline:
-                    waiting.add(rid)
-            waiting = frozenset(waiting)
-            if waiting != self._queued_prefetch_waiting:
-                delta["waiting"] = waiting
-        if state.epoch != self._queued_prefetch_epoch:
-            delta.update(
-                epoch=state.epoch, pending=pending, ready=ready, retired=tuple(previous)
+        if state is _UNAVAILABLE_QUEUED_PREFETCH:
+            return bool(self._queued_prefetch_bypass_delta())
+        try:
+            return not (
+                state is getattr(self, "_recs_last_state_obj", None)
+                and self._recs_advisor._signals_version == self._recs_last_signals_ver
+                and visible_jobs == self._recs_last_visible
+                and submitted == self._recs_last_submitted
+                and (time.monotonic() if now is None else now) < self._recs_next_eval_ts
             )
-            return delta
-        if pending != self._queued_prefetch_pending:
-            delta["pending"] = pending
-        changed = {
-            rid: record for rid, record in ready.items() if previous.get(rid) != record
-        }
-        if changed:
-            delta["ready"] = changed
-        retired = previous.keys() - ready.keys()
-        if retired:
-            delta["retired"] = retired
-        # Only memoize an empty delta: callers may probe before actually applying it.
-        if recs_enabled and not delta:
-            self._recs_last_state_obj = state
-            self._recs_last_signals_ver = advisor._signals_version
-            # The scheduler currently supplies a fresh list; snapshot it without
-            # converting on every poll, and preserve tuple inputs as tuples.
-            self._recs_last_visible = visible_jobs[:] if isinstance(visible_jobs, (list, tuple)) else tuple(visible_jobs)
-            self._recs_last_submitted = frozenset(submitted)
-        elif recs_enabled:
-            self._recs_last_state_obj = None
+        except Exception as exc:
+            if _fail_open_on_cache_error():
+                self._log_fail_open_warning("recs_refresh_due", exc)
+                return True
+            raise
+
+    def _queued_prefetch_bypass_delta(self):
+        delta = {}
+        if self._queued_prefetch_pending:
+            delta["pending"] = {}
+        if self._queued_prefetch_ready:
+            delta["retired"] = tuple(self._queued_prefetch_ready)
+        for field, value in (
+            ("waiting", frozenset()),
+            ("fallback_jobs", {}),
+            ("l3_target_tokens", {}),
+        ):
+            attr = "_queued_prefetch_l3_targets" if field == "l3_target_tokens" else f"_queued_prefetch_{field}"
+            if getattr(self, attr, None):
+                delta[field] = value
         return delta
 
+    def queued_prefetch_delta(self, state, visible_jobs, submitted):
+        if state is _UNAVAILABLE_QUEUED_PREFETCH:
+            return self._queued_prefetch_bypass_delta()
+        try:
+            advisor = getattr(self, "_recs_advisor", None)
+            recs_enabled = advisor is not None and self._sync_ctx.is_sync_leader
+            if recs_enabled:
+                now = time.monotonic()
+                if not self.recs_refresh_due(state, visible_jobs, submitted, now):
+                    return _EMPTY_RECS_DELTA
+            # Only publish attempts whose original request is still waiting.
+            pending, ready, request_context = {}, {}, {}
+            for job in visible_jobs:
+                job_id, rid = job[:2]
+                if job_id in state.pending or (job_id in submitted and job_id not in state.ready):
+                    pending[rid] = job_id
+                    if len(job) == 4:
+                        request_context[rid] = job[2:]
+                if job_id in state.ready:
+                    ready[rid] = (job_id, state.ready[job_id])
+            previous = self._queued_prefetch_ready
+            delta = {}
+            if recs_enabled:
+                delta.update(self._recs_prefetch_delta(state, pending, ready, now, request_context))
+            else:
+                fallbacks = {
+                    rid: job_id for rid, job_id in pending.items()
+                    if (progress := state.jobs_progress.get(job_id)) is not None and progress.fallback
+                }
+                if fallbacks != getattr(self, "_queued_prefetch_fallback_jobs", {}):
+                    delta["fallback_jobs"] = fallbacks
+            if not recs_enabled and getattr(self, "_queued_prefetch_wait_ms", 0):
+                now = time.monotonic()
+                deadlines = self._queued_prefetch_wait_deadlines
+                for rid in deadlines.keys() - pending.keys():
+                    del deadlines[rid]
+                waiting = set()
+                for rid, job_id in pending.items():
+                    reading = state.reading.get(job_id)
+                    if reading is None:
+                        continue
+                    ready_at, benefit_tokens = reading
+                    budget = min(
+                        self._queued_prefetch_wait_ms / 1000,
+                        benefit_tokens / self._queued_prefetch_throughput,
+                    )
+                    deadline = deadlines.setdefault(rid, now + budget)
+                    if now <= ready_at <= deadline:
+                        waiting.add(rid)
+                waiting = frozenset(waiting)
+                if waiting != self._queued_prefetch_waiting:
+                    delta["waiting"] = waiting
+            if state.epoch != self._queued_prefetch_epoch:
+                delta.update(
+                    epoch=state.epoch, pending=pending, ready=ready, retired=tuple(previous)
+                )
+                return delta
+            if pending != self._queued_prefetch_pending:
+                delta["pending"] = pending
+            changed = {
+                rid: record for rid, record in ready.items() if previous.get(rid) != record
+            }
+            if changed:
+                delta["ready"] = changed
+            retired = previous.keys() - ready.keys()
+            if retired:
+                delta["retired"] = retired
+            # Only memoize an empty delta: callers may probe before actually applying it.
+            if recs_enabled and not delta:
+                self._recs_last_state_obj = state
+                self._recs_last_signals_ver = advisor._signals_version
+                # The scheduler currently supplies a fresh list; snapshot it without
+                # converting on every poll, and preserve tuple inputs as tuples.
+                self._recs_last_visible = (
+                    visible_jobs[:] if isinstance(visible_jobs, (list, tuple)) else tuple(visible_jobs)
+                )
+                self._recs_last_submitted = frozenset(submitted)
+            elif recs_enabled:
+                self._recs_last_state_obj = None
+            return delta
+        except (RuntimeError, OSError) as exc:
+            if not _fail_open_on_cache_error():
+                raise
+            self._log_fail_open_warning("queued_prefetch_delta", exc)
+            return self._queued_prefetch_bypass_delta()
+
     def sync_queued_prefetch(
-        self, state=None, visible_jobs=(), *, submitted=(), error=None
+        self,
+        state=None,
+        visible_jobs=(),
+        *,
+        submitted=(),
+        error=None,
     ):
+        # SGLang calls this from its exception handler. Any explicit error
+        # must reach every rank before the caller exits that handler.
         payload = {"error": error}
-        if state is not None and self._sync_ctx.is_sync_leader:
+        if state is not None and self._sync_ctx.is_sync_leader and error is None:
             try:
                 payload.update(self.queued_prefetch_delta(state, visible_jobs, submitted))
                 if (getattr(self, "_queued_prefetch_seals", None)
                         or getattr(self, "_queued_prefetch_caps", None)):
                     self.submit_queued_prefetch((), ())
             except Exception as exc:
-                payload["error"] = f"{type(exc).__name__}: {exc}"
+                if _fail_open_on_cache_error():
+                    self._log_fail_open_warning("sync_queued_prefetch", exc)
+                    payload = {"error": None, **self._queued_prefetch_bypass_delta()}
+                else:
+                    payload["error"] = f"{type(exc).__name__}: {exc}"
         if self._sync_ctx.needs_sync:
             payload = self._sync_ctx.scatter(
                 payload, channel=FlexKVScatterChannel.PREFETCH_BATCH
             )
-        if payload["error"]:
+        if payload["error"] is not None:
             raise RuntimeError("FlexKV queued prefetch failed: " + payload["error"])
         if "epoch" in payload:
             self._queued_prefetch_epoch = payload["epoch"]
@@ -3371,18 +3636,29 @@ class FlexKVConnector:
         handle = self._prefetch_sessions.get(rid)
         if handle is None:
             return True
-        payload = {"snapshot": None, "error": None}
+        payload = {"snapshot": None, "error": None, "failed": False}
         if self._sync_ctx.is_sync_leader:
             try:
                 payload["snapshot"] = self.kv_manager.progress_prefetch(
                     [handle], demand_handles=[handle]
                 )[handle]
             except Exception as exc:
-                payload["error"] = str(exc)
+                if _fail_open_on_cache_error():
+                    self._log_fail_open_warning("progress_prefetch", exc)
+                    with suppress(Exception):
+                        self.kv_manager.release_prefetch(handle)
+                    payload["failed"] = True
+                else:
+                    payload["error"] = str(exc)
         if self._sync_ctx.needs_sync:
             payload = self._sync_ctx.scatter(
                 payload, channel=FlexKVScatterChannel.PREFETCH_PROGRESS
             )
+        if payload.get("failed"):
+            self._prefetch_sessions.pop(rid, None)
+            self._prefetch_loaded_tokens[rid] = 0
+            self._prefetch_loaded_spans[rid] = ()
+            return True
         if payload["error"]:
             # Do not let any rank compute with a stale/incomplete prefix.
             raise RuntimeError("FlexKV prefetch progress failed: " + payload["error"])
@@ -3518,8 +3794,11 @@ class FlexKVConnector:
     # ------------------------------------------------------------------
 
     def reset(self) -> None:
+        if getattr(self, "_sync_load_error", None):
+            raise RuntimeError(self._sync_load_error)
         if getattr(self, "_store_batch_error", None):
             raise RuntimeError(self._store_batch_error)
+        self._clear_store_cooldown()
         ledger = getattr(self, "_async_store_ledger", None)
         if ledger is not None:
             ledger.fence()
@@ -4697,10 +4976,18 @@ class FlexKVConnector:
         )
 
     def _send_slot_mapping_to_remote(
-        self, task_id: int, slot_mapping_cpu: torch.Tensor
+        self, task_id: int, slot_mapping_cpu: torch.Tensor, swa_slot_mapping: Optional[torch.Tensor]
     ) -> None:
-        np_arr = slot_mapping_cpu.numpy()
-        self.tp_client.set_slot_mapping(task_id, np_arr)
+        self.tp_client.set_slot_mapping(
+            task_id, slot_mapping_cpu.numpy(),
+            None if swa_slot_mapping is None else swa_slot_mapping.numpy(),
+        )
+
+    def _clear_remote_slot_mapping(self, task_id: int) -> None:
+        try:
+            self.tp_client.clear_slot_mapping(task_id)
+        except Exception as exc:
+            self._log_fail_open_warning("retrieve_kv.clear_slot_mapping", exc)
 
     def _send_eventfds_to_worker(self, retry_interval: float = 1.0) -> None:
         """UDS handshake with the FlexKV layerwise transfer worker.

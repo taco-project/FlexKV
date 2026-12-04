@@ -1629,6 +1629,45 @@ def test_checkpoint_replacement_rotates_full_and_draft_keys(tmp_path, monkeypatc
     assert first != fingerprints()[0]
 
 
+def test_canonical_model_id_preserves_weight_generation_across_mounts(tmp_path, monkeypatch):
+    from flexkv.integration.sglang import direct_l3_publisher as publisher
+    from flexkv.integration.sglang.connector import FlexKVConnector
+    from test_sglang_draft_cache import mla, plan
+
+    monkeypatch.delenv("SGLANG_MODEL_WEIGHTS_DIGEST", raising=False)
+    monkeypatch.delenv("FLEXKV_CANONICAL_MODEL_REVISION", raising=False)
+    monkeypatch.setenv("FLEXKV_CANONICAL_MODEL_ID", "flash-prod")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "memo"))
+    paths = [tmp_path / "prefill", tmp_path / "decode"]
+    for path in paths:
+        path.mkdir()
+        (path / "part.safetensors").write_bytes(b"weights A")
+    prefill, decode = pool(True), pool(False)
+
+    def identities(path):
+        args = SimpleNamespace(model_path=str(path), kv_cache_dtype="fp8_e4m3")
+        connector = FlexKVConnector.__new__(FlexKVConnector)
+        connector.cache_format_namespace = None
+        connector._is_dsv4 = True
+        connector._dsv4_layer_groups = [object()]
+        connector._swa_kv_pool = None
+        connector.page_size = PAGE
+        connector._maybe_bind_dsv4_full_only_namespace(prefill, args, args)
+        namespace = try_compute_full_cache_namespace(decode, args.kv_cache_dtype, args)
+        assert namespace == connector.cache_format_namespace
+        assert namespace == publisher.try_compute_full_cache_namespace(decode, args.kv_cache_dtype, args)
+        fp = publisher.full_layout_fingerprint(
+            publisher.build_dsv4_full_groups(decode), args.kv_cache_dtype, model_path=args.model_path
+        )
+        assert namespace.startswith(publisher.full_cache_format_namespace(fp) + ":weights:")
+        return namespace, plan(mla(2), mla(1), vars(args)).fingerprint
+
+    original = identities(paths[0])
+    assert original == identities(paths[1])
+    (paths[1] / "part.safetensors").write_bytes(b"weights B")
+    assert all(a != b for a, b in zip(original, identities(paths[1]), strict=True))
+
+
 def test_weight_fingerprint_hashes_all_medium_shard_bytes(tmp_path):
     from flexkv.integration.sglang.weights_identity import _sha256
 

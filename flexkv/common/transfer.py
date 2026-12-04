@@ -366,6 +366,23 @@ class TransferOpGraph:
     def has_swa_gpu_ops(self) -> bool:
         return bool(self._swa_gpu_transfer_op_id)
 
+    def gpu_block_spans(self):
+        """Yield each GPU operand and its slice of a task's FULL or SWA pages."""
+        swa_offset = 0
+        for op_id in self._gpu_transfer_op_id:
+            op = self._op_map[op_id]
+            gpu_is_dst = op.transfer_type.name.endswith("2D")
+            count = op.src_block_ids.size if gpu_is_dst else op.dst_block_ids.size
+            field = "dst_block_ids" if gpu_is_dst else "src_block_ids"
+            if op.is_swa:
+                span = slice(swa_offset, swa_offset + count)
+                swa_offset += count
+            elif count and op.transfer_type in (TransferType.DISK2D, TransferType.D2DISK):
+                span = slice(-count, None)
+            else:
+                span = slice(0, count)
+            yield op, field, span
+
     def set_full_gpu_blocks(self, gpu_blocks: np.ndarray) -> None:
         """Rebind Full KV on a remote PP stage with SWA IDs already bound."""
         for op_id in self._gpu_transfer_op_id:
@@ -524,6 +541,37 @@ class TransferOpGraph:
         result = "\n".join(lines)
         print(result)
         return result
+
+# (op id, GPU operand) -> the corresponding slices of each task's local mapping.
+RemoteGpuBindings = Dict[Tuple[int, str], List[Tuple[int, bool, slice]]]
+
+
+def remote_gpu_bindings(
+    graph: TransferOpGraph, task_graphs: List[Tuple[int, TransferOpGraph]]
+) -> RemoteGpuBindings:
+    """Describe how to bind a remote graph using the original task IDs."""
+    if len(task_graphs) == 1 and task_graphs[0][1] is graph:
+        task_id = task_graphs[0][0]
+        return {
+            (op.op_id, field): [(task_id, op.is_swa, span)]
+            for op, field, span in graph.gpu_block_spans()
+        }
+
+    # The batch merger concatenates operands in child order for each lane.
+    lanes: Dict[Tuple[TransferType, bool], List[Tuple[int, bool, slice]]] = {}
+    for task_id, child in task_graphs:
+        for op, _, span in child.gpu_block_spans():
+            lanes.setdefault((op.transfer_type, op.is_swa), []).append((task_id, op.is_swa, span))
+    bindings = {
+        (op.op_id, field): lanes[(op.transfer_type, op.is_swa)]
+        for op, field, _ in graph.gpu_block_spans()
+    }
+    for op in graph._op_map.values():
+        if op.transfer_type == TransferType.LAYERWISE:
+            for swa, field in ((False, "dst_block_ids_h2d"), (True, "swa_dst_block_ids_h2d")):
+                bindings[op.op_id, field] = lanes.get((TransferType.H2D, swa), [])
+    return bindings
+
 
 def _make_combined_callback(
     callbacks: List[Callable],

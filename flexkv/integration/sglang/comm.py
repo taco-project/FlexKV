@@ -143,6 +143,24 @@ class FlexKVComm:
     _REAP_HIGH_BASE = 1024
     _REAP_MAX_DRAIN = 512
     _REAP_LOG_EVERY = 64
+    _DEFAULT_LOCAL_LOOKUP_TIMEOUT_S = 30.0
+
+    @classmethod
+    def _resolve_local_lookup_timeout_s(cls, world_cpu_group) -> float:
+        """Bound default LocalLookupChannel timeout instead of inheriting 1800s Gloo timeout."""
+        env_timeout = os.getenv("FLEXKV_LOCAL_LOOKUP_TIMEOUT_S")
+        if env_timeout is not None:
+            return float(env_timeout)
+        try:
+            gloo_timeout = float(
+                world_cpu_group._get_backend(torch.device("cpu"))
+                .options._timeout.total_seconds()
+            )
+        except Exception:
+            gloo_timeout = 1800.0
+        if gloo_timeout <= 0.0:
+            return cls._DEFAULT_LOCAL_LOOKUP_TIMEOUT_S
+        return min(gloo_timeout, cls._DEFAULT_LOCAL_LOOKUP_TIMEOUT_S)
 
     def __init__(
         self,
@@ -251,14 +269,7 @@ class FlexKVComm:
             from flexkv.integration.sglang.local_lookup import LocalLookupChannel
 
             default_local_lookup = "1" if os.getenv("FLEXKV_L2_PROFILE") == "dsv41" else "0"
-            env_timeout = os.getenv("FLEXKV_LOCAL_LOOKUP_TIMEOUT_S")
-            if env_timeout is not None:
-                timeout_s = float(env_timeout)
-            else:
-                try:
-                    timeout_s = self._world_cpu_group._get_backend(torch.device("cpu")).options._timeout.total_seconds()
-                except Exception:
-                    timeout_s = 1800.0
+            timeout_s = self._resolve_local_lookup_timeout_s(self._world_cpu_group)
             self.local_lookup = LocalLookupChannel.create(
                 self._world_cpu_group, timeout_s,
                 writer=self.is_sync_leader,

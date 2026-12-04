@@ -22,7 +22,24 @@ class _InvalidStoreMapping(RuntimeError):
 
 FRAME = "flexkv.async-store.probe.v1"
 CAPACITY = 128
+DEFAULT_STORE_ERROR_COOLDOWN_S = 5.0
 logger = logging.getLogger(__name__)
+
+
+def _fail_open_on_cache_error() -> bool:
+    return os.getenv("FLEXKV_FAIL_OPEN_ON_CACHE_ERROR", "1").strip().lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
+
+
+def _store_error_cooldown_s() -> float:
+    raw = os.getenv("FLEXKV_STORE_ERROR_COOLDOWN_S")
+    if raw is None or not raw.strip():
+        return DEFAULT_STORE_ERROR_COOLDOWN_S
+    return max(0.0, float(raw.strip()))
 
 
 @dataclass
@@ -58,6 +75,43 @@ class StoreLedger:
         self.lookup_background_dispatches = 0
         self._ready_lookups = deque()
         self._ready_lookup_lock = Lock()
+        self._cooldown_until: float = 0.0
+        self._cooldown_reason: Optional[str] = None
+        self.cooldown_skips: int = 0
+
+    def in_cooldown(self) -> bool:
+        """O(1) check for whether background store enqueue is in error cooldown."""
+        until = getattr(self, "_cooldown_until", 0.0)
+        if until <= 0.0:
+            return False
+        if time.monotonic() < until:
+            return True
+        self._cooldown_until = 0.0
+        self._cooldown_reason = None
+        return False
+
+    def trigger_cooldown(self, reason: str) -> None:
+        cooldown_s = _store_error_cooldown_s()
+        if cooldown_s <= 0.0:
+            return
+        self._cooldown_until = time.monotonic() + cooldown_s
+        self._cooldown_reason = reason
+        logger.warning(
+            "[FlexKV] StoreLedger entering %.1fs cooldown after store error: %s",
+            cooldown_s,
+            reason,
+        )
+
+    def clear_cooldown(self) -> None:
+        self._cooldown_until = 0.0
+        self._cooldown_reason = None
+
+    def reset(self) -> None:
+        """Clear cooldown and recoverable error state when no live DMA receipts remain."""
+        self.clear_cooldown()
+        if not self.jobs and not getattr(self, "_unresolved_batch", None):
+            self.error = None
+            self.poll_future = None
 
     def _runtime(self):
         manager = self.connector.kv_manager
@@ -175,6 +229,8 @@ class StoreLedger:
             # No PUT has been submitted. The existing completion frame retires
             # the source receipt for a skipped write.
             logger.warning("FlexKV store lookup failed for %s: %s", rid, exc)
+            if _fail_open_on_cache_error():
+                self.trigger_cooldown(repr(exc))
             skipped = Future()
             skipped.set_result(-1)
             return skipped
@@ -241,13 +297,25 @@ class StoreLedger:
         )
         if self.connector._sync_ctx.is_sync_leader:
             try:
-                if len(self.jobs) < self.capacity:
+                if self.in_cooldown():
+                    self.cooldown_skips += 1
+                elif len(self.jobs) < self.capacity:
                     future = self.submit(pending)
                     frame["accepted"] = True
             except queue.Full:
                 pass
             except Exception as exc:
-                frame["error"] = repr(exc)
+                if _fail_open_on_cache_error():
+                    # submit() failed before any job/DMA was accepted.
+                    logger.warning(
+                        "[FlexKV] Async store submit failed before launch for %s; "
+                        "skipping receipt and entering cooldown: %s",
+                        rid,
+                        exc,
+                    )
+                    self.trigger_cooldown(repr(exc))
+                else:
+                    frame["error"] = repr(exc)
         try:
             frame = self._fanout(frame, Channel.STORE_START)
             if (
@@ -403,7 +471,20 @@ class StoreLedger:
             if self.jobs:
                 time.sleep(0.001)
         if self.error:
-            raise RuntimeError(self.error)
+            if (
+                _fail_open_on_cache_error()
+                and not self.jobs
+                and not getattr(self, "_unresolved_batch", None)
+            ):
+                logger.warning(
+                    "[FlexKV] StoreLedger fence recovering cleared error state: %s",
+                    self.error,
+                )
+                self.error = None
+                self.poll_future = None
+            else:
+                raise RuntimeError(self.error)
+        self.clear_cooldown()
         status = {"error": ""}
         if self.connector._sync_ctx.is_sync_leader:
             try:

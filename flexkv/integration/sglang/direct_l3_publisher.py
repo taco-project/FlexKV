@@ -47,9 +47,27 @@ logger = logging.getLogger(__name__)
 DEFAULT_PAGE_SIZE = 256
 STORE_BATCH = 8
 FULL_CACHE_NAMESPACE_PREFIX = "sglang-full-cache-v1:"
+DEFAULT_BREAKER_THRESHOLD = 3
+DEFAULT_BREAKER_COOLDOWN_S = 10.0
+DEFAULT_PROBE_BREAKER_THRESHOLD = 3
+DEFAULT_PROBE_COOLDOWN_S = 5.0
 # A shared SDK may still reference the raw pointer after a publisher is dropped.
 # Release the pin only after a successful unregister.
 _failed_unregister_pins: dict[int, tuple[Any, torch.Tensor]] = {}
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return int(raw.strip())
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return float(raw.strip())
 
 
 def normalize_kv_dtype(dtype: Any) -> str | None:
@@ -288,6 +306,8 @@ class PrefixState:
     probe: Future | None = None
     probe_deadline: float = 0.0
     probe_defers: int = 0
+    probe_prompt_pages: int = 0
+    probe_prompt_tokens: array | None = None
     prompt_seed_src: object = None
     prompt_seed_len: int = 0
     hasher: Hasher | None = None  # Only the FIFO store worker mutates the hasher.
@@ -311,6 +331,7 @@ class ChunkPublishJob:
     slot: int
     items: list[PublishedItem]
     enqueued: float
+    _slot_released: bool = False
 
 
 def _align_up(value: int, alignment: int = 256) -> int:
@@ -401,23 +422,23 @@ def _probe_prompt(
     client, namespace: list[str], tokens: array, page_size: int, stop_event: threading.Event
 ):
     if stop_event.is_set():
-        return 0, None
+        return "error", 0, None
     ids = np.asarray(tokens, dtype=np.int64)
     hasher = DirectL3Publisher.make_hasher(namespace)
     hashes = gen_hashes(ids, page_size, hasher)
     keys = [build_mooncake_key(int(h), PoolKind.KV) for h in hashes]
     statuses = _batch_exists(client, keys)
-    if len(statuses) != len(keys):
-        return 0, None
+    if len(statuses) != len(keys) or any(status not in (0, 1) for status in statuses):
+        return "error", 0, None
     existing = next(
         (i for i, status in enumerate(statuses) if status != 1), len(keys)
     )
     if existing == 0:
-        return 0, None
+        return "miss", 0, None
     if existing < len(hashes):
         hasher = DirectL3Publisher.make_hasher(namespace)
         hasher.update(ids[: existing * page_size])
-    return existing, hasher
+    return "hit", existing, hasher
 
 
 class DirectL3Publisher:
@@ -452,6 +473,10 @@ class DirectL3Publisher:
         close_timeout_s: float = 10.0,
         client_factory: Callable[..., Any] = MooncakeStoreClient,
         start_worker: bool = True,
+        breaker_threshold: int | None = None,
+        breaker_cooldown_s: float | None = None,
+        probe_breaker_threshold: int | None = None,
+        probe_cooldown_s: float | None = None,
     ):
         if slots < 1:
             raise ValueError("DirectL3Publisher needs at least one host buffer slot")
@@ -513,6 +538,37 @@ class DirectL3Publisher:
         self._client_shutdown_requested = False
         self.error: str | None = None
         self.enabled = True
+        self.breaker_threshold = max(
+            0,
+            _env_int("FLEXKV_DIRECT_L3_BREAKER_THRESHOLD", DEFAULT_BREAKER_THRESHOLD)
+            if breaker_threshold is None
+            else int(breaker_threshold),
+        )
+        self.breaker_cooldown_s = max(
+            0.0,
+            _env_float("FLEXKV_DIRECT_L3_BREAKER_COOLDOWN_S", DEFAULT_BREAKER_COOLDOWN_S)
+            if breaker_cooldown_s is None
+            else float(breaker_cooldown_s),
+        )
+        self.probe_breaker_threshold = max(
+            0,
+            _env_int(
+                "FLEXKV_DIRECT_L3_PROBE_BREAKER_THRESHOLD",
+                DEFAULT_PROBE_BREAKER_THRESHOLD,
+            )
+            if probe_breaker_threshold is None
+            else int(probe_breaker_threshold),
+        )
+        self.probe_cooldown_s = max(
+            0.0,
+            _env_float("FLEXKV_DIRECT_L3_PROBE_COOLDOWN_S", DEFAULT_PROBE_COOLDOWN_S)
+            if probe_cooldown_s is None
+            else float(probe_cooldown_s),
+        )
+        self._consecutive_put_failures: int = 0
+        self._breaker_open_until: float = 0.0
+        self._consecutive_probe_failures: int = 0
+        self._probe_cooldown_until: float = 0.0
         self.client: Any = None
         self.probe_client: Any = None
         self.probes: _DaemonProbeWorker | None = None
@@ -556,6 +612,99 @@ class DirectL3Publisher:
         with lock:
             return self.client.batch_put(keys, ptrs, sizes)
 
+    def is_breaker_open(self) -> bool:
+        """O(1) check for whether the write circuit breaker is currently open."""
+        until = self._breaker_open_until
+        if until <= 0.0:
+            return False
+        return time.monotonic() < until
+
+    def is_probe_cooldown_active(self) -> bool:
+        """O(1) check for whether prompt probe backfill backoff is active."""
+        until = self._probe_cooldown_until
+        if until <= 0.0:
+            return False
+        return time.monotonic() < until
+
+    def _record_put_success(self) -> None:
+        if self._consecutive_put_failures or self._breaker_open_until > 0.0:
+            with self.lock:
+                was_open = self._breaker_open_until > 0.0
+                self._consecutive_put_failures = 0
+                self._breaker_open_until = 0.0
+                if was_open:
+                    self.stats["breaker_recoveries"] += 1
+                    logger.info(
+                        "Direct L3 write circuit breaker recovered after successful PUT"
+                    )
+
+    def _record_put_failure(self, *, trip_immediately: bool = False) -> bool:
+        threshold = self.breaker_threshold
+        cooldown = self.breaker_cooldown_s
+        if threshold <= 0 or cooldown <= 0.0:
+            return False
+        now = time.monotonic()
+        with self.lock:
+            self._consecutive_put_failures += 1
+            if trip_immediately or self._consecutive_put_failures >= threshold:
+                self._breaker_open_until = now + cooldown
+                self.stats["breaker_trips"] += 1
+                logger.warning(
+                    "Direct L3 write circuit breaker opened for %.1fs "
+                    "(consecutive_failures=%d, threshold=%d)",
+                    cooldown,
+                    self._consecutive_put_failures,
+                    threshold,
+                )
+                return True
+        return False
+
+    def _record_probe_success(self) -> None:
+        if self._consecutive_probe_failures or self._probe_cooldown_until > 0.0:
+            with self.lock:
+                self._consecutive_probe_failures = 0
+                self._probe_cooldown_until = 0.0
+
+    def _record_probe_failure(self) -> bool:
+        threshold = self.probe_breaker_threshold
+        cooldown = self.probe_cooldown_s
+        if threshold <= 0 or cooldown <= 0.0:
+            return False
+        now = time.monotonic()
+        with self.lock:
+            self._consecutive_probe_failures += 1
+            if self._consecutive_probe_failures >= threshold:
+                self._probe_cooldown_until = now + cooldown
+                self.stats["probe_cooldown_trips"] += 1
+                logger.warning(
+                    "Direct L3 prompt probe backoff opened for %.1fs "
+                    "(consecutive_failures=%d, threshold=%d)",
+                    cooldown,
+                    self._consecutive_probe_failures,
+                    threshold,
+                )
+                return True
+        return False
+
+    def _skip_prompt_backfill(
+        self, prefix: PrefixState, prompt_pages: int, tokens: array | None
+    ) -> None:
+        """Skip prompt backfill cleanly while keeping decode-page hash chaining intact."""
+        prefix.probed = True
+        prefix.probe = None
+        if prompt_pages > 0:
+            if prompt_pages > prefix.pages:
+                prefix.pages = prompt_pages
+            if (
+                prefix.hasher is None
+                and prefix.prompt_seed_src is None
+                and tokens is not None
+            ):
+                prefix.prompt_seed_src = tokens
+                prefix.prompt_seed_len = prompt_pages * self.page_size
+        prefix.probe_prompt_pages = 0
+        prefix.probe_prompt_tokens = None
+
     def try_borrow_slot(
         self,
         *,
@@ -564,12 +713,16 @@ class DirectL3Publisher:
         block: bool | None = None,
         default_wait_s: float = 5.0,
     ) -> int | None:
-        """Borrow a pinned host slot; returns None if closed, faulted, or exhausted."""
+        """Borrow a pinned host slot; returns None if closed, faulted, breaker-open, or exhausted."""
         if getattr(self, "_closed", False):
             return None
         if self.error:
             if self.strict:
                 raise RuntimeError(f"Direct L3 write failed: {self.error}")
+            return None
+        if self.is_breaker_open():
+            with self.lock:
+                self.stats["breaker_skips"] += 1
             return None
         try:
             slot = self.free.get_nowait()
@@ -601,6 +754,10 @@ class DirectL3Publisher:
                 if self.strict:
                     raise RuntimeError(f"Direct L3 write failed: {self.error}")
                 return None
+            if self.is_breaker_open():
+                with self.lock:
+                    self.stats["breaker_skips"] += 1
+                return None
             try:
                 slot = self.free.get(
                     timeout=min(0.02, max(0.001, deadline - time.monotonic()))
@@ -618,11 +775,15 @@ class DirectL3Publisher:
         return None
 
     def _claim_slot(self, slot: int) -> int | None:
+        breaker_open = self.is_breaker_open()
         with self.lock:
-            if not self._closed and not self.error:
+            if not self._closed and not self.error and not breaker_open:
                 self._borrowed_slots.add(slot)
                 return slot
             self.free.put(slot)
+            if not self._closed and not self.error and breaker_open:
+                self.stats["breaker_skips"] += 1
+                return None
             if not self._closed and self.strict:
                 raise RuntimeError(f"Direct L3 write failed: {self.error}")
             return None
@@ -651,10 +812,9 @@ class DirectL3Publisher:
     ) -> bool:
         """Hand off ``slot`` to the background publisher.
 
-        Always takes ownership of ``slot``. If the publisher is already closed
-        or faulted, marks each item's prefix broken, returns ``slot`` to
-        ``self.free`` immediately, leaves ``stats['pending']`` unchanged, and
-        returns ``False`` (callers must not call ``return_slot`` again).
+        Always takes ownership of ``slot``. A rejected submission breaks
+        the affected prefixes and returns ``False``. The publisher still
+        owns any outstanding copy (callers must not call ``return_slot``).
         """
         self._validate_slot_index(slot)
         now = time.monotonic() if enqueued_at is None else enqueued_at
@@ -671,6 +831,18 @@ class DirectL3Publisher:
                 if self.free is not None:
                     self.free.put(slot)
                 retry_close = self._closed and not self._borrowed_slots
+            elif self.is_breaker_open():
+                for item in items:
+                    item.prefix.broken = True
+                if self.events[slot] is None:
+                    self.free.put(slot)
+                else:
+                    # Keep the slot on the writer until the recorded D2H fence
+                    # completes, even if cooldown expires before it runs.
+                    self.stats["pending"] += 1
+                    self.pending.put(ChunkPublishJob(slot, [], now))
+                self.stats["breaker_skips"] += 1
+                retry_close = False
             else:
                 self.stats["submitted"] += len(items)
                 self.stats["pending"] += 1
@@ -695,6 +867,17 @@ class DirectL3Publisher:
         if self.probes is None or self.probe_slots is None:
             prefix.probed = True
             return False
+        if self.is_probe_cooldown_active() or self.is_breaker_open():
+            tokens = (
+                array("q", prompt_tokens[: prompt_pages * self.page_size])
+                if prompt_pages > 0
+                else None
+            )
+            self._skip_prompt_backfill(prefix, int(prompt_pages), tokens)
+            with self.lock:
+                self.stats["probe_skipped"] += 1
+                self.stats["probe_cooldown_skips"] += 1
+            return False
         if not self.probe_slots.acquire(blocking=False):
             with self.lock:
                 self.stats["probe_skipped"] += 1
@@ -711,6 +894,8 @@ class DirectL3Publisher:
             return False
         prefix.probe = fut
         prefix.probe_deadline = time.monotonic() + self.probe_timeout_s
+        prefix.probe_prompt_pages = int(prompt_pages)
+        prefix.probe_prompt_tokens = tokens
         return True
 
     def poll_prompt_probe(
@@ -737,8 +922,15 @@ class DirectL3Publisher:
         if probe.done():
             prefix.probed = True
             prefix.probe = None
+            prompt_pages = prefix.probe_prompt_pages
+            prompt_tokens = prefix.probe_prompt_tokens
+            prefix.probe_prompt_pages = 0
+            prefix.probe_prompt_tokens = None
             try:
-                prefix.pages, prefix.hasher = probe.result()
+                status, prefix.pages, prefix.hasher = probe.result()
+                if status == "error":
+                    raise RuntimeError("Mooncake returned invalid existence probe results")
+                self._record_probe_success()
                 with self.lock:
                     self.stats["prompt_pages_already_in_l3"] += prefix.pages
             except Exception:
@@ -747,6 +939,8 @@ class DirectL3Publisher:
                 )
                 with self.lock:
                     self.stats["probe_errors"] += 1
+                if self._record_probe_failure() or self.is_probe_cooldown_active():
+                    self._skip_prompt_backfill(prefix, prompt_pages, prompt_tokens)
             return True
         if not crossed_prompt:
             return False
@@ -759,10 +953,16 @@ class DirectL3Publisher:
             with self.lock:
                 self.stats["probe_defers"] += 1
             return False
+        prompt_pages = prefix.probe_prompt_pages
+        prompt_tokens = prefix.probe_prompt_tokens
         prefix.probed = True
         prefix.probe = None
+        prefix.probe_prompt_pages = 0
+        prefix.probe_prompt_tokens = None
         with self.lock:
             self.stats["probe_timeouts"] += 1
+        if self._record_probe_failure() or self.is_probe_cooldown_active():
+            self._skip_prompt_backfill(prefix, prompt_pages, prompt_tokens)
         return True
 
     def _ensure_hasher(self, state: PrefixState) -> Hasher:
@@ -833,7 +1033,16 @@ class DirectL3Publisher:
         slots_to_release = [job.slot for job in jobs]
         swa_size = self.swa_page_bytes
         try:
+            if self.is_breaker_open():
+                for job in jobs:
+                    for item in job.items:
+                        item.prefix.broken = True
+                with self.lock:
+                    self.stats["breaker_skips"] += sum(bool(job.items) for job in jobs)
+                return
             for job in jobs:
+                if not job.items:
+                    continue
                 self._validate_slot_index(job.slot)
                 base = self.host[job.slot].data_ptr()
                 valid_row = self.valid_pages[job.slot]
@@ -965,6 +1174,14 @@ class DirectL3Publisher:
             if acked_swa is None:
                 acked_swa = set(swa_to_put)
 
+            attempted_full = len(full)
+            attempted_swa = len(swa_to_put)
+            if attempted_full > 0 or attempted_swa > 0:
+                if len(acked_full) < attempted_full or len(acked_swa) < attempted_swa:
+                    self._record_put_failure()
+                else:
+                    self._record_put_success()
+
             now = time.monotonic()
             total_full = 0
             total_swa = 0
@@ -1007,6 +1224,8 @@ class DirectL3Publisher:
                     self.stats["max_store_batch_jobs"], len(receipts)
                 )
         finally:
+            for job in jobs:
+                job._slot_released = True
             with self.lock:
                 self._borrowed_slots.difference_update(slots_to_release)
                 self.stats["pending"] = max(
@@ -1016,6 +1235,23 @@ class DirectL3Publisher:
                 for slot in slots_to_release:
                     if isinstance(slot, int) and not isinstance(slot, bool) and 0 <= slot < self.slots:
                         self.free.put(slot)
+
+    def _release_unreturned_jobs(self, jobs: list[ChunkPublishJob]) -> None:
+        unreleased = [job for job in jobs if not getattr(job, "_slot_released", False)]
+        if not unreleased:
+            return
+        slots_to_release = [job.slot for job in unreleased]
+        for job in unreleased:
+            job._slot_released = True
+        with self.lock:
+            self._borrowed_slots.difference_update(slots_to_release)
+            self.stats["pending"] = max(
+                0, self.stats["pending"] - len(slots_to_release)
+            )
+        if self.free is not None:
+            for slot in slots_to_release:
+                if isinstance(slot, int) and not isinstance(slot, bool) and 0 <= slot < self.slots:
+                    self.free.put(slot)
 
     def _write_loop(self) -> None:
         in_flight_jobs: list[ChunkPublishJob] = []
@@ -1046,7 +1282,23 @@ class DirectL3Publisher:
                         ev.synchronize()
                 jobs_to_publish = in_flight_jobs
                 in_flight_jobs = []
-                self._publish(jobs_to_publish)
+                try:
+                    self._publish(jobs_to_publish)
+                except Exception:
+                    if self.strict or self._closed or self._stop_event.is_set():
+                        raise
+                    logger.exception(
+                        "Direct L3 publish batch failed (recoverable); "
+                        "tripping write breaker cooldown and keeping worker alive"
+                    )
+                    for job in jobs_to_publish:
+                        for item in job.items:
+                            item.prefix.broken = True
+                    self._release_unreturned_jobs(jobs_to_publish)
+                    with self.lock:
+                        self.stats["errors"] += 1
+                        self.stats["recoverable_worker_errors"] += 1
+                    self._record_put_failure(trip_immediately=True)
                 if closing:
                     return
         except Exception as exc:
@@ -1123,6 +1375,8 @@ class DirectL3Publisher:
             raise RuntimeError(err_msg) from exc
 
     def snapshot(self) -> dict[str, Any]:
+        breaker_open = self.is_breaker_open()
+        probe_cooldown = self.is_probe_cooldown_active()
         with self.lock:
             return dict(
                 self.stats,
@@ -1131,6 +1385,10 @@ class DirectL3Publisher:
                 backfill_prompt=self.backfill_prompt,
                 buffer_bytes=self.host_storage.nbytes,
                 buffer_slots=self.slots,
+                breaker_open=breaker_open,
+                consecutive_put_failures=self._consecutive_put_failures,
+                probe_cooldown_active=probe_cooldown,
+                consecutive_probe_failures=self._consecutive_probe_failures,
             )
 
     def _finish_close(self) -> None:
