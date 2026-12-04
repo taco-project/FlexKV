@@ -17,6 +17,7 @@ class WorkerTransferResult:
     transfer_op_id: int
     block_results: Optional[Tuple[bool, ...]] = None
     native_bw_bps: float = 0.0
+    clean_cache_miss: bool = False
 
 
 @dataclass

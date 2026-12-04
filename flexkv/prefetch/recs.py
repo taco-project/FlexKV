@@ -174,7 +174,7 @@ class RobustStorageBandwidthTracker:
         self, nbytes: int, elapsed_s: float, *, committed_bytes: int,
         expected_s: Optional[float] = None, native_bw_bps: float = 0.0,
         read_failed: bool = False, timed_out: bool = False, stall_observed: bool = False,
-        now: Optional[float] = None,
+        now: Optional[float] = None, clean_cache_miss: bool = False,
     ) -> None:
         self.completed_bytes += committed_bytes
         self.wasted_bytes += nbytes - committed_bytes
@@ -202,7 +202,7 @@ class RobustStorageBandwidthTracker:
                 self.stall_ewma = 0.0
         if (self.dev_s > 0.0 or self.stall_ewma > 0.0) and self._dev_half_life_s > 0.0:
             self._last_fault_ts = float(self._clock()) if now is None else now
-        if not (read_failed or timed_out or stall_observed) and elapsed_s > 0:
+        if not (read_failed or timed_out or stall_observed or clean_cache_miss) and elapsed_s > 0:
             bw = nbytes / elapsed_s
             fast = (math.isfinite(bw) and bw > 4 * self.bw_eff_bps
                     and committed_bytes == nbytes and not slow)

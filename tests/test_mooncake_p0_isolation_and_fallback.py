@@ -475,9 +475,9 @@ def test_shared_rw_worker_preserves_get_before_put_block_order():
         if ttype == TransferType.REMOTE2H:
             time.sleep(0.02)
             page["val"] = "loaded"
-            return [True]
+            return [True], True
         observed_put_vals.append(page["val"])
-        return [True]
+        return [True], False
 
     worker._transfer_impl = _transfer_impl
 

@@ -221,6 +221,8 @@ class MooncakeStoreConfig:
     # Optional per-client Get concurrency override (1..8). Zero falls back to
     # $FLEXKV_MOONCAKE_GET_CONCURRENCY (default 1).
     get_concurrency: int = 0
+    # Decode can keep one extra native GET for an attributed healthy peer.
+    get_recovery_lane: bool = False
 
     def __post_init__(self) -> None:
         if self.max_get_batch_bytes < 0:
@@ -1438,6 +1440,7 @@ class MooncakeStoreClient:
         raw_bytes: Optional[int] = None,
         outer_id: int = 0,
         enforce_budget: bool = False,
+        recovery_peer: str = "",
     ) -> List[int]:
         cond = self._ensure_get_state()
         max_bytes = int(getattr(self, "_get_max_inflight_bytes", 0) or 0)
@@ -1470,9 +1473,19 @@ class MooncakeStoreClient:
                 conc_blocked = healthy_active >= max_concurrency
                 if not (bytes_blocked or lanes_blocked or conc_blocked):
                     break
-                # If every in-flight call is already wedged (escaped) and holds the
-                # remaining lane budget, fail open rather than hanging forever.
+                # One extra GET is allowed for a known healthy peer once all
+                # regular lanes are wedged and attributed. Keep their buffers
+                # owned by the original calls and fail fast at the hard cap.
                 if healthy_active == 0 and lanes_blocked:
+                    if (
+                        recovery_peer
+                        and self._inflight_get_calls == max_lanes
+                        and len(self._call_attributed_peers) == self._inflight_get_calls
+                        and recovery_peer not in self._peer_wedged_calls
+                        and recovery_peer not in self._quarantined_peers
+                        and recovery_peer not in self._suspect_peers
+                    ):
+                        break
                     return [-1] * len(sub_keys)
                 if earliest_due is not None and now_ns:
                     wait_s = max(0.0005, (earliest_due - now_ns) / 1e9)
@@ -1809,6 +1822,8 @@ class MooncakeStoreClient:
                         end_pos += 1
                     if end_pos == pos:
                         # Single object exceeds eff_limit under fault budget: skip safely.
+                        if error_flag is not None:
+                            error_flag[0] = True
                         pos += 1
                         continue
                     sub_idx = indices[pos:end_pos]
@@ -1825,6 +1840,7 @@ class MooncakeStoreClient:
                             raw_bytes,
                             outer_id,
                             True,
+                            recovery_peer=peer if getattr(self._config, "get_recovery_lane", False) else "",
                         )
                     except Exception:
                         if peer and self._peer_quarantine_ns > 0:

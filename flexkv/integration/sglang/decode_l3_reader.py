@@ -20,7 +20,7 @@ import torch
 
 from flexkv.common.hash_utils import gen_hashes
 from flexkv.external.mooncake_store_keys import PoolKind, build_key
-from flexkv.external.mooncake_store_utils import MooncakeStoreClient
+from flexkv.external.mooncake_store_utils import MooncakeStoreClient, MooncakeStoreConfig
 
 from .decode_l3_cost_model import DecodeL3CostModel
 from .dsv41_decode_l3_common import PAGE, PageLayout, cache_namespace, namespace_hasher
@@ -351,7 +351,13 @@ class DecodeL3Reader:
 
         if self.numa_node is not None:
             host.numpy().reshape(-1)[:: os.sysconf("SC_PAGE_SIZE")] = 0
-        if hasattr(store_config, "get_concurrency") and not getattr(store_config, "get_concurrency", 0):
+        if isinstance(store_config, MooncakeStoreConfig):
+            store_config = replace(
+                store_config,
+                get_concurrency=store_config.get_concurrency or self.settings.get_concurrency,
+                get_recovery_lane=self._max_wedged_workers > 0,
+            )
+        elif hasattr(store_config, "get_concurrency") and not store_config.get_concurrency:
             store_config = replace(store_config, get_concurrency=self.settings.get_concurrency)
         client = client_factory(store_config)
         try:

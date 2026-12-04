@@ -1484,10 +1484,12 @@ class TransferEngine:
                                 metrics = None
                                 block_results = None
                                 native_bw_bps = 0.0
+                                clean_cache_miss = False
                                 if isinstance(payload, WorkerTransferResult):
                                     op_id = payload.transfer_op_id
                                     block_results = payload.block_results
                                     native_bw_bps = payload.native_bw_bps
+                                    clean_cache_miss = payload.clean_cache_miss
                                 elif isinstance(payload, tuple):
                                     if len(payload) >= 3:
                                         first, op_succeeded, metrics = (
@@ -1498,6 +1500,7 @@ class TransferEngine:
                                         op_id = first.transfer_op_id
                                         block_results = first.block_results
                                         native_bw_bps = first.native_bw_bps
+                                        clean_cache_miss = first.clean_cache_miss
                                     else:
                                         op_id = first
                                 else:
@@ -1535,6 +1538,10 @@ class TransferEngine:
                                 else:
                                     op = self.op_id_to_op[op_id]
                                     op.native_bw_bps += native_bw_bps
+                                    op.clean_cache_miss = (
+                                        clean_cache_miss and block_results is not None
+                                        and len(block_results) == len(op.src_block_ids)
+                                    )
                                     self._merge_block_results(op, block_results)
                                     op.pending_count -= 1
                                     self._emit_xfer_trace(op_id, metrics)
@@ -1740,6 +1747,7 @@ class TransferEngine:
             num_bytes=num_bytes,
             block_results=op.block_results,
             native_bw_bps=op.native_bw_bps,
+            clean_cache_miss=op.clean_cache_miss,
         ))
         finished_ops.append(op)
         del self.op_id_to_op[op.op_id]

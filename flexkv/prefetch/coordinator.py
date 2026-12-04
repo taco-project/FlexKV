@@ -997,8 +997,13 @@ class PrefetchCoordinator:
 
     @staticmethod
     def _chunk_read_failed(chunk) -> bool:
-        bitmap = getattr(getattr(chunk, "completion", None), "block_results", None)
-        return getattr(chunk, "failed", False) or (bitmap is not None and not all(bitmap))
+        if getattr(chunk, "failed", False):
+            return True
+        for result in (getattr(chunk, "completion", None), getattr(chunk, "swa_completion", None)):
+            bitmap = getattr(result, "block_results", None)
+            if bitmap is not None and not all(bitmap) and not getattr(result, "clean_cache_miss", False):
+                return True
+        return False
 
     def _commit_ready(self, session):
         if getattr(self, "fatal_error", None) is not None:
@@ -1053,15 +1058,19 @@ class PrefetchCoordinator:
                     else chunk.nbytes * (end - chunk.begin) // (chunk.end - chunk.begin)
                 )
             result = getattr(chunk, "completion", None)
+            clean_cache_miss = (
+                getattr(result, "clean_cache_miss", False)
+                or getattr(getattr(chunk, "swa_completion", None), "clean_cache_miss", False)
+            )
             read_failed = self._chunk_read_failed(chunk)
-            if not discard and end < chunk.end:
+            if not discard and end < chunk.end and not clean_cache_miss:
                 read_failed = True
             visible_at = float(self.clock() if committed_bytes else read.completed_at)
             self.storage.record_chunk(
                 chunk.nbytes, visible_at - read.submitted_at, committed_bytes=committed_bytes,
                 expected_s=read.expected_s, native_bw_bps=getattr(result, "native_bw_bps", 0.0),
                 read_failed=read_failed, timed_out=session.reason == "deadline",
-                stall_observed=read.stalled, now=visible_at,
+                stall_observed=read.stalled, now=visible_at, clean_cache_miss=clean_cache_miss,
             )
             if session.is_canary:
                 if read_failed or session.reason == "deadline" or read.stalled:
@@ -1101,7 +1110,7 @@ class PrefetchCoordinator:
             if session.submitted and (
                 session.fallback
                 or session.error is not None
-                or session.reason in ("deadline", "partial_read", "backend_error")
+                or session.reason in ("deadline", "backend_error")
             ):
                 self._fail_canary(session, session.terminal_at)
             elif self._release_canary(session):

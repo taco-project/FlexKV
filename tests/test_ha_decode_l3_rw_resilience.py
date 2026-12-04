@@ -48,8 +48,8 @@ pytest_plugins = ("test_dsv41_decode_l3_rw",)
 class MultiBufferMemoryStore(MooncakeStoreClient):
     """In-memory Store client supporting multiple registered buffers (primary + overflow)."""
 
-    def __init__(self):
-        super().__init__(MooncakeStoreConfig(global_segment_size=0))
+    def __init__(self, config=None):
+        super().__init__(config or MooncakeStoreConfig(global_segment_size=0))
         self.data: dict[str, bytes] = {}
         self.waves: list[list[str]] = []
         self.registered_buffers: dict[int, int] = {}
@@ -105,21 +105,22 @@ class MultiBufferMemoryStore(MooncakeStoreClient):
 
 
 class ReaderHarness:
-    def __init__(self, tmp_path, **options):
+    def __init__(self, tmp_path, *, client_factory=MultiBufferMemoryStore, **options):
         self.src, self.dst = pool(True, "cpu"), pool(False, "cpu")
         self.source = PageLayout.full(_target_full_groups(self.src))
         self.target = PageLayout.full(_target_full_groups(self.dst))
         self.args = SimpleNamespace(model_path="flash", revision="v1")
         self.ns = try_compute_full_cache_namespace(self.src, "fp8_e4m3", self.args)
         self.tokens = np.arange(PAGE * 7, dtype=np.int64)
-        self.store = MultiBufferMemoryStore()
         settings = replace(
             PullSettings(),
             **(dict(slot_bytes=7 * self.target.size, pod_lock_dir=str(tmp_path), wave_pages=2) | options),
         )
         self.reader = DecodeL3Reader(
-            self.target, self.ns, self.store._config, settings, client_factory=lambda cfg: self.store
+            self.target, self.ns, MooncakeStoreConfig(global_segment_size=0), settings,
+            client_factory=client_factory,
         )
+        self.store = self.reader.client
 
     def seed(self):
         ns = cache_namespace(self.ns, "model", "tenant")
@@ -317,6 +318,86 @@ def test_wedged_get_detaches_worker_allocates_overflow_slot_and_recovers(harness
     assert h.reader.snapshot()["wedged_slots"] == 0
     h.reader.close()
     until(lambda: not h.store.registered_buffers)
+
+
+def test_decode_recovery_get_reaches_healthy_peer_with_all_regular_sdk_lanes_wedged(
+    harnesses, monkeypatch,
+):
+    class NativeDispatchStore(MultiBufferMemoryStore):
+        batch_get = MooncakeStoreClient.batch_get
+        batch_get_with_errors = MooncakeStoreClient.batch_get_with_errors
+
+    monkeypatch.setenv("FLEXKV_MOONCAKE_READ_LANES", "4")
+    monkeypatch.setenv("FLEXKV_MOONCAKE_PEER_SUSPECT_MS", "10")
+    h = harnesses(
+        client_factory=NativeDispatchStore, host_slots=1, get_concurrency=4, get_wave_pages=4,
+        prefetch_timeout_s=2.0, cooldown_s=0.02,
+    )
+    keys = h.seed()
+    dead_keys = set(keys[:4])
+    entered = threading.Barrier(5)
+    recovery_entered = threading.Event()
+    release = threading.Event()
+    healthy_calls = []
+    native_get = h.store.zero_copy_get_impl
+
+    def get_at_peer(batch, ptrs, sizes):
+        if batch[0] in dead_keys:
+            entered.wait(timeout=2)
+            assert release.wait(5)
+        elif batch[0] == keys[6]:
+            recovery_entered.set()
+            assert release.wait(5)
+        else:
+            healthy_calls.extend(batch)
+        return native_get(batch, ptrs, sizes)
+
+    monkeypatch.setattr(h.store, "zero_copy_get_impl", get_at_peer)
+    monkeypatch.setattr(h.store, "_lookup_key_peers", lambda batch: {
+        key: ("dead-peer",) if key in dead_keys else (
+            ("second-dead-peer",) if key == keys[6] else ("healthy-peer",)
+        )
+        for key in batch
+    })
+    try:
+        assert h.submit((1, 1), 0, 4)
+        entered.wait(timeout=2)
+        old = h.reader.attempts[(1, 1)]
+        h.reader.host[0].fill_(0x5A)
+        old.deadline = time.monotonic() - 1.0
+        h.reader.poll_local_resources()
+        assert not h.reader.cancel_and_poll_quiescent(1, 1)
+        until(h.reader.has_free_slot_and_accepting)
+
+        assert h.submit((2, 1), 4, 6)
+        h.wait_get((2, 1))
+        assert healthy_calls == keys[4:6]
+        assert h.reader.attempts[(2, 1)].slot == 1
+        assert not old.get_done and h.store._inflight_get_calls == 4
+        assert (h.reader.host[0] == 0x5A).all()
+        assert h.reader.ready_end(2, 1, 4, 6) == 6
+        assert h.reader.commit_h2d(2, 1, 4, [1, 2])
+        until(lambda: h.reader.poll_h2d(2, 1) == "READY")
+        h.reader.finish(2, 1, None)
+        for ratio in (1, 2):
+            for src, out in zip(h.src.kv_pools[ratio].kv_buffer, h.dst.kv_pools[ratio].kv_buffer, strict=True):
+                assert torch.equal(out[[1, 2]], src[[6, 7]])
+
+        assert h.submit((3, 1), 6, 7)
+        assert recovery_entered.wait(2)
+        h.reader.attempts[(3, 1)].deadline = time.monotonic() - 1.0
+        h.reader.poll_local_resources()
+        assert not h.reader.cancel_and_poll_quiescent(3, 1)
+        until(h.reader.has_free_slot_and_accepting)
+        assert h.submit((4, 1), 4, 6)
+        h.wait_get((4, 1))
+        assert h.reader.attempts[(4, 1)].store_failed
+        assert h.store._inflight_get_calls == 5
+        assert healthy_calls == keys[4:6]
+        h.reader.cancel_prefetch(4, 1)
+    finally:
+        release.set()
+    until(lambda: h.reader.snapshot()["active_attempts"] == 0)
 
 
 def test_wedged_get_caps_escaped_workers_and_overflow_slots(harnesses):

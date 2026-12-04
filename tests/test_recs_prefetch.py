@@ -1174,7 +1174,7 @@ def test_merged_read_bandwidth_is_apportioned_once():
     emitted = []
     worker = SimpleNamespace(
         _preprocess_kv=lambda op: ([1], [4 if op.transfer_op_id == 0 else 8], ["k"]),
-        _transfer_impl=lambda *args: [True, True],
+        _transfer_impl=lambda *args: ([True, True], True),
         _emit_transfer_result=lambda op, result, start: emitted.append(result),
     )
     scope["_run_merged_mooncake_kv"](worker, ops)
