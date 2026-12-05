@@ -90,6 +90,33 @@ def test_every_accepted_call_drains_before_error_escapes(client, failure, preser
                 result.result(timeout=5)
 
 
+
+def test_failed_after_enqueue_does_not_start_an_unowned_sdk_write(client, monkeypatch):
+    executor = client._get_executor
+    first_started = Event()
+    attempted_write = []
+    adjust = executor._adjust_thread_count
+
+    def adjust_thread_count():
+        if executor._threads:
+            assert first_started.wait(5)
+            raise RuntimeError("second executor thread could not start after enqueue")
+        adjust()
+
+    def get(keys, ptrs, sizes):
+        attempted_write.extend(keys)
+        first_started.set()
+        return sizes
+
+    monkeypatch.setattr(executor, "_adjust_thread_count", adjust_thread_count)
+    client.zero_copy_get_impl = get
+    assert client.batch_get_with_status(["a", "b"], [1, 2], [4096, 4096]) == [4096, None]
+    # The accepted thread consumes both queue entries before shutdown returns.
+    # The second entry must never enter the SDK, even though it was enqueued.
+    client.shutdown_get_workers()
+    assert attempted_write == ["a"]
+
+
 def test_closed_client_never_performs_lazy_setup(client, monkeypatch):
     client.shutdown_get_workers()
     client._is_setup = False

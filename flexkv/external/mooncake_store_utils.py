@@ -653,6 +653,12 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_mooncake_locks_after_fork)
 
 
+@dataclass(slots=True)
+class _GetSubmission:
+    ready: threading.Event = field(default_factory=threading.Event)
+    accepted: bool = False
+
+
 class MooncakeStoreClient:
     """
     Thin wrapper around ``mooncake.store.MooncakeDistributedStore`` that adds
@@ -1577,8 +1583,12 @@ class MooncakeStoreClient:
 
     def _read_get_subbatch(
         self, keys, pointers, sizes, batch_cost, raw_bytes, outer_id, enforce_budget,
-        *, preserve_partial, recovery_peer="",
+        *, preserve_partial, recovery_peer="", submission: Optional[_GetSubmission] = None,
     ) -> Tuple[List[Optional[int]], bool]:
+        if submission is not None:
+            submission.ready.wait()
+            if not submission.accepted:
+                return [], False
         try:
             raw = self._invoke_sdk_get(
                 keys, pointers, sizes, batch_cost, raw_bytes, outer_id, enforce_budget,
@@ -1960,6 +1970,7 @@ class MooncakeStoreClient:
             while offset < len(batches) or pending:
                 while offset < len(batches) and len(pending) < concurrency:
                     begin, end, batch_cost, raw_bytes = batches[offset]
+                    submission = _GetSubmission()
                     try:
                         future = self._get_executor.submit(
                             self._read_get_subbatch,
@@ -1971,14 +1982,20 @@ class MooncakeStoreClient:
                             outer_id,
                             True,
                             preserve_partial=preserve_partial,
+                            submission=submission,
                         )
+                        pending[future] = (begin, end)
+                        submission.accepted = True
                     except RuntimeError:
                         if not preserve_partial:
                             raise
                         flexkv_logger.warning("Mooncake Get executor rejected a subbatch", exc_info=True)
                         offset = len(batches)
                         break
-                    pending[future] = (begin, end)
+                    finally:
+                        # ThreadPoolExecutor may enqueue before starting a
+                        # thread fails. Only an owned Future may touch buffers.
+                        submission.ready.set()
                     offset += 1
                 done, _ = wait(pending, return_when=FIRST_COMPLETED)
                 for future in done:
