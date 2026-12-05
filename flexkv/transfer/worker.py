@@ -4766,16 +4766,18 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
         self._control_drain_timeout = max(0.0, float(os.getenv(
             "FLEXKV_MOONCAKE_CONTROL_DRAIN_TIMEOUT_S", "5.0")))
         self._mooncake_registered_regions: List[Tuple[int, int]] = []
+        regions = self._registration_regions(mapped_size)
         try:
             _register_mooncake_regions(
-                self.mooncake_client, self._registration_regions(mapped_size),
-                self._mooncake_registered_regions,
+                self.mooncake_client, regions, self._mooncake_registered_regions,
             )
         except Exception:
-            # The child wrapper keeps the partly initialized worker through
-            # shutdown. In-process callers may lose their last reference here.
-            if self._mooncake_registered_regions and not getattr(self, "_in_worker_process", False):
-                _retained_mooncake_workers.add(self)
+            # A failed native register may also have failed its own rollback.
+            # No unregister API can certify a pointer the SDK never recorded.
+            self._uncertain_mooncake_registration = True
+            if getattr(self, "_in_worker_process", False):
+                self._stop_with_unknown_dma("Mooncake MR registration failed")
+            _retained_mooncake_workers.add(self)
             raise
 
         if getattr(self, "_in_worker_process", False):
@@ -4917,7 +4919,7 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
         regions = getattr(self, "_mooncake_registered_regions", [])
         if client is not None:
             _unregister_mooncake_regions(client, regions)
-        if regions:
+        if regions or getattr(self, "_uncertain_mooncake_registration", False):
             if getattr(self, "_in_worker_process", False):
                 self._stop_with_unknown_dma("Mooncake MR unregistration failed")
             _retained_mooncake_workers.add(self)

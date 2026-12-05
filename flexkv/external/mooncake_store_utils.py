@@ -349,7 +349,7 @@ class _ClientMetadataRPCLane:
     bypasses: int = 0
     recycles: int = 0
     timeouts: int = 0
-    rpc_failures: int = 0
+    rpc_exceptions: int = 0
     busy_bypasses: int = 0
     exhausted_bypasses: int = 0
     exhaustion_reported: bool = False
@@ -524,7 +524,7 @@ def run_client_bounded_metadata_rpc(
     if not ok_call:
         if isinstance(outcome, Exception):
             with lane.cond:
-                lane.rpc_failures += 1
+                lane.rpc_exceptions += 1
             flexkv_logger.warning(
                 "[MooncakeStoreClient] metadata RPC failed (%s); bypassing remote tier",
                 outcome,
@@ -1426,7 +1426,9 @@ class MooncakeStoreClient:
             )
         for cid, stuck_keys in stuck_batches:
             peer_map = self._lookup_key_peers(list(stuck_keys))
-            if not peer_map:
+            if not peer_map or any(not peer_map.get(key) for key in stuck_keys):
+                # A partial descriptor reply cannot identify the culprit or
+                # certify a fully attributed lane for the extra GET budget.
                 continue
             involved = {p for peers in peer_map.values() for p in peers if p}
             if not involved:
@@ -1576,7 +1578,7 @@ class MooncakeStoreClient:
     def _read_get_subbatch(
         self, keys, pointers, sizes, batch_cost, raw_bytes, outer_id, enforce_budget,
         *, preserve_partial, recovery_peer="",
-    ) -> List[Optional[int]]:
+    ) -> Tuple[List[Optional[int]], bool]:
         try:
             raw = self._invoke_sdk_get(
                 keys, pointers, sizes, batch_cost, raw_bytes, outer_id, enforce_budget,
@@ -1590,11 +1592,12 @@ class MooncakeStoreClient:
             # The synchronous SDK call has returned or raised. Never expose
             # unverified destinations, even when part of this subbatch was written.
             flexkv_logger.warning("Mooncake Get subbatch failed (%d keys)", len(keys), exc_info=True)
-            return [None] * len(keys)
-        return [
+            return [None] * len(keys), True
+        codes = [
             int(code) if isinstance(code, (int, np.integer)) and not isinstance(code, bool) else None
             for code in raw
         ]
+        return codes, False
 
     def batch_get(
         self, key_strs: List[str], buffer_ptrs: List[int], buffer_sizes: List[int]
@@ -1760,7 +1763,7 @@ class MooncakeStoreClient:
                 start = end
             results = []
             for begin, end, batch_cost, raw_bytes in batches:
-                results.extend(self._read_get_subbatch(
+                codes, _ = self._read_get_subbatch(
                     key_strs[begin:end],
                     buffer_ptrs[begin:end],
                     buffer_sizes[begin:end],
@@ -1769,7 +1772,8 @@ class MooncakeStoreClient:
                     outer_id,
                     enforce_budget,
                     preserve_partial=preserve_partial,
-                ))
+                )
+                results.extend(codes)
             return results
         finally:
             with cond:
@@ -1872,7 +1876,7 @@ class MooncakeStoreClient:
                     sub_ptrs = [pointers[i] for i in sub_idx]
                     sub_sizes = [sizes[i] for i in sub_idx]
                     try:
-                        raw = self._read_get_subbatch(
+                        raw, bad_reply = self._read_get_subbatch(
                             sub_keys,
                             sub_ptrs,
                             sub_sizes,
@@ -1899,7 +1903,9 @@ class MooncakeStoreClient:
                         with cond:
                             if clean_rpc:
                                 self._clear_recovered_peer_locked(peer)
-                            elif peer in suspect and self._peer_quarantine_ns > 0:
+                            elif self._peer_quarantine_ns > 0 and (
+                                bad_reply or peer in suspect
+                            ):
                                 self._quarantined_peers[peer] = (
                                     time.perf_counter_ns() + self._peer_quarantine_ns
                                 )
@@ -1977,7 +1983,8 @@ class MooncakeStoreClient:
                 done, _ = wait(pending, return_when=FIRST_COMPLETED)
                 for future in done:
                     begin, end = pending.pop(future)
-                    results[begin:end] = future.result()
+                    codes, _ = future.result()
+                    results[begin:end] = codes
         except BaseException:
             # No accepted SDK writer may outlive a failed batch_get call.
             for future in pending:

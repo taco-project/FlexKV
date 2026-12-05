@@ -933,7 +933,7 @@ def test_get_admission_uses_raw_bytes_per_outer_and_sdk_batch(monkeypatch, concu
 @pytest.mark.parametrize("failed_reply", ["raise", []])
 def test_peer_fault_preserves_good_groups_and_distinguishes_unattributed_reply(monkeypatch, failed_reply):
     monkeypatch.setattr(MooncakeStoreClient, "setup", lambda self: setattr(self, "_is_setup", True))
-    client = MooncakeStoreClient(MooncakeStoreConfig())
+    client = MooncakeStoreClient(MooncakeStoreConfig(max_get_batch_bytes=3 * 4096))
     now = time.perf_counter_ns()
     client._quarantined_peers["10.0.0.1:15000"] = now + 5_000_000_000
     calls = []
@@ -944,6 +944,7 @@ def test_peer_fault_preserves_good_groups_and_distinguishes_unattributed_reply(m
                 "quarantined": [_FakeReplica("10.0.0.1:15000")],
                 "first": [_FakeReplica("10.0.0.1:15001")],
                 "failed": [_FakeReplica("10.0.0.1:15002")],
+                "failed_next": [_FakeReplica("10.0.0.1:15002")],
                 "miss": [_FakeReplica("10.0.0.1:15003")],
                 "last": [_FakeReplica("10.0.0.1:15003")],
                 "unknown": [_FakeReplica("10.0.0.1:15003"), object()],
@@ -958,14 +959,34 @@ def test_peer_fault_preserves_good_groups_and_distinguishes_unattributed_reply(m
             return [-704 if key == "miss" else size for key, size in zip(keys, sizes, strict=True)]
 
     client._store = Store()
-    keys = ["first", "failed", "quarantined", "miss", "last", "unknown"]
+    keys = ["first", "failed", "failed_next", "quarantined", "miss", "last", "unknown"]
     try:
-        assert client.batch_get_with_status(keys, [1] * 6, [4096] * 6) == [
-            4096, None, None, -704, 4096, None,
+        assert client.batch_get_with_status(keys, [1] * len(keys), [4096] * len(keys)) == [
+            4096, None, None, None, -704, 4096, None,
         ]
         assert calls == ["first", "failed", "miss", "last"]
+        assert "10.0.0.1:15002" in client._quarantined_peers
     finally:
         client.shutdown_get_workers()
+
+
+def test_partial_descriptor_reply_does_not_blame_sole_known_provider(monkeypatch):
+    monkeypatch.setattr(MooncakeStoreClient, "setup", lambda self: setattr(self, "_is_setup", True))
+    client = MooncakeStoreClient(MooncakeStoreConfig())
+    now = time.perf_counter_ns()
+    client._active_get_calls[3] = [
+        now - 1_000_000_000, ("healthy", "unattributed"), 0, False, 0, 12288, 1,
+    ]
+    monkeypatch.setattr(
+        client, "_lookup_key_peers",
+        lambda keys: {"healthy": ("10.0.0.1:15000",), "unattributed": ()},
+    )
+
+    client._refresh_peer_fault_state(now)
+
+    assert not client._quarantined_peers
+    assert not client._suspect_peers
+    assert not client._call_attributed_peers
 
 
 # ---------------------------------------------------------------------------
