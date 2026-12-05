@@ -83,6 +83,33 @@ def test_mooncake_uses_the_cpu_pool_without_gpu_pinning(monkeypatch, cpu_pool, p
     client.unregister_buffer.assert_called_once_with(cpu_blocks.data_ptr())
 
 
+def test_mooncake_shutdown_retains_backing_pool_until_unregister_succeeds(monkeypatch, cpu_pool):
+    cpu_blocks, layout = cpu_pool
+    client = Mock()
+    client.unregister_buffer.side_effect = [RuntimeError("injected cleanup failure"), None]
+    monkeypatch.setattr(mooncake_store_utils.MooncakeStoreConfig, "from_file", Mock())
+    factory = Mock(return_value=client)
+    monkeypatch.setattr(mooncake_store_utils, "MooncakeStoreClient", factory)
+    remote = worker.MooncakeStoreTransferWorker(
+        1, Mock(), Mock(), torch.empty(0, dtype=torch.int64), cpu_blocks,
+        layout, cpu_blocks.dtype, CacheConfig(mooncake_store_config_path="unused"),
+        read_only=True,
+    )
+    assert factory.call_args.kwargs == {"read_only": True}
+    try:
+        remote.shutdown()
+        assert remote._mooncake_registered_regions == [(cpu_blocks.data_ptr(), cpu_blocks.nbytes)]
+        assert remote._cpu_buffer is cpu_blocks
+        assert remote in worker._retained_mooncake_workers
+        assert not remote._shutdown_done
+    finally:
+        remote.shutdown()
+    assert remote._shutdown_done
+    assert remote._mooncake_registered_regions == []
+    assert remote not in worker._retained_mooncake_workers
+
+
+
 @pytest.mark.parametrize("use_shared_slots", [False, True])
 def test_pcfs_reads_pageable_block_ids(monkeypatch, cpu_pool, use_shared_slots):
     cpu_blocks, layout = cpu_pool
