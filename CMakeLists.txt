@@ -179,3 +179,16 @@ endif()
 
 message(STATUS "Build type: ${CMAKE_BUILD_TYPE}")
 message(STATUS "C++ compiler: ${CMAKE_CXX_COMPILER}")
+
+# ==================== CPU-Only C++ Unit Tests ====================
+option(FLEXKV_BUILD_CPP_TESTS "Build CPU-only C++ unit tests" OFF)
+if(FLEXKV_BUILD_CPP_TESTS)
+    enable_testing()
+    find_package(Threads REQUIRED)
+    add_executable(test_layerwise_hsa_state tests/cpp/test_layerwise_hsa_state.cpp)
+    target_include_directories(test_layerwise_hsa_state PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/csrc
+    )
+    target_link_libraries(test_layerwise_hsa_state PRIVATE Threads::Threads)
+    add_test(NAME test_layerwise_hsa_state COMMAND test_layerwise_hsa_state)
+endif()
