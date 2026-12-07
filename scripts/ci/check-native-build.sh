@@ -36,6 +36,7 @@ if [[ "$BACKEND" == "auto" ]]; then
 fi
 
 export FLEXKV_ENABLE_METRICS="$METRICS"
+export FLEXKV_PIP_NO_DEPS="${FLEXKV_PIP_NO_DEPS:-1}"
 
 printf '[native-build] Backend=%s Metrics=%s Wheel=%s\n' "$BACKEND" "$METRICS" "$BUILD_WHEEL"
 

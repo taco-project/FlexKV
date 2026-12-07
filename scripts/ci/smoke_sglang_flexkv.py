@@ -215,8 +215,8 @@ def _create_dummy_2layer_model_dir(base_dir: pathlib.Path) -> pathlib.Path:
     return model_dir
 
 
-def _detect_sglang_flexkv_flags(flexkv_cfg: pathlib.Path) -> List[str]:
-    """Support both internal taco/sglang (--enable-flexkv) and upstream (--hicache-storage-backend)."""
+def _detect_sglang_flexkv_flags(flexkv_cfg: pathlib.Path) -> Optional[List[str]]:
+    """Support both internal taco/sglang (--enable-flexkv) and upstream (--hicache-storage-backend flexkv)."""
     help_proc = subprocess.run(
         [sys.executable, "-m", "sglang.launch_server", "--help"],
         capture_output=True,
@@ -239,8 +239,10 @@ def _detect_sglang_flexkv_flags(flexkv_cfg: pathlib.Path) -> List[str]:
         if "--flexkv-config-file" in help_text:
             flags.extend(["--flexkv-config-file", str(flexkv_cfg)])
         return flags
-    flags.extend(["--enable-hierarchical-cache", "--hicache-storage-backend", "flexkv"])
-    return flags
+    if "--hicache-storage-backend" in help_text and "flexkv" in help_text.lower():
+        flags.extend(["--enable-hierarchical-cache", "--hicache-storage-backend", "flexkv"])
+        return flags
+    return None
 
 
 def run_sglang_e2e_smoke(
@@ -303,6 +305,12 @@ def run_sglang_e2e_smoke(
         env["FLEXKV_SERVER_RECV_PORT"] = flexkv_ipc
 
         flexkv_flags = _detect_sglang_flexkv_flags(flexkv_cfg)
+        if flexkv_flags is None:
+            return {
+                "status": "skipped",
+                "reason": "installed sglang does not expose --enable-flexkv or flexkv hicache backend",
+                "elapsed_s": round(time.monotonic() - t0, 2),
+            }
         cmd = [
             sys.executable, "-m", "sglang.launch_server",
             "--model-path", effective_model,

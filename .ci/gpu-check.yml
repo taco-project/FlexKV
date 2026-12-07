@@ -1,28 +1,22 @@
 version: v2.0
-name: FlexKV Tier 2 GPU Build & Data-Plane Smoke
+name: FlexKV Tier 2 Non-Blocking GPU Verification (H20 CUDA + A3X MI308X ROCm)
 
 on:
   mr:
     target-branches: [master]
     action: [open, reopen, push-update]
-    paths:
-      - "csrc/**"
-      - "setup.py"
-      - "CMakeLists.txt"
-      - "build.sh"
-      - "flexkv/transfer/**"
-      - "flexkv/integration/sglang/**"
-      - "scripts/ci/verify.py"
-      - "scripts/ci/smoke_sglang_flexkv.py"
-      - "scripts/ci/check-native-build.sh"
     report-commit-check: true
+    # Runs on every MR for full visibility, never blocks merge.
     block-mr: false
   manual: {}
 
 jobs:
-  gpu-smoke:
+  gpu-smoke-h20-cuda:
+    name: Tier 2 CUDA (H20)
+    # Replace pool-name with your BKCI private agent pool hosting the fixed H20 node
+    # (e.g. 146.56.198.165:34 / 43.180.254.35).
     runs-on:
-      pool-name: docker
+      pool-name: flexkv-gpu-h20-cuda
     timeout-minutes: 25
     steps:
       - checkout: self
@@ -30,14 +24,45 @@ jobs:
         with:
           strategy: FRESH_CHECKOUT
           fetchDepth: 0
-          enableSubmodule: true
+          enableSubmodule: false
           enableVirtualMergeBranch: true
 
-      - name: Run FlexKV Tier 2 (Native CUDA/ROCm build + GPU data-plane & SGLang E2E smoke)
+      - name: Run FlexKV Tier 2 on H20 CUDA
         run: |
           set -euo pipefail
+          TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-9.0}" \
+          MAX_JOBS="${MAX_JOBS:-16}" \
+          FLEXKV_ENABLE_METRICS=0 \
           python3 scripts/ci/verify.py \
             --tier 2 \
-            --backend auto \
-            --evidence-out ci-tier2-evidence.json \
-            --summary-out ci-tier2-summary.md
+            --strict-tier2 \
+            --backend cuda \
+            --evidence-out ci-tier2-h20-evidence.json \
+            --summary-out ci-tier2-h20-summary.md
+
+  gpu-smoke-a3x-rocm:
+    name: Tier 2 ROCm (A3X MI308X)
+    # Replace pool-name with your BKCI private agent pool hosting the fixed MI308X node
+    # (e.g. 172.16.240.6 / 43.180.254.48).
+    runs-on:
+      pool-name: flexkv-gpu-a3x-rocm
+    timeout-minutes: 25
+    steps:
+      - checkout: self
+        name: Check out the MR merge result
+        with:
+          strategy: FRESH_CHECKOUT
+          fetchDepth: 0
+          enableSubmodule: false
+          enableVirtualMergeBranch: true
+
+      - name: Run FlexKV Tier 2 on A3X MI308X ROCm
+        run: |
+          set -euo pipefail
+          FLEXKV_ENABLE_METRICS=0 \
+          python3 scripts/ci/verify.py \
+            --tier 2 \
+            --strict-tier2 \
+            --backend rocm \
+            --evidence-out ci-tier2-mi308x-evidence.json \
+            --summary-out ci-tier2-mi308x-summary.md
