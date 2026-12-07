@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -32,7 +33,7 @@ def test_check_server_respects_setup_timeout_env_override(monkeypatch):
 
     monkeypatch.setattr(msu.time, "perf_counter", fake_perf_counter)
     monkeypatch.setattr(msu.time, "sleep", fake_sleep)
-    monkeypatch.setattr(client, "_resolve_master_host", lambda: None)
+    monkeypatch.setattr(client, "_resolve_master_host", lambda deadline: None)
     monkeypatch.setattr(client, "_cluster_id", lambda: "mooncake_cluster")
 
     with pytest.raises(ValueError, match="Launch mooncake store server timeout"):
@@ -50,14 +51,72 @@ def test_resolve_setup_timeout_invalid_env_falls_back(monkeypatch):
     assert msu._resolve_setup_timeout() == 42.0
 
 
+def test_check_server_shares_budget_across_etcd_and_segments(monkeypatch):
+    monkeypatch.setenv("FLEXKV_MOONCAKE_SETUP_TIMEOUT_S", "0.5")
+    client = object.__new__(msu.MooncakeStoreClient)
+    client._config = msu.MooncakeStoreConfig(
+        master_addr="etcd://a:2379,b:2379,c:2379", global_segment_size=0,
+    )
+    monkeypatch.setattr(client, "_cluster_id", lambda: "test")
+    now = [0.0]
+    monkeypatch.setattr(msu.time, "perf_counter", lambda: now[0])
+    etcd_timeouts = []
+    metrics_timeouts = []
+
+    def discover(endpoint, key, timeout_s):
+        etcd_timeouts.append(timeout_s)
+        now[0] += 0.2
+        if len(etcd_timeouts) == 1:
+            raise OSError("unreachable endpoint")
+        return "master"
+
+    def segments(url, *, timeout):
+        metrics_timeouts.append(timeout)
+        now[0] = 0.6
+        return SimpleNamespace(status_code=200, text="remote segment")
+
+    monkeypatch.setattr(msu, "_query_etcd_master_view", discover)
+    monkeypatch.setattr(msu.requests, "get", segments)
+    with pytest.raises(ValueError, match="Launch mooncake store server timeout"):
+        client.check_server()
+    assert etcd_timeouts == pytest.approx([0.5, 0.3])
+    assert metrics_timeouts == pytest.approx([0.1])
+
+
+def test_etcd_discovery_stops_at_deadline(monkeypatch):
+    client = object.__new__(msu.MooncakeStoreClient)
+    client._config = msu.MooncakeStoreConfig(master_addr="etcd://a:2379,b:2379")
+    monkeypatch.setattr(client, "_cluster_id", lambda: "test")
+    now = [0.0]
+    monkeypatch.setattr(msu.time, "perf_counter", lambda: now[0])
+
+    def timeout(endpoint, key, timeout_s):
+        now[0] += timeout_s
+        raise TimeoutError
+
+    query = Mock(side_effect=timeout)
+    monkeypatch.setattr(msu, "_query_etcd_master_view", query)
+    assert client._resolve_master_host(deadline=0.5) is None
+    query.assert_called_once()
+
+
 @pytest.mark.parametrize("isolate", ["1", "0"])
-def test_transfer_engine_kv_write_worker_forces_zero_global_segment_size(monkeypatch, isolate):
+@pytest.mark.parametrize("segment_gb", [0, 4])
+def test_transfer_engine_kv_write_worker_preserves_configured_segment(
+    monkeypatch, tmp_path, isolate, segment_gb,
+):
     monkeypatch.setenv("FLEXKV_MOONCAKE_ISOLATE_RW_WORKERS", isolate)
 
+    config_path = tmp_path / "mooncake-store.json"
+    config_path.write_text(json.dumps(vars(msu.MooncakeStoreConfig(global_segment_size=segment_gb))))
+
     def fake_mooncake_worker(**kwargs):
+        config = msu.MooncakeStoreConfig.from_file(
+            kwargs["cache_config"], kwargs.get("override_global_segment_size")
+        )
         return SimpleNamespace(
             worker_id=10,
-            kwargs=kwargs,
+            global_segment_size=config.global_segment_size,
             ready_event=SimpleNamespace(wait=lambda timeout=None: True),
             process=SimpleNamespace(is_alive=lambda: True, pid=10),
         )
@@ -99,6 +158,7 @@ def test_transfer_engine_kv_write_worker_forces_zero_global_segment_size(monkeyp
     te.model_config = SimpleNamespace(effective_tp_size_per_node=1, layer_groups=None)
     te.cache_config = SimpleNamespace(
         use_mooncake_store_backend=True,
+        mooncake_store_config_path=str(config_path),
         enable_gds=False,
         enable_kv_sharing=False,
     )
@@ -124,8 +184,11 @@ def test_transfer_engine_kv_write_worker_forces_zero_global_segment_size(monkeyp
 
     kv_write = te._worker_map[TransferType.H2REMOTE]
     kv_read = te._worker_map[TransferType.REMOTE2H]
-    assert kv_write.kwargs.get("override_global_segment_size") == 0
-    assert kv_read.kwargs.get("override_global_segment_size") == 0
+    assert kv_write.global_segment_size == segment_gb * 1024**3
+    if isolate == "1":
+        assert kv_read.global_segment_size == 0
+    else:
+        assert kv_read is kv_write
 
 
 def test_decode_l3_writer_batch_exists_uses_bounded_metadata_rpc():

@@ -646,7 +646,7 @@ def test_writer_prompt_probe_overlaps_put_and_close(mooncake_sdk, cpu_writer, mo
     store, = mooncake_sdk.instances
     put_started, release_put = threading.Event(), threading.Event()
     probe_started, release_probe = threading.Event(), threading.Event()
-    put_from, lookup = store.batch_put_from, store.batch_is_exist
+    put_from = store.batch_put_from
     prompt = np.arange(PAGE, dtype=np.int64)
     prefix = Prefix(["model"])
     prompt_hash, = SequenceMeta(prompt, PAGE, prefix.namespace).block_hashes
@@ -663,7 +663,7 @@ def test_writer_prompt_probe_overlaps_put_and_close(mooncake_sdk, cpu_writer, mo
         assert keys == [prompt_key]
         probe_started.set()
         release_probe.wait()
-        return lookup(keys)
+        return [1] * len(keys)
 
     with ThreadPoolExecutor(1) as worker:
         try:
@@ -679,8 +679,10 @@ def test_writer_prompt_probe_overlaps_put_and_close(mooncake_sdk, cpu_writer, mo
             assert probe_started.wait(3)
             release_put.set()
             assert put.result(timeout=3) == [True]
+            assert prefix.probe.result(timeout=3) == ("error", 0, None)
+            assert writer.probe_slots.acquire(blocking=False)
+            writer.probe_slots.release()
             worker.submit(writer.close).result(timeout=3)
-            assert not prefix.probe.done() and writer.probes._thread.is_alive()
             assert not store.buffers and writer.client._get_closed
             acquire_slot = Mock(wraps=writer.probe_slots.acquire)
             monkeypatch.setattr(writer.probe_slots, "acquire", acquire_slot)
@@ -690,15 +692,13 @@ def test_writer_prompt_probe_overlaps_put_and_close(mooncake_sdk, cpu_writer, mo
             release_put.set()
             release_probe.set()
             writer.close()
-    status, hit, hasher = prefix.probe.result(timeout=3)
-    assert status == "hit"
-    assert hit == 1 and hasher.digest() == hash_row_to_int(prompt_hash)
     writer.probes._thread.join(timeout=3)
     assert not writer.probes._thread.is_alive()
 
 
 def test_wedged_probe_releases_writer_and_staging_on_close(mooncake_sdk, cpu_writer, monkeypatch):
     writer = cpu_writer()
+    writer.probe_timeout_s = 10.0
     entered, release = threading.Event(), threading.Event()
     thread = writer.probes._thread
 
@@ -714,9 +714,11 @@ def test_wedged_probe_releases_writer_and_staging_on_close(mooncake_sdk, cpu_wri
         assert writer._submit_prompt_probe(SimpleNamespace(origin_input_ids=range(PAGE)), prefix, 1)
         assert entered.wait(3)
         writer.close()
+        assert prefix.probe.result(timeout=3) == ("error", 0, None)
+        thread.join(timeout=3)
+        assert not thread.is_alive()
         del writer
         gc.collect()
-        assert thread.is_alive() and not prefix.probe.done()
         assert all(ref() is None for ref in refs)
     finally:
         release.set()
@@ -2774,9 +2776,14 @@ def test_decode_l3_partial_hit_continuation_kv_and_swa_key_parity(cases, backfil
         # Exercise _probe_prompt partial-hit recovery (page 1 hits, page 2 misses).
         probe_slots = threading.BoundedSemaphore(1)
         assert probe_slots.acquire(blocking=False)
-        status, hit, hasher = writer_module._probe_prompt(
-            c.store, tokens, ns, threading.Event(), probe_slots
-        )
+        lane_owner = SimpleNamespace()
+        try:
+            status, hit, hasher = writer_module._probe_prompt(
+                c.store, tokens, ns, threading.Event(), probe_slots,
+                lane_owner=lane_owner, timeout_s=1.0,
+            )
+        finally:
+            writer_module.close_client_bounded_metadata_rpc(lane_owner)
         assert status == "hit" and hit == 1
         prefix.hasher = hasher
         prefix.emitted = PAGE
