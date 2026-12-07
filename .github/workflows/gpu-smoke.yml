@@ -1,0 +1,47 @@
+name: GPU Tier 2 Smoke
+
+on:
+  workflow_dispatch:
+    inputs:
+      backend:
+        description: "Native backend to build and verify (auto, cuda, rocm)"
+        required: false
+        default: "auto"
+      model_path:
+        description: "Optional model path for SGLang E2E smoke (empty = 2-layer dummy)"
+        required: false
+        default: ""
+  schedule:
+    # Daily GPU data-plane & SGLang E2E smoke regression check at 03:00 UTC
+    - cron: "0 3 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  gpu-smoke:
+    runs-on: [self-hosted, linux, gpu]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Run FlexKV Tier 2 GPU Build & Data-Plane / SGLang Smoke
+        run: |
+          set -euo pipefail
+          extra=()
+          if [[ -n "${{ github.event.inputs.model_path }}" ]]; then
+            extra+=(--model-path "${{ github.event.inputs.model_path }}")
+          fi
+          python3 scripts/ci/verify.py \
+            --tier 2 \
+            --strict-tier2 \
+            --backend "${{ github.event.inputs.backend || 'auto' }}" \
+            "${extra[@]}" \
+            --evidence-out ci-tier2-evidence.json \
+            --summary-out ci-tier2-summary.md
+
+      - name: Publish Tier 2 Evidence Card
+        if: always() && hashFiles('ci-tier2-summary.md') != ''
+        run: cat ci-tier2-summary.md >> "$GITHUB_STEP_SUMMARY"

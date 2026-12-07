@@ -14,11 +14,14 @@ import weakref
 from unittest.mock import Mock, patch
 
 import numpy as np
+import pytest
 import torch
 
 from flexkv.common.block import SequenceMeta
 from flexkv.integration.sglang import connector as conn_mod
 from flexkv.integration.sglang import direct_l3_publisher as mod
+
+pytestmark = pytest.mark.unit
 
 
 class _FakeMooncakeClient:
@@ -952,25 +955,41 @@ class TestDirectL3Publisher(unittest.TestCase):
             "  def shutdown_get_workers(self): pass\n"
             "  def batch_exists(self, keys):\n"
             "    entered.set()\n"
-            "    time.sleep(3.0)\n"
+            "    time.sleep(10.0)\n"
             "    return 0\n"
             "pub = mod.DirectL3Publisher(store_cfg=SimpleNamespace(), device=torch.device('cpu'), "
             "full_page_bytes=16, capacity=64, slots=1, backfill_prompt=True, probe_timeout_s=0.05, "
             "client_factory=C, start_worker=False)\n"
             "pub.start_prompt_probe(mod.PrefixState(['ns']), list(range(256)), 1)\n"
             "assert entered.wait(timeout=2.0)\n"
+            "t_close = time.monotonic()\n"
             "pub.close()\n"
+            "print(f'CLOSE_MONOTONIC={t_close:.6f}', flush=True)\n"
         )
         if "tests.flexkv_cpu_test_support" in sys.modules:
             code = (
                 "from tests.flexkv_cpu_test_support import load_control_plane\n"
                 "load_control_plane()\n"
             ) + code
-        sub_t0 = time.monotonic()
-        proc = subprocess.run([sys.executable, "-c", code], check=True, timeout=5.0)
-        sub_elapsed = time.monotonic() - sub_t0
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=25.0,
+        )
+        t_exit = time.monotonic()
         self.assertEqual(proc.returncode, 0)
-        self.assertLess(sub_elapsed, 2.0)
+        close_lines = [
+            line.split("=", 1)[1]
+            for line in proc.stdout.splitlines()
+            if line.startswith("CLOSE_MONOTONIC=")
+        ]
+        self.assertEqual(len(close_lines), 1)
+        # Measure close-to-exit elapsed time excluding interpreter/torch import overhead;
+        # if the 10s daemon probe blocked interpreter exit, this would exceed 2.0s.
+        exit_elapsed = t_exit - float(close_lines[0])
+        self.assertLess(exit_elapsed, 2.0)
 
     def test_coalesced_batch_synchronizes_middle_slot_event_and_swa_publish(self):
         clients = []

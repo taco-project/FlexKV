@@ -10,6 +10,7 @@ build-backend = "setuptools.build_meta"
 [tool.ruff]
 # Allow lines to be as long as 120.
 line-length = 120
+target-version = "py310"
 
 [tool.ruff.lint.per-file-ignores]
 # worker.py has long carried a group of imports below its CUDA-device helper
@@ -86,8 +87,13 @@ ignore_missing_imports = true
 [tool.pytest.ini_options]
 pythonpath = ["."]
 markers = [
-    "unit: pure-logic / c_ext logic unit tests (no GPU)",
-    "smoke: control-plane / graph-build / late-bind (no GPU)",
+    "unit: pure-logic / control-plane unit tests (no GPU)",
+    "smoke: control-plane / graph-build / late-bind smoke tests (no GPU)",
+    "state_machine: property-based Hypothesis state-machine invariant tests (no GPU)",
+    "linux_only: pure-CPU tests requiring Linux kernel facilities (eventfd, sched_getaffinity, short AF_UNIX)",
+    "native: requires compiled flexkv.c_ext native extension",
+    "gpu: requires a CUDA or ROCm GPU runtime",
     "e2e: end-to-end tests requiring a GPU",
     "mooncake: requires a running mooncake-store cluster + SDK",
+    "vllm: requires vLLM package installed",
 ]
