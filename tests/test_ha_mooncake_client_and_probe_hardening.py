@@ -15,6 +15,9 @@ from flexkv.integration.sglang import decode_l3_writer as dlw  # noqa: E402
 from flexkv.integration.sglang import direct_l3_publisher as dlp  # noqa: E402
 
 
+pytestmark = pytest.mark.unit
+
+
 def test_check_server_respects_setup_timeout_env_override(monkeypatch):
     monkeypatch.setenv("FLEXKV_MOONCAKE_SETUP_TIMEOUT_S", "0.5")
     client = object.__new__(msu.MooncakeStoreClient)

@@ -637,6 +637,7 @@ def test_decode_l3_clients_close_independently(mooncake_sdk, cpu_writer, reader_
     until(lambda: not store.buffers)
 
 
+@pytest.mark.unit
 def test_writer_prompt_probe_overlaps_put_and_close(mooncake_sdk, cpu_writer, monkeypatch):
     from flexkv.integration.sglang import decode_l3_writer as writer_module
 

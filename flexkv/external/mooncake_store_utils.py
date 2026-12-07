@@ -997,9 +997,10 @@ class MooncakeStoreClient:
             if remaining <= 0:
                 break
             if master_server_ip is None:
-                detail = "waiting for mooncake master election (no %s in etcd at %s)" % (
-                    MASTER_VIEW_KEY_TEMPLATE.format(cluster_id=self._cluster_id()),
-                    self._config.master_addr,
+                master_view = MASTER_VIEW_KEY_TEMPLATE.format(cluster_id=self._cluster_id())
+                detail = (
+                    f"waiting for mooncake master election (no {master_view} in etcd "
+                    f"at {self._config.master_addr})"
                 )
             else:
                 segments_url = (
