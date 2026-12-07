@@ -63,6 +63,7 @@ def test_mooncake_uses_the_cpu_pool_without_gpu_pinning(monkeypatch, cpu_pool, p
     )
     try:
         client.register_buffer.assert_called_once_with(cpu_blocks.data_ptr(), cpu_blocks.nbytes)
+        expected_hash = f"{42:032x}" if pool_kind == PoolKind.KV else "42"
         for direction, cpu_id, store_call in (
             (TransferType.REMOTE2H, 2, client.batch_get),
             (TransferType.H2REMOTE, 1, client.batch_put),
@@ -77,7 +78,9 @@ def test_mooncake_uses_the_cpu_pool_without_gpu_pinning(monkeypatch, cpu_pool, p
             )
             assert remote.launch_transfer(WorkerTransferOp(op)).block_results == (True,)
             block = cpu_blocks[cpu_id]
-            store_call.assert_called_once_with([f"42_{pool_kind.value}"], [block.data_ptr()], [block.nbytes])
+            store_call.assert_called_once_with(
+                [f"{expected_hash}_{pool_kind.value}"], [block.data_ptr()], [block.nbytes],
+            )
     finally:
         remote.shutdown()
     client.unregister_buffer.assert_called_once_with(cpu_blocks.data_ptr())

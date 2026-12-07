@@ -21,10 +21,13 @@ from tests.test_mooncake_p0_isolation_and_fallback import transfer_engine_mod, w
 from flexkv.common.storage import KVCacheLayout, KVCacheLayoutType
 from flexkv.common.transfer import TransferOp, TransferOpGraph, TransferType, WorkerKey
 from flexkv.external import mooncake_store_utils
-from flexkv.external.mooncake_store_keys import PoolKind
+from flexkv.external.mooncake_store_keys import PoolKind, format_hash_key
 from flexkv.transfer.worker_op import TransferWorkerError, WorkerTransferOp, WorkerTransferResult
 
 pytestmark = pytest.mark.unit
+
+_MISSING_BLOCK_HASH = 99
+_SHORT_READ_BLOCK_HASH = 98
 
 
 def _wait(predicate, timeout=12):
@@ -90,15 +93,17 @@ class _Store(mooncake_store_utils.MooncakeStoreClient):
         for ptr, size in zip(ptrs, sizes, strict=True):
             assert self.region[0] <= ptr < ptr + size <= self.region[1]
             _ = ctypes.c_ubyte.from_address(ptr).value  # The SDK still owns the page here.
-        return [not key.startswith("99_") for key in keys]
+        missing_hash = format_hash_key(_MISSING_BLOCK_HASH)
+        return [key.partition("_")[0] != missing_hash for key in keys]
 
     def batch_put(self, key_strs, buffer_ptrs, buffer_sizes):
         return self._access(key_strs, buffer_ptrs, buffer_sizes)
 
     def batch_get_into(self, keys, ptrs, sizes):
+        short_read_hash = format_hash_key(_SHORT_READ_BLOCK_HASH)
         result = []
         for key, size, ok in zip(keys, sizes, self._access(keys, ptrs, sizes), strict=True):
-            if key.startswith("98_"):
+            if key.partition("_")[0] == short_read_hash:
                 result.append(size - 1)
             else:
                 result.append(size if ok else -704)
@@ -213,7 +218,7 @@ def _success(engine, kind, *, swa=False):
 
 def test_remote_get_completion_preserves_cache_miss_vs_short_read(tmp_path):
     with _engine(tmp_path, TransferType.REMOTE2H) as (engine, _, _):
-        for key, expected in ((99, True), (98, False)):
+        for key, expected in ((_MISSING_BLOCK_HASH, True), (_SHORT_READ_BLOCK_HASH, False)):
             graph, op = _graph(TransferType.REMOTE2H, key)
             engine.submit_transfer_graph(graph)
             result = engine.completed_queue.get(timeout=2)
@@ -441,7 +446,7 @@ def test_put_runs_inline_and_preserves_block_results(tmp_path, monkeypatch, merg
     monkeypatch.setenv("FLEXKV_MOONCAKE_PUT_TIMEOUT_S", timeout)
     results = queue.Queue()
     worker = _CpuMooncake(1, None, results, None, tmp_path)
-    ops = [_wire(TransferType.H2REMOTE, 99)]
+    ops = [_wire(TransferType.H2REMOTE, _MISSING_BLOCK_HASH)]
     if merged:
         ops.append(_wire(TransferType.H2REMOTE, 2))
     try:
@@ -537,7 +542,7 @@ def _joint_get_graph():
     graph = TransferOpGraph.create_empty_graph()
     full = TransferOp(graph_id=graph.graph_id, transfer_type=kind,
                       src_block_ids=np.arange(3), dst_block_ids=np.arange(3),
-                      mooncake_store_block_hashes=[1, 2, 99])
+                      mooncake_store_block_hashes=[1, 2, _MISSING_BLOCK_HASH])
     swa = TransferOp(graph_id=graph.graph_id, transfer_type=kind,
                      src_block_ids=np.arange(2), dst_block_ids=np.arange(2),
                      is_swa=True, mooncake_store_swa_block_hashes=[3, 4])

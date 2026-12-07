@@ -383,16 +383,22 @@ _METADATA_LANE_INIT_LOCK = threading.Lock()
 
 def _metadata_rpc_lane(owner: Any) -> _ClientMetadataRPCLane:
     lane = getattr(owner, "_bounded_rpc_lane", None)
-    if lane is None:
-        with _METADATA_LANE_INIT_LOCK:
-            lane = getattr(owner, "_bounded_rpc_lane", None)
-            if lane is None:
-                lane = _ClientMetadataRPCLane()
-                try:
-                    owner._bounded_rpc_lane = lane
-                except (AttributeError, TypeError) as exc:
-                    raise TypeError("lane_owner must support setting _bounded_rpc_lane") from exc
-    return lane
+    if lane is not None:
+        return lane
+
+    # Allocation can trigger GC and reenter lane initialization through
+    # KVTaskEngine.__del__. Serialize publication, with any lane installed by
+    # a concurrent or reentrant shutdown taking precedence.
+    candidate = _ClientMetadataRPCLane()
+    with _METADATA_LANE_INIT_LOCK:
+        lane = getattr(owner, "_bounded_rpc_lane", None)
+        if lane is not None:
+            return lane
+        try:
+            owner._bounded_rpc_lane = candidate
+        except (AttributeError, TypeError) as exc:
+            raise TypeError("lane_owner must support setting _bounded_rpc_lane") from exc
+    return candidate
 
 
 def run_client_bounded_metadata_rpc(

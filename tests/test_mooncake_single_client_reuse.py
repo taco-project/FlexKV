@@ -408,6 +408,35 @@ def test_lane_closed_before_first_submission_stays_closed():
     assert owner._bounded_rpc_lane.thread is None
 
 
+@pytest.mark.parametrize("same_owner", [False, True])
+def test_lane_allocation_allows_reentrant_l2_shutdown(monkeypatch, same_owner):
+    engine = object.__new__(kvtask.KVTaskEngine)
+    closing_owner = engine._store_lookup_rpc_lane = SimpleNamespace()
+    owner = closing_owner if same_owner else SimpleNamespace()
+    new_lane = mc._ClientMetadataRPCLane
+    shutdown_started = False
+
+    def allocate():
+        nonlocal shutdown_started
+        # GC can run KVTaskEngine.__del__ while allocating the lane. Fail
+        # before reentering the old lock so a regression cannot hang pytest.
+        assert not mc._METADATA_LANE_INIT_LOCK.locked()
+        if not shutdown_started:
+            shutdown_started = True
+            engine.__del__()
+        return new_lane()
+
+    monkeypatch.setattr(mc, "_ClientMetadataRPCLane", allocate)
+    try:
+        result = mc.run_client_bounded_metadata_rpc(owner, lambda: 42, timeout_s=1)
+        assert result == ((False, None) if same_owner else (True, 42))
+        assert closing_owner._bounded_rpc_lane.closing
+    finally:
+        monkeypatch.setattr(mc, "_ClientMetadataRPCLane", new_lane)
+        del engine._store_lookup_rpc_lane
+        mc.close_client_bounded_metadata_rpc(owner)
+
+
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
 def test_fork_uses_child_store_even_if_parent_registry_is_locked(sdk, config):
     parent = mc.MooncakeStoreClient(config, query_only=True)
