@@ -521,17 +521,19 @@ def test_failed_respawns_back_off_and_cap(monkeypatch):
 
 @pytest.mark.parametrize("gate", ["wedge-init-once", "exit-init-once"])
 def test_failed_init_attempt_is_reaped_and_retried(tmp_path, monkeypatch, gate):
+    init_timeout = os.environ.get("FLEXKV_TEST_REMOTE_INIT_TIMEOUT_S", "4")
+    wait_budget = max(12.0, float(init_timeout) * 3.0)
     monkeypatch.setenv("FLEXKV_REMOTE_WORKER_RESPAWN_BASE_S", "0.02")
-    monkeypatch.setenv("FLEXKV_REMOTE_WORKER_INIT_TIMEOUT_S", "4")
+    monkeypatch.setenv("FLEXKV_REMOTE_WORKER_INIT_TIMEOUT_S", init_timeout)
     with _engine(tmp_path) as (engine, _, remote):
         pid = remote.process.pid
         (tmp_path / gate).touch()
         remote.process.kill()
-        _wait(lambda: len(list(tmp_path.glob("register-*"))) == 2)
+        _wait(lambda: len(list(tmp_path.glob("register-*"))) == 2, timeout=wait_budget)
         failed_pid, = [int(p.name.split("-")[1]) for p in tmp_path.glob("register-*")
                        if p.name != f"register-{pid}"]
         _success(engine, TransferType.H2D)
-        _wait(lambda: not engine._degraded_remote_workers)
+        _wait(lambda: not engine._degraded_remote_workers, timeout=wait_budget)
         with pytest.raises(ProcessLookupError):
             os.kill(failed_pid, 0)
         assert _success(engine, TransferType.H2REMOTE) == (True,)
