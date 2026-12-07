@@ -13,10 +13,10 @@ on:
 jobs:
   gpu-smoke-h20-cuda:
     name: Tier 2 CUDA (H20)
-    # Replace pool-name with your BKCI private agent pool hosting the fixed H20 node
-    # (e.g. 146.56.198.165:34 / 43.180.254.35).
+    # Stream environment created at https://stream.woa.com/setting/agent-pools#taco/FlexKV
     runs-on:
-      pool-name: flexkv-gpu-h20-cuda
+      self-hosted: true
+      pool-name: flexkv_gpu_h20_cuda
     timeout-minutes: 25
     steps:
       - checkout: self
@@ -44,10 +44,10 @@ jobs:
 
   gpu-smoke-a3x-rocm:
     name: Tier 2 ROCm (A3X MI308X)
-    # Replace pool-name with your BKCI private agent pool hosting the fixed MI308X node
-    # (e.g. 172.16.240.6 / 43.180.254.48).
+    # Stream environment created at https://stream.woa.com/setting/agent-pools#taco/FlexKV
     runs-on:
-      pool-name: flexkv-gpu-a3x-rocm
+      self-hosted: true
+      pool-name: flexkv_gpu_a3x_rocm
     timeout-minutes: 25
     steps:
       - checkout: self

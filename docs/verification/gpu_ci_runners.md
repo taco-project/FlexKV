@@ -24,21 +24,18 @@ Both containers pre-export:
 | **H20 CUDA** (`flexkv-ci-h20-cuda`, GPU 0) | PASS (`2.48s`) | PASS (compiled in container, warm `--skip-build`) | PASS (`96.78s`, bit-exact GQA/MLA + 238 pytest + 2-layer dummy SGLang E2E) | `99.28s` (`--skip-build`) | GPU 0: 76 MiB / 97 GB (0%), GPUs 1–7 untouched |
 | **A3X MI308X ROCm** (`flexkv-ci-a3x-rocm`, GPU 0) | PASS (`14.06s`) | PASS (`61.90s`, cold ROCm build with pre-cached submodules) | PASS (`90.20s`, bit-exact GQA/MLA + 238 pytest + 2-layer dummy SGLang E2E) | `166.41s` (full build + E2E) | GPU 0–7: 0% util, baseline VRAM only |
 
-## 3. Registering Both Containers in BKCI / Gongfeng Stream
+## 3. Registering Both Containers in Gongfeng CI (Stream, `git_1521825`)
 
-1. Open **蓝盾 (BKCI) → 环境管理 → 节点 → 导入第三方构建机** (Linux).
-2. Copy the generated one-line install script and run it **inside each persistent container**:
-   ```bash
-   # On H20 (146.56.198.165:34) -> register into pool `flexkv-gpu-h20-cuda`:
-   ssh -p 34 root@146.56.198.165 "docker exec flexkv-ci-h20-cuda bash -c '<BKCI_INSTALL_CMD>'"
+Stream environments have been created at `https://stream.woa.com/setting/agent-pools#taco/FlexKV` (Stream requires underscore names and `self-hosted: true` in `.ci/gpu-check.yml`):
+- `flexkv_gpu_h20_cuda` (`hashId: xmndjjjm`)
+- `flexkv_gpu_a3x_rocm` (`hashId: xpvwoonm`)
 
-   # On A3X MI308X (43.180.254.48) -> register into pool `flexkv-gpu-a3x-rocm`:
-   ssh root@43.180.254.48 "docker exec flexkv-ci-a3x-rocm bash -c '<BKCI_INSTALL_CMD>'"
-   ```
-3. In BKCI **环境管理 → 构建集群**, bind the two nodes to private pools matching `.ci/gpu-check.yml`:
-   - `flexkv-gpu-h20-cuda`
-   - `flexkv-gpu-a3x-rocm`
-4. Every MR to `master` will now automatically trigger non-blocking (`block-mr: false`) Tier 2 CUDA + ROCm checks alongside the blocking (`block-mr: true`) Tier 0 + Tier 1 CPU gate in `.ci/cpu-check.yml`.
+> [!IMPORTANT]
+> **Network prerequisite for Zhongwei Ensemble DevBox hosts**: Both `146.56.198.165:34` and `43.180.254.48` reside in Tencent Cloud Zhongwei VPC without direct DevNet routing (`devnet.devops.woa.com` and `git.woa.com:22` time out, and `https://devops.woa.com` redirects to iOA login). To activate automatic BKCI agent dispatch on these hosts, either:
+> 1. Open outbound firewall/VPC routing from these hosts to `devnet.devops.woa.com`, `devnet.bkrepo.woa.com`, and `git.woa.com` (or register DevNet/Taiji GPU hosts into `flexkv_gpu_h20_cuda` / `flexkv_gpu_a3x_rocm`), **or**
+> 2. Configure Stream cloud runners to dispatch into `flexkv-ci-h20-cuda` / `flexkv-ci-a3x-rocm` over SSH using a scoped Stream credential key.
+
+Once a GPU host can reach `devnet.devops.woa.com` (or `https://devops.woa.com` on Taiji GPU), run the generated agent install command from `https://stream.woa.com/setting/agent-pools#taco/FlexKV` inside each persistent container and bind each online node to `flexkv_gpu_h20_cuda` / `flexkv_gpu_a3x_rocm`.
 
 ## 4. Manual One-Command Trigger (Before or Alongside BKCI)
 
