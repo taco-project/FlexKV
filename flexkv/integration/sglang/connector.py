@@ -1766,8 +1766,15 @@ class FlexKVConnector:
             )
             return n, producer_id
 
-        if self._sync_ctx.is_sync_leader and self.kv_manager is not None:
+        # From this point, failure may mean the server accepted the launch.
+        # Retain destination/counter ownership and refuse reset unless launch
+        # is acknowledged or confirmed pre-dispatch with clean rollback.
+        self._layerwise_batch_launch_error = "Layerwise load launch is unresolved"
+        outcome = {"ok": False, "pre_dispatch": False, "error": ""}
+        if self._sync_ctx.is_sync_leader:
             try:
+                if self.kv_manager is None:
+                    raise KVLaunchPreDispatchError("FlexKV task owner is unavailable")
                 launched_task_ids = self.kv_manager.launch(
                     task_ids=[fkv_task_id],
                     slot_mappings=[slot_mapping_cpu],
@@ -1776,7 +1783,49 @@ class FlexKVConnector:
                     layerwise_transfer=True,
                     counter_id=producer_id,
                 )
+                if not launched_task_ids:
+                    raise RuntimeError("Layerwise launch did not return a batch task")
+                # A layerwise launch is always merged into a batch task. Track the
+                # IDs returned by launch(), not the lookup task ID that the merge
+                # removes from FlexKV's task table.
+                self._launched_load_tids.extend(launched_task_ids)
+                for launched_task_id in launched_task_ids:
+                    self._launched_load_contexts[launched_task_id] = replace(
+                        context,
+                        task_id=launched_task_id,
+                        start_ns=load_start_ns,
+                    )
+                self._log_cache_op(
+                    context,
+                    "launch",
+                    "running",
+                    direction="H2D",
+                    flexkv_batch_task_ids=launched_task_ids,
+                    transfer_mode="layerwise",
+                    slots=n,
+                    swa_slots=swa_slots,
+                    producer_id=producer_id,
+                )
+                outcome["ok"] = True
             except Exception as exc:  # noqa: BLE001
+                error = str(exc) or repr(exc)
+                pre_dispatch = isinstance(exc, KVLaunchPreDispatchError)
+                if pre_dispatch:
+                    if self.kv_manager is not None:
+                        with suppress(Exception):
+                            self.kv_manager.cancel([fkv_task_id])
+                    outcome["pre_dispatch"] = True
+                    if _fail_open_on_cache_error():
+                        self._log_fail_open_warning(
+                            "start_load_kv_layerwise.launch", error
+                        )
+                    else:
+                        outcome["error"] = error
+                else:
+                    outcome["error"] = (
+                        f"Task owner failed; destination buffers retained "
+                        f"(task {fkv_task_id}, launch): {error}"
+                    )
                 self._log_cache_op(
                     context,
                     "complete",
@@ -1785,30 +1834,56 @@ class FlexKVConnector:
                     direction="H2D",
                     transfer_mode="layerwise",
                     stage="launch",
-                    error=str(exc),
+                    error=error,
                 )
-                raise
-            # A layerwise launch is always merged into a batch task. Track the
-            # IDs returned by launch(), not the lookup task ID that the merge
-            # removes from FlexKV's task table.
-            self._launched_load_tids.extend(launched_task_ids)
-            for launched_task_id in launched_task_ids:
-                self._launched_load_contexts[launched_task_id] = replace(
-                    context,
-                    task_id=launched_task_id,
-                    start_ns=load_start_ns,
-                )
-            self._log_cache_op(
-                context,
-                "launch",
-                "running",
-                direction="H2D",
-                flexkv_batch_task_ids=launched_task_ids,
-                transfer_mode="layerwise",
-                slots=n,
-                swa_slots=swa_slots,
-                producer_id=producer_id,
+        if self._sync_ctx.needs_sync:
+            outcome = self._sync_ctx.scatter(
+                outcome,
+                channel=FlexKVScatterChannel.LOAD_COMPLETION,
+                blocking=True,
             )
+        if not outcome["ok"]:
+            if outcome.get("pre_dispatch"):
+                if self._sync_ctx.should_send_slot_mapping_to_remote:
+                    self._clear_remote_slot_mapping(fkv_task_id)
+                cleanup_ok = 1
+                cleanup_error = None
+                try:
+                    self.layer_done_counter.rollback_prepared_transfer(
+                        fkv_task_id,
+                        producer_id,
+                        transfer_added=True,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    cleanup_ok = 0
+                    cleanup_error = str(exc) or repr(exc)
+                all_cleanup_ok = (
+                    self._sync_ctx.all_reduce_min(cleanup_ok)
+                    if self._sync_ctx.needs_sync
+                    else cleanup_ok
+                )
+                if all_cleanup_ok == 0:
+                    self._layerwise_batch_launch_error = (
+                        "Layerwise counter rollback failed after pre-dispatch launch error: "
+                        f"{cleanup_error or 'remote rank failure'}"
+                    )
+                    raise RuntimeError(self._layerwise_batch_launch_error)
+                self._layerwise_batch_launch_error = None
+                self._release_prefetch_result(rid)
+                if outcome["error"]:
+                    raise RuntimeError(
+                        f"[FlexKV] layerwise load launch failed: {outcome['error']}"
+                    )
+                return 0, -1
+            self._layerwise_batch_launch_error = (
+                outcome["error"]
+                or "Layerwise load launch failed with unknown DMA status"
+            )
+            raise RuntimeError(
+                f"[FlexKV] layerwise load launch failed: "
+                f"{self._layerwise_batch_launch_error}"
+            )
+        self._layerwise_batch_launch_error = None
         self._release_prefetch_result(rid)
 
         return n, producer_id
