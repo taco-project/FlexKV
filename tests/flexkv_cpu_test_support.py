@@ -1,4 +1,9 @@
-"""Opt-in pytest plugin for control-plane tests on macOS without native FlexKV."""
+"""Opt-in pytest plugin for cross-platform CPU control-plane tests without native FlexKV.
+
+Works on both Linux CI containers and macOS dev machines whenever the native
+``flexkv.c_ext`` extension is not installed. Keeps ``importlib.util.find_spec("flexkv.c_ext")``
+untouched so native/GPU tests stay accurately gated.
+"""
 
 import ctypes
 import hashlib
@@ -91,29 +96,38 @@ class NativeOnly:
         raise AssertionError("Test tried to use the native data plane")
 
 
+def _make_cdll_interposer(real_cdll):
+    def load_library(name, *args, **kwargs):
+        if isinstance(name, str):
+            if name == "libc.so.6" and sys.platform == "darwin":
+                return real_cdll(None, *args, **kwargs)
+            if name.startswith(("libcudart.so", "libamdhip64.so")):
+                try:
+                    return real_cdll(name, *args, **kwargs)
+                except OSError:
+                    return object()
+        return real_cdll(name, *args, **kwargs)
+
+    return load_library
+
+
 def load_control_plane():
-    if (sys.platform != "darwin"
-            or "flexkv.integration.sglang.connector" in sys.modules
+    if ("flexkv.integration.sglang.connector" in sys.modules
             or find_spec("flexkv.c_ext") is not None):
         return
 
-    # Exercise comm's actual libc fallback, before interposing for imports
-    # that define GPU-facing types. None of these tests may run GPU IPC/DMA.
+    # Exercise comm's actual libc fallback before interposing GPU runtime libs.
+    # None of these tests may run GPU IPC/DMA.
     import_module("flexkv.integration.sglang.comm")
-    cdll = ctypes.CDLL
-
-    def load_library(name, *args, **kwargs):
-        if name == "libc.so.6":
-            return cdll(None, *args, **kwargs)
-        if name == "libcudart.so":
-            return object()
-        return cdll(name, *args, **kwargs)
+    load_library = _make_cdll_interposer(ctypes.CDLL)
 
     shim = ModuleType("flexkv.c_ext")
     shim.Hasher = Hasher
     shim.gen_hashes = gen_hashes
     shim.gen_hashes_chained = gen_hashes_chained
     shim.get_hash_size = lambda: 16
+    # Metadata-only capability flag checked by pure-Python layer-split planning.
+    shim.supports_layer_sharded_kv = True
     for name in (
         "CRadixNode", "CRadixTreeIndex", "CMatchResult",
         "transfer_kv_blocks", "transfer_kv_blocks_ssd",
@@ -132,7 +146,7 @@ def load_control_plane():
         # Keep importlib.import_module("flexkv.c_ext") gated on a real build.
         import_module("flexkv").c_ext = shim
     finally:
-        del sys.modules["flexkv.c_ext"]
+        sys.modules.pop("flexkv.c_ext", None)
 
 
 def pytest_configure():
