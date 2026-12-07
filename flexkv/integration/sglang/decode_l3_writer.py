@@ -147,6 +147,16 @@ class _CaptureDrainError(RuntimeError):
     """GPU source pages may still be read by a failed snapshot."""
 
 
+def _bounded_batch_exists(client, keys: list[str]) -> list[int]:
+    runner = getattr(client, "run_bounded_metadata_rpc", None)
+    if callable(runner):
+        ok, statuses = runner(client.batch_exists_impl, keys)
+        if not ok or statuses is None:
+            raise TimeoutError("Mooncake batch_exists metadata RPC timed out or failed")
+        return statuses
+    return client.batch_exists_impl(keys)
+
+
 def _probe_prompt(client, ids, namespace, stop_event, probe_slots):
     # This thread reads a stable prompt and never touches request/GPU state.
     try:
@@ -665,7 +675,7 @@ class DecodeL3Writer:
     def _batch_exists(self, keys: list[str]) -> list[int]:
         # Metadata RPCs use no registered buffers and may overlap PUT and teardown.
         query_client = getattr(self, "probe_client", None) or self.client
-        return query_client.batch_exists_impl(keys)
+        return _bounded_batch_exists(query_client, keys)
 
     def _batch_put(self, keys: list[str], ptrs: list[int], sizes: list[int]) -> list[bool]:
         client_lock = getattr(self, "_client_lock", None)

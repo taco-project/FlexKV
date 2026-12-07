@@ -648,6 +648,7 @@ class TransferEngine:
                 dtype=self._cpu_handle.dtype,
                 cache_config=self.cache_config,
                 pool_kind=PoolKind.KV,
+                override_global_segment_size=0,
             )
             self.mooncake_store_worker = self.mooncake_store_write_worker
             self._worker_map[TransferType.H2REMOTE] = self.mooncake_store_write_worker

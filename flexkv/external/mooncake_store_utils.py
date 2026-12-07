@@ -51,6 +51,24 @@ if TYPE_CHECKING:
 DEFAULT_LOCAL_BUFFER_SIZE = 16 * 1024 * 1024  # 16 MB
 SETUP_TIMEOUT = 600
 
+
+def _resolve_setup_timeout() -> float:
+    raw = os.getenv("FLEXKV_MOONCAKE_SETUP_TIMEOUT_S")
+    if raw is not None and raw.strip() != "":
+        try:
+            value = float(raw.strip())
+            if math.isfinite(value) and value > 0:
+                return value
+        except ValueError:
+            pass
+        flexkv_logger.warning(
+            "[MooncakeStoreClient] Invalid FLEXKV_MOONCAKE_SETUP_TIMEOUT_S=%r; "
+            "falling back to SETUP_TIMEOUT=%s",
+            raw,
+            SETUP_TIMEOUT,
+        )
+    return float(SETUP_TIMEOUT)
+
 # --- etcd-based master discovery (HA deployments) --------------------------
 ETCD_DEFAULT_PORT = 2379
 ETCD_REQUEST_TIMEOUT = 3
@@ -963,21 +981,26 @@ class MooncakeStoreClient:
         # an existing segment to show up in the master metrics endpoint.
         require_existing_segments = self._config.global_segment_size == 0
 
+        setup_timeout = _resolve_setup_timeout()
         start_time = time.perf_counter()
         check_result = False
-        while time.perf_counter() - start_time < SETUP_TIMEOUT:
+        while time.perf_counter() - start_time < setup_timeout:
             # Re-resolved every round: in HA setups the master may not have won
             # the election yet, and the leader can change while we wait.
             master_server_ip = self._resolve_master_host()
             if master_server_ip is None:
+                elapsed = time.perf_counter() - start_time
                 flexkv_logger.info(
                     "[MooncakeStoreClient] waiting for mooncake master election "
                     "(no %s in etcd at %s), cost_time: %.2f seconds.",
                     MASTER_VIEW_KEY_TEMPLATE.format(cluster_id=self._cluster_id()),
                     self._config.master_addr,
-                    time.perf_counter() - start_time,
+                    elapsed,
                 )
-                time.sleep(3)
+                remaining = setup_timeout - elapsed
+                if remaining <= 0:
+                    break
+                time.sleep(min(3.0, remaining))
                 continue
 
             segments_url = (
@@ -987,35 +1010,47 @@ class MooncakeStoreClient:
             try:
                 check_segments_resp = requests.get(segments_url, timeout=3)
             except Exception:
+                elapsed = time.perf_counter() - start_time
                 flexkv_logger.info(
                     "[MooncakeStoreClient] waiting mooncake store server started "
                     "(%s unreachable), cost_time: %.2f seconds.",
                     segments_url,
-                    time.perf_counter() - start_time,
+                    elapsed,
                 )
-                time.sleep(3)
+                remaining = setup_timeout - elapsed
+                if remaining <= 0:
+                    break
+                time.sleep(min(3.0, remaining))
                 continue
 
             status_code = getattr(check_segments_resp, "status_code", 200)
             if status_code != 200:
+                elapsed = time.perf_counter() - start_time
                 flexkv_logger.info(
                     "[MooncakeStoreClient] waiting mooncake store server started "
                     "(%s returned HTTP %s), cost_time: %.2f seconds.",
                     segments_url,
                     status_code,
-                    time.perf_counter() - start_time,
+                    elapsed,
                 )
-                time.sleep(3)
+                remaining = setup_timeout - elapsed
+                if remaining <= 0:
+                    break
+                time.sleep(min(3.0, remaining))
                 continue
 
             if require_existing_segments and not (check_segments_resp.text or "").strip():
+                elapsed = time.perf_counter() - start_time
                 flexkv_logger.info(
                     "[MooncakeStoreClient] waiting mooncake store server started "
                     "(no segment mounted yet, %s), cost_time: %.2f seconds.",
                     segments_url,
-                    time.perf_counter() - start_time,
+                    elapsed,
                 )
-                time.sleep(3)
+                remaining = setup_timeout - elapsed
+                if remaining <= 0:
+                    break
+                time.sleep(min(3.0, remaining))
                 continue
 
             flexkv_logger.info(
