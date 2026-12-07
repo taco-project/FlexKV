@@ -34,6 +34,9 @@ class StorageRuntimeMetrics:
     risk_sample_at: Optional[float] = None
     risk_half_life_s: float = 0.0
     risk_decay_min_dt_s: float = 0.0
+    circuit_open: bool = False
+    circuit_open_sessions: int = 0
+    circuit_shadow_sessions: int = 0
 
     @property
     def scheduler_visible_bw_bps(self) -> float:

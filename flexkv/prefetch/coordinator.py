@@ -18,6 +18,7 @@ import time
 import uuid
 from typing import Any, Dict, Optional
 
+from flexkv.metrics.l3_fault_observability import get_l3_fault_observer
 from .policy import freeze_policies, get_policy
 from .recs import DEFAULT_STORAGE_BW_BPS, RobustStorageBandwidthTracker
 from .types import (
@@ -195,6 +196,8 @@ class PrefetchCoordinator:
         self._breaker_round_verified: bool = False
         self.circuit_open_sessions: int = 0
         self.circuit_shadow_sessions: int = 0
+        self._last_reported_circuit_open: bool = False
+        self._last_open_obs_ts: float = -math.inf
         freeze_policies()
 
     def separate_result_budget(self):
@@ -390,13 +393,40 @@ class PrefetchCoordinator:
             return len(self._active_canaries) >= self._breaker_half_open_probes
         return True
 
+    def _sync_circuit_breaker_observability(self, now: Optional[float] = None) -> None:
+        now_s = self.clock() if now is None else now
+        is_open = (not self._breaker_shadow) and self.is_circuit_open(now_s)
+        if is_open != self._last_reported_circuit_open:
+            self._last_reported_circuit_open = is_open
+            self._last_open_obs_ts = now_s if is_open else -math.inf
+            get_l3_fault_observer().update_circuit_breaker_state(id(self), is_open)
+        elif is_open and (now_s - self._last_open_obs_ts) >= 0.5:
+            self._last_open_obs_ts = now_s
+            get_l3_fault_observer().update_circuit_breaker_state(id(self), True)
+
+    def _record_circuit_breaker_session(
+        self, *, shadow: bool, now: Optional[float] = None
+    ) -> None:
+        now_s = self.clock() if now is None else now
+        if shadow:
+            self.circuit_shadow_sessions += 1
+        else:
+            self.circuit_open_sessions += 1
+        is_open = (not self._breaker_shadow) and self.is_circuit_open(now_s)
+        self._last_reported_circuit_open = is_open
+        if is_open:
+            self._last_open_obs_ts = now_s
+        get_l3_fault_observer().record_circuit_breaker_session(
+            id(self), shadow=shadow, circuit_open=is_open
+        )
+
     def _should_shed_for_circuit_breaker(
         self, options: PrefetchOptions, now: float
     ) -> bool:
         if not self._fallback_enabled(options) or not self.is_circuit_open(now):
             return False
         if self._breaker_shadow:
-            self.circuit_shadow_sessions += 1
+            self._record_circuit_breaker_session(shadow=True, now=now)
             return False
         if self._breaker_state == _BREAKER_CLOSED:
             self._open_breaker(now)
@@ -457,7 +487,7 @@ class PrefetchCoordinator:
             session.start = session.target = session.cursor = session.committed = (
                 options.candidate_start_token
             )
-            self.circuit_open_sessions += 1
+            self._record_circuit_breaker_session(shadow=False, now=now)
             self.seal_fallback(handle, "circuit_open")
         elif (
             self._breaker_state == _BREAKER_HALF_OPEN
@@ -465,6 +495,9 @@ class PrefetchCoordinator:
             and len(self._active_canaries) < self._breaker_half_open_probes
         ):
             self._admit_canary(session)
+            self._sync_circuit_breaker_observability(now)
+        else:
+            self._sync_circuit_breaker_observability(now)
         return handle
 
     def _get(self, handle):
@@ -654,6 +687,7 @@ class PrefetchCoordinator:
         ):
             self._sync_breaker_state(self.clock())
         self.reap()
+        self._sync_circuit_breaker_observability(self.clock())
         return len(batch)
 
     def _yield_for_foreground(self, runtime):
@@ -749,7 +783,7 @@ class PrefetchCoordinator:
                     session.start = session.target = session.cursor = session.committed = (
                         session.options.candidate_start_token
                     )
-                self.circuit_open_sessions += 1
+                self._record_circuit_breaker_session(shadow=False)
                 self.seal_fallback(session.handle, "circuit_open")
                 return None
             if (
@@ -854,10 +888,11 @@ class PrefetchCoordinator:
                 and (self.stalled_chunks > 0 or self._has_quarantined_inflight())
             ):
                 if self._breaker_shadow:
-                    self.circuit_shadow_sessions += 1
+                    self._record_circuit_breaker_session(shadow=True)
                 else:
-                    self._open_breaker(self.clock())
-                    self.circuit_open_sessions += 1
+                    now = self.clock()
+                    self._open_breaker(now)
+                    self._record_circuit_breaker_session(shadow=False, now=now)
                     self.seal_fallback(session.handle, "circuit_open")
             return None
         # Planning may have consumed time: check again at CLAIMED.
@@ -1253,6 +1288,10 @@ class PrefetchCoordinator:
         self.accepting = False
         for handle in list(self.sessions):
             self.stop(handle, reason)
+        if self._last_reported_circuit_open and self.drained:
+            self._last_reported_circuit_open = False
+            self._last_open_obs_ts = -math.inf
+            get_l3_fault_observer().update_circuit_breaker_state(id(self), False)
 
     @property
     def drained(self):
