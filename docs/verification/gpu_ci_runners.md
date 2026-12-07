@@ -4,7 +4,7 @@ Each merge request runs one CUDA check and one ROCm check in Stream. Each pool h
 
 | Pool | Host | Host slots | Runner image |
 | --- | --- | --- | --- |
-| H20 CUDA | `VM-0-34-tencentos` | 0–3 | `flexkv-ci/h20-smoke:sglang-v0.5.19-flexkv-v1` |
+| H20 CUDA | `VM-0-34-tencentos` | 0–3 | `flexkv-ci/h20-smoke:sglang-v0.5.19-flexkv-v3` |
 | MI308X ROCm | `VM-0-174-tencentos` | 0–3 | `taco/sglang-rocm:0922-mi308x-hy4-w4a8-release` |
 
 ## Dispatch and isolation
@@ -17,12 +17,12 @@ The runner extracts source inside the container and mounts the host's `/opt/flex
 
 ## Prepare the images
 
-Use the local image IDs pinned in `.ci/gpu-check.yml`. The H20 image rebuild keeps the existing SGLang connector compatibility changes and includes the Python dependencies needed for offline execution in the job container.
+Use the local image IDs pinned in `.ci/gpu-check.yml`. The H20 image rebuild keeps the existing SGLang connector compatibility changes and includes the liburing headers and Python dependencies needed for offline execution in the job container.
 
 ```bash
-docker build --pull=false -t flexkv-ci/h20-smoke:sglang-v0.5.19-flexkv-v1 \
+docker build --pull=false -t flexkv-ci/h20-smoke:sglang-v0.5.19-flexkv-v3 \
   - < scripts/ci/gpu-runner-h20.Dockerfile
-docker image inspect --format '{{.Id}}' flexkv-ci/h20-smoke:sglang-v0.5.19-flexkv-v1
+docker image inspect --format '{{.Id}}' flexkv-ci/h20-smoke:sglang-v0.5.19-flexkv-v3
 ```
 
 Build on the H20 host using its `taco/sglang:v0.5.19` base image. If the image is rebuilt, update the pin in the workflow to the installed image ID. On the MI308X host, install the pinned ROCm release image locally before running the pool.

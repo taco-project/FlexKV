@@ -28,7 +28,7 @@ jobs:
           GPU_SSH_HOST: "146.56.198.165"
           GPU_SSH_PORT: "34"
           GPU_SSH_USER: "root"
-          GPU_IMAGE: "sha256:6c26552daec2f87bd9141a01a4452c6793534afc2ce709085e9325fadf8115e5"
+          GPU_IMAGE: "sha256:daf1b7de477f00833c27b35e43f89c07006f9cf96b763facdb1207109163708c"
           GPU_DEVICES: "0,1,2,3"
           GPU_BACKEND: "cuda"
           GPU_CUDA_ARCH_LIST: "9.0"

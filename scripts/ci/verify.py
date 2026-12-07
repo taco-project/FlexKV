@@ -406,6 +406,8 @@ def run_tier2(
                 "elapsed_s": 0.0,
                 "summary_line": "No CUDA (nvcc) or ROCm (hipcc) toolchain detected on host",
             })
+        if results[-1]["status"] == "failed":
+            return results
 
     if has_gpu:
         smoke_cmd = [python_bin, "scripts/ci/smoke_sglang_flexkv.py", "--mode", "all"]

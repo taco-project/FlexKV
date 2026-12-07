@@ -1,5 +1,17 @@
 FROM ccr.ccs.tencentyun.com/taco/sglang:v0.5.19
 
+# CUDA builds include the SSD transfer extension and require Ubuntu Noble's liburing.
+RUN set -eu; cd /tmp; \
+    packages=https://mirrors.tencent.com/ubuntu/pool/main/libu/liburing; \
+    runtime=liburing2_2.5-1build1_amd64.deb; \
+    headers=liburing-dev_2.5-1build1_amd64.deb; \
+    curl -fsSL --retry 2 -o "$runtime" "$packages/$runtime"; \
+    curl -fsSL --retry 2 -o "$headers" "$packages/$headers"; \
+    printf '%s  %s\n' \
+        c2aef62accee92a06263c3ad4ef46132c13e409b54296c44792a20491830a7b0 "$runtime" \
+        e9d61e8b44b1e7fe5237f3203e2cf55d3c9adae6c5013b9f5c95fa09abf6b712 "$headers" | sha256sum -c -; \
+    dpkg -i "$runtime" "$headers"; unlink "$runtime"; unlink "$headers"
+
 RUN python3 -m pip install --no-cache-dir --index-url https://mirrors.tencent.com/pypi/simple \
     redis==8.2.0 expiring-dict==1.1.2
 
