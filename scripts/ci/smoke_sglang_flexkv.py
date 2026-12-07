@@ -146,8 +146,10 @@ def _parse_prometheus_counter(metrics_text: str, name_fragments: List[str]) -> f
     for line in metrics_text.splitlines():
         if not line or line.startswith("#"):
             continue
-        low = line.lower()
-        if any(frag in low for frag in name_fragments):
+        metric_key = line.split(None, 1)[0].split("{", 1)[0].lower()
+        if metric_key.endswith("_created") or "timestamp" in metric_key:
+            continue
+        if any(frag in metric_key for frag in name_fragments):
             parts = line.rsplit(None, 1)
             if len(parts) == 2:
                 with suppress(ValueError):
@@ -156,23 +158,89 @@ def _parse_prometheus_counter(metrics_text: str, name_fragments: List[str]) -> f
 
 
 def _create_dummy_2layer_model_dir(base_dir: pathlib.Path) -> pathlib.Path:
-    """Create a tiny 2-layer Llama-compatible HF config for --load-format dummy."""
+    """Create a tiny 2-layer Llama-compatible HF config + minimal tokenizer for --load-format dummy."""
     model_dir = base_dir / "dummy-2layer-llama"
     model_dir.mkdir(parents=True, exist_ok=True)
+    vocab_size = 32000
     config = {
         "architectures": ["LlamaForCausalLM"],
         "model_type": "llama",
-        "hidden_size": 256,
-        "intermediate_size": 512,
+        "hidden_size": 512,
+        "intermediate_size": 1024,
         "num_attention_heads": 4,
         "num_key_value_heads": 2,
         "num_hidden_layers": 2,
-        "vocab_size": 1024,
+        "vocab_size": vocab_size,
         "max_position_embeddings": 2048,
-        "torch_dtype": "float16",
+        "torch_dtype": "bfloat16",
     }
     (model_dir / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
+
+    # Minimal WordLevel HuggingFace tokenizer.json so sglang can tokenize offline without HF hub.
+    vocab = {"<unk>": 0, "<s>": 1, "</s>": 2}
+    for i in range(3, vocab_size):
+        vocab[f"tok{i}"] = i
+    for word, idx in [("FlexKV", 10), ("verification", 11), ("prefix", 12), ("hello", 13), ("world", 14)]:
+        vocab[word] = idx
+    def _tok(tok_id: int, content: str) -> Dict[str, Any]:
+        return {
+            "id": tok_id,
+            "content": content,
+            "single_word": False,
+            "lstrip": False,
+            "rstrip": False,
+            "normalized": False,
+            "special": True,
+        }
+
+    tokenizer_json = {
+        "version": "1.0",
+        "truncation": None,
+        "padding": None,
+        "added_tokens": [_tok(0, "<unk>"), _tok(1, "<s>"), _tok(2, "</s>")],
+        "normalizer": None,
+        "pre_tokenizer": {"type": "Whitespace"},
+        "post_processor": None,
+        "decoder": None,
+        "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "<unk>"},
+    }
+    (model_dir / "tokenizer.json").write_text(json.dumps(tokenizer_json), encoding="utf-8")
+    tok_cfg = {
+        "tokenizer_class": "PreTrainedTokenizerFast",
+        "bos_token": "<s>",
+        "eos_token": "</s>",
+        "unk_token": "<unk>",
+    }
+    (model_dir / "tokenizer_config.json").write_text(json.dumps(tok_cfg), encoding="utf-8")
     return model_dir
+
+
+def _detect_sglang_flexkv_flags(flexkv_cfg: pathlib.Path) -> List[str]:
+    """Support both internal taco/sglang (--enable-flexkv) and upstream (--hicache-storage-backend)."""
+    help_proc = subprocess.run(
+        [sys.executable, "-m", "sglang.launch_server", "--help"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    help_text = help_proc.stdout + "\n" + help_proc.stderr
+    flags: List[str] = []
+    if "--attention-backend" in help_text:
+        # Prefer torch_native (zero JIT compilation on both CUDA and ROCm),
+        # falling back to triton if unavailable.
+        if "torch_native" in help_text:
+            flags.extend(["--attention-backend", "torch_native"])
+        elif "triton" in help_text:
+            flags.extend(["--attention-backend", "triton"])
+    if "--watchdog-timeout" in help_text:
+        flags.extend(["--watchdog-timeout", "180"])
+    if "--enable-flexkv" in help_text:
+        flags.append("--enable-flexkv")
+        if "--flexkv-config-file" in help_text:
+            flags.extend(["--flexkv-config-file", str(flexkv_cfg)])
+        return flags
+    flags.extend(["--enable-hierarchical-cache", "--hicache-storage-backend", "flexkv"])
+    return flags
 
 
 def run_sglang_e2e_smoke(
@@ -209,12 +277,20 @@ def run_sglang_e2e_smoke(
         tmp_path = pathlib.Path(tmp)
         log_path = tmp_path / "sglang_server.log"
         flexkv_cfg = tmp_path / "flexkv_smoke.yaml"
+        is_rocm = preflight["gpu"]["vendor"] == "rocm"
+        rocm_lines = (
+            "use_ce_transfer_h2d: true\n"
+            "use_ce_transfer_d2h: true\n"
+            if is_rocm else ""
+        )
+        flexkv_ipc = f"ipc://{tmp_path}/flexkv_server"
         flexkv_cfg.write_text(
-            "enable_cpu: true\n"
-            "enable_ssd: false\n"
-            "enable_remote: false\n"
-            "num_cpu_blocks: 64\n"
-            "tokens_per_block: 16\n",
+            "cpu_cache_gb: 1\n"
+            "ssd_cache_gb: 0\n"
+            "enable_metrics: true\n"
+            f"py_metrics_port: {metrics_port}\n"
+            f"server_recv_port: {flexkv_ipc}\n"
+            f"{rocm_lines}",
             encoding="utf-8",
         )
         effective_model = model_path or str(_create_dummy_2layer_model_dir(tmp_path))
@@ -222,18 +298,22 @@ def run_sglang_e2e_smoke(
         env = dict(os.environ)
         env.update(preflight["env_exports"])
         env["FLEXKV_CONFIG_PATH"] = str(flexkv_cfg)
-        env.setdefault("FLEXKV_ENABLE_METRICS", "1")
-        env["FLEXKV_METRICS_PORT"] = str(metrics_port)
+        env["FLEXKV_ENABLE_METRICS"] = "1"
+        env["FLEXKV_PY_METRICS_PORT"] = str(metrics_port)
+        env["FLEXKV_SERVER_RECV_PORT"] = flexkv_ipc
 
+        flexkv_flags = _detect_sglang_flexkv_flags(flexkv_cfg)
         cmd = [
             sys.executable, "-m", "sglang.launch_server",
             "--model-path", effective_model,
             "--host", "127.0.0.1",
             "--port", str(server_port),
             "--load-format", "dummy",
-            "--mem-fraction-static", "0.25",
-            "--enable-hierarchical-cache",
-            "--hicache-storage-backend", "flexkv",
+            "--page-size", "16",
+            "--max-total-tokens", "4096",
+            "--mem-fraction-static", "0.15",
+            "--disable-cuda-graph",
+            *flexkv_flags,
             "--enable-metrics",
             *extra_server_args,
         ]
@@ -262,20 +342,23 @@ def run_sglang_e2e_smoke(
             assertions.append({"name": "server_healthy", "passed": healthy, "exit_code": proc.poll()})
 
             if healthy:
-                # 2. Send 2 identical-prefix deterministic requests
+                # 2. Send 2 identical-prefix deterministic requests, flushing GPU L1
+                #    in between so Round 2 exercises real FlexKV L2 CPU reload/hit.
                 prompt = "FlexKV verification prefix " * 40
                 req_payload = {
                     "text": prompt,
                     "sampling_params": {"temperature": 0.0, "max_new_tokens": 16},
                 }
                 c1, r1 = _http_json(f"{base_url}/generate", req_payload, timeout=60.0)
-                time.sleep(0.5)  # allow async store to flush
+                time.sleep(1.0)  # allow async FlexKV store to finish
+                flush_code, _ = _http_json(f"{base_url}/flush_cache", {}, timeout=15.0)
                 c2, r2 = _http_json(f"{base_url}/generate", req_payload, timeout=60.0)
                 assertions.append({
                     "name": "deterministic_two_round_generate",
                     "passed": c1 == 200 and c2 == 200 and isinstance(r1, dict) and isinstance(r2, dict)
                     and r1.get("text") == r2.get("text"),
                     "round1_http": c1,
+                    "flush_cache_http": flush_code,
                     "round2_http": c2,
                 })
 
@@ -284,22 +367,32 @@ def run_sglang_e2e_smoke(
                 _, fkv_metrics = _http_json(f"http://127.0.0.1:{metrics_port}/metrics", timeout=5.0)
                 combined_metrics = f"{sgl_metrics}\n{fkv_metrics}"
                 hit_val = _parse_prometheus_counter(
-                    combined_metrics, ["flexkv_hit", "cache_hit", "reload_blocks", "read_blocks"]
+                    combined_metrics, ["flexkv_hit", "cache_hit", "reload_blocks", "read_blocks", "get_blocks"]
                 )
                 store_val = _parse_prometheus_counter(
-                    combined_metrics, ["flexkv_store", "offload_blocks", "write_blocks"]
+                    combined_metrics, ["flexkv_store", "offload_blocks", "write_blocks", "put_blocks"]
                 )
                 log_file.flush()
                 log_text = log_path.read_text(encoding="utf-8", errors="replace")
+                lookup_hits = len(re.findall(r"operation=lookup\b.*status=hit\b", log_text))
+                lookup_ops = len(re.findall(r"operation=lookup\b", log_text))
+                store_ops = len(re.findall(r"operation=store\b|store_kv", log_text))
+                fatal_pat = (
+                    r"Traceback \(most recent call last\)|CUDA error|HIP error|"
+                    r"Segmentation fault|HSA_STATUS_ERROR"
+                )
                 error_lines = [
                     line for line in log_text.splitlines()
-                    if re.search(r"Traceback \(most recent call last\)|CUDA error|HIP error|Segmentation fault", line)
+                    if re.search(fatal_pat, line)
                 ]
                 assertions.append({
                     "name": "flexkv_activity_observed",
-                    "passed": (hit_val > 0 or store_val > 0 or "flexkv" in log_text.lower()),
+                    "passed": (hit_val > 0 or store_val > 0 or lookup_hits > 0 or (lookup_ops >= 2 and store_ops > 0)),
                     "store_metric": store_val,
                     "hit_metric": hit_val,
+                    "lookup_ops": lookup_ops,
+                    "lookup_hits": lookup_hits,
+                    "store_ops": store_ops,
                 })
                 assertions.append({
                     "name": "zero_fatal_log_errors",
@@ -316,7 +409,10 @@ def run_sglang_e2e_smoke(
                     with suppress(OSError):
                         os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
             log_file.flush()
-            log_tail = "\n".join(log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-50:])
+            all_log_lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            # Filter out huge "Extension modules: ..." lines so real error lines stay visible.
+            clean_lines = [line for line in all_log_lines if not line.startswith("Extension modules:")]
+            log_tail = "\n".join(clean_lines[-50:])
             log_file.close()
 
     passed = all(a["passed"] for a in assertions)

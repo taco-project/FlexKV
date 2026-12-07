@@ -18,6 +18,7 @@ Always emits structured JSON evidence (--evidence-out) and a compact Markdown MR
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import datetime
 import json
 import os
@@ -190,79 +191,126 @@ def run_tier1(python_bin: str, *, include_linux_only: Optional[bool] = None) -> 
     test_env = {
         "PYTHONPATH": f"{REPO_ROOT}:{REPO_ROOT / 'tests'}",
         "PYTHONDONTWRITEBYTECODE": "1",
+        # Strictly isolate Tier 1 from GPU runtimes (prevents ROCm KFD / CUDA
+        # context initialization deadlocking os.fork() on GPU dev boxes) and
+        # cap OpenMP thread fan-out on high-core-count servers.
+        "CUDA_VISIBLE_DEVICES": "",
+        "HIP_VISIBLE_DEVICES": "",
+        "ROCR_VISIBLE_DEVICES": "",
+        "OMP_NUM_THREADS": "4",
+        "MKL_NUM_THREADS": "4",
     }
     is_linux = sys.platform.startswith("linux") if include_linux_only is None else include_linux_only
 
-    # 1. Main CPU batch (100-ish files in one pytest process -> fast!)
+    tasks: List[tuple[str, Any]] = []
+
+    # 1. Main CPU batch (98 files in one pytest process -> fast!)
     batch_files = list(tiers.get("tier1_cpu", []))
     if batch_files:
-        results.append(
-            _run_step(
+        tasks.append((
+            "tier1.cpu_unit_and_state_machine_batch",
+            lambda bf=batch_files: _run_step(
                 "tier1.cpu_unit_and_state_machine_batch",
                 1,
                 [
                     python_bin, "-m", "pytest", "-q", "--tb=short",
                     "-p", "flexkv_cpu_test_support",
-                    *batch_files,
+                    *bf,
                 ],
                 env=test_env,
                 timeout=300,
                 parse_pytest=True,
-            )
-        )
+            ),
+        ))
 
-    # 2. Isolated CPU files (files with intentional module-level sys.modules overrides)
+    # 2. Isolated CPU files (module-level sys.modules overrides or pytest_plugins)
     for rel in tiers.get("tier1_cpu_isolated", []):
         stem = pathlib.Path(rel).stem
-        results.append(
-            _run_step(
-                f"tier1.cpu_isolated.{stem}",
+        step_name = f"tier1.cpu_isolated.{stem}"
+        tasks.append((
+            step_name,
+            lambda sn=step_name, r=rel: _run_step(
+                sn,
                 1,
                 [
                     python_bin, "-m", "pytest", "-q", "--tb=short",
                     "-p", "flexkv_cpu_test_support",
-                    rel,
+                    r,
                 ],
                 env=test_env,
                 timeout=120,
                 parse_pytest=True,
-            )
-        )
+            ),
+        ))
 
     # 3. Linux-only CPU unit tests + 4-rank real Gloo distributed contract
     linux_files = list(tiers.get("tier1_cpu_linux", []))
     if is_linux:
-        if linux_files:
-            results.append(
-                _run_step(
-                    "tier1.cpu_linux_eventfd_numa_ha",
+        # Split slow subprocess-respawn HA files into their own parallel bucket
+        # so fast eventfd/NUMA tests and slow spawn tests run concurrently.
+        slow_linux = [f for f in linux_files if "worker_isolation" in f]
+        fast_linux = [f for f in linux_files if f not in slow_linux]
+        if fast_linux:
+            tasks.append((
+                "tier1.cpu_linux_eventfd_and_numa",
+                lambda fl=fast_linux: _run_step(
+                    "tier1.cpu_linux_eventfd_and_numa",
                     1,
                     [
                         python_bin, "-m", "pytest", "-q", "--tb=short",
                         "-p", "flexkv_cpu_test_support",
-                        *linux_files,
+                        *fl,
                     ],
                     env=test_env,
-                    timeout=300,
+                    timeout=180,
                     parse_pytest=True,
-                )
-            )
-        # 4-rank real Gloo + eventfd distributed batch_restore contract
+                ),
+            ))
+        for rel in slow_linux:
+            stem = pathlib.Path(rel).stem
+            step_name = f"tier1.cpu_linux.{stem}"
+            tasks.append((
+                step_name,
+                lambda sn=step_name, r=rel: _run_step(
+                    sn,
+                    1,
+                    [
+                        python_bin, "-m", "pytest", "-q", "--tb=short",
+                        "-p", "flexkv_cpu_test_support",
+                        r,
+                    ],
+                    env=test_env,
+                    timeout=240,
+                    parse_pytest=True,
+                ),
+            ))
         gloo_cmd = [
             python_bin, "-c",
             "import flexkv_cpu_test_support; flexkv_cpu_test_support.load_control_plane(); "
             "import runpy; runpy.run_path('tests/run_sglang_batched_mapping_distributed.py', run_name='__main__')",
         ]
-        results.append(
-            _run_step(
+        tasks.append((
+            "tier1.gloo_4rank_batch_restore_contract",
+            lambda: _run_step(
                 "tier1.gloo_4rank_batch_restore_contract",
                 1,
                 gloo_cmd,
                 env=test_env,
                 timeout=180,
-            )
-        )
+            ),
+        ))
+
+    max_workers = max(1, min(len(tasks), int(os.environ.get("FLEXKV_CI_WORKERS", "4"))))
+    if max_workers > 1:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = [(name, pool.submit(fn)) for name, fn in tasks]
+            for _, fut in futures:
+                results.append(fut.result())
     else:
+        for _, fn in tasks:
+            results.append(fn())
+
+    if not is_linux:
         results.append({
             "name": "tier1.cpu_linux_eventfd_numa_ha",
             "tier": 1,

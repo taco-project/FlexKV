@@ -427,3 +427,27 @@ def test_mooncake_fault_injection_determinism_and_contracts(
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+
+
+def test_metadata_rpc_lane_gc_reentrancy_never_deadlocks() -> None:
+    """Regression: GC calling close_client_bounded_metadata_rpc during lane init must not self-deadlock."""
+    from flexkv.external.mooncake_store_utils import (
+        _metadata_rpc_lane,
+        close_client_bounded_metadata_rpc,
+    )
+
+    other_owner = SimpleNamespace()
+
+    class ReentrantOwner:
+        def __setattr__(self, name: str, value) -> None:
+            if name == "_bounded_rpc_lane":
+                # Simulate Python cyclic GC running __del__ -> shutdown() on the same thread.
+                close_client_bounded_metadata_rpc(other_owner)
+            super().__setattr__(name, value)
+
+    owner = ReentrantOwner()
+    lane = _metadata_rpc_lane(owner)
+    assert lane is owner._bounded_rpc_lane
+    assert getattr(other_owner, "_bounded_rpc_lane", None) is not None
+    assert other_owner._bounded_rpc_lane.closing is True
+    close_client_bounded_metadata_rpc(owner)

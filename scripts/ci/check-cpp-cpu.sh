@@ -51,6 +51,6 @@ printf '[cpp-cpu] Compiling tests/cpp/test_layerwise_hsa_state.cpp via %s...\n' 
 
 # Syntax-check header-only pure-CPU C++17 state-machine headers.
 printf '[cpp-cpu] Syntax-checking pure-CPU C++17 headers...\n'
-"$CXX_BIN" -x c++ -std=c++17 -fsyntax-only -Wno-pragma-once-outside-header -I"$REPO_ROOT/csrc" "$REPO_ROOT/csrc/layerwise_hsa_state.h"
+printf '#include "layerwise_hsa_state.h"\n' | "$CXX_BIN" -x c++ -std=c++17 -fsyntax-only -I"$REPO_ROOT/csrc" -
 
 printf '[cpp-cpu] OK (direct C++17 unit test + syntax checks passed)\n'

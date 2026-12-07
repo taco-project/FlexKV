@@ -377,20 +377,24 @@ class _ClientMetadataRPCLane:
                     self.cond.notify_all()
 
 
-_METADATA_LANE_INIT_LOCK = threading.Lock()
+_METADATA_LANE_INIT_LOCK = threading.RLock()
 
 
 def _metadata_rpc_lane(owner: Any) -> _ClientMetadataRPCLane:
     lane = getattr(owner, "_bounded_rpc_lane", None)
     if lane is None:
+        # Allocate outside the lock so Python cyclic GC invoking __del__ ->
+        # shutdown() -> close_client_bounded_metadata_rpc() on the same thread
+        # cannot deadlock on _METADATA_LANE_INIT_LOCK.
+        candidate = _ClientMetadataRPCLane()
         with _METADATA_LANE_INIT_LOCK:
             lane = getattr(owner, "_bounded_rpc_lane", None)
             if lane is None:
-                lane = _ClientMetadataRPCLane()
                 try:
-                    owner._bounded_rpc_lane = lane
+                    owner._bounded_rpc_lane = candidate
                 except (AttributeError, TypeError) as exc:
                     raise TypeError("lane_owner must support setting _bounded_rpc_lane") from exc
+                lane = candidate
     return lane
 
 
