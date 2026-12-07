@@ -83,6 +83,9 @@ from flexkv.prefetch.queued import QueuedPrefetch  # noqa: E402
 from flexkv.prefetch.types import PrefetchOptions  # noqa: E402
 
 
+pytestmark = pytest.mark.unit
+
+
 class _FakeClock:
     def __init__(self, now: float = 100.0) -> None:
         self.now = now
