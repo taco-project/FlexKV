@@ -677,10 +677,18 @@ def test_writer_prompt_probe_overlaps_put_and_close(mooncake_sdk, cpu_writer, mo
             monkeypatch.setattr(store, "batch_is_exist", wedged_probe)
             assert writer._submit_prompt_probe(req, prefix, 1)
             assert probe_started.wait(3)
+            meta_thread = writer.client._bounded_rpc_lane.thread
+            assert meta_thread is not None and meta_thread.daemon
             release_put.set()
             assert put.result(timeout=3) == [True]
             worker.submit(writer.close).result(timeout=3)
-            assert not prefix.probe.done() and writer.probes._thread.is_alive()
+            # Bounded metadata RPC unblocks on close() so the probe worker exits promptly
+            # while the wedged native RPC remains isolated on the daemon metadata lane.
+            status, hit, hasher = prefix.probe.result(timeout=3)
+            assert (status, hit, hasher) == ("error", 0, None)
+            writer.probes._thread.join(timeout=3)
+            assert not writer.probes._thread.is_alive()
+            assert meta_thread.is_alive()
             assert not store.buffers and writer.client._get_closed
             acquire_slot = Mock(wraps=writer.probe_slots.acquire)
             monkeypatch.setattr(writer.probe_slots, "acquire", acquire_slot)
@@ -690,17 +698,14 @@ def test_writer_prompt_probe_overlaps_put_and_close(mooncake_sdk, cpu_writer, mo
             release_put.set()
             release_probe.set()
             writer.close()
-    status, hit, hasher = prefix.probe.result(timeout=3)
-    assert status == "hit"
-    assert hit == 1 and hasher.digest() == hash_row_to_int(prompt_hash)
-    writer.probes._thread.join(timeout=3)
-    assert not writer.probes._thread.is_alive()
+    meta_thread.join(timeout=3)
+    assert not meta_thread.is_alive()
 
 
 def test_wedged_probe_releases_writer_and_staging_on_close(mooncake_sdk, cpu_writer, monkeypatch):
     writer = cpu_writer()
     entered, release = threading.Event(), threading.Event()
-    thread = writer.probes._thread
+    probe_thread = writer.probes._thread
 
     def wedged(keys):
         entered.set()
@@ -710,20 +715,29 @@ def test_wedged_probe_releases_writer_and_staging_on_close(mooncake_sdk, cpu_wri
     monkeypatch.setattr(writer.client._store, "batch_is_exist", wedged)
     refs = [weakref.ref(obj) for obj in (writer, writer.host_storage, writer.gpu_storage)]
     prefix = Prefix(["model"])
+    meta_thread = None
     try:
         assert writer._submit_prompt_probe(SimpleNamespace(origin_input_ids=range(PAGE)), prefix, 1)
         assert entered.wait(3)
+        meta_thread = writer.client._bounded_rpc_lane.thread
+        assert meta_thread is not None and meta_thread.daemon
         writer.close()
         del writer
         gc.collect()
-        assert thread.is_alive() and not prefix.probe.done()
+        assert prefix.probe.result(timeout=3) == ("error", 0, None)
+        probe_thread.join(timeout=3)
+        assert not probe_thread.is_alive()
+        assert meta_thread.is_alive()
         assert all(ref() is None for ref in refs)
     finally:
         release.set()
         if refs[0]() is not None:
             refs[0]().close()
-        thread.join(timeout=3)
-    assert not thread.is_alive()
+        probe_thread.join(timeout=3)
+        if meta_thread is not None:
+            meta_thread.join(timeout=3)
+    assert not probe_thread.is_alive()
+    assert meta_thread is None or not meta_thread.is_alive()
 
 
 def test_close_orders_finishing_capture_before_sentinel(mooncake_sdk, cpu_writer, monkeypatch):

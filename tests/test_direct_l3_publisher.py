@@ -1089,6 +1089,21 @@ class TestDirectL3Publisher(unittest.TestCase):
         finally:
             pub.close()
 
+    def test_batch_exists_routes_mooncake_store_client_through_bounded_metadata_rpc(self):
+        client = object.__new__(mod.MooncakeStoreClient)
+        client.batch_exists_bounded = Mock(return_value=[1, 0])
+        client.batch_exists_impl = Mock(side_effect=AssertionError("must not bypass bounded RPC"))
+
+        self.assertEqual(mod._batch_exists(client, ["k1", "k2"]), [1, 0])
+        client.batch_exists_bounded.assert_called_once_with(["k1", "k2"])
+
+        client.batch_exists_bounded = Mock(return_value=None)
+        status, hit, hasher = mod._probe_prompt(
+            client, ["ns"], array("q", range(256)), 256, threading.Event()
+        )
+        self.assertEqual((status, hit, hasher), ("error", 0, None))
+        client.batch_exists_bounded.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

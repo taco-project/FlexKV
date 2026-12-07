@@ -1392,3 +1392,124 @@ def test_inline_gather_drain_failure_retains_staging_until_inline_stream_is_idle
     writer._teardown_client.assert_called_once()
     assert writer._undrained_capture is None
     assert writer not in writer_module._undrained_writers
+
+
+def test_writer_probe_and_batch_exists_use_bounded_metadata_rpc_on_wedged_sdk(
+    mooncake_sdk, cpu_writer, monkeypatch
+):
+    writer = cpu_writer()
+    writer.client._metadata_timeout_s = 0.05
+    writer.probe_timeout_threshold = 2
+    writer.probe_cooldown_s = 5.0
+    entered, release = threading.Event(), threading.Event()
+
+    def wedged(keys):
+        entered.set()
+        release.wait(timeout=5.0)
+        return [1] * len(keys)
+
+    monkeypatch.setattr(writer.client._store, "batch_is_exist", wedged)
+    try:
+        t0 = time.monotonic()
+        assert writer._batch_exists(["k1", "k2"]) is None
+        assert entered.wait(timeout=1.0)
+        assert time.monotonic() - t0 < 1.0
+
+        # Subsequent probe must fail fast via the busy bounded metadata lane,
+        # release probe_slots, and trip probe cooldown on repeated failures.
+        for _ in range(2):
+            prefix = Prefix(["ns"])
+            req = SimpleNamespace(origin_input_ids=list(range(PAGE)), session=None)
+            assert writer._submit_prompt_probe(req, prefix, 1)
+            assert prefix.probe.result(timeout=1.0) == ("error", 0, None)
+            assert writer._resolve_probe_if_ready(prefix, req_finished=True, crossed_prompt=True)
+
+        assert writer.stats["probe_errors"] == 2
+        assert writer._is_probe_cooldown_active()
+        # Probe slots must not have leaked when the SDK wedged.
+        assert writer.probe_slots.acquire(blocking=False)
+        writer.probe_slots.release()
+    finally:
+        release.set()
+        writer.close()
+
+
+def test_writer_translate_pages_error_drops_request_without_permanent_disable(
+    mooncake_sdk, cpu_writer, monkeypatch
+):
+    writer = cpu_writer()
+    writer.backfill_prompt = False
+    writer.breaker_threshold = 2
+    writer.breaker_cooldown_s = 5.0
+    free_before = writer.free.qsize()
+    flushed = []
+    monkeypatch.setattr(
+        writer,
+        "_flush_staged_captures",
+        lambda captures, copy_done=None: (
+            flushed.extend(captures),
+            writer.free.put(captures[0].slot) if captures and captures[0].slot is not None else None,
+        ),
+    )
+
+    calls = 0
+
+    def flaky_translate(req_pool_idx, start, end, swa):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("transient page table translation error")
+        return (torch.zeros(end - start, dtype=torch.int64), None)
+
+    monkeypatch.setattr(writer, "_translate_pages_now", flaky_translate)
+
+    def _req(req_pool_idx: int):
+        return SimpleNamespace(
+            origin_input_ids=array("q", range(PAGE)),
+            output_ids=array("q", range(PAGE, 2 * PAGE + 1)),
+            finished_len=None,
+            finished=lambda: False,
+            owned_kv_len=lambda: 2 * PAGE,
+            skip_radix_cache_insert=False,
+            input_embeds=None,
+            multimodal_inputs=None,
+            beam_group=None,
+            kv_rotation_base=None,
+            extra_key=None,
+            cache_salt="test",
+            session=None,
+            kv=SimpleNamespace(req_pool_idx=req_pool_idx, swa_evicted_seqlen=0),
+        )
+
+    try:
+        bad_req = _req(1)
+        writer.checkpoint(bad_req)
+        assert writer.enabled is True
+        assert writer.error is None
+        assert writer.free.qsize() == free_before
+        assert writer.stats["translate_errors"] == 1
+        assert writer.stats["errors"] == 1
+        assert writer._breaker_failures == 1
+        assert bad_req._decode_l3_prefix.broken is True
+
+        # Subsequent healthy request still captures normally.
+        good_req = _req(2)
+        writer.checkpoint(good_req)
+        assert len(flushed) == 1
+        assert flushed[0].req is good_req
+        assert writer.free.qsize() == free_before
+
+        # Reaching breaker_threshold trips bounded cooldown rather than permanent disable.
+        monkeypatch.setattr(
+            writer,
+            "_translate_pages_now",
+            Mock(side_effect=RuntimeError("repeated translation error")),
+        )
+        writer.checkpoint(_req(3))
+        assert writer.enabled is True
+        assert writer.error is None
+        assert writer.stats["breaker_trips"] == 1
+        assert writer._is_breaker_open()
+    finally:
+        writer.close()
+

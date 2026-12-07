@@ -147,6 +147,12 @@ class _CaptureDrainError(RuntimeError):
     """GPU source pages may still be read by a failed snapshot."""
 
 
+def _bounded_batch_exists(client, keys: list[str]) -> Optional[list[int]]:
+    if isinstance(client, MooncakeStoreClient):
+        return client.batch_exists_bounded(keys)
+    return client.batch_exists_impl(keys)
+
+
 def _probe_prompt(client, ids, namespace, stop_event, probe_slots):
     # This thread reads a stable prompt and never touches request/GPU state.
     try:
@@ -156,8 +162,12 @@ def _probe_prompt(client, ids, namespace, stop_event, probe_slots):
         hasher = namespace_hasher(namespace)
         hashes = gen_hashes(ids, PAGE, hasher)
         keys = build_keys_batch(hashes, PoolKind.KV)
-        statuses = client.batch_exists_impl(keys)
-        if len(statuses) != len(keys) or any(status not in (0, 1) for status in statuses):
+        statuses = _bounded_batch_exists(client, keys)
+        if (
+            statuses is None
+            or len(statuses) != len(keys)
+            or any(status not in (0, 1) for status in statuses)
+        ):
             return "error", 0, None
         hit = next((i for i, status in enumerate(statuses) if status != 1), len(keys))
         if hit == 0:
@@ -673,10 +683,10 @@ class DecodeL3Writer:
 
     _hasher = staticmethod(namespace_hasher)
 
-    def _batch_exists(self, keys: list[str]) -> list[int]:
+    def _batch_exists(self, keys: list[str]) -> Optional[list[int]]:
         # Metadata RPCs use no registered buffers and may overlap PUT and teardown.
         query_client = getattr(self, "probe_client", None) or self.client
-        return query_client.batch_exists_impl(keys)
+        return _bounded_batch_exists(query_client, keys)
 
     def _batch_put(self, keys: list[str], ptrs: list[int], sizes: list[int]) -> list[bool]:
         client_lock = getattr(self, "_client_lock", None)
@@ -912,7 +922,17 @@ class DecodeL3Writer:
                 except Exception as exc:
                     if slot is not None:
                         self.free.put(slot)
-                    self._disable_on_error(str(exc), exc)
+                    prefix.broken = True
+                    logger.exception(
+                        "Decode L3 page translation failed for req_pool_idx=%s; dropping request",
+                        req.kv.req_pool_idx,
+                    )
+                    with self.lock:
+                        self.stats["errors"] += 1
+                        self.stats["translate_errors"] += 1
+                    self._record_breaker_failure(reason=f"translate_pages: {exc}")
+                    if getattr(self, "strict", False):
+                        raise RuntimeError(f"Decode L3 write failed: {exc}") from exc
                     return
                 staged = _StagedCapture(
                     prefix=prefix,

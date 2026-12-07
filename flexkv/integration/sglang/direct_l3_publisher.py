@@ -407,7 +407,9 @@ class _DaemonProbeWorker:
                 self.drained.set_result(None)
 
 
-def _batch_exists(client, keys: list[str]) -> list[int]:
+def _batch_exists(client, keys: list[str]) -> list[int] | None:
+    if isinstance(client, MooncakeStoreClient):
+        return client.batch_exists_bounded(keys)
     fn = getattr(client, "batch_exists_impl", None)
     if fn is not None:
         return fn(keys)
@@ -429,7 +431,11 @@ def _probe_prompt(
     hashes = gen_hashes(ids, page_size, hasher)
     keys = build_mooncake_keys_batch(hashes, PoolKind.KV)
     statuses = _batch_exists(client, keys)
-    if len(statuses) != len(keys) or any(status not in (0, 1) for status in statuses):
+    if (
+        statuses is None
+        or len(statuses) != len(keys)
+        or any(status not in (0, 1) for status in statuses)
+    ):
         return "error", 0, None
     existing = next(
         (i for i, status in enumerate(statuses) if status != 1), len(keys)

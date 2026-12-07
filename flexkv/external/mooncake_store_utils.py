@@ -2034,6 +2034,35 @@ class MooncakeStoreClient:
             raise
         return results
 
+    def batch_exists_bounded(
+        self,
+        keys_strs: list[str],
+        *,
+        timeout_s: Optional[float] = None,
+    ) -> Optional[List[int]]:
+        """Check per-key existence through the bounded metadata RPC lane.
+
+        Returns:
+            Optional[List[int]]: per-key raw status codes (1=exists, 0=missing,
+            -1=store error), or ``None`` if the metadata RPC timed out, bypassed
+            because the lane is wedged/closing, raised an exception, or returned
+            a mismatched length.
+        """
+        self._ensure_setup()
+        if not keys_strs:
+            return []
+        ok, exist_results = self.run_bounded_metadata_rpc(
+            self.batch_exists_impl, keys_strs, timeout_s=timeout_s
+        )
+        if not ok or exist_results is None or len(exist_results) != len(keys_strs):
+            flexkv_logger.warning(
+                "[MooncakeStoreClient] batch_exists_bounded unavailable (ok=%s, keys=%d)",
+                ok,
+                len(keys_strs),
+            )
+            return None
+        return [int(x) for x in exist_results]
+
     def batch_exists(self, keys_strs: list[str]) -> int:
         """
         Check existence of multiple keys in the store.
