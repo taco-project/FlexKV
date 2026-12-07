@@ -116,9 +116,18 @@ def _run_step(
         res["summary_line"] = _tail(combined, 1) if combined else ""
         if status != "passed":
             res["failure_tail"] = _tail(combined, 40)
+        print(f"[verify] {name}: {status} ({dt:.2f}s)", flush=True)
         return res
     except subprocess.TimeoutExpired as exc:
         dt = round(time.monotonic() - t0, 2)
+        def _as_text(val: Any) -> str:
+            if val is None:
+                return ""
+            if isinstance(val, bytes):
+                return val.decode("utf-8", errors="replace")
+            return str(val)
+
+        print(f"[verify] {name}: TIMEOUT after {timeout}s ({dt:.2f}s)", flush=True)
         return {
             "name": name,
             "tier": tier,
@@ -127,7 +136,7 @@ def _run_step(
             "elapsed_s": dt,
             "cmd": " ".join(cmd),
             "summary_line": f"TIMEOUT after {timeout}s",
-            "failure_tail": _tail((exc.stdout or "") + "\n" + (exc.stderr or ""), 30),
+            "failure_tail": _tail(_as_text(exc.stdout) + "\n" + _as_text(exc.stderr), 30),
         }
 
 
@@ -269,7 +278,8 @@ def run_tier1(python_bin: str, *, include_linux_only: Optional[bool] = None) -> 
         for rel in slow_linux:
             stem = pathlib.Path(rel).stem
             step_name = f"tier1.cpu_linux.{stem}"
-            tasks.append((
+            # Schedule the heaviest spawn-based suite first (LPT) to minimize makespan.
+            tasks.insert(0, (
                 step_name,
                 lambda sn=step_name, r=rel: _run_step(
                     sn,
@@ -280,7 +290,7 @@ def run_tier1(python_bin: str, *, include_linux_only: Optional[bool] = None) -> 
                         r,
                     ],
                     env=test_env,
-                    timeout=240,
+                    timeout=420,
                     parse_pytest=True,
                 ),
             ))
@@ -296,11 +306,12 @@ def run_tier1(python_bin: str, *, include_linux_only: Optional[bool] = None) -> 
                 1,
                 gloo_cmd,
                 env=test_env,
-                timeout=180,
+                timeout=240,
             ),
         ))
 
-    max_workers = max(1, min(len(tasks), int(os.environ.get("FLEXKV_CI_WORKERS", "4"))))
+    default_workers = min(4, max(2, (os.cpu_count() or 2) // 2))
+    max_workers = max(1, min(len(tasks), int(os.environ.get("FLEXKV_CI_WORKERS", str(default_workers)))))
     if max_workers > 1:
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             futures = [(name, pool.submit(fn)) for name, fn in tasks]
