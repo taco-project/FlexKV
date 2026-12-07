@@ -58,16 +58,53 @@ jobs:
           tar -xzf "$archive" -C "$ty_dir"
           export PATH="$ty_dir/$ty_package:$PATH"
 
-          # 2. Ensure lightweight CPU verification dependencies are present
-          if ! python3 -c "import torch, numpy, pytest, hypothesis, zmq, prometheus_client, yaml, xxhash, psutil, requests, redis, expiring_dict" >/dev/null 2>&1; then
-            printf 'Installing CPU verification dependencies...\n'
-            if [[ "$arch" == "x86_64" ]]; then
-              python3 -m pip install --quiet \
-                --extra-index-url https://download.pytorch.org/whl/cpu \
-                torch numpy pytest hypothesis ruff pyzmq prometheus_client pyyaml xxhash psutil requests redis expiring-dict==1.1.2
+          # 2. Ensure Python >= 3.10 (tlinux3_ci defaults to system Python 3.6) and CPU deps
+          ci_python="python3"
+          if ! python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' >/dev/null 2>&1; then
+            uv_pkg="uv-${arch}-unknown-linux-gnu"
+            uv_archive="$ty_dir/$uv_pkg.tar.gz"
+            curl --fail --silent --show-error --location --retry 2 --max-time 90 \
+              "https://github.com/astral-sh/uv/releases/latest/download/$uv_pkg.tar.gz" \
+              --output "$uv_archive"
+            tar -xzf "$uv_archive" -C "$ty_dir"
+            export PATH="$ty_dir/$uv_pkg:$PATH"
+
+            ci_venv="$ty_dir/venv"
+            uv venv --python 3.11 --seed "$ci_venv"
+            export PATH="$ci_venv/bin:$PATH"
+            ci_python="$ci_venv/bin/python"
+          fi
+
+          if ! "$ci_python" -c "import torch, numpy, pytest, hypothesis, zmq, prometheus_client, yaml, xxhash, psutil, requests, redis, expiring_dict" >/dev/null 2>&1; then
+            printf 'Installing CPU verification dependencies (%s)...\n' "$("$ci_python" --version)"
+            if command -v uv >/dev/null 2>&1; then
+              if [[ "$arch" == "x86_64" ]]; then
+                uv pip install --python "$ci_python" \
+                  --index-url https://download.pytorch.org/whl/cpu \
+                  --extra-index-url https://mirrors.tencent.com/pypi/simple \
+                  torch
+              else
+                uv pip install --python "$ci_python" \
+                  --index-url https://mirrors.tencent.com/pypi/simple \
+                  torch
+              fi
+              uv pip install --python "$ci_python" \
+                --index-url https://mirrors.tencent.com/pypi/simple \
+                numpy pytest hypothesis ruff pyzmq prometheus_client pyyaml xxhash psutil requests redis expiring-dict==1.1.2
             else
-              python3 -m pip install --quiet \
-                torch numpy pytest hypothesis ruff pyzmq prometheus_client pyyaml xxhash psutil requests redis expiring-dict==1.1.2
+              if [[ "$arch" == "x86_64" ]]; then
+                "$ci_python" -m pip install --quiet \
+                  --index-url https://download.pytorch.org/whl/cpu \
+                  --extra-index-url https://mirrors.tencent.com/pypi/simple \
+                  torch
+              else
+                "$ci_python" -m pip install --quiet \
+                  --index-url https://mirrors.tencent.com/pypi/simple \
+                  torch
+              fi
+              "$ci_python" -m pip install --quiet \
+                --index-url https://mirrors.tencent.com/pypi/simple \
+                numpy pytest hypothesis ruff pyzmq prometheus_client pyyaml xxhash psutil requests redis expiring-dict==1.1.2
             fi
           fi
 
@@ -81,7 +118,7 @@ jobs:
           fi
 
           # 4. Run unified Tier 0 + Tier 1 verification lever & emit evidence
-          python3 scripts/ci/verify.py \
+          "$ci_python" scripts/ci/verify.py \
             --tier 0 --tier 1 \
             --base "$base" \
             --require-ruff \
