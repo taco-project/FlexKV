@@ -32,7 +32,7 @@ from flexkv.common.config import GLOBAL_CONFIG_FROM_ENV
 from flexkv.common.debug import flexkv_logger
 
 try:
-    from prometheus_client import Counter, Gauge, REGISTRY
+    from prometheus_client import Counter, Gauge, REGISTRY, multiprocess
 
     PROMETHEUS_AVAILABLE = True
 except ImportError:
@@ -40,6 +40,7 @@ except ImportError:
     Counter = None
     Gauge = None
     REGISTRY = None
+    multiprocess = None
 
 
 _DEFAULT_LOG_INTERVAL_S = 10.0
@@ -67,13 +68,24 @@ def _should_enable_prometheus() -> bool:
     if not PROMETHEUS_AVAILABLE:
         return False
     override = os.getenv("FLEXKV_L3_FAULT_PROMETHEUS")
-    if override is not None and override.strip() != "":
+    if override is not None and override.strip():
         return override.strip().lower() not in {"0", "false", "no", "off"}
-    if GLOBAL_CONFIG_FROM_ENV.enable_metrics:
-        return True
-    if os.getenv("FLEXKV_ENABLE_METRICS", "0").strip() == "1":
-        return True
-    return bool(os.getenv("PROMETHEUS_MULTIPROC_DIR", "").strip())
+    return bool(
+        GLOBAL_CONFIG_FROM_ENV.enable_metrics
+        or os.getenv("FLEXKV_ENABLE_METRICS", "0").strip() == "1"
+        or os.getenv("PROMETHEUS_MULTIPROC_DIR", "").strip()
+    )
+
+
+def remove_exited_worker_metrics(pid: Optional[int]) -> None:
+    """Retire live gauges after the process owner confirms the worker exited."""
+    directory = os.getenv("PROMETHEUS_MULTIPROC_DIR", "").strip()
+    if pid is None or multiprocess is None or not directory:
+        return
+    try:
+        multiprocess.mark_process_dead(pid, path=directory)
+    except OSError:
+        flexkv_logger.exception("Failed to retire Prometheus gauges for worker pid=%s", pid)
 
 
 def _format_peer_list(peers: FrozenSet[str]) -> str:
@@ -207,7 +219,6 @@ _DEFAULT_PROM_METRICS: Optional[L3FaultPrometheusMetrics] = None
 
 def get_shared_l3_fault_prometheus_metrics(
     *,
-    force_enable: bool = False,
     registry=None,
 ) -> L3FaultPrometheusMetrics:
     """Return shared default-registry L3 fault Prometheus metrics (singleton).
@@ -217,11 +228,11 @@ def get_shared_l3_fault_prometheus_metrics(
     """
     if registry is not None:
         return L3FaultPrometheusMetrics(
-            enabled=force_enable or _should_enable_prometheus(),
+            enabled=_should_enable_prometheus(),
             registry=registry,
         )
     global _DEFAULT_PROM_METRICS
-    should_enable = force_enable or _should_enable_prometheus()
+    should_enable = _should_enable_prometheus()
     if _DEFAULT_PROM_METRICS is not None and (
         _DEFAULT_PROM_METRICS.enabled or not should_enable
     ):
@@ -297,7 +308,7 @@ class L3FaultObserver:
         return get_shared_l3_fault_prometheus_metrics()
 
     # ------------------------------------------------------------------
-    # Recording entry points (all safe to call from any thread)
+    # Live gauges are published under the state lock to preserve update order.
     # ------------------------------------------------------------------
 
     def record_metadata_rpc_bypass(self, reason: str) -> None:
@@ -317,7 +328,6 @@ class L3FaultObserver:
     ) -> None:
         prom = self._prom()
         log_record = None
-        wedged_count: Optional[int] = None
         with self._lock:
             prev = self._wedged_lanes.get(lane_id)
             if prev is not None and seq <= prev[0]:
@@ -333,22 +343,21 @@ class L3FaultObserver:
                     lid: item for lid, item in self._wedged_lanes.items() if item[1]
                 }
             log_record = self._maybe_prepare_log_locked()
-        if prom.enabled and wedged_count is not None:
-            prom.metadata_rpc_wedged_lanes.set(wedged_count)
+            if prom.enabled:
+                prom.metadata_rpc_wedged_lanes.set(wedged_count)
         self._emit_log(log_record)
 
     def remove_metadata_rpc_lane(self, lane_id: int) -> None:
         prom = self._prom()
         log_record = None
-        wedged_count: Optional[int] = None
         with self._lock:
             prev = self._wedged_lanes.pop(lane_id, None)
             if prev is None:
                 return
             wedged_count = sum(1 for _, is_w in self._wedged_lanes.values() if is_w)
             log_record = self._maybe_prepare_log_locked()
-        if prom.enabled and wedged_count is not None:
-            prom.metadata_rpc_wedged_lanes.set(wedged_count)
+            if prom.enabled:
+                prom.metadata_rpc_wedged_lanes.set(wedged_count)
         self._emit_log(log_record)
 
     def record_circuit_breaker_session(
@@ -363,7 +372,6 @@ class L3FaultObserver:
         if prom.enabled:
             prom.prefetch_circuit_breaker_sessions_total.labels(mode=mode).inc(1)
         log_record = None
-        any_open = False
         with self._lock:
             self._breaker_totals[mode] += 1
             if circuit_open:
@@ -372,14 +380,13 @@ class L3FaultObserver:
                 self._circuit_open_by_coord.pop(coord_id, None)
             any_open = any(self._circuit_open_by_coord.values())
             log_record = self._maybe_prepare_log_locked()
-        if prom.enabled:
-            prom.prefetch_circuit_breaker_open.set(1 if any_open else 0)
+            if prom.enabled:
+                prom.prefetch_circuit_breaker_open.set(1 if any_open else 0)
         self._emit_log(log_record)
 
     def update_circuit_breaker_state(self, coord_id: int, circuit_open: bool) -> None:
         prom = self._prom()
         log_record = None
-        any_open: Optional[bool] = None
         with self._lock:
             prev = self._circuit_open_by_coord.get(coord_id, False)
             if prev == circuit_open and not circuit_open:
@@ -390,8 +397,8 @@ class L3FaultObserver:
                 self._circuit_open_by_coord.pop(coord_id, None)
             any_open = any(self._circuit_open_by_coord.values())
             log_record = self._maybe_prepare_log_locked()
-        if prom.enabled and any_open is not None:
-            prom.prefetch_circuit_breaker_open.set(1 if any_open else 0)
+            if prom.enabled:
+                prom.prefetch_circuit_breaker_open.set(1 if any_open else 0)
         self._emit_log(log_record)
 
     def record_mooncake_put_shed(
@@ -405,8 +412,6 @@ class L3FaultObserver:
         if prom.enabled:
             prom.mooncake_put_shed_ops_total.inc(1)
         log_record = None
-        total_ops = 0
-        total_blocks = 0
         with self._lock:
             self._shed_put_total += 1
             self._put_inflight_by_engine[engine_id] = (
@@ -416,9 +421,9 @@ class L3FaultObserver:
             total_ops = sum(v[0] for v in self._put_inflight_by_engine.values())
             total_blocks = sum(v[1] for v in self._put_inflight_by_engine.values())
             log_record = self._maybe_prepare_log_locked()
-        if prom.enabled:
-            prom.mooncake_inflight_put_ops.set(total_ops)
-            prom.mooncake_inflight_put_cpu_blocks.set(total_blocks)
+            if prom.enabled:
+                prom.mooncake_inflight_put_ops.set(total_ops)
+                prom.mooncake_inflight_put_cpu_blocks.set(total_blocks)
         self._emit_log(log_record)
 
     def update_mooncake_inflight_put(
@@ -443,9 +448,9 @@ class L3FaultObserver:
             total_blocks = sum(v[1] for v in self._put_inflight_by_engine.values())
             if self._shed_put_total != self._last_shed_put_total:
                 log_record = self._maybe_prepare_log_locked()
-        if prom.enabled:
-            prom.mooncake_inflight_put_ops.set(total_ops)
-            prom.mooncake_inflight_put_cpu_blocks.set(total_blocks)
+            if prom.enabled:
+                prom.mooncake_inflight_put_ops.set(total_ops)
+                prom.mooncake_inflight_put_cpu_blocks.set(total_blocks)
         self._emit_log(log_record)
 
     def update_peer_fault_state(
@@ -472,7 +477,6 @@ class L3FaultObserver:
                 ).inc(new_suspects)
 
         log_record = None
-        gauges: Optional[Tuple[int, int, int]] = None
         with self._lock:
             if new_quarantines > 0:
                 self._quarantine_event_totals["quarantined"] += int(new_quarantines)
@@ -497,7 +501,6 @@ class L3FaultObserver:
                         0,
                     )
             q_union, s_union, total_escaped, _ = self._aggregate_peer_state_locked()
-            gauges = (len(q_union), len(s_union), total_escaped)
             if (
                 len(self._peer_state_by_client) > 256
                 and not quarantined_peers
@@ -510,28 +513,25 @@ class L3FaultObserver:
                     if st[1] or st[2] or st[3] > 0
                 }
             log_record = self._maybe_prepare_log_locked()
-
-        if prom.enabled and gauges is not None:
-            prom.mooncake_quarantined_peers.set(gauges[0])
-            prom.mooncake_suspect_peers.set(gauges[1])
-            prom.mooncake_escaped_get_calls.set(gauges[2])
+            if prom.enabled:
+                prom.mooncake_quarantined_peers.set(len(q_union))
+                prom.mooncake_suspect_peers.set(len(s_union))
+                prom.mooncake_escaped_get_calls.set(total_escaped)
         self._emit_log(log_record)
 
     def remove_peer_client(self, client_id: int) -> None:
         prom = self._prom()
         log_record = None
-        gauges: Optional[Tuple[int, int, int]] = None
         with self._lock:
             prev = self._peer_state_by_client.pop(client_id, None)
             if prev is None:
                 return
             q_union, s_union, total_escaped, _ = self._aggregate_peer_state_locked()
-            gauges = (len(q_union), len(s_union), total_escaped)
             log_record = self._maybe_prepare_log_locked()
-        if prom.enabled and gauges is not None:
-            prom.mooncake_quarantined_peers.set(gauges[0])
-            prom.mooncake_suspect_peers.set(gauges[1])
-            prom.mooncake_escaped_get_calls.set(gauges[2])
+            if prom.enabled:
+                prom.mooncake_quarantined_peers.set(len(q_union))
+                prom.mooncake_suspect_peers.set(len(s_union))
+                prom.mooncake_escaped_get_calls.set(total_escaped)
         self._emit_log(log_record)
 
     def snapshot(self) -> dict:

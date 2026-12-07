@@ -75,6 +75,7 @@ from flexkv.external.mooncake_store_utils import (  # noqa: E402
 from flexkv.metrics.l3_fault_observability import (  # noqa: E402
     L3FaultObserver,
     L3FaultPrometheusMetrics,
+    remove_exited_worker_metrics,
     reset_l3_fault_observer,
 )
 from flexkv.prefetch.coordinator import PrefetchCoordinator  # noqa: E402
@@ -267,6 +268,38 @@ def test_multi_client_peer_gauge_union_and_seq_ordering(fault_obs_env):
 # ---------------------------------------------------------------------------
 # 2. Metadata RPC bounded guard integration (lane.bypasses + wedged_lanes)
 # ---------------------------------------------------------------------------
+
+
+def test_late_gauge_write_cannot_overwrite_recovery(fault_obs_env, monkeypatch):
+    _, registry, prom, observer, _ = fault_obs_env
+    entered = threading.Event()
+    resume = threading.Event()
+    recovery_started = threading.Event()
+    recovery_done = threading.Event()
+    original_set = prom.metadata_rpc_wedged_lanes.set
+
+    def delayed_set(value):
+        if value == 1:
+            entered.set()
+            assert resume.wait(5)
+        original_set(value)
+
+    def recover():
+        recovery_started.set()
+        observer.update_metadata_rpc_wedged_lane(1, False, 2)
+        recovery_done.set()
+
+    monkeypatch.setattr(prom.metadata_rpc_wedged_lanes, "set", delayed_set)
+    threading.Thread(target=observer.update_metadata_rpc_wedged_lane, args=(1, True, 1), daemon=True).start()
+    try:
+        assert entered.wait(2)
+        threading.Thread(target=recover, daemon=True).start()
+        assert recovery_started.wait(2)
+        assert not recovery_done.wait(0.1)
+    finally:
+        resume.set()
+    assert recovery_done.wait(2)
+    assert _metric_value(registry, "flexkv_py_mooncake_metadata_rpc_wedged_lanes") == 0
 
 
 def test_metadata_rpc_timeout_busy_bypass_error_and_recovery(fault_obs_env):
@@ -684,7 +717,7 @@ def test_mooncake_client_mixed_peer_suspect_observability(fault_obs_env):
 # ---------------------------------------------------------------------------
 
 
-def test_multiproc_prometheus_export_across_subprocesses(tmp_path):
+def test_multiproc_prometheus_export_across_subprocesses(tmp_path, monkeypatch):
     """Subprocess with PROMETHEUS_MULTIPROC_DIR exports all 4 signals cleanly."""
     multiproc_dir = tmp_path / "prom_multiproc"
     multiproc_dir.mkdir()
@@ -714,14 +747,12 @@ obs.update_peer_fault_state(
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     env["PYTHONPATH"] = repo_root + os.pathsep + env.get("PYTHONPATH", "")
 
-    proc = subprocess.run(
-        [sys.executable, "-c", script],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=True,
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script], env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
-    assert proc.returncode == 0
+    _, errors = proc.communicate(timeout=10)
+    assert proc.returncode == 0, errors
 
     reg = CollectorRegistry()
     multiprocess.MultiProcessCollector(reg, path=str(multiproc_dir))
@@ -745,6 +776,13 @@ obs.update_peer_fault_state(
     assert _metric_value(
         reg, "flexkv_py_mooncake_peer_quarantine_events_total", {"state": "suspect"}
     ) == 1.0
+
+    monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", str(multiproc_dir))
+    remove_exited_worker_metrics(proc.pid)
+    assert not any((multiproc_dir).glob(f"gauge_live*_{proc.pid}.db"))
+    assert reg.get_sample_value("flexkv_py_mooncake_escaped_get_calls") is None
+    assert reg.get_sample_value("flexkv_py_mooncake_quarantined_peers") is None
+    assert _metric_value(reg, "flexkv_py_mooncake_put_shed_ops_total") == 1.0
 
 
 def test_collector_shares_l3_fault_metrics_without_duplicate_registration():
@@ -781,3 +819,17 @@ assert c.mooncake_quarantined_peers is obs._prom().mooncake_quarantined_peers
         check=True,
     )
     assert proc.returncode == 0
+
+
+def test_collector_honors_explicit_l3_metrics_disable():
+    script = """
+from flexkv.metrics import collector
+from flexkv.metrics.l3_fault_observability import get_l3_fault_observer
+
+collector._metrics_server_auto_started = True
+assert collector.FlexKVMetricsCollector().enabled
+assert not get_l3_fault_observer()._prom().enabled
+"""
+    env = dict(os.environ, FLEXKV_ENABLE_METRICS="1", FLEXKV_L3_FAULT_PROMETHEUS="0")
+    env.pop("PROMETHEUS_MULTIPROC_DIR", None)
+    subprocess.run([sys.executable, "-c", script], env=env, check=True)

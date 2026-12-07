@@ -256,7 +256,7 @@ class FlexKVMetricsCollector:
             get_shared_l3_fault_prometheus_metrics,
         )
 
-        l3_fault = get_shared_l3_fault_prometheus_metrics(force_enable=True)
+        l3_fault = get_shared_l3_fault_prometheus_metrics()
         self.mooncake_metadata_rpc_bypasses_total = l3_fault.metadata_rpc_bypasses_total
         self.mooncake_metadata_rpc_wedged_lanes = l3_fault.metadata_rpc_wedged_lanes
         self.prefetch_circuit_breaker_sessions_total = (
