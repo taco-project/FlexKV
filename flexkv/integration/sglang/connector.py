@@ -1782,9 +1782,10 @@ class FlexKVConnector:
                     as_batch=True,
                     layerwise_transfer=True,
                     counter_id=producer_id,
+                    wait_for_dispatch=True,
                 )
-                if not launched_task_ids:
-                    raise RuntimeError("Layerwise launch did not return a batch task")
+                if len(launched_task_ids) != 1 or launched_task_ids[0] < 0:
+                    raise RuntimeError("Layerwise launch did not return one batch task")
                 # A layerwise launch is always merged into a batch task. Track the
                 # IDs returned by launch(), not the lookup task ID that the merge
                 # removes from FlexKV's task table.
@@ -1837,11 +1838,26 @@ class FlexKVConnector:
                     error=error,
                 )
         if self._sync_ctx.needs_sync:
-            outcome = self._sync_ctx.scatter(
-                outcome,
-                channel=FlexKVScatterChannel.LOAD_COMPLETION,
-                blocking=True,
-            )
+            receipt_error = None
+            try:
+                outcome = self._sync_ctx.scatter(
+                    outcome,
+                    channel=FlexKVScatterChannel.LOAD_COMPLETION,
+                    blocking=True,
+                )
+            except Exception as exc:  # noqa: BLE001
+                receipt_error = exc
+            # A stage leader can finish its send before a downstream rank
+            # receives the outcome. Keep all destinations owned until every
+            # rank confirms receipt, including ranks that fail to receive it.
+            try:
+                all_received = self._sync_ctx.all_reduce_min(int(receipt_error is None))
+            except Exception as exc:  # noqa: BLE001
+                receipt_error = receipt_error or exc
+                all_received = 0
+            if not all_received:
+                self._layerwise_batch_launch_error = "Layerwise launch outcome could not be confirmed"
+                raise RuntimeError(self._layerwise_batch_launch_error) from receipt_error
         if not outcome["ok"]:
             if outcome.get("pre_dispatch"):
                 if self._sync_ctx.should_send_slot_mapping_to_remote:

@@ -27,6 +27,8 @@ from flexkv.integration.sglang.comm import FlexKVComm, FlexKVScatterChannel
 from flexkv.integration.sglang.connector import FlexKVConnector, StoreKVRequest
 from flexkv.prefetch.queued import QueuedPrefetchResult, QueuedPrefetchState
 
+pytestmark = pytest.mark.unit
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -1275,6 +1277,8 @@ def test_layerwise_immediate_pre_dispatch_launch_error_syncs_and_rolls_back_all_
     assert scatter_log[-1][0] is FlexKVScatterChannel.LOAD_COMPLETION
     assert scatter_log[-1][1] is True
     assert scatter_log[-1][2]["pre_dispatch"] is True
+    ranks[0].kv_manager.launch.assert_called_once()
+    assert ranks[0].kv_manager.launch.call_args.kwargs["wait_for_dispatch"] is True
     ranks[0].kv_manager.cancel.assert_called_once_with([41])
     ranks[1].tp_client.clear_slot_mapping.assert_called_once_with(41)
     for conn in ranks:
@@ -1348,7 +1352,7 @@ def test_layerwise_immediate_unknown_dma_fails_closed_on_all_ranks(monkeypatch, 
         conn._prefetch_result_sessions["req-dma"] = "lease-dma"
     if failure == "empty_return":
         ranks[0].kv_manager.launch.return_value = []
-        expected_msg = "Layerwise launch did not return a batch task"
+        expected_msg = "Layerwise launch did not return one batch task"
     else:
         ranks[0].kv_manager.launch.side_effect = failure
         expected_msg = "owner hung"
@@ -1427,25 +1431,36 @@ def test_layerwise_immediate_missing_kv_manager_fails_open_without_follower_dead
         assert conn.layer_done_counter.consumer_index == -1
 
 
-def test_layerwise_immediate_scatter_failure_retains_unknown_launch_latch(monkeypatch):
+@pytest.mark.parametrize("launch_error", [None, KVLaunchPreDispatchError("rejected")])
+def test_layerwise_immediate_partial_outcome_delivery_retains_all_ranks(monkeypatch, launch_error):
     monkeypatch.setenv("FLEXKV_FAIL_OPEN_ON_CACHE_ERROR", "1")
-    lead = _make_connector(is_leader=True, needs_sync=True)
-    lead.enable_layerwise = True
-    lead.layer_done_counter = _FakeLayerDoneCounter(4)
-    lead._prepared_layerwise_loads = {}
-    lead._layerwise_batch_launch_error = None
-    lead._pending_lookups["req-comm"] = 99
-    lead.kv_manager.launch.return_value = [909]
+    ranks, _ = _wire_layerwise_ranks(3)
+    for conn in ranks:
+        conn._pending_lookups["req-comm"] = 99
+        conn._prefetch_result_sessions["req-comm"] = "lease-comm"
+    ranks[0].kv_manager.launch.return_value = [909]
+    ranks[0].kv_manager.launch.side_effect = launch_error
+    scatter = ranks[2]._sync_ctx.scatter.side_effect
 
-    def scatter(payload, *, channel, blocking=False):
+    def fail_on_one_rank(payload, *, channel, blocking=False):
+        result = scatter(payload, channel=channel, blocking=blocking)
         if channel is FlexKVScatterChannel.LOAD_COMPLETION:
             raise ConnectionError("gloo transport closed")
-        return payload
+        return result
 
-    lead._sync_ctx.scatter = MagicMock(side_effect=scatter)
+    ranks[2]._sync_ctx.scatter.side_effect = fail_on_one_rank
+    slots = torch.arange(4)
+    with ThreadPoolExecutor(max_workers=len(ranks)) as pool:
+        futures = [
+            pool.submit(conn.start_load_kv_layerwise, "req-comm", slots)
+            for conn in ranks
+        ]
+        for fut in futures:
+            with pytest.raises(RuntimeError, match="launch outcome could not be confirmed"):
+                fut.result(timeout=5)
 
-    with pytest.raises(ConnectionError, match="gloo transport closed"):
-        lead.start_load_kv_layerwise("req-comm", torch.arange(4), defer_launch=False)
-    assert lead._layerwise_batch_launch_error is not None
-    with pytest.raises(RuntimeError, match="unacknowledged layerwise batch launch"):
-        lead.reset()
+    for conn in ranks:
+        assert conn.layer_done_counter.events[0].pending_transfers() == 1
+        assert "req-comm" in conn._prefetch_result_sessions
+        with pytest.raises(RuntimeError, match="unacknowledged layerwise batch launch"):
+            conn.reset()

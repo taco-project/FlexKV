@@ -21,6 +21,7 @@ import textwrap
 
 from flexkv.common.config import CacheConfig, ModelConfig
 from flexkv.common.debug import flexkv_logger
+from flexkv.common.request import KVLaunchPreDispatchError
 from flexkv.cache.redis_meta import RedisMeta
 from flexkv.common.memory_handle import TensorSharedHandle
 from flexkv.common.storage import KVCacheLayout, KVCacheLayoutType
@@ -38,6 +39,7 @@ from flexkv.server.request import (
     PutMatchRequest,
     GetMatchRequest,
     LaunchTaskRequest,
+    LaunchTaskResponse,
     CancelTaskRequest,
     WaitRequest,
     TryWaitRequest,
@@ -392,10 +394,16 @@ class KVServer:
         self.client_manager.get_zmq(req.dp_client_id).send_pyobj(response)
 
     def _send_error_reply_if_needed(self, req, exc: Exception) -> None:
-        if req is None or type(req) not in self._SYNC_REQUEST_TYPES:
+        launch_ack = isinstance(req, LaunchTaskRequest) and bool(req.rpc_id)
+        if not launch_ack and type(req) not in self._SYNC_REQUEST_TYPES:
             return
         error_msg = f"{type(exc).__name__}: {exc}"
-        if isinstance(req, CpuPrefixProbeRequest):
+        if launch_ack:
+            response = LaunchTaskResponse(
+                error_msg=error_msg,
+                pre_dispatch=isinstance(exc, KVLaunchPreDispatchError),
+            )
+        elif isinstance(req, CpuPrefixProbeRequest):
             response = CpuPrefixProbeResponse(error_msg=error_msg)
         else:
             response = Response(
@@ -658,7 +666,7 @@ class KVServer:
         self._validate_task_ids(req, req.task_ids)
         if req.as_batch:
             self._validate_task_ids(req, (req.batch_id,))
-        self.kv_task_engine.launch_tasks(
+        task_ids = self.kv_task_engine.launch_tasks(
             task_ids=req.task_ids,
             slot_mappings=req.slot_mappings,
             swa_slot_mappings=req.swa_slot_mappings,
@@ -667,6 +675,8 @@ class KVServer:
             layerwise_transfer=req.layerwise_transfer,
             counter_id=req.counter_id,
         )
+        if req.rpc_id:
+            self._reply(req, LaunchTaskResponse(task_ids=task_ids))
 
     def _handle_cancel_task_request(self, req: CancelTaskRequest) -> None:
         """Handle CancelTask request"""
