@@ -6,16 +6,13 @@ on:
     target-branches: [master]
     action: [open, reopen, push-update]
     report-commit-check: true
-    # Runs on every MR for full visibility, never blocks merge.
+    # Runs on every MR for full dual-arch GPU visibility, never blocks merge.
     block-mr: false
 
 jobs:
   gpu-smoke-h20-cuda:
     name: Tier 2 CUDA (H20)
-    # Stream environment created at https://stream.woa.com/setting/agent-pools#taco/FlexKV
-    runs-on:
-      self-hosted: true
-      pool-name: flexkv_gpu_h20_cuda
+    runs-on: docker
     timeout-minutes: 25
     steps:
       - checkout: self
@@ -26,27 +23,23 @@ jobs:
           enableSubmodule: false
           enableVirtualMergeBranch: true
 
-      - name: Run FlexKV Tier 2 on H20 CUDA
+      - name: Dispatch FlexKV Tier 2 CUDA verification to fixed H20 container (GPU 0)
+        env:
+          GPU_SSH_HOST: "146.56.198.165"
+          GPU_SSH_PORT: "34"
+          GPU_SSH_USER: "root"
+          GPU_CONTAINER: "flexkv-ci-h20-cuda"
+          GPU_BACKEND: "cuda"
+          GPU_CUDA_ARCH_LIST: "9.0"
+          GPU_MAX_JOBS: "16"
+          GPU_SSH_KEY_B64: ${{ settings.FLEXKV_GPU_CI_SSH_KEY_B64.password }}
         run: |
           set -euo pipefail
-          TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-9.0}" \
-          MAX_JOBS="${MAX_JOBS:-16}" \
-          FLEXKV_THIRD_PARTY_CACHE="${FLEXKV_THIRD_PARTY_CACHE:-/opt/flexkv-ci/third_party}" \
-          FLEXKV_PIP_NO_DEPS="${FLEXKV_PIP_NO_DEPS:-1}" \
-          FLEXKV_ENABLE_METRICS=0 \
-          python3 scripts/ci/verify.py \
-            --tier 2 \
-            --strict-tier2 \
-            --backend cuda \
-            --evidence-out ci-tier2-h20-evidence.json \
-            --summary-out ci-tier2-h20-summary.md
+          bash scripts/ci/dispatch-gpu-ssh.sh
 
   gpu-smoke-a3x-rocm:
     name: Tier 2 ROCm (A3X MI308X)
-    # Stream environment created at https://stream.woa.com/setting/agent-pools#taco/FlexKV
-    runs-on:
-      self-hosted: true
-      pool-name: flexkv_gpu_a3x_rocm
+    runs-on: docker
     timeout-minutes: 25
     steps:
       - checkout: self
@@ -57,15 +50,15 @@ jobs:
           enableSubmodule: false
           enableVirtualMergeBranch: true
 
-      - name: Run FlexKV Tier 2 on A3X MI308X ROCm
+      - name: Dispatch FlexKV Tier 2 ROCm verification to fixed A3X MI308X container (GPU 0)
+        env:
+          GPU_SSH_HOST: "43.180.254.48"
+          GPU_SSH_PORT: "22"
+          GPU_SSH_USER: "root"
+          GPU_CONTAINER: "flexkv-ci-a3x-rocm"
+          GPU_BACKEND: "rocm"
+          GPU_MAX_JOBS: "16"
+          GPU_SSH_KEY_B64: ${{ settings.FLEXKV_GPU_CI_SSH_KEY_B64.password }}
         run: |
           set -euo pipefail
-          FLEXKV_THIRD_PARTY_CACHE="${FLEXKV_THIRD_PARTY_CACHE:-/opt/flexkv-ci/third_party}" \
-          FLEXKV_PIP_NO_DEPS="${FLEXKV_PIP_NO_DEPS:-1}" \
-          FLEXKV_ENABLE_METRICS=0 \
-          python3 scripts/ci/verify.py \
-            --tier 2 \
-            --strict-tier2 \
-            --backend rocm \
-            --evidence-out ci-tier2-mi308x-evidence.json \
-            --summary-out ci-tier2-mi308x-summary.md
+          bash scripts/ci/dispatch-gpu-ssh.sh

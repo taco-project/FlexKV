@@ -24,18 +24,14 @@ Both containers pre-export:
 | **H20 CUDA** (`flexkv-ci-h20-cuda`, GPU 0) | PASS (`2.48s`) | PASS (compiled in container, warm `--skip-build`) | PASS (`96.78s`, bit-exact GQA/MLA + 238 pytest + 2-layer dummy SGLang E2E) | `99.28s` (`--skip-build`) | GPU 0: 76 MiB / 97 GB (0%), GPUs 1–7 untouched |
 | **A3X MI308X ROCm** (`flexkv-ci-a3x-rocm`, GPU 0) | PASS (`14.06s`) | PASS (`61.90s`, cold ROCm build with pre-cached submodules) | PASS (`90.20s`, bit-exact GQA/MLA + 238 pytest + 2-layer dummy SGLang E2E) | `166.41s` (full build + E2E) | GPU 0–7: 0% util, baseline VRAM only |
 
-## 3. Registering Both Containers in Gongfeng CI (Stream, `git_1521825`)
+## 3. Gongfeng CI (Stream) SSH Push-Dispatch Architecture
 
-Stream environments have been created at `https://stream.woa.com/setting/agent-pools#taco/FlexKV` (Stream requires underscore names and `self-hosted: true` in `.ci/gpu-check.yml`):
-- `flexkv_gpu_h20_cuda` (`hashId: xmndjjjm`)
-- `flexkv_gpu_a3x_rocm` (`hashId: xpvwoonm`)
+Because the Zhongwei Ensemble DevBox hosts (`146.56.198.165:34` and `43.180.254.48`) reside in Tencent Cloud VPC without direct DevNet routing to `devnet.devops.woa.com`, `.ci/gpu-check.yml` uses **SSH push-dispatch** from Stream's standard cloud runner (`runs-on: docker`):
 
-> [!IMPORTANT]
-> **Network prerequisite for Zhongwei Ensemble DevBox hosts**: Both `146.56.198.165:34` and `43.180.254.48` reside in Tencent Cloud Zhongwei VPC without direct DevNet routing (`devnet.devops.woa.com` and `git.woa.com:22` time out, and `https://devops.woa.com` redirects to iOA login). To activate automatic BKCI agent dispatch on these hosts, either:
-> 1. Open outbound firewall/VPC routing from these hosts to `devnet.devops.woa.com`, `devnet.bkrepo.woa.com`, and `git.woa.com` (or register DevNet/Taiji GPU hosts into `flexkv_gpu_h20_cuda` / `flexkv_gpu_a3x_rocm`), **or**
-> 2. Configure Stream cloud runners to dispatch into `flexkv-ci-h20-cuda` / `flexkv-ci-a3x-rocm` over SSH using a scoped Stream credential key.
-
-Once a GPU host can reach `devnet.devops.woa.com` (or `https://devops.woa.com` on Taiji GPU), run the generated agent install command from `https://stream.woa.com/setting/agent-pools#taco/FlexKV` inside each persistent container and bind each online node to `flexkv_gpu_h20_cuda` / `flexkv_gpu_a3x_rocm`.
+1. Stream checks out the MR virtual merge branch cleanly (`checkout: self`).
+2. `scripts/ci/dispatch-gpu-ssh.sh` authenticates using the Stream project credential `FLEXKV_GPU_CI_SSH_KEY_B64` (`https://stream.woa.com/setting/credential#taco/FlexKV`, type `PASSWORD`, base64-encoded scoped ed25519 deploy key).
+3. It uploads the MR tarball (~7 MB, excluding `third_party/` and build artifacts), acquires a per-host `flock -w 900 /opt/flexkv-ci/ci-gpu.lock` lock so concurrent MRs serialize cleanly on GPU 0 without VRAM collisions, and runs `verify.py --tier 2 --strict-tier2` inside `flexkv-ci-h20-cuda` and `flexkv-ci-a3x-rocm` in parallel.
+4. `.ci/gpu-check.yml` sets `block-mr: false` so every MR gets full dual-arch CUDA + ROCm GPU verification results without ever blocking merge.
 
 ## 4. Manual One-Command Trigger (Before or Alongside BKCI)
 
