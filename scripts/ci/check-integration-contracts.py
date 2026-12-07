@@ -2,7 +2,7 @@
 """Static integration & observability contract checks (Tier 0, zero GPU / zero external deps).
 
 Guards against silent drift between:
-  1. flexkv/integration/sglang/connector.py public contract methods;
+  1. flexkv/integration/sglang/connector.py public methods and caller argument shapes;
   2. flexkv/integration/sglang/*.patch unified diff integrity & imported flexkv symbols;
   3. flexkv/metrics/ and flexkv/external/ observability & fault-injection exports.
 """
@@ -10,6 +10,7 @@ Guards against silent drift between:
 from __future__ import annotations
 
 import ast
+from inspect import Parameter, Signature
 import json
 import pathlib
 import re
@@ -18,23 +19,39 @@ from typing import Dict, List, Set, Tuple
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 
-REQUIRED_SGLANG_CONNECTOR_METHODS = {
-    "lookup_kv",
-    "retrieve_kv",
-    "store_kv",
-    "store_kv_many",
-    "start_load_kv_layerwise",
-    "flush_layerwise_loads",
-    "drain_launched_loads",
-    "release_pending",
-    "sync_load_ready",
-    "check_completed_stores",
-    "wait_store",
-    "prefetch_async",
-    "cancel_prefetch",
-    "register_layer_transfer_counter",
-    "reset",
-    "shutdown",
+# Each pair describes a caller's positional count (excluding self) and its keywords.
+# Keep minimal calls as well as the forms used by the chunked prefetch patches and
+# the lookup, store and layerwise callers covered by tests/test_sglang_*.py.
+SGLANG_CONNECTOR_CALLS = {
+    "lookup_kv": (
+        (2, ()),
+        (2, ("rid", "sglang_req_id", "namespace", "cpu_only", "release_prefetch_result")),
+    ),
+    "retrieve_kv": ((2, ()),),
+    "store_kv": (
+        (3, ()),
+        (3, ("sglang_req_id", "namespace")),
+        (3, ("owned_cpu_snapshot", "swa_indices", "prepared_remote_match")),
+    ),
+    "store_kv_many": ((1, ()),),
+    "start_load_kv_layerwise": ((2, ()), (2, ("defer_launch",))),
+    "flush_layerwise_loads": ((1, ()),),
+    "drain_launched_loads": ((0, ()), (0, ("threshold",))),
+    "release_pending": ((1, ()),),
+    "sync_load_ready": ((1, ()),),
+    "check_completed_stores": ((0, ()),),
+    "wait_store": ((1, ()), (1, ("timeout",))),
+    "prefetch_async": (
+        (2, ()),
+        (2, ("sglang_req_id",)),
+        (2, ("sglang_req_id", "candidate_start_token")),
+        (2, ("namespace",)),
+    ),
+    "pop_prefetch_loaded_span": ((1, ()),),
+    "cancel_prefetch": ((1, ()),),
+    "register_layer_transfer_counter": ((1, ()),),
+    "reset": ((0, ()),),
+    "shutdown": ((0, ()),),
 }
 
 REQUIRED_OBSERVABILITY_EXPORTS: Dict[str, Set[str]] = {
@@ -81,25 +98,59 @@ def _defined_symbols(py_file: pathlib.Path) -> Set[str]:
     return symbols
 
 
-def check_sglang_connector_surface() -> List[str]:
+def _signature_from_ast(args: ast.arguments) -> Signature:
+    """Recover argument binding rules without importing FlexKV or evaluating defaults."""
+    positional = args.posonlyargs + args.args
+    defaults_start = len(positional) - len(args.defaults)
+    parameters = [
+        Parameter(
+            arg.arg,
+            Parameter.POSITIONAL_ONLY if index < len(args.posonlyargs) else Parameter.POSITIONAL_OR_KEYWORD,
+            default=Parameter.empty if index < defaults_start else None,
+        )
+        for index, arg in enumerate(positional)
+    ]
+    if args.vararg:
+        parameters.append(Parameter(args.vararg.arg, Parameter.VAR_POSITIONAL))
+    parameters.extend(
+        Parameter(arg.arg, Parameter.KEYWORD_ONLY, default=Parameter.empty if args.kw_defaults[index] is None else None)
+        for index, arg in enumerate(args.kwonlyargs)
+    )
+    if args.kwarg:
+        parameters.append(Parameter(args.kwarg.arg, Parameter.VAR_KEYWORD))
+    return Signature(parameters)
+
+
+def check_sglang_connector_surface(connector_path: pathlib.Path) -> List[str]:
     errors: List[str] = []
-    connector_path = REPO_ROOT / "flexkv/integration/sglang/connector.py"
     if not connector_path.is_file():
         return [f"Missing {connector_path}"]
     tree = ast.parse(connector_path.read_text(encoding="utf-8"), filename=str(connector_path))
-    methods: Set[str] = set()
-    found_cls = False
-    for node in tree.body:
-        if isinstance(node, ast.ClassDef) and node.name == "FlexKVConnector":
-            found_cls = True
-            for item in node.body:
-                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    methods.add(item.name)
-    if not found_cls:
+    connector = next(
+        (node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "FlexKVConnector"), None
+    )
+    if connector is None:
         return ["Class FlexKVConnector not found in flexkv/integration/sglang/connector.py"]
-    missing = sorted(REQUIRED_SGLANG_CONNECTOR_METHODS - methods)
-    if missing:
-        errors.append(f"FlexKVConnector missing required public contract methods: {missing}")
+    methods = {
+        method.name: method
+        for method in connector.body
+        if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    for name, call_patterns in SGLANG_CONNECTOR_CALLS.items():
+        method = methods.get(name)
+        if method is None:
+            errors.append(f"FlexKVConnector missing required public contract method: {name}")
+            continue
+        if isinstance(method, ast.AsyncFunctionDef):
+            errors.append(f"FlexKVConnector.{name} must support synchronous calls")
+            continue
+        signature = _signature_from_ast(method.args)
+        for positional, keywords in call_patterns:
+            try:
+                signature.bind(*([None] * (positional + 1)), **dict.fromkeys(keywords))
+            except TypeError as exc:
+                call = ", ".join(["..."] * positional + [f"{key}=..." for key in keywords])
+                errors.append(f"FlexKVConnector.{name}({call}) is incompatible: {exc}")
     return errors
 
 
@@ -166,14 +217,15 @@ def check_observability_exports() -> List[str]:
 
 def main() -> int:
     errors: List[str] = []
-    errors.extend(check_sglang_connector_surface())
+    errors.extend(check_sglang_connector_surface(REPO_ROOT / "flexkv/integration/sglang/connector.py"))
     patch_errors, patch_count, symbol_count = check_sglang_patches()
     errors.extend(patch_errors)
     errors.extend(check_observability_exports())
 
     summary = {
         "status": "passed" if not errors else "failed",
-        "sglang_connector_methods_checked": len(REQUIRED_SGLANG_CONNECTOR_METHODS),
+        "sglang_connector_methods_checked": len(SGLANG_CONNECTOR_CALLS),
+        "sglang_connector_call_patterns_checked": sum(map(len, SGLANG_CONNECTOR_CALLS.values())),
         "sglang_patches_checked": patch_count,
         "patch_imported_symbols_checked": symbol_count,
         "errors": errors,
@@ -187,7 +239,8 @@ def main() -> int:
                 print(f"  - {err}")
         else:
             print(
-                f"[contracts] OK (connector={len(REQUIRED_SGLANG_CONNECTOR_METHODS)} methods, "
+                f"[contracts] OK (connector={summary['sglang_connector_methods_checked']} methods, "
+                f"calls={summary['sglang_connector_call_patterns_checked']}, "
                 f"patches={patch_count}, patch_symbols={symbol_count})"
             )
     return 1 if errors else 0
