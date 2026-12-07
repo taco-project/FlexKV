@@ -27,6 +27,7 @@ import platform
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Dict, List, Optional
 
@@ -410,14 +411,26 @@ def run_tier2(
         smoke_cmd = [python_bin, "scripts/ci/smoke_sglang_flexkv.py", "--mode", "all"]
         if model_path:
             smoke_cmd.extend(["--model-path", model_path])
-        results.append(
-            _run_step(
+        with tempfile.TemporaryDirectory(prefix="flexkv-tier2-") as directory:
+            smoke_report = pathlib.Path(directory) / "smoke.json"
+            smoke_cmd.extend(["--json-out", str(smoke_report)])
+            smoke_result = _run_step(
                 "tier2.gpu_dataplane_and_sglang_e2e_smoke",
                 2,
                 smoke_cmd,
                 timeout=420,
             )
-        )
+            if smoke_report.is_file():
+                checks = json.loads(smoke_report.read_text(encoding="utf-8"))["checks"]
+                smoke_result["smoke_checks"] = checks
+                smoke_result["summary_line"] = ", ".join(
+                    f"{name}={check['status']}" for name, check in checks.items()
+                )
+                if strict_tier2 and any(check["status"] != "passed" for check in checks.values()):
+                    smoke_result["status"] = "failed"
+                    smoke_result["returncode"] = 1
+                    smoke_result.setdefault("failure_tail", smoke_result["summary_line"])
+            results.append(smoke_result)
     else:
         results.append({
             "name": "tier2.gpu_dataplane_and_sglang_e2e_smoke",
@@ -551,6 +564,7 @@ def main() -> int:
         manifest_notes = json.loads(MANIFEST_PATH.read_text(encoding="utf-8")).get("notes", {})
 
     any_failed = any(c["status"] == "failed" for c in checks)
+    source_sha = os.environ.get("FLEXKV_CI_SOURCE_SHA")
     evidence: Dict[str, Any] = {
         "schema_version": 1,
         "status": "failed" if any_failed else "passed",
@@ -558,8 +572,8 @@ def main() -> int:
         "tiers_requested": requested,
         "total_elapsed_s": round(time.monotonic() - t_start, 2),
         "git": {
-            "head": _git_output("rev-parse", "HEAD"),
-            "head_short": _git_output("rev-parse", "--short", "HEAD"),
+            "head": source_sha or _git_output("rev-parse", "HEAD"),
+            "head_short": source_sha[:12] if source_sha else _git_output("rev-parse", "--short", "HEAD"),
             "branch": _git_output("rev-parse", "--abbrev-ref", "HEAD"),
             "base": base_commit,
         },

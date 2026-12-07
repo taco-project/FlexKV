@@ -35,8 +35,39 @@ def _run_quiet(cmd: List[str], timeout: int = 10) -> tuple[int, str]:
         return 1, ""
 
 
+def probe_ci_slot(host_slot: str) -> Dict[str, Any]:
+    # SMI may expose host indices. The container's assigned device is PyTorch ordinal 0.
+    # Probe in a child process so its GPU context is released before running the tests.
+    query = """
+import json
+import torch
+
+count = torch.cuda.device_count()
+result = {"visible_count": count, "gpus": []}
+if count == 1:
+    props = torch.cuda.get_device_properties(0)
+    free, total = torch.cuda.mem_get_info(0)
+    result["gpus"].append({
+        "index": 0,
+        "name": props.name,
+        "uuid": str(props.uuid),
+        "free_mib": free // (1024 ** 2),
+        "total_mib": total // (1024 ** 2),
+        "util_pct": 0,
+    })
+    result["vendor"] = "rocm" if torch.version.hip else "cuda"
+print(json.dumps(result))
+"""
+    rc, out = _run_quiet([sys.executable, "-c", query], timeout=30)
+    info = json.loads(out.splitlines()[-1]) if rc == 0 and out else {"gpus": [], "visible_count": None}
+    return {"vendor": "none", "env_var": None, "host_slot": host_slot, **info}
+
+
 def probe_gpus() -> Dict[str, Any]:
     """Detect NVIDIA CUDA or AMD ROCm GPUs and free memory in MiB."""
+    if (host_slot := os.environ.get("FLEXKV_CI_GPU_SLOT")) is not None:
+        return probe_ci_slot(host_slot)
+
     if shutil.which("nvidia-smi"):
         rc, out = _run_quiet([
             "nvidia-smi",
