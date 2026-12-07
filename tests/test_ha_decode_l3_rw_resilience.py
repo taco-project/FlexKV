@@ -125,7 +125,7 @@ class ReaderHarness:
     def seed(self):
         ns = cache_namespace(self.ns, "model", "tenant")
         hashes = SequenceMeta(self.tokens, PAGE, ns).block_hashes
-        keys = [build_key(int(h), PoolKind.KV) for h in hashes]
+        keys = [build_key(h, PoolKind.KV) for h in hashes]
         src_pages = torch.tensor([8, 2, 5, 1, 6, 7, 4])
         packed = torch.empty((7, self.source.size), dtype=torch.uint8)
         self.source.gather(src_pages, packed)

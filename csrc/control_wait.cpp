@@ -80,6 +80,15 @@ void gen_hashes_nogil(
     flexkv::gen_hashes(hasher, token_ids, tokens_per_block, block_hashes);
 }
 
+void gen_hashes_chained_nogil(
+    const torch::Tensor& token_ids,
+    int tokens_per_block,
+    const torch::Tensor& prior_hash,
+    torch::Tensor& block_hashes) {
+    py::gil_scoped_release unlock;
+    flexkv::gen_hashes_chained(token_ids, tokens_per_block, prior_hash, block_hashes);
+}
+
 bool poll_two_fds_idle(int fd0, int fd1) {
     if (fd0 < 0 || fd1 < 0) {
         return false;
@@ -362,6 +371,7 @@ void register_control_wait_bindings(py::module_& m) {
     m.def("wait_control_sends", &wait_control_sends);
     m.def("match_prefix_keep_gil", &match_prefix_keep_gil);
     m.def("gen_hashes_nogil", &gen_hashes_nogil);
+    m.def("gen_hashes_chained_nogil", &gen_hashes_chained_nogil);
     m.def("poll_two_fds_idle", &poll_two_fds_idle);
     m.def("shm_ring_bytes", &shm_ring_bytes);
     m.def("shm_ring_state", &shm_ring_state);

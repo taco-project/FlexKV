@@ -50,7 +50,7 @@ private:
   CRadixNode *swa_lru_next = nullptr;
   bool on_swa_lru = false;
 
-  std::deque<int64_t> block_hashes;
+  std::deque<HashType> block_hashes;
   std::deque<int64_t> physical_blocks;
   std::unordered_map<HashType, CRadixNode *> children;
   std::deque<uint32_t> *block_node_ids;
@@ -205,7 +205,7 @@ public:
 
   int get_num_children() { return children.size(); }
 
-  std::deque<int64_t> &get_block_hashes() { return block_hashes; }
+  std::deque<HashType> &get_block_hashes() { return block_hashes; }
 
   std::deque<int64_t> &get_physical_blocks() { return physical_blocks; }
 
@@ -360,12 +360,12 @@ protected:
   // Shared by evict() and evict_swa().
   CRadixNode *detach_leaf_collect(CRadixNode *node,
                                   std::vector<int64_t> &out_blocks,
-                                  std::vector<int64_t> *out_hashes);
+                                  std::vector<HashType> *out_hashes);
 
   // Reclaim consecutive aborted leaves and, with SWA, ready tombstones.
   CRadixNode *cascade_delete_leaves(CRadixNode *parent,
                                     std::vector<int64_t> &out_blocks,
-                                    std::vector<int64_t> *out_hashes,
+                                    std::vector<HashType> *out_hashes,
                                     bool swa_enabled);
 
   // Validate a caller-supplied match anchor before any split, allocation, or

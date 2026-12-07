@@ -633,4 +633,4 @@ def test_main_thread_uses_nogil_hash_for_long_sequences(monkeypatch):
     tokens = np.arange(4096, dtype=np.int64)
     hashes = hash_utils.gen_hashes(tokens, 16)
     assert called == [4096]
-    assert hashes.shape == (256,)
+    assert hashes.shape == (256, 2)

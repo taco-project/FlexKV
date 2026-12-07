@@ -16,8 +16,16 @@ namespace flexkv {
 // _has_hashes branch Returns std::nullopt if block_id is out of bounds (like
 // Python returning None) If has_hashes is true, reads from block_hashes_ptr;
 // otherwise computes from token_ids
+static inline const HashType *block_hashes_as_ptr(const torch::Tensor &t,
+                                                  int num_blocks) {
+  TORCH_CHECK(t.is_contiguous(), "block_hashes must be contiguous");
+  TORCH_CHECK(t.nbytes() >= static_cast<size_t>(num_blocks) * sizeof(HashType),
+              "block_hashes buffer too small for 128-bit hashes");
+  return reinterpret_cast<const HashType *>(t.data_ptr());
+}
+
 static std::optional<HashType>
-get_hash_safe(int64_t *block_hashes_ptr,
+get_hash_safe(const HashType *block_hashes_ptr,
               int64_t *token_ids_ptr, // Can be nullptr if has_hashes is true
               int block_id, int num_blocks, bool has_hashes,
               int tokens_per_block) {
@@ -28,7 +36,7 @@ get_hash_safe(int64_t *block_hashes_ptr,
   if (has_hashes) {
     // Read from pre-computed block_hashes (matching Python: if
     // self._has_hashes)
-    return HashType(block_hashes_ptr[block_id]);
+    return block_hashes_ptr[block_id];
   } else {
     // Compute hash from token_ids (matching Python:
     // hash_array(self.token_ids[...]))
@@ -285,7 +293,7 @@ void CRadixTreeIndex::validate_insert_target(
   }
 
   const int node_size = last_node->size();
-  auto *block_hashes_ptr = block_hashes.data_ptr<int64_t>();
+  const auto *block_hashes_ptr = block_hashes_as_ptr(block_hashes, num_blocks);
   if (is_root(last_node)) {
     if (last_node_matched_length != 0 || num_matched_blocks != 0) {
       throw std::runtime_error(stale_match_error);
@@ -306,15 +314,13 @@ void CRadixTreeIndex::validate_insert_target(
       throw std::runtime_error(stale_match_error);
     }
     for (int i = 0; i < last_node_matched_length; ++i) {
-      if (last_node->get_hash(i) !=
-          HashType(block_hashes_ptr[matched_start + i])) {
+      if (last_node->get_hash(i) != block_hashes_ptr[matched_start + i]) {
         throw std::runtime_error(stale_match_error);
       }
     }
   }
 
-  const HashType target_hash =
-      HashType(block_hashes_ptr[num_matched_blocks]);
+  const HashType target_hash = block_hashes_ptr[num_matched_blocks];
   if (last_node_matched_length < node_size) {
     // A valid partial match diverges at the split point. Equality means the
     // supplied match result no longer describes this node.
@@ -370,7 +376,7 @@ CRadixNode *CRadixTreeIndex::insert(torch::Tensor &physical_block_ids,
   auto &new_block_hashes = new_node->get_block_hashes();
   auto &new_physical_blocks = new_node->get_physical_blocks();
 
-  auto block_hashes_ptr = block_hashes.data_ptr<int64_t>();
+  const auto *block_hashes_ptr = block_hashes_as_ptr(block_hashes, num_blocks);
   auto physical_block_ids_ptr = physical_block_ids.data_ptr<int64_t>();
   for (auto i = 0; i + num_matched_blocks < num_insert_blocks; i++) {
     new_block_hashes.insert(new_block_hashes.end(),
@@ -463,7 +469,7 @@ void CRadixTreeIndex::delete_subtree(CRadixNode *root,
 CRadixNode *
 CRadixTreeIndex::detach_leaf_collect(CRadixNode *node,
                                      std::vector<int64_t> &out_blocks,
-                                     std::vector<int64_t> *out_hashes) {
+                                     std::vector<HashType> *out_hashes) {
   assert(node->is_leaf() && node->get_lock_cnt() == 0 &&
          node->get_path_lock_cnt() == 0 && node->get_swa_lock_ref() == 0);
   auto parent = node->get_parent();
@@ -492,7 +498,7 @@ CRadixTreeIndex::detach_leaf_collect(CRadixNode *node,
 
 CRadixNode *CRadixTreeIndex::cascade_delete_leaves(
     CRadixNode *parent, std::vector<int64_t> &out_blocks,
-    std::vector<int64_t> *out_hashes, bool swa_enabled) {
+    std::vector<HashType> *out_hashes, bool swa_enabled) {
   while (parent != nullptr && !is_root(parent) && parent->is_leaf() &&
          !parent->in_use() &&
          (parent->aborted ||
@@ -539,7 +545,7 @@ int CRadixTreeIndex::evict(torch::Tensor &evicted_blocks, int num_evicted) {
   auto options = torch::TensorOptions()
                      .dtype(torch::kInt64)
                      .device(evicted_blocks.device());
-  torch::Tensor dummy_hashes = torch::empty({num_evicted}, options);
+  torch::Tensor dummy_hashes = torch::empty({num_evicted, 2}, options);
   return evict(evicted_blocks, dummy_hashes, num_evicted);
 }
 
@@ -549,7 +555,7 @@ int CRadixTreeIndex::evict(torch::Tensor &evicted_blocks,
   // A whole SWA leaf and its tombstone ancestors can exceed num_evicted.
   // Accumulate all blocks/hashes, then resize the output tensors as in evict_swa().
   std::vector<int64_t> freed_blocks;
-  std::vector<int64_t> freed_hashes;
+  std::vector<HashType> freed_hashes;
   if (num_evicted > 0) {
     const bool prioritize_aborted = aborted_node_count_ > 0;
     struct Candidate {
@@ -606,10 +612,10 @@ int CRadixTreeIndex::evict(torch::Tensor &evicted_blocks,
   // Publish all freed blocks/hashes into the (resized) output tensors.
   int n = static_cast<int>(freed_blocks.size());
   evicted_blocks.resize_({n});
-  evicted_block_hashes.resize_({n});
+  evicted_block_hashes.resize_({n, 2});
   if (n > 0) {
     auto *blk = evicted_blocks.data_ptr<int64_t>();
-    auto *hsh = evicted_block_hashes.data_ptr<int64_t>();
+    auto *hsh = reinterpret_cast<HashType *>(evicted_block_hashes.data_ptr());
     for (int i = 0; i < n; ++i) {
       blk[i] = freed_blocks[i];
       hsh[i] = freed_hashes[i];
@@ -744,7 +750,7 @@ CRadixTreeIndex::match_prefix(torch::Tensor &block_hashes, int num_blocks,
       torch::empty({num_blocks}, torch::dtype(torch::kInt64));
   auto *pb_out = physical_blocks_tensor.data_ptr<int64_t>();
   int64_t pb_write = 0;
-  auto block_hashes_ptr = block_hashes.data_ptr<int64_t>();
+  const auto *block_hashes_ptr = block_hashes_as_ptr(block_hashes, num_blocks);
   HashType child_hash;
 
   // In C++ version, block_hashes is always pre-computed (has_hashes = true)
@@ -767,7 +773,7 @@ CRadixTreeIndex::match_prefix(torch::Tensor &block_hashes, int num_blocks,
       auto &dq = current_node->get_physical_blocks();
       for (int i = 0; i < cmp_len; ++i) {
         if (current_node->get_hash(i) ==
-            HashType(block_hashes_ptr[prefix_blocks_num + i])) {
+            block_hashes_ptr[prefix_blocks_num + i]) {
           pb_out[pb_write++] = dq[i];
           matched_length++;
         } else {

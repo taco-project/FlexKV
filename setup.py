@@ -454,6 +454,8 @@ if enable_cfs:
     extra_compile_args.append("-DFLEXKV_ENABLE_CFS")
 if not IS_ROCM_BUILD:
     extra_compile_args.append("-DCUDA_AVAILABLE")
+if os.uname().machine.lower() in ("x86_64", "amd64"):
+    extra_compile_args.append("-mavx2")
 
 nvcc_compile_args = ["-O3"]
 if IS_ROCM_BUILD:
