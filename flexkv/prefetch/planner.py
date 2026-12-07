@@ -9,7 +9,9 @@ from __future__ import annotations
 from concurrent.futures import Future, ThreadPoolExecutor
 from copy import copy
 from dataclasses import dataclass, field, replace
+import os
 import threading
+from types import SimpleNamespace
 from typing import Any, Optional, Tuple, TYPE_CHECKING
 
 import numpy as np
@@ -82,11 +84,13 @@ class MooncakeChunkPlanner:
         self.swa_slot_bytes = budget.swa_slot_bytes
         self.max_pinned_bytes = budget.byte_limit
         self.pinned_bytes = 0
+        self._init_query_workers()
+
+    def _init_query_workers(self) -> None:
         self.executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="flexkv-prefetch-query"
         )
         self._query_client = None
-        import os
         self._bootstrap_workers = int(os.getenv("FLEXKV_PREFETCH_BOOTSTRAP_QUERY_WORKERS", "1"))
         if not 1 <= self._bootstrap_workers <= 8:
             raise ValueError("FLEXKV_PREFETCH_BOOTSTRAP_QUERY_WORKERS must be in [1, 8]")
@@ -94,9 +98,12 @@ class MooncakeChunkPlanner:
             max_workers=self._bootstrap_workers, thread_name_prefix="flexkv-bootstrap-query"
         )
         self._bootstrap_query_client = None
-        self._bootstrap_client_local = threading.local()
-        self._bootstrap_clients = []
-        self._bootstrap_clients_lock = threading.Lock()
+        self._query_lane = SimpleNamespace()
+        self._bootstrap_lanes = {}
+        self._query_state_lock = threading.Lock()
+        self._client_setup_guard = threading.Lock()
+        self._fallback_client = None
+        self._queries_closing = False
 
     def begin(self, tokens, namespace, client_id, options, *, prepared_prefix=None,
               bootstrap_query=None):
@@ -234,13 +241,42 @@ class MooncakeChunkPlanner:
         context.sequence = sequence
         return int(blocks) * self.block_size
 
+    def _setup_fallback_client(self):
+        from flexkv.external.mooncake_store_utils import (
+            MooncakeStoreClient, MooncakeStoreConfig, close_client_bounded_metadata_rpc,
+        )
+
+        # Setup runs on a bounded daemon lane. A late result is shared by all
+        # workers, even when the caller that initiated setup already timed out.
+        with self._client_setup_guard:
+            if self._queries_closing:
+                return None
+            if self._fallback_client is None:
+                config = MooncakeStoreConfig.from_file(
+                    self.engine.cache_config, override_global_segment_size=0
+                )
+                client = MooncakeStoreClient(config, query_only=True)
+                # Shutdown can fence publication without waiting for native setup.
+                with self._query_state_lock:
+                    if not self._queries_closing:
+                        self._fallback_client = client
+                        return client
+                close_client_bounded_metadata_rpc(client)
+                return None
+            return self._fallback_client
+
+    def _query_lane_owner(self, bootstrap):
+        if not bootstrap:
+            return self._query_lane
+        with self._query_state_lock:
+            if self._queries_closing:
+                return None
+            return self._bootstrap_lanes.setdefault(threading.current_thread(), SimpleNamespace())
+
     def _query(self, context: PrefetchContext) -> Tuple[Optional[SequenceMeta], int]:
-        # Hashing and network queries occur without the radix lock. The query
-        # client belongs exclusively to this executor, not foreground GET/PUT.
         from flexkv.external.mooncake_store_keys import PoolKind
         from flexkv.external.mooncake_store_utils import (
-            MooncakeStoreClient,
-            MooncakeStoreConfig,
+            MooncakeStoreCacheEngine, run_client_bounded_metadata_rpc,
         )
 
         if context.cancel_query.is_set():
@@ -254,71 +290,33 @@ class MooncakeChunkPlanner:
         if sequence is None:
             sequence = SequenceMeta(context.tokens, self.block_size, context.namespace)
         remote = self.cache.remote_cache_engine
-        from flexkv.external.mooncake_store_utils import run_client_bounded_metadata_rpc
-
         rpc_timeout_s = getattr(remote, "_metadata_timeout_s", None)
-        parallel_bootstrap = context.bootstrap and self._bootstrap_workers > 1
-        client = (getattr(self._bootstrap_client_local, "client", None)
-                  if parallel_bootstrap else
-                  self._bootstrap_query_client if context.bootstrap else self._query_client)
+        lane_owner = self._query_lane_owner(context.bootstrap)
+        if lane_owner is None or self._queries_closing:
+            context.confirmed_cover_tokens = 0
+            context.checkpoints = ()
+            return sequence, 0
+        client = self._bootstrap_query_client if context.bootstrap else self._query_client
         if client is None:
-            setup_guards = getattr(self, "_client_setup_guards", None)
-            if setup_guards is None:
-                setup_guards = self._client_setup_guards = {}
-            guard_key = (
-                ("boot_tls", threading.get_ident())
-                if parallel_bootstrap
-                else ("boot" if context.bootstrap else "query")
-            )
-            with self._bootstrap_clients_lock:
-                setup_guard = setup_guards.get(guard_key)
-                if setup_guard is None:
-                    setup_guard = type("_SetupGuard", (), {"client": None})()
-                    setup_guards[guard_key] = setup_guard
-                ready_client = getattr(setup_guard, "client", None)
-            if ready_client is not None:
-                client = ready_client
+            if isinstance(remote, MooncakeStoreCacheEngine):
+                client = remote.get_query_client()
             else:
-                config = MooncakeStoreConfig.from_file(
-                    self.engine.cache_config, override_global_segment_size=0
-                )
-
-                def _init_client(guard=setup_guard, cfg=config):
-                    created_client = MooncakeStoreClient(cfg, query_only=True)
-                    with self._bootstrap_clients_lock:
-                        guard.client = created_client
-                    return created_client
-
-                ok_init, created = run_client_bounded_metadata_rpc(
-                    setup_guard,
-                    _init_client,
-                    timeout_s=rpc_timeout_s,
-                )
-                with self._bootstrap_clients_lock:
-                    adopted = (
-                        created
-                        if (ok_init and created is not None)
-                        else getattr(setup_guard, "client", None)
+                client = getattr(remote, "mooncake_store_client", None)
+                if client is None:
+                    client = self._fallback_client
+                if client is None:
+                    _, client = run_client_bounded_metadata_rpc(
+                        lane_owner, self._setup_fallback_client, timeout_s=rpc_timeout_s,
                     )
-                if adopted is None:
-                    context.confirmed_cover_tokens = 0
-                    context.checkpoints = ()
-                    return sequence, 0
-                client = adopted
-            if parallel_bootstrap:
-                with self._bootstrap_clients_lock:
-                    if client not in self._bootstrap_clients:
-                        self._bootstrap_clients.append(client)
-                self._bootstrap_client_local.client = client
-            elif context.bootstrap:
-                self._bootstrap_query_client = client
-            else:
-                self._query_client = client
+        if client is None:
+            context.confirmed_cover_tokens = 0
+            context.checkpoints = ()
+            return sequence, 0
         matched = 0
         checkpoints = []
         first_uncertain_block: Optional[int] = None
         for begin in range(0, sequence.num_blocks, 256):
-            if context.cancel_query.is_set():
+            if self._queries_closing or context.cancel_query.is_set():
                 if first_uncertain_block is None:
                     first_uncertain_block = matched
                 break
@@ -331,7 +329,8 @@ class MooncakeChunkPlanner:
                     remote._build_pool_key(str(h), PoolKind.SWA) for h in hashes
                 ]
                 ok, exists = run_client_bounded_metadata_rpc(
-                    client, client.batch_exists_impl, keys + swa_keys, timeout_s=rpc_timeout_s
+                    client, client.batch_exists_impl, keys + swa_keys,
+                    timeout_s=rpc_timeout_s, lane_owner=lane_owner,
                 )
                 if not ok or exists is None:
                     if first_uncertain_block is None:
@@ -358,7 +357,8 @@ class MooncakeChunkPlanner:
             else:
                 if hasattr(client, "batch_exists_impl"):
                     ok, exists = run_client_bounded_metadata_rpc(
-                        client, client.batch_exists_impl, keys, timeout_s=rpc_timeout_s
+                        client, client.batch_exists_impl, keys,
+                        timeout_s=rpc_timeout_s, lane_owner=lane_owner,
                     )
                     if not ok or exists is None:
                         if first_uncertain_block is None:
@@ -374,7 +374,8 @@ class MooncakeChunkPlanner:
                         stop_status = int(exists[count])
                 else:
                     ok, count_raw = run_client_bounded_metadata_rpc(
-                        client, client.batch_exists, keys, timeout_s=rpc_timeout_s
+                        client, client.batch_exists, keys,
+                        timeout_s=rpc_timeout_s, lane_owner=lane_owner,
                     )
                     if not ok or count_raw is None:
                         if first_uncertain_block is None:
@@ -691,23 +692,18 @@ class MooncakeChunkPlanner:
         context.future.cancel()
 
     def shutdown(self) -> None:
+        from contextlib import nullcontext
         from flexkv.external.mooncake_store_utils import close_client_bounded_metadata_rpc
 
-        for client in (self._query_client, self._bootstrap_query_client):
-            if client is not None:
-                close_client_bounded_metadata_rpc(client)
-        with self._bootstrap_clients_lock:
-            bootstrap_clients = list(self._bootstrap_clients)
-            self._bootstrap_clients.clear()
-            setup_guards = list(getattr(self, "_client_setup_guards", {}).values())
-            if hasattr(self, "_client_setup_guards"):
-                self._client_setup_guards.clear()
-        for guard in setup_guards:
-            close_client_bounded_metadata_rpc(guard)
-            late_client = getattr(guard, "client", None)
-            if late_client is not None:
-                close_client_bounded_metadata_rpc(late_client)
-        for client in bootstrap_clients:
-            close_client_bounded_metadata_rpc(client)
-        self._bootstrap_executor.shutdown(wait=True, cancel_futures=True)
-        self.executor.shutdown(wait=True, cancel_futures=True)
+        with getattr(self, "_query_state_lock", nullcontext()):
+            self._queries_closing = True
+            owners = [getattr(self, "_query_lane", None), getattr(self, "_fallback_client", None)]
+            lanes = getattr(self, "_bootstrap_lanes", {})
+            owners.extend(lanes.values())
+            lanes.clear()
+        for owner in owners:
+            if owner is not None:
+                close_client_bounded_metadata_rpc(owner)
+        for executor in (getattr(self, "_bootstrap_executor", None), getattr(self, "executor", None)):
+            if executor is not None:
+                executor.shutdown(wait=True, cancel_futures=True)

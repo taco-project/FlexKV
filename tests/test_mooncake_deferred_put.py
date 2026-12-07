@@ -615,4 +615,3 @@ def test_repeated_publish_failures_reclaim_full_l2_pool_capacity(
     assert engine.mempool.num_free_blocks == 32
     allocated = engine.take(32)
     assert len(allocated) == 32
-

@@ -475,9 +475,9 @@ def test_shared_rw_worker_preserves_get_before_put_block_order():
         if ttype == TransferType.REMOTE2H:
             time.sleep(0.02)
             page["val"] = "loaded"
-            return [True]
+            return [True], True
         observed_put_vals.append(page["val"])
-        return [True]
+        return [True], False
 
     worker._transfer_impl = _transfer_impl
 
@@ -544,17 +544,6 @@ def test_negative_metadata_error_codes_never_trigger_remote_put(monkeypatch):
 
     client = MooncakeStoreClient(MooncakeStoreConfig())
 
-    # Case A: [-1, -1] -> zero keys written, returns [False, False].
-    client._store = _MockStore([-1, -1])
-    assert client.batch_put(["k0", "k1"], [10, 20], [8, 8]) == [False, False]
-    assert put_calls == []
-
-    # Case B: Mixed [1, -1, 0] -> ONLY "k2" (status 0) is sent to batch_put_from!
-    client._store = _MockStore([1, -1, 0])
-    assert client.batch_put(["k0", "k1", "k2"], [10, 20, 30], [8, 8, 8]) == [True, False, True]
-    assert put_calls == [(["k2"], [30], [8])]
-
-    # Case C: MooncakeStoreCacheEngine.match + GlobalCacheEngine._put_impl_global on [-1, -1] & [1, -1, 0].
     engine = object.__new__(MooncakeStoreCacheEngine)
     engine.tokens_per_block = 1
     engine.pp_rank = 0
@@ -564,31 +553,45 @@ def test_negative_metadata_error_codes_never_trigger_remote_put(monkeypatch):
     engine.total_layers = 0
     engine._swa_enabled = False
     engine._metadata_timeout_s = 0.2
-    engine._meta_closing = False
+    engine._init_metadata_lanes()
     engine.mooncake_store_client = client
 
-    seq2 = SequenceMeta(np.asarray([1, 2], dtype=np.int64), tokens_per_block=1)
-    client._store = _MockStore([-1, -1])
-    res_err = engine.match(seq2)
-    assert res_err.num_matched_blocks == 0
-    assert res_err.remote_unavailable is True
+    try:
+        # Case A: [-1, -1] -> zero keys written, returns [False, False].
+        client._store = _MockStore([-1, -1])
+        assert client.batch_put(["k0", "k1"], [10, 20], [8, 8]) == [False, False]
+        assert put_calls == []
 
-    manager = _make_manager(max_inflight_put_cpu_ratio=1.0)
-    manager.remote_cache_engine = engine
-    manager.cache_engines[DeviceType.REMOTE] = engine
-    g_err, _, cb_err, _, _ = _put(manager, 1, [1, 2])
-    assert len(_ops_of_type(g_err, TransferType.H2REMOTE)) == 0
-    cb_err()
+        # Case B: Mixed [1, -1, 0] -> ONLY "k2" (status 0) is sent to batch_put_from!
+        client._store = _MockStore([1, -1, 0])
+        assert client.batch_put(["k0", "k1", "k2"], [10, 20, 30], [8, 8, 8]) == [True, False, True]
+        assert put_calls == [(["k2"], [30], [8])]
 
-    # Mixed [1, -1, 0] in GlobalCacheEngine.put: ONLY block index 2 (token 30) is in H2REMOTE!
-    client._store = _MockStore([1, -1, 0])
-    g_mix, _, cb_mix, _, _ = _put(manager, 2, [10, 20, 30], gpu_start=200)
-    h2r_ops = _ops_of_type(g_mix, TransferType.H2REMOTE)
-    assert len(h2r_ops) == 1
-    seq3 = SequenceMeta(np.asarray([10, 20, 30], dtype=np.int64), tokens_per_block=1)
-    np.testing.assert_array_equal(h2r_ops[0].mooncake_store_block_hashes, seq3.block_hashes[[2]])
-    cb_mix()
-    engine.stop()
+        # Case C: MooncakeStoreCacheEngine.match + GlobalCacheEngine._put_impl_global on [-1, -1] & [1, -1, 0].
+        seq2 = SequenceMeta(np.asarray([1, 2], dtype=np.int64), tokens_per_block=1)
+        client._store = _MockStore([-1, -1])
+        res_err = engine.match(seq2)
+        assert res_err.num_matched_blocks == 0
+        assert res_err.remote_unavailable is True
+
+        manager = _make_manager(max_inflight_put_cpu_ratio=1.0)
+        manager.remote_cache_engine = engine
+        manager.cache_engines[DeviceType.REMOTE] = engine
+        g_err, _, cb_err, _, _ = _put(manager, 1, [1, 2])
+        assert len(_ops_of_type(g_err, TransferType.H2REMOTE)) == 0
+        cb_err()
+
+        # Mixed [1, -1, 0] in GlobalCacheEngine.put: ONLY block index 2 (token 30) is in H2REMOTE!
+        client._store = _MockStore([1, -1, 0])
+        g_mix, _, cb_mix, _, _ = _put(manager, 2, [10, 20, 30], gpu_start=200)
+        h2r_ops = _ops_of_type(g_mix, TransferType.H2REMOTE)
+        assert len(h2r_ops) == 1
+        seq3 = SequenceMeta(np.asarray([10, 20, 30], dtype=np.int64), tokens_per_block=1)
+        np.testing.assert_array_equal(h2r_ops[0].mooncake_store_block_hashes, seq3.block_hashes[[2]])
+        cb_mix()
+    finally:
+        engine.stop()
+        client.close_metadata_rpc_guard()
 
 
 # ---------------------------------------------------------------------------
@@ -695,15 +698,10 @@ def test_chunk_planner_query_bounds_hung_metadata_rpc_and_recovers(bootstrap, sw
     planner.swa_slot_bytes = 64 if swa_aware else 0
     planner.max_pinned_bytes = 4096
     planner.pinned_bytes = 0
-    planner.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="test-pq")
-    planner._bootstrap_workers = 1
-    planner._bootstrap_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="test-bq")
+    planner._init_query_workers()
     query_client = _HungQueryClient()
     planner._query_client = query_client
     planner._bootstrap_query_client = query_client
-    planner._bootstrap_client_local = threading.local()
-    planner._bootstrap_clients = []
-    planner._bootstrap_clients_lock = threading.Lock()
     planner.cache = SimpleNamespace(
         _cache_tree_lock=threading.RLock(),
         swa_op_constructor=SimpleNamespace(enabled=swa_aware),
@@ -992,8 +990,7 @@ def test_mixed_peer_initial_hang_bounds_suspect_probes_and_unblocks_healthy_peer
         a_probe_idx = next(i for i, ks in enumerate(sdk_call_log) if ks == ["A_1"])
     assert c_idx < a_probe_idx, f"Healthy peer C must run before suspect peer A: {sdk_call_log}"
 
-    # 3. Concurrent follow-ups [A_k, B_k] while A_1 probe is wedged must NOT send more probes to A,
-    #    and must succeed on healthy Peer B and clear B from _suspect_peers!
+    # Follow-ups can read B, but the mixed call still implicates B until it drains.
     assert c.batch_get(["A_2", "B_2"], [5, 6], [64, 64]) == [False, True]
     assert c.batch_get(["A_3", "B_3"], [7, 8], [64, 64]) == [False, True]
 
@@ -1001,12 +998,15 @@ def test_mixed_peer_initial_hang_bounds_suspect_probes_and_unblocks_healthy_peer
         a_calls = [ks for ks in sdk_call_log if any(k.startswith("A") for k in ks)]
     # Only the initial mixed batch [A_0, B_0] and 1 single-peer disambiguation probe [A_1] ever hit A!
     assert len(a_calls) == 2, f"Expected at most 2 calls touching A, got {a_calls}"
-    assert "10.0.0.2" not in c._suspect_peers
+    assert "10.0.0.2" in c._suspect_peers
     assert "10.0.0.1" in c._quarantined_peers
 
     release_a.set()
     t_mixed.join(timeout=1.0)
     t_probe.join(timeout=1.0)
+    assert not t_mixed.is_alive() and not t_probe.is_alive()
+    assert c.batch_get(["B_after_drain"], [9], [64]) == [True]
+    assert "10.0.0.2" not in c._suspect_peers
     assert not c._suspect_probing_peers
     c.shutdown_get_workers()
 
@@ -1122,15 +1122,7 @@ def test_planner_adopts_late_completed_metadata_client_after_init_timeout(monkey
     planner.block_size = 16
     planner.cache = SimpleNamespace(remote_cache_engine=remote_stub)
     planner.engine = SimpleNamespace(cache_config=SimpleNamespace())
-    planner._bootstrap_workers = 1
-    planner._bootstrap_client_local = threading.local()
-    planner._bootstrap_clients_lock = threading.Lock()
-    planner._bootstrap_clients = []
-    planner._bootstrap_query_client = None
-    planner._query_client = None
-    planner._client_setup_guards = {}
-    planner._bootstrap_executor = SimpleNamespace(shutdown=lambda **_kw: None)
-    planner.executor = SimpleNamespace(shutdown=lambda **_kw: None)
+    planner._init_query_workers()
 
     def _make_ctx():
         ctx = object.__new__(PrefetchContext)

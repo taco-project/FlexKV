@@ -32,6 +32,8 @@ class CompletedOp:
     # constructor-compatible with existing producers/consumers.
     failed: bool = False
     native_bw_bps: float = 0.0
+    # The read returned at least one cache miss without a transport error.
+    clean_cache_miss: bool = False
 
     def is_graph_completed(self) -> bool:
         return self.op_id == -1 and not self.failed
@@ -170,6 +172,7 @@ class TransferOp:
     mooncake_store_swa_block_hashes: Optional[List[str]] = None
     # Filled by the scheduler as partial-capable worker completions arrive.
     block_results: Optional[Tuple[bool, ...]] = field(default=None, init=False)
+    clean_cache_miss: bool = field(default=False, init=False)
 
     def __post_init__(self) -> None:
         if self.transfer_type != TransferType.VIRTUAL and \

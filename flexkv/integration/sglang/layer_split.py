@@ -7,6 +7,8 @@ from typing import Any, List
 
 import torch
 
+from flexkv.integration.sglang.weights_identity import draft_cache_identity
+
 from flexkv.common.config import GLOBAL_CONFIG_FROM_ENV, LayerGroupSpec
 from flexkv.common.storage import KVCacheLayout, KVCacheLayoutType
 from flexkv.common.debug import flexkv_logger
@@ -107,7 +109,7 @@ def build_layer_split_registration(pool, rank_info, cache_config, page_size):
             LayerGroupSpec(
                 num_layers=len(ids),
                 num_kv_heads=1,
-                head_size=expected_tail[-1],
+                head_size=expected_tail[len(expected_tail) - 1],
                 layer_indices=ids,
                 dtype=sample.dtype,
                 compress_ratio=ratio,
@@ -121,7 +123,7 @@ def build_layer_split_registration(pool, rank_info, cache_config, page_size):
                 num_block=rows // tpb,
                 tokens_per_block=tpb,
                 num_head=1,
-                head_size=expected_tail[-1],
+                head_size=expected_tail[len(expected_tail) - 1],
                 kv_dim=1,
                 num_kv_heads=1,
             )
@@ -164,7 +166,7 @@ def append_layer_split_drafts(registration, target_pool, draft_pools, rank_info,
     def append(tensor, ids, *, page, ratio):
         if not tensor.is_contiguous() or tensor.device != target_device or tensor.shape[0] % page:
             raise ValueError("Draft replica must have contiguous page-aligned rows on the target device")
-        width = tensor.shape[-1]
+        width = tensor.shape[tensor.ndim - 1]
         layout = KVCacheLayout(
             type=KVCacheLayoutType.LAYERFIRST,
             num_layer=cp,
@@ -246,7 +248,7 @@ def append_layer_split_drafts(registration, target_pool, draft_pools, rank_info,
     description = dict(
         version=1,
         kind="cp-draft-replicas",
-        identity=identity,
+        identity=draft_cache_identity(identity),
         target_layers=target_layers,
         cp=cp,
         owner_ranks=owners,

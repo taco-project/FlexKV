@@ -71,6 +71,7 @@ def load_control_plane():
         with patch.object(ctypes, "CDLL", load_library):
             import_module("flexkv.integration.sglang.connector")
             import_module("flexkv.prefetch.planner")
+            import_module("flexkv.kvtask")
         # Some CPU tests inspect the package attribute to skip native variants.
         # Keep importlib.import_module("flexkv.c_ext") gated on a real build.
         import_module("flexkv").c_ext = shim

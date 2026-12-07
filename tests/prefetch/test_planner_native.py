@@ -1024,3 +1024,59 @@ def test_tokenizer_shorter_swa_retry_uses_last_covered_checkpoint(swa_env):
         retry = env.planner.begin(env.tokens[:size], None, 0, options, prepared_prefix=prefix)
         assert retry.future.result(timeout=2)[1] == expected
         assert all(end <= size for end in retry.checkpoints)
+
+
+def test_closed_bootstrap_query_cannot_cache_a_zero_hit(env, monkeypatch):
+    planner = env.planner
+    prefix = PreparedPrefix(env.tokens, 4, None, cache_remote=True)
+    query = planner._query
+
+    def query_during_close(context):
+        # A context may already carry checkpoints from an earlier observation.
+        context.checkpoints = (4,)
+        planner._queries_closing = True
+        return query(context)
+
+    monkeypatch.setattr(planner, "_query", query_during_close)
+    context = planner.begin(env.tokens, None, 0, PrefetchOptions(),
+                            prepared_prefix=prefix, bootstrap_query=BootstrapQuery(2))
+    sequence, blocks = context.future.result(timeout=1)
+    assert sequence is not None and blocks == 0
+    assert context.confirmed_cover_tokens == 0 and context.checkpoints == ()
+    assert prefix.remote_observation is None
+
+
+def test_shutdown_during_fallback_setup_discards_and_closes_late_client(env, monkeypatch):
+    from flexkv.external import mooncake_store_utils as mc
+
+    entered, release = threading.Event(), threading.Event()
+    client = NS()
+    planner = env.planner
+    planner._query_client = None
+    planner.cache.remote_cache_engine._metadata_timeout_s = 0
+
+    def setup(config, query_only):
+        assert query_only
+        entered.set()
+        assert release.wait(5)
+        return client
+
+    monkeypatch.setattr(mc.MooncakeStoreConfig, "from_file", lambda *a, **kw: None)
+    monkeypatch.setattr(mc, "MooncakeStoreClient", setup)
+    prefix = PreparedPrefix(env.tokens, 4, None, cache_remote=True)
+    context = planner.begin(env.tokens, None, 0, PrefetchOptions(),
+                            prepared_prefix=prefix, bootstrap_query=BootstrapQuery(2))
+    try:
+        assert entered.wait(1)
+        owner = next(iter(planner._bootstrap_lanes.values()))
+        planner.shutdown()
+        sequence, blocks = context.future.result(timeout=1)
+        assert sequence is not None and blocks == 0
+        assert context.confirmed_cover_tokens == 0 and context.checkpoints == ()
+        assert prefix.remote_observation is None
+    finally:
+        release.set()
+    owner._bounded_rpc_lane.thread.join(timeout=1)
+    assert not owner._bounded_rpc_lane.thread.is_alive()
+    assert planner._fallback_client is None
+    assert client._bounded_rpc_lane.closing

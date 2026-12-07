@@ -19,9 +19,6 @@ from flexkv.common.storage import KVCacheLayoutType
 from flexkv.common.transfer import DeviceType
 from flexkv.integration.config import _is_sglang_dsv4
 from flexkv.integration.sglang.connector import FlexKVConnector
-from flexkv.kvtask import KVTaskEngine
-from flexkv.storage.storage_engine import StorageEngine
-from flexkv.transfer_manager import TransferManager
 from test_dsv41_layer_groups import _connector_for_resolve, _FakePool
 
 
@@ -91,6 +88,11 @@ def test_internal_enum_zero_preserved():
 
 @pytest.mark.parametrize("size_before_registration", [True, False])
 def test_transfer_storage_uses_finalized_counts_or_sizes_late_groups(monkeypatch, size_before_registration):
+    pytest.importorskip("flexkv.c_ext", reason="storage sizing uses the native cache engine")
+    from flexkv.kvtask import KVTaskEngine
+    from flexkv.storage.storage_engine import StorageEngine
+    from flexkv.transfer_manager import TransferManager
+
     monkeypatch.setattr(GLOBAL_CONFIG_FROM_ENV, "cpu_layout_type", KVCacheLayoutType.BLOCKFIRST)
     monkeypatch.setattr(GLOBAL_CONFIG_FROM_ENV, "kv_shared_across_ranks_mode", "sharded")
     monkeypatch.delenv("FLEXKV_USE_MOONCAKE_STORE_BACKEND", raising=False)

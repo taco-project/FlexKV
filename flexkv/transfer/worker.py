@@ -10,8 +10,9 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from functools import partial
 from torch.multiprocessing import Queue as MPQueue, Pipe as MPPipe
-from multiprocessing.connection import Connection
+from multiprocessing.connection import Connection, wait as wait_connections
 from threading import Thread
 from typing import List, Any, Dict, Union, Optional, Tuple, Set
 
@@ -42,6 +43,7 @@ from flexkv.common.transfer import TransferOp, TransferType, PartitionBlockType
 from flexkv.common.transfer import get_nvtx_range_color, LayerwiseTransferOp
 from flexkv.common.config import (
     CacheConfig, GLOBAL_CONFIG_FROM_ENV, MooncakeTransferEngineConfig, LayerGroupSpec,
+    isolate_remote_worker_faults,
 )
 from flexkv.storage.allocator import HugePageTensorHandle, materialize_worker_tensor
 from flexkv.transfer.host_buffer import (
@@ -328,6 +330,52 @@ except ImportError:
 _undrained_host_regions: List[List[Tuple[torch.Tensor, str]]] = []
 
 
+class _RemoteWorkerReady:
+    """One child writes a ready byte and closes its end before MR teardown."""
+
+    def __init__(self, conn, process):
+        self.conn = conn
+        self.process = process
+        self.ready = False
+
+    def wait(self, timeout, stop_fd=None):
+        if self.ready:
+            return True
+        handles = [self.conn, self.process.sentinel]
+        if stop_fd is not None:
+            handles.append(stop_fd)
+        readable = wait_connections(handles, timeout)
+        if self.process.sentinel in readable or stop_fd in readable:
+            return False
+        if self.conn in readable:
+            if os.read(self.conn.fileno(), 1) != b"R":
+                raise EOFError("Mooncake worker closed its ready pipe during initialization")
+            self.ready = True
+        return self.ready
+
+    def wait_for_cleanup(self, timeout):
+        # During startup rollback the ready byte may still be in the pipe.
+        deadline = time.monotonic() + timeout
+        while True:
+            readable = wait_connections([self.conn, self.process.sentinel],
+                                        max(0.0, deadline - time.monotonic()))
+            if self.process.sentinel in readable:
+                return True
+            if self.conn not in readable:
+                return False
+            if not os.read(self.conn.fileno(), 1):
+                return True
+
+
+def remote_failure_result(op_id, transfer_type, swa_hashes, block_count):
+    """Called only for an unsent op or after its worker's process exit."""
+    # A failed PUT can still publish the local D2H result. A keyed SWA GET
+    # reports explicit misses so the cache can discard the SWA destination.
+    if transfer_type == TransferType.H2REMOTE or swa_hashes is not None:
+        return WorkerTransferResult(op_id, (False,) * block_count)
+    return (op_id, False, None)
+
+
 class TransferWorkerBase(ABC):
     _worker_id_counter = 0
     _worker_id_lock = threading.Lock()
@@ -521,25 +569,48 @@ class TransferWorkerBase(ABC):
         """Generic worker creation template method."""
 
         parent_conn, child_conn = mp_ctx.Pipe()  # create pipe
-        ready_event = mp_ctx.Event()
+        private = kwargs.get("_private_completions", False)
+        if private:
+            ready_conn, ready_signal = mp_ctx.Pipe(duplex=False)
+        else:
+            ready_signal = mp_ctx.Event()
         worker_id = cls._get_worker_id()
 
         process = mp_ctx.Process(
             target=cls._worker_process,
-            args=(worker_id, child_conn, finished_ops_queue, op_buffer_tensor, ready_event, *args),
+            args=(worker_id, child_conn, finished_ops_queue, op_buffer_tensor, ready_signal, *args),
             kwargs=kwargs,
             daemon=True
         )
-        process.start()
+        try:
+            process.start()
+        except BaseException:
+            parent_conn.close()
+            if private:
+                ready_conn.close()
+            raise
+        finally:
+            child_conn.close()
+            if private:
+                ready_signal.close()
 
-        return WorkerHandle(
-            worker_id,
-            parent_conn,
-            process,
-            ready_event,
-            finished_ops_queue,
-            isolate_remote=bool(getattr(cls, "_is_remote_worker", False)),
-        )
+        try:
+            return WorkerHandle(
+                worker_id,
+                parent_conn,
+                process,
+                _RemoteWorkerReady(ready_conn, process) if private else ready_signal,
+                finished_ops_queue,
+                isolate_remote=bool(getattr(cls, "_is_remote_worker", False)),
+            )
+        except BaseException:
+            parent_conn.close()
+            if private:
+                ready_conn.close()
+            process.kill()
+            process.join()
+            process.close()
+            raise
 
     @classmethod
     def _worker_process(cls, worker_id: int, transfer_conn: Connection, finished_ops_queue: MPQueue,
@@ -552,6 +623,12 @@ class TransferWorkerBase(ABC):
         # ``finally`` block can still unpin. ``run()`` only exits the loop —
         # this finally owns shutdown().
         worker: Optional[TransferWorkerBase] = None
+        private = kwargs.pop("_private_completions", False)
+        if private:
+            # Shutdown may stop consuming while the feeder still has results.
+            finished_ops_queue.cancel_join_thread()
+        put_overdue = kwargs.pop("_put_overdue", None)
+        recoverable = kwargs.pop("_recoverable", False)
 
         def _on_sigterm(signum: int, frame: Any) -> None:
             # Raise SystemExit so the ``finally`` below still runs shutdown().
@@ -574,10 +651,16 @@ class TransferWorkerBase(ABC):
 
         try:
             worker = cls.__new__(cls)
+            worker._in_worker_process = True
+            worker._put_overdue = put_overdue
+            worker._recoverable = recoverable
             worker.__init__(
                 worker_id, transfer_conn, finished_ops_queue, op_buffer_tensor, *args, **kwargs
             )
-            ready_event.set()
+            if private:
+                os.write(ready_event.fileno(), b"R")
+            else:
+                ready_event.set()
             worker.run()
         except Exception as e:
             # Init / run failure: log then re-raise so process exitcode != 0.
@@ -588,6 +671,8 @@ class TransferWorkerBase(ABC):
             )
             raise
         finally:
+            if private:
+                ready_event.close()
             if worker is not None:
                 try:
                     worker.shutdown()
@@ -595,13 +680,8 @@ class TransferWorkerBase(ABC):
                     flexkv_logger.error(f"[worker {worker_id}] final shutdown error: {e}")
 
     @abstractmethod
-    def _transfer_impl(
-        self,
-        src_block_ids: torch.Tensor,
-        dst_block_ids: torch.Tensor,
-        transfer_type: TransferType,
-        **kwargs: Any
-    ) -> None:
+    def _transfer_impl(self, *args: Any, **kwargs: Any) -> Any:
+        """Backend-specific transfer. Callers use the shared launch_transfer interface."""
         pass
 
     def get_transfer_block_ids(self,
@@ -949,8 +1029,13 @@ class WorkerHandle:
         self.transfer_conn = transfer_conn
         self.process = process
         self.ready_event = ready_event
+        self.private_completions = isinstance(ready_event, _RemoteWorkerReady)
         self.finished_ops_queue = finished_ops_queue
+        self._unsent_ops_queue = finished_ops_queue
+        self._closed = False
+        self.respawn = None
         self._remote_sender = None
+        self._put_overdue = None
         if isolate_remote:
             if finished_ops_queue is None:
                 raise RuntimeError("Remote sender requires the original completion queue")
@@ -964,6 +1049,13 @@ class WorkerHandle:
             )
 
     def _fail_unsent(self, payload: Any, error: Exception) -> None:
+        if self.private_completions and not isinstance(error, (SenderClosed, SenderFull)):
+            # A transport error is ambiguous. Fence this generation and let
+            # its sentinel account for every outstanding lease after exit.
+            if not getattr(self, "_pipe_failed", False):
+                self._pipe_failed = True
+                self.process.kill()
+            return
         op_id = getattr(payload, "transfer_op_id", None)
         flexkv_logger.error(
             "[WorkerHandle] remote pipe send failed worker_id=%s op_id=%s error=%r",
@@ -972,11 +1064,18 @@ class WorkerHandle:
             error,
         )
         if op_id is not None:
-            # Identical to an existing worker failure, never a fabricated ACK.
-            self.finished_ops_queue.put((op_id, False, None))
+            self._unsent_ops_queue.put(remote_failure_result(
+                op_id, payload.transfer_type, payload.mooncake_store_swa_block_hashes,
+                payload.valid_block_num))
 
     def _send_remote(self, payload: Any) -> None:
         assert self._remote_sender is not None
+        if self._put_overdue is not None and self._put_overdue.value:
+            # The previous PUT still owns its source. This op never enters the pipe.
+            self._unsent_ops_queue.put(remote_failure_result(
+                payload.transfer_op_id, payload.transfer_type,
+                payload.mooncake_store_swa_block_hashes, payload.valid_block_num))
+            return
         try:
             self._remote_sender.submit(payload)
         except (SenderClosed, SenderFull) as exc:
@@ -1028,6 +1127,8 @@ class WorkerHandle:
         return reply.get("result")
 
     def shutdown(self) -> None:
+        if self._closed:
+            return
         with contextlib.suppress(BrokenPipeError, OSError, EOFError, SenderClosed, SenderFull):
             if self._remote_sender is None:
                 self.transfer_conn.send(None)
@@ -1035,22 +1136,46 @@ class WorkerHandle:
                 self._remote_sender.close()
 
         timeout = float(GLOBAL_CONFIG_FROM_ENV.worker_shutdown_timeout_s)
+        if self.private_completions and not self.ready_event.wait_for_cleanup(min(timeout, 4.0)):
+            # No acknowledgement of teardown: the SDK may still own the main
+            # worker thread. Once acknowledged, allow the full unregister budget.
+            timeout = 0.0
         self.process.join(timeout=timeout)
         if self.process.is_alive():
             flexkv_logger.warning(
                 f"[WorkerHandle] worker {self.worker_id} still alive after "
                 f"{timeout:.0f}s graceful shutdown; force terminate"
             )
-            self.process.terminate()
-            self.process.join(timeout=30)
+            if self._remote_sender is None:
+                self.process.terminate()
+                self.process.join(timeout=30)
             if self.process.is_alive():
                 self.process.kill()
-                self.process.join()
+                self.process.join(timeout=5)
+                if self.process.is_alive():
+                    raise TimeoutError(f"Worker {self.worker_id} did not exit after SIGKILL")
 
+        self.close_exited_worker()
+
+    def close_exited_worker(self) -> None:
+        """Called by the owner after the child has exited."""
+        if self._closed:
+            return
         if self._remote_sender is not None:
-            self._remote_sender.join(timeout=5)
-        with contextlib.suppress(Exception):
-            self.transfer_conn.close()
+            with contextlib.suppress(SenderClosed):
+                self._remote_sender.close()
+            if not self._remote_sender.join(timeout=2):
+                raise TimeoutError(f"Sender for exited worker {self.worker_id} did not stop")
+            # Break handle -> sender -> bound failure callback -> handle.
+            # Release this generation's multiprocessing semaphores promptly.
+            self._remote_sender.on_failed = None
+        self.transfer_conn.close()
+        if self.private_completions:
+            self.ready_event.conn.close()
+            self.finished_ops_queue._reader.close()
+            self.finished_ops_queue.close()
+            self.process.close()
+        self._closed = True
 
     def __del__(self) -> None:
         try:
@@ -4342,6 +4467,46 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
 
     _is_remote_worker = True
 
+    _put_started_at = 0.0
+    _read_lane_executor = None
+    _watchdog_stop = None
+    _control_drain_timeout = 5.0
+    _read_admission_timed_out = False
+
+    @classmethod
+    def create_worker(cls, mp_ctx, finished_ops_queue, op_buffer_tensor, *args, **kwargs):
+        recoverable = isolate_remote_worker_faults()
+        # Even fail-stop workers may die mid-frame. Each generation is the
+        # sole writer of its channel and never holds a local worker's lock.
+        completions = mp_ctx.Queue()
+        put_overdue = mp_ctx.RawValue("b", False)
+        init_started_at = time.monotonic()
+        try:
+            handle = super().create_worker(mp_ctx, completions, op_buffer_tensor, *args,
+                                           _private_completions=True, _put_overdue=put_overdue,
+                                           _recoverable=recoverable, **kwargs)
+        except BaseException:
+            completions._reader.close()
+            completions.close()
+            raise
+        finally:
+            completions._writer.close()
+        handle._put_overdue = put_overdue
+        handle.init_started_at = init_started_at
+        handle._unsent_ops_queue = finished_ops_queue
+        if recoverable:
+            handle.respawn = partial(cls.create_worker, mp_ctx, finished_ops_queue,
+                                     op_buffer_tensor, *args, **kwargs)
+        return handle
+
+    def _stop_with_unknown_dma(self, reason: str) -> None:
+        # SystemExit on a pool thread would only stop that thread. The
+        # process sentinel is the fence for *all* lanes on this worker.
+        if not getattr(self, "_in_worker_process", False):
+            super()._stop_with_unknown_dma(reason)
+        flexkv_logger.error("Mooncake worker exiting with unknown DMA: %s", reason)
+        os._exit(1)
+
     def _iter_transfer_items(self, batch_ops):
         merge_kv = self.pool_kind == PoolKind.KV
         if merge_kv:
@@ -4350,24 +4515,18 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
                 merge_kv = False
         return iter_mooncake_transfer_items(batch_ops, merge_kv=merge_kv)
 
-    def _emit_immediate_read_fallback(self, item) -> None:
+    def _emit_immediate_fallback(self, item) -> None:
         transfer_start_ns = time.perf_counter_ns()
         ops = item if isinstance(item, list) else [item]
         for op in ops:
-            src_ids = getattr(op, "src_block_ids", None)
-            block_count = (
-                len(src_ids)
-                if src_ids is not None
-                else int(getattr(op, "valid_block_num", 0) or 0)
+            result = remote_failure_result(
+                op.transfer_op_id, op.transfer_type, op.mooncake_store_swa_block_hashes,
+                op.valid_block_num,
             )
-            self._emit_transfer_result(
-                op,
-                WorkerTransferResult(
-                    transfer_op_id=op.transfer_op_id,
-                    block_results=(False,) * block_count,
-                ),
-                transfer_start_ns,
-            )
+            if isinstance(result, WorkerTransferResult):
+                self._emit_transfer_result(op, result, transfer_start_ns)
+            else:
+                self.finished_ops_queue.put(result)
 
     def _run_read_item_on_lane(self, item) -> None:
         try:
@@ -4382,6 +4541,7 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
             if cond is not None:
                 with cond:
                     self._inflight_read_items = max(0, self._inflight_read_items - 1)
+                    self._read_admission_timed_out = False
                     cond.notify_all()
             else:
                 lock = getattr(self, "_read_lane_lock", None)
@@ -4390,6 +4550,13 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
                         self._inflight_read_items = max(0, self._inflight_read_items - 1)
 
     def _dispatch_transfer_item(self, item) -> None:
+        if isinstance(item, dict) and item.get("type") == "control":
+            if not self._drain_lanes(self._control_drain_timeout):
+                self.transfer_conn.send(dict(type="control_ack", request_id=item["request_id"],
+                                             error="Timed out draining Mooncake transfers"))
+                return
+            self._reply_control(item)
+            return
         executor = getattr(self, "_read_lane_executor", None)
         if executor is not None:
             cond = getattr(self, "_read_lane_cond", None)
@@ -4398,37 +4565,6 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
                 self._read_lane_lock = lock
                 cond = self._read_lane_cond = threading.Condition(lock)
             max_lanes = int(getattr(self, "_read_lanes", 4) or 4)
-            if isinstance(item, dict) and item.get("type") == "control":
-                client = getattr(self, "mooncake_client", None)
-                raw_timeout = os.getenv("FLEXKV_MOONCAKE_SHUTDOWN_TIMEOUT_S", "10.0")
-                try:
-                    drain_timeout_s = max(0.0, float(raw_timeout))
-                except ValueError:
-                    drain_timeout_s = 10.0
-                deadline = time.monotonic() + drain_timeout_s
-                with cond:
-                    while self._inflight_read_items > 0:
-                        if client is not None and getattr(
-                            client, "all_read_lanes_wedged", lambda _n: False
-                        )(max_lanes):
-                            flexkv_logger.warning(
-                                "[MooncakeStoreTransferWorker] control drain bypassing %d "
-                                "wedged read lane(s)",
-                                self._inflight_read_items,
-                            )
-                            break
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            flexkv_logger.warning(
-                                "[MooncakeStoreTransferWorker] control drain timed out after "
-                                "%.2fs with %d read item(s) still in flight",
-                                drain_timeout_s,
-                                self._inflight_read_items,
-                            )
-                            break
-                        cond.wait(timeout=min(0.05, remaining))
-                super()._dispatch_transfer_item(item)
-                return
             is_read = (
                 isinstance(item, list)
                 and bool(item)
@@ -4441,17 +4577,27 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
                 client = getattr(self, "mooncake_client", None)
                 shed_now = False
                 with cond:
+                    deadline = None
                     while self._inflight_read_items >= max_lanes:
+                        # A queued read ahead of a control/sentinel must not
+                        # wait forever for a lane stuck outside the peer detector.
+                        if deadline is None:
+                            deadline = time.monotonic() + self._control_drain_timeout
+                        remaining = deadline - time.monotonic()
+                        if self._read_admission_timed_out or remaining <= 0:
+                            self._read_admission_timed_out = True
+                            shed_now = True
+                            break
                         if client is not None and getattr(
                             client, "all_read_lanes_wedged", lambda _n: False
                         )(max_lanes):
                             shed_now = True
                             break
-                        cond.wait(timeout=0.01)
+                        cond.wait(timeout=min(0.01, remaining))
                     if not shed_now:
                         self._inflight_read_items += 1
                 if shed_now:
-                    self._emit_immediate_read_fallback(item)
+                    self._emit_immediate_fallback(item)
                     return
                 try:
                     executor.submit(self._run_read_item_on_lane, item)
@@ -4470,6 +4616,7 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
         sizes: List[int] = []
         keys: List[str] = []
         results: List[bool] = []
+        read_completed_cleanly = False
         try:
             for op in ops:
                 cpu_ptrs, block_sizes, op_keys = self._preprocess_kv(op)
@@ -4482,7 +4629,8 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
                 sizes.extend(block_sizes)
                 keys.extend(op_keys)
             native_start_ns = time.perf_counter_ns() if is_read else 0
-            raw = self._transfer_impl(pointers, sizes, keys, ops[0].transfer_type)
+            raw, read_completed_cleanly = self._transfer_impl(
+                pointers, sizes, keys, ops[0].transfer_type)
             native_elapsed_ns = max(1, time.perf_counter_ns() - native_start_ns) if is_read else 1
             if len(raw) != len(keys):
                 raise ValueError(
@@ -4498,6 +4646,7 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
                 exc_info=True,
             )
             results = []
+            read_completed_cleanly = False
         reported = set()
         total_bytes = sum(sizes)
         offset = 0
@@ -4512,6 +4661,7 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
                 WorkerTransferResult(
                     transfer_op_id=op.transfer_op_id,
                     block_results=block_results,
+                    clean_cache_miss=read_completed_cleanly and not all(block_results),
                     native_bw_bps=(
                         native_bw_bps * sum(sizes[offset - count:offset]) / total_bytes
                         if total_bytes else 0.0
@@ -4599,8 +4749,7 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
         cfg_lanes = int(os.getenv("FLEXKV_MOONCAKE_READ_LANES", "4"))
         if cfg_lanes < 1:
             raise ValueError("FLEXKV_MOONCAKE_READ_LANES must be >= 1")
-        # Shared R/W workers (isolate_rw=False) and write workers stay synchronous
-        # so H2REMOTE can never overtake an earlier REMOTE2H on the same CPU block.
+        # Only dedicated readers can overlap GETs on multiple lanes.
         read_lanes = cfg_lanes if read_only else 1
         self._read_lanes = read_lanes
         self._read_lane_lock = threading.Lock()
@@ -4613,10 +4762,46 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
             if read_lanes > 1
             else None
         )
+        self._control_drain_timeout = max(0.0, float(os.getenv(
+            "FLEXKV_MOONCAKE_CONTROL_DRAIN_TIMEOUT_S", "5.0")))
         self._mooncake_registered_regions: List[Tuple[int, int]] = []
         self._mooncake_registered_regions = _register_mooncake_regions(
             self.mooncake_client, self._registration_regions(mapped_size)
         )
+
+        if getattr(self, "_in_worker_process", False):
+            self._put_timeout = 0.0 if read_only else float(os.getenv(
+                "FLEXKV_MOONCAKE_PUT_TIMEOUT_S", "15.0"))
+            self._put_exit_grace = max(0.0, float(os.getenv(
+                "FLEXKV_MOONCAKE_PUT_WEDGED_EXIT_S", str(self._put_timeout))))
+            self._get_exit = max(0.0, float(os.getenv("FLEXKV_MOONCAKE_GET_WEDGED_EXIT_S", "60.0")))
+            if self._put_timeout > 0 or (self._recoverable and self._get_exit > 0):
+                self._watchdog_stop = threading.Event()
+                self._watchdog = Thread(target=self._watch_transfers, name="flexkv-mc-watchdog", daemon=True)
+                self._watchdog.start()
+
+    def _watch_transfers(self):
+        # PUT never hands work to another thread or wakes this monitor. Read
+        # the clock before sampling the lane, so a newly started call cannot
+        # inherit its predecessor's elapsed time.
+        interval = min([0.5] + [t / 4 for t in (self._put_timeout, self._get_exit) if t > 0])
+        oldest_get_age = self.mooncake_client.oldest_active_get_age
+        while not self._watchdog_stop.wait(max(0.005, interval)):
+            now = time.monotonic()
+            put = self._put_started_at
+            if put and self._put_timeout > 0 and now - put >= self._put_timeout:
+                self._put_overdue.value = True
+                if self._put_started_at != put:
+                    self._put_overdue.value = False
+                elif self._recoverable and now - put >= self._put_timeout + self._put_exit_grace:
+                    self._stop_with_unknown_dma("Mooncake PUT exceeded its exit deadline")
+            if self._recoverable and self._get_exit > 0:
+                oldest = oldest_get_age()
+                if oldest is not None and oldest[1] >= self._get_exit:
+                    # Exit the whole process to stop admission and fence SDK DMA.
+                    self._stop_with_unknown_dma(
+                        f"Mooncake SDK GET {oldest[0]} exceeded its exit deadline "
+                        f"(active for {oldest[1]:.3f}s)")
 
     def _registration_regions(self, mapped_size: Optional[int]) -> List[Tuple[int, int]]:
         base_ptr = self._cpu_buffer.data_ptr()
@@ -4672,60 +4857,57 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
         )
         return regions
 
+    def _drain_lanes(self, timeout: float) -> bool:
+        cond = getattr(self, "_read_lane_cond", None)
+        if cond is None:
+            return True
+        with cond:
+            return cond.wait_for(lambda: self._inflight_read_items == 0, timeout)
+
     def shutdown(self) -> None:
-        """Release every split MR; also tolerate incomplete initialization."""
-        try:
-            read_executor = getattr(self, "_read_lane_executor", None)
-            self._read_lane_executor = None
-            client = getattr(self, "mooncake_client", None)
-            regions = getattr(self, "_mooncake_registered_regions", [])
-            lanes_drained = True
-            if read_executor is not None:
-                cond = getattr(self, "_read_lane_cond", None)
-                if cond is not None:
-                    raw_timeout = os.getenv("FLEXKV_MOONCAKE_SHUTDOWN_TIMEOUT_S", "10.0")
+        """Unregister MRs only after all users have returned from the SDK."""
+        if getattr(self, "_shutdown_done", False):
+            return
+        timeout = min(2.0, self._control_drain_timeout)
+        deadline = time.monotonic() + timeout
+        if self._watchdog_stop is not None:
+            self._watchdog_stop.set()
+            self._watchdog.join()
+        drained = self._drain_lanes(timeout)
+        read_executor = getattr(self, "_read_lane_executor", None)
+        if read_executor is not None:
+            read_executor.shutdown(wait=False)
+        client = getattr(self, "mooncake_client", None)
+        if drained and client is not None:
+            # The client has its own SDK executor. Its drain also has to finish
+            # inside the shutdown budget before we can unregister the pool.
+            if getattr(self, "_sdk_drain_thread", None) is None:
+                self._sdk_drained = False
+
+                def drain_sdk():
                     try:
-                        drain_timeout_s = max(0.0, float(raw_timeout))
-                    except ValueError:
-                        drain_timeout_s = 10.0
-                    max_lanes = int(getattr(self, "_read_lanes", 4) or 4)
-                    deadline = time.monotonic() + drain_timeout_s
-                    with cond:
-                        while getattr(self, "_inflight_read_items", 0) > 0:
-                            if client is not None and getattr(
-                                client, "all_read_lanes_wedged", lambda _n: False
-                            )(max_lanes):
-                                break
-                            remaining = deadline - time.monotonic()
-                            if remaining <= 0:
-                                break
-                            cond.wait(timeout=min(0.05, remaining))
-                        lanes_drained = getattr(self, "_inflight_read_items", 0) == 0
-            client_drained = True
+                        client.shutdown_get_workers()
+                        self._sdk_drained = True
+                    except Exception:
+                        flexkv_logger.exception("Mooncake SDK shutdown failed")
+
+                self._sdk_drain_thread = Thread(target=drain_sdk, name="flexkv-mc-drain", daemon=True)
+                self._sdk_drain_thread.start()
+            self._sdk_drain_thread.join(max(0.0, deadline - time.monotonic()))
+            drained = self._sdk_drained
+            if drained:
+                self._sdk_drain_thread = None
+        if not drained:
+            flexkv_logger.warning("Retaining active Mooncake MRs until process exit")
+            if getattr(self, "_in_worker_process", False):
+                # Pool threads (including the SDK's) may be joined by Python
+                # during interpreter shutdown, even after shutdown(wait=False).
+                os._exit(1)
+            return
+        try:
             if client is not None:
-                res = client.shutdown_get_workers()
-                if res is False:
-                    client_drained = False
-            drained = lanes_drained and client_drained
-            if read_executor is not None:
-                if drained:
-                    read_executor.shutdown(wait=True)
-                else:
-                    flexkv_logger.warning(
-                        "[MooncakeStoreTransferWorker] skipping blocking read_lane_executor "
-                        "join due to wedged GET call(s)"
-                    )
-                    read_executor.shutdown(wait=False, cancel_futures=True)
-            if client is not None:
-                if drained:
-                    _unregister_mooncake_regions(client, regions)
-                elif regions:
-                    flexkv_logger.warning(
-                        "[MooncakeStoreTransferWorker] skipping MR unregister for %d region(s) "
-                        "while wedged GET call(s) remain in flight to avoid RDMA UAF",
-                        len(regions),
-                    )
-            self._mooncake_registered_regions = []
+                _unregister_mooncake_regions(client, getattr(self, "_mooncake_registered_regions", []))
+                self._mooncake_registered_regions = []
         finally:
             super().shutdown()
 
@@ -4743,23 +4925,36 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
         return int(cpu_kv_layout.get_elements_per_block() * dtype.itemsize)
 
     def _transfer_impl(self, cpu_ptrs, block_sizes, keys,
-                       transfer_type: TransferType) -> List[bool]:
+                       transfer_type: TransferType) -> Tuple[List[bool], bool]:
         if transfer_type == TransferType.H2REMOTE:
-            put_results = self.mooncake_client.batch_put(keys, cpu_ptrs, block_sizes)
+            self._put_started_at = time.monotonic()
+            try:
+                put_results = self.mooncake_client.batch_put(keys, cpu_ptrs, block_sizes)
+            finally:
+                self._put_started_at = 0.0
+                if self._watchdog_stop is not None and self._put_overdue.value:
+                    self._put_overdue.value = False
             if not all(put_results):
                 flexkv_logger.warning(f"Mooncake-store batch put partially failed: {put_results}")
-            return put_results
+            return put_results, False
         elif transfer_type == TransferType.REMOTE2H:
-            get_results = self.mooncake_client.batch_get(keys, cpu_ptrs, block_sizes)
+            if hasattr(type(self.mooncake_client), "batch_get_with_errors"):
+                get_results, transport_error = self.mooncake_client.batch_get_with_errors(
+                    keys, cpu_ptrs, block_sizes)
+            else:
+                get_results = self.mooncake_client.batch_get(keys, cpu_ptrs, block_sizes)
+                transport_error = True  # This client cannot attest that a failed block was a miss.
 
             if is_mooncake_fault_inject_enabled():
-                get_results = inject_mooncake_fault(get_results, transfer_type)
+                injected_results = inject_mooncake_fault(get_results, transfer_type)
+                transport_error |= injected_results != get_results
+                get_results = injected_results
                 flexkv_logger.info(f"Mooncake-store batch get results after fault injection: {get_results}")
 
             if not all(get_results):
                 flexkv_logger.warning(
                     f"Mooncake-store batch get partially failed: {get_results}")
-            return get_results
+            return get_results, not transport_error
         else:
             raise ValueError(
                 f"MooncakeStoreTransferWorker only supports H2REMOTE/REMOTE2H, got {transfer_type}")
@@ -4769,6 +4964,7 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
         is_read = transfer_op.transfer_type == TransferType.REMOTE2H
         block_sizes: List[int] = []
         native_bw_bps = 0.0
+        read_completed_cleanly = False
         start_time = time.time()
         try:
             if self.pool_kind == PoolKind.SWA:
@@ -4780,7 +4976,7 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
                     "Mooncake key count does not match transfer block count: "
                     f"keys={len(keys)}, blocks={expected_blocks}")
             native_start_ns = time.perf_counter_ns() if is_read else 0
-            block_results = self._transfer_impl(
+            block_results, read_completed_cleanly = self._transfer_impl(
                 cpu_ptrs, block_sizes, keys, transfer_op.transfer_type)
             native_elapsed_ns = max(1, time.perf_counter_ns() - native_start_ns) if is_read else 1
             if len(block_results) != expected_blocks:
@@ -4799,6 +4995,7 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
                 exc_info=True,
             )
             normalized_results = (False,) * expected_blocks
+            read_completed_cleanly = False
         end_time = time.time()
         try:
             transfer_size = sum(block_sizes)
@@ -4819,9 +5016,10 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
                 f"operation unsuccessful for op_id={transfer_op.transfer_op_id}",
                 exc_info=True,
             )
-            normalized_results = (False,) * expected_blocks
-        if not all(normalized_results):
             native_bw_bps = 0.0
+            normalized_results = (False,) * expected_blocks
+            read_completed_cleanly = False
+        if not all(normalized_results):
             flexkv_logger.warning(
                 "Mooncake transfer partially failed: "
                 f"op_id={transfer_op.transfer_op_id}, "
@@ -4830,6 +5028,7 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
             transfer_op_id=transfer_op.transfer_op_id,
             block_results=normalized_results,
             native_bw_bps=native_bw_bps,
+            clean_cache_miss=read_completed_cleanly and not all(normalized_results),
         )
 
     def _preprocess_kv(self, transfer_op: WorkerTransferOp):

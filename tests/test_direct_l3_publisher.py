@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 from array import array
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+import gc
 import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+import weakref
+from unittest.mock import Mock, patch
 
 import numpy as np
 import torch
@@ -41,8 +45,11 @@ class _FakeMooncakeClient:
         self.puts.append((list(keys), list(ptrs), list(sizes)))
         return self.put_fn(keys) if self.put_fn is not None else [True] * len(keys)
 
-    def batch_exists(self, keys):
+    def batch_exists_impl(self, keys) -> list[int]:
         return self.exists_fn(keys) if self.exists_fn is not None else [0] * len(keys)
+
+    def batch_exists(self, keys) -> int:
+        return next((i for i, status in enumerate(self.batch_exists_impl(keys)) if status != 1), len(keys))
 
 
 def _make_dsv4_pool(*, request_window=None, width=585, dtype=None):
@@ -444,8 +451,8 @@ class TestDirectL3Publisher(unittest.TestCase):
                 mod.build_mooncake_key(int(expected_hashes[1]), mod.PoolKind.KV),
                 mod.build_mooncake_key(int(expected_hashes[3]), mod.PoolKind.KV),
             }
-            pub.probe_client.exists_fn = lambda keys: [int(k in existing) for k in keys]
-            hit, hasher = pub._probe(["P"], ids)
+            pub.client.exists_fn = lambda keys: [int(k in existing) for k in keys]
+            hit, hasher = mod._probe_prompt(pub.client, ["P"], ids, pub.page_size, pub._stop_event)
             self.assertEqual(hit, 2)
             tail_hashes = mod.gen_hashes(ids[2 * 256 :], 256, hasher)
             np.testing.assert_array_equal(tail_hashes, expected_hashes[2:])
@@ -469,46 +476,40 @@ class TestDirectL3Publisher(unittest.TestCase):
         finally:
             pub.close()
 
-    def test_worker_exit_cannot_unregister_before_close_stream_drains(self):
-        pub = self._publisher(slots=1, start_worker=True)
-        ready = threading.Event()
-
-        def synchronize():
-            if not ready.is_set():
-                raise RuntimeError("D2H completion unknown")
-
-        stream = SimpleNamespace(synchronize=synchronize)
-        with self.assertLogs(mod.logger, level="ERROR"):
-            pub.close(extra_streams=[stream])
-        self.assertFalse(pub.thread.is_alive())
-        self.assertEqual(pub.client.unregistered, [])
-        # A retry must remember the original fence even without extra_streams.
-        with self.assertLogs(mod.logger, level="ERROR"):
+    def test_prompt_backfill_creates_one_client(self):
+        factory = Mock(side_effect=_FakeMooncakeClient)
+        pub = self._publisher(backfill_prompt=True, client_factory=factory)
+        try:
+            factory.assert_called_once_with(pub.client.store_cfg)
+            self.assertIsNone(pub.probe_client)
+        finally:
             pub.close()
-        self.assertEqual(pub.client.unregistered, [])
-        ready.set()
-        pub.close()
-        pub.close()
-        self.assertEqual(len(pub.client.unregistered), 1)
 
-    def test_lifecycle_rollback_on_probe_or_thread_failure_and_nonblocking_close(self):
-        # 1. probe_client failure rolls back registered buffer.
+    def test_batch_exists_converts_legacy_prefix_to_per_key_results(self):
+        pub = self._publisher()
+        try:
+            keys = ["a", "b", "c"]
+            for n in range(4):
+                with self.subTest(n=n):
+                    fallback = SimpleNamespace(batch_exists=lambda keys: n)
+                    with patch.object(pub, "client", fallback):
+                        self.assertEqual(mod._batch_exists(pub.client, keys), [1] * n + [0] * (3 - n))
+            pub.client.exists_fn = lambda keys: [1, 0, 1]
+            self.assertEqual(pub.client.batch_exists(keys), 1)
+            self.assertEqual(mod._batch_exists(pub.client, keys), [1, 0, 1])
+        finally:
+            pub.close()
+
+    def test_probe_or_writer_startup_failure_rolls_back_registration(self):
         created = []
-
-        def fail_on_probe(cfg, query_only=False):
-            if query_only:
-                raise RuntimeError("probe init failed")
-            c = _FakeMooncakeClient(cfg)
-            created.append(c)
-            return c
-
-        with self.assertRaisesRegex(RuntimeError, "probe init failed"):
-            self._publisher(backfill_prompt=True, client_factory=fail_on_probe)
-        self.assertEqual(len(created[0].unregistered), 1)
-        self.assertTrue(created[0].shutdown_called)
+        with patch.object(mod, "_DaemonProbeWorker", side_effect=RuntimeError("probe init failed")):
+            client = _FakeMooncakeClient()
+            with self.assertRaisesRegex(RuntimeError, "probe init failed"):
+                self._publisher(backfill_prompt=True, client_factory=lambda cfg: client)
+        self.assertEqual(len(client.unregistered), 1)
+        self.assertTrue(client.shutdown_called)
 
         # 2. Thread.start() failure rolls back registered buffer & preserves original error.
-        created.clear()
         with patch.object(
             threading.Thread, "start", side_effect=RuntimeError("can't start new thread")
         ):
@@ -522,7 +523,7 @@ class TestDirectL3Publisher(unittest.TestCase):
         self.assertEqual(len(created[0].unregistered), 1)
         self.assertTrue(created[0].shutdown_called)
 
-        # 3. Stuck in-flight probe RPC holding _probe_client_lock does not hang close().
+    def test_wedged_probe_can_outlive_close_and_buffer_registration(self):
         entered = threading.Event()
         release_rpc = threading.Event()
         pub = self._publisher(slots=1, backfill_prompt=True, probe_timeout_s=0.05)
@@ -532,23 +533,63 @@ class TestDirectL3Publisher(unittest.TestCase):
             release_rpc.wait(timeout=5.0)
             return [0] * len(keys)
 
-        pub.probe_client.exists_fn = slow_exists
+        pub.client.exists_fn = slow_exists
         prefix = mod.PrefixState(["ns"])
         self.assertTrue(pub.start_prompt_probe(prefix, list(range(256)), 1))
         self.assertTrue(entered.wait(timeout=2.0))
 
         t0 = time.monotonic()
-        with self.assertLogs(mod.logger, level="WARNING"):
+        try:
             pub.close()
-        elapsed = time.monotonic() - t0
-        release_rpc.set()
-        self.assertLess(elapsed, 0.5)
-        self.assertEqual(len(pub.client.unregistered), 1)
-        self.assertFalse(pub.set_enabled(True))
+            self.assertLess(time.monotonic() - t0, 0.5)
+            self.assertEqual(len(pub.client.unregistered), 1)
+            self.assertFalse(pub.client.shutdown_called)
+            self.assertFalse(pub.set_enabled(True))
+        finally:
+            release_rpc.set()
+            pub.probes.shutdown(wait=True)
+        self.assertTrue(pub.client.shutdown_called)
 
-        # 4. Slow PUT exceeding close_timeout_s raises in strict mode, tears down an idle
-        #    probe_client immediately, skips unsafe mid-flight main-buffer unregister, and
-        #    still commits the page + unregisters once the worker finishes.
+    def test_hung_probe_releases_storage_even_if_cleanup_thread_cannot_start(self):
+        for fail_start in (False, True):
+            with self.subTest(cleanup_start_failure=fail_start):
+                entered, release = threading.Event(), threading.Event()
+                pub = self._publisher(backfill_prompt=True, close_timeout_s=0.05)
+                client, probes = pub.client, pub.probes
+                # Model native ownership: the SDK keeps a raw address, not a tensor.
+                client.registered.clear()
+                client.unregister_buffer = lambda buf: client.unregistered.append(buf.data_ptr())
+                address = pub.host_storage.data_ptr()
+                storage, publisher = weakref.ref(pub.host_storage), weakref.ref(pub)
+
+                def hung(keys):
+                    entered.set()
+                    self.assertTrue(release.wait(5))
+                    return [0] * len(keys)
+
+                client.exists_fn = hung
+                prefix = mod.PrefixState(["ns"])
+                try:
+                    self.assertTrue(pub.start_prompt_probe(prefix, list(range(256)), 1))
+                    self.assertTrue(entered.wait(1))
+                    with (patch.object(threading.Thread, "start", side_effect=RuntimeError("no threads"))
+                          if fail_start else nullcontext()):
+                        start = time.monotonic()
+                        pub.close()
+                        self.assertLess(time.monotonic() - start, 0.5)
+                    self.assertEqual(client.unregistered, [address])
+                    self.assertFalse(client.shutdown_called)
+                    del pub
+                    gc.collect()
+                    self.assertIsNone(publisher())
+                    self.assertIsNone(storage())
+                    self.assertFalse(prefix.probe.done())
+                finally:
+                    release.set()
+                    probes.shutdown(wait=True)
+                self.assertTrue(client.shutdown_called)
+
+    def test_probe_overlaps_write_and_close_defers_unregister_until_writer_exits(self):
         put_entered = threading.Event()
         release_put = threading.Event()
         slow_pub = self._publisher(
@@ -572,21 +613,35 @@ class TestDirectL3Publisher(unittest.TestCase):
             [mod.PublishedItem(mod.PrefixState(["ns"]), array("q", range(256)), 1, False, 0, -1, 0, -1)],
         )
         self.assertTrue(put_entered.wait(timeout=2.0))
-        with self.assertRaisesRegex(RuntimeError, "drain timed out"):
-            slow_pub.close()
-        self.assertEqual(len(slow_pub.client.unregistered), 0)
-        self.assertTrue(slow_pub.probe_client.shutdown_called)
+        writer_alive_at_unregister = []
+        unregister = slow_pub.client.unregister_buffer
 
-        release_put.set()
-        slow_pub.thread.join(timeout=2.0)
+        def observe_unregister(buf):
+            writer_alive_at_unregister.append(slow_pub.thread.is_alive())
+            unregister(buf)
+
+        slow_pub.client.unregister_buffer = observe_unregister
+        # Exercise the SDK's raw metadata API while the writer holds _client_lock.
+        slow_pub.client.batch_exists_impl = Mock(return_value=[1])
+        try:
+            prefix = mod.PrefixState(["ns"])
+            self.assertTrue(slow_pub.start_prompt_probe(prefix, list(range(256)), 1))
+            self.assertEqual(prefix.probe.result(timeout=1)[0], 1)
+            slow_pub.client.batch_exists_impl.assert_called_once()
+            with self.assertRaisesRegex(RuntimeError, "drain timed out"):
+                slow_pub.close()
+            self.assertEqual(slow_pub.client.unregistered, [])
+        finally:
+            release_put.set()
+            slow_pub.close()
+        self.assertEqual(writer_alive_at_unregister, [False])
         self.assertEqual(len(slow_pub.client.unregistered), 1)
         self.assertEqual(slow_pub.stats["full_pages"], 1)
         self.assertEqual(slow_pub.stats["dropped_objects"], 0)
         slow_pub.close()  # idempotent second close
         self.assertEqual(len(slow_pub.client.unregistered), 1)
 
-        # 5. Transient unregister_buffer failure does not permanently latch teardown;
-        #    a subsequent close() retries and completes cleanup.
+    def test_close_retries_failed_unregister(self):
         flaky_pub = self._publisher(slots=1)
         attempts = 0
         orig_unregister = flaky_pub.client.unregister_buffer
@@ -602,23 +657,217 @@ class TestDirectL3Publisher(unittest.TestCase):
         with self.assertLogs(mod.logger, level="ERROR"):
             flaky_pub.close()
         self.assertEqual(len(flaky_pub.client.unregistered), 0)
-        self.assertFalse(flaky_pub.client.shutdown_called)
+        self.assertTrue(flaky_pub._buffer_registered)
+        self.assertTrue(flaky_pub.client.shutdown_called)
+        storage_id = id(flaky_pub.host_storage)
+        self.assertIs(mod._failed_unregister_pins[storage_id][1], flaky_pub.host_storage)
 
         flaky_pub.close()
         self.assertEqual(attempts, 2)
         self.assertEqual(len(flaky_pub.client.unregistered), 1)
+        self.assertFalse(flaky_pub._buffer_registered)
+        self.assertNotIn(storage_id, mod._failed_unregister_pins)
         self.assertTrue(flaky_pub.client.shutdown_called)
         flaky_pub.close()
         self.assertEqual(attempts, 2)
 
-        # 6. Borrow -> close() -> submit_chunk race rejects late submit cleanly:
-        #    returns slot to free, leaves pending==0, marks prefix broken, and
-        #    try_borrow_slot() after close() returns None without depleting free.
+    def test_failed_unregister_pins_client_and_buffer_after_publisher_gc(self):
+        pub = self._publisher()
+        pub.client.registered.clear()  # The native SDK retains only the raw pointer.
+        client, storage = weakref.ref(pub.client), weakref.ref(pub.host_storage)
+        storage_id = id(pub.host_storage)
+        with patch.object(pub.client, "unregister_buffer", side_effect=RuntimeError("busy")):
+            with self.assertLogs(mod.logger, level="ERROR"):
+                pub.close()
+        self.assertTrue(pub.client.shutdown_called)
+        publisher = weakref.ref(pub)
+        del pub
+        gc.collect()
+        try:
+            self.assertIsNone(publisher())
+            self.assertIsNotNone(client())
+            self.assertIsNotNone(storage())
+        finally:
+            pinned_client, pinned_storage = mod._failed_unregister_pins[storage_id]
+            pinned_client.unregister_buffer(pinned_storage)
+            del mod._failed_unregister_pins[storage_id]
+
+    def test_concurrent_close_synchronizes_every_stream_before_unregister(self):
+        pub = self._publisher()
+        entered = [threading.Event(), threading.Event()]
+        release = [threading.Event(), threading.Event()]
+
+        def sync(i):
+            entered[i].set()
+            self.assertTrue(release[i].wait(3))
+
+        streams = [Mock(synchronize=lambda: sync(0)), Mock(synchronize=lambda: sync(1))]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            calls = [pool.submit(pub.close, extra_streams=[stream]) for stream in streams]
+            try:
+                self.assertTrue(all(ev.wait(1) for ev in entered))
+                self.assertFalse(any(call.done() for call in calls))
+                release[0].set()
+                calls[0].result(timeout=1)
+                self.assertFalse(calls[1].done())
+                self.assertEqual(pub.client.unregistered, [])
+            finally:
+                for ev in release:
+                    ev.set()
+            calls[1].result(timeout=1)
+        self.assertEqual(len(pub.client.unregistered), 1)
+        pub.close(extra_streams=streams)
+        self.assertEqual(len(pub.client.unregistered), 1)
+
+    def test_cannot_add_a_producer_stream_after_unregister_claim(self):
+        pub = self._publisher(close_timeout_s=0.02)
+        entered, release = threading.Event(), threading.Event()
+        unregister = pub.client.unregister_buffer
+
+        def slow_unregister(buf):
+            entered.set()
+            self.assertTrue(release.wait(3))
+            unregister(buf)
+
+        pub.client.unregister_buffer = slow_unregister
+        stream = Mock()
+        try:
+            pub.close()
+            self.assertTrue(entered.wait(1))
+            self.assertTrue(pub._unregister_started)
+            with self.assertRaisesRegex(RuntimeError, "producer stream after unregister starts"):
+                pub.close(extra_streams=[stream])
+            stream.synchronize.assert_not_called()
+        finally:
+            release.set()
+            pub._cleanup_thread.join(timeout=1)
+        self.assertEqual(len(pub.client.unregistered), 1)
+
+    def test_close_accepts_equal_stream_wrappers_and_unhashable_streams(self):
+        class _StreamWrapper:
+            def __init__(self, handle, log):
+                self.handle = handle
+                self.log = log
+
+            def __eq__(self, other):
+                return isinstance(other, _StreamWrapper) and self.handle == other.handle
+
+            def __hash__(self):
+                return hash(self.handle)
+
+            def synchronize(self):
+                self.log.append(self.handle)
+
+        class _UnhashableStream:
+            __hash__ = None
+
+            def __init__(self, log):
+                self.log = log
+
+            def synchronize(self):
+                self.log.append("unhashable")
+
+        syncs = []
+        pub = self._publisher()
+        s1 = _StreamWrapper(42, syncs)
+        s1_alias = _StreamWrapper(42, syncs)
+        s2 = _StreamWrapper(99, syncs)
+        u1 = _UnhashableStream(syncs)
+        self.assertIsNot(s1, s1_alias)
+        pub.close(extra_streams=[s1, u1])
+        self.assertEqual(syncs, [42, "unhashable"])
+        self.assertEqual(len(pub.client.unregistered), 1)
+        # Re-closing with a distinct wrapper for the same stream handle (like torch.cuda.current_stream()) is idempotent.
+        pub.close(extra_streams=[s1_alias, u1])
+        self.assertEqual(syncs, [42, "unhashable"])
+        with self.assertRaisesRegex(RuntimeError, "producer stream after unregister starts"):
+            pub.close(extra_streams=[s2])
+
+    def test_stream_retry_while_cleanup_is_in_progress_unregisters_once(self):
+        pub = self._publisher(close_timeout_s=0.02)
+        entered, release = threading.Event(), threading.Event()
+        stream = Mock()
+        stream.synchronize.side_effect = [RuntimeError("stream busy"), None]
+
+        def slow_shutdown():
+            entered.set()
+            self.assertTrue(release.wait(3))
+
+        pub.client.shutdown_get_workers = slow_shutdown
+        try:
+            with self.assertLogs(mod.logger, level="ERROR"):
+                pub.close(extra_streams=[stream])
+            self.assertTrue(entered.wait(1))
+            self.assertEqual(pub.client.unregistered, [])
+            pub.close()
+            self.assertEqual(stream.synchronize.call_count, 2)
+        finally:
+            release.set()
+            pub._cleanup_thread.join(timeout=1)
+        self.assertEqual(len(pub.client.unregistered), 1)
+        self.assertNotIn(id(pub.host_storage), mod._failed_unregister_pins)
+
+    def test_cleanup_thread_start_failure_without_writer_unregisters_inline(self):
+        pub = self._publisher()
+        with patch.object(threading.Thread, "start", side_effect=RuntimeError("no threads")):
+            pub.close()
+        self.assertEqual(len(pub.client.unregistered), 1)
+        self.assertTrue(pub.client.shutdown_called)
+
+    def test_close_retries_failed_stream_before_unregister(self):
+        pub = self._publisher()
+        stream = Mock()
+        stream.synchronize.side_effect = [RuntimeError("stream busy"), None]
+        with self.assertLogs(mod.logger, level="ERROR"):
+            pub.close(extra_streams=[stream])
+        self.assertTrue(pub._buffer_registered)
+        self.assertEqual(pub.client.unregistered, [])
+        pub.close()
+        self.assertEqual(stream.synchronize.call_count, 2)
+        self.assertEqual(len(pub.client.unregistered), 1)
+        self.assertNotIn(id(pub.host_storage), mod._failed_unregister_pins)
+
+    def test_cleanup_thread_start_failure_while_writing_unregisters_on_writer_exit(self):
+        pub = self._publisher(start_worker=True, close_timeout_s=0.02)
+        entered, release = threading.Event(), threading.Event()
+
+        def slow_publish(jobs):
+            entered.set()
+            self.assertTrue(release.wait(3))
+
+        with patch.object(pub, "_publish", slow_publish):
+            pub.submit_chunk(pub.try_borrow_slot(), [])
+            try:
+                self.assertTrue(entered.wait(1))
+                with patch.object(threading.Thread, "start", side_effect=RuntimeError("no threads")):
+                    pub.close()
+                self.assertEqual(pub.client.unregistered, [])
+            finally:
+                release.set()
+                pub.thread.join(2)
+        self.assertFalse(pub.thread.is_alive())
+        self.assertEqual(len(pub.client.unregistered), 1)
+        self.assertTrue(pub.client.shutdown_called)
+
+    def test_late_submit_returns_borrowed_slot_after_close(self):
         race_pub = self._publisher(slots=2, start_worker=True)
         borrowed_before_close = race_pub.try_borrow_slot()
         self.assertIsNotNone(borrowed_before_close)
+        stream = Mock()
+        event = Mock()
+        race_pub.events[borrowed_before_close] = event
+        unregister = race_pub.client.unregister_buffer
+
+        def verify_drained(buffer):
+            event.synchronize.assert_called_once_with()
+            self.assertEqual(stream.synchronize.call_count, 2)
+            unregister(buffer)
+
+        race_pub.client.unregister_buffer = verify_drained
         race_pub.close()
-        self.assertEqual(len(race_pub.client.unregistered), 0)
+        self.assertEqual(race_pub.client.unregistered, [])
+        race_pub.close(extra_streams=[stream])
+        self.assertEqual(race_pub.client.unregistered, [])
         self.assertIsNone(race_pub.try_borrow_slot())
         late_prefix = mod.PrefixState(["ns"])
         accepted = race_pub.submit_chunk(
@@ -628,42 +877,47 @@ class TestDirectL3Publisher(unittest.TestCase):
         self.assertFalse(accepted)
         self.assertTrue(late_prefix.broken)
         self.assertEqual(race_pub.stats["pending"], 0)
+        race_pub.close()
         self.assertEqual(race_pub.free.qsize(), 2)
         self.assertEqual(len(race_pub.client.unregistered), 1)
 
-        # 7. Worker-side slow unregister_buffer() does NOT block probe_client teardown in close().
-        det_unreg_entered = threading.Event()
-        det_release_unreg = threading.Event()
-        det_pub = self._publisher(slots=1, backfill_prompt=True, close_timeout_s=0.05)
-        orig_det_unreg = det_pub.client.unregister_buffer
-        det_pub.client.unregister_buffer = lambda buf: (
-            det_unreg_entered.set(),
-            det_release_unreg.wait(timeout=5.0),
-            orig_det_unreg(buf),
-        )[-1]
-        bg_unreg = threading.Thread(target=det_pub._teardown_main_client, daemon=True)
-        bg_unreg.start()
-        self.assertTrue(det_unreg_entered.wait(timeout=2.0))
-        det_pub.thread = bg_unreg
-        t_close0 = time.monotonic()
-        det_pub.close()
-        close_dt = time.monotonic() - t_close0
-        self.assertLess(close_dt, 0.2)
-        self.assertTrue(det_pub.probe_client.shutdown_called)
-        det_release_unreg.set()
-        bg_unreg.join(timeout=2.0)
-        self.assertEqual(len(det_pub.client.unregistered), 1)
+    def test_slow_unregister_keeps_close_bounded_without_a_writer(self):
+        entered = threading.Event()
+        release = threading.Event()
+        pub = self._publisher(slots=1, backfill_prompt=True, close_timeout_s=0.05)
+        unregister = pub.client.unregister_buffer
 
-        # 8. GPU event.synchronize() failure after dequeue still decrements pending to 0,
-        #    quarantines the uncertain slot, and marks the prefix broken.
+        def slow_unregister(buf):
+            entered.set()
+            release.wait(timeout=5)
+            unregister(buf)
+
+        pub.client.unregister_buffer = slow_unregister
+        try:
+            start = time.monotonic()
+            pub.close()
+            self.assertTrue(entered.wait(timeout=1))
+            pub.close()
+            self.assertLess(time.monotonic() - start, 0.5)
+            self.assertFalse(pub.client.shutdown_called)
+        finally:
+            release.set()
+            pub._cleanup_thread.join(timeout=2)
+        self.assertEqual(len(pub.client.unregistered), 1)
+        self.assertTrue(pub.client.shutdown_called)
+
+    def test_failed_event_sync_holds_slot_and_registration_until_retry(self):
         ev_pub = self._publisher(slots=2, start_worker=True)
+
+        ready = threading.Event()
 
         class _BoomEvent:
             def query(self):
                 return False
 
             def synchronize(self):
-                raise RuntimeError("simulated hipEventSynchronize failure")
+                if not ready.is_set():
+                    raise RuntimeError("simulated hipEventSynchronize failure")
 
         ev_slot = ev_pub.try_borrow_slot()
         ev_pub.events[ev_slot] = _BoomEvent()
@@ -682,14 +936,15 @@ class TestDirectL3Publisher(unittest.TestCase):
         self.assertEqual(ev_pub.stats["pending"], 0)
         self.assertEqual(ev_pub.free.qsize(), 1)
         ev_pub.close()
-        self.assertEqual(len(ev_pub.client.unregistered), 0)
-        ev_pub.events[ev_slot].synchronize = lambda: None
+        self.assertEqual(ev_pub.free.qsize(), 1)
+        self.assertEqual(ev_pub.client.unregistered, [])
+        ready.set()
         ev_pub.close()
         ev_pub.close()
         self.assertEqual(ev_pub.free.qsize(), 2)
         self.assertEqual(len(ev_pub.client.unregistered), 1)
 
-        # 9. Subprocess normal exit is NOT delayed by an in-flight daemon probe RPC.
+    def test_daemon_probe_does_not_delay_process_exit(self):
         import subprocess
         import sys
 
@@ -706,7 +961,7 @@ class TestDirectL3Publisher(unittest.TestCase):
             "  def batch_exists(self, keys):\n"
             "    entered.set()\n"
             "    time.sleep(3.0)\n"
-            "    return [0]*len(keys)\n"
+            "    return 0\n"
             "pub = mod.DirectL3Publisher(store_cfg=SimpleNamespace(), device=torch.device('cpu'), "
             "full_page_bytes=16, capacity=64, slots=1, backfill_prompt=True, probe_timeout_s=0.05, "
             "client_factory=C, start_worker=False)\n"

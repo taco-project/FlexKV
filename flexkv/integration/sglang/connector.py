@@ -65,6 +65,11 @@ from flexkv.common.request import KVResponseStatus
 from flexkv.common.storage import KVCacheLayout, KVCacheLayoutType
 from flexkv.common.type import MatchResultAccel, PutTokenRange, PreparedStoreMatch, StoreMatch
 from flexkv.integration.config import FlexKVConfig
+from flexkv.integration.sglang.direct_l3_publisher import (
+    DEFAULT_PAGE_SIZE as _DIRECT_L3_PAGE_SIZE,
+    load_mooncake_store_config_and_settings,
+    pack_dsv4_indexer_full_pages as _pack_dsv4_indexer_full_pages,
+)
 from flexkv.prefetch.queued import QueuedPrefetchResult
 from flexkv.prefetch.recs import RECSPrefetchAdvisor, RECSPrefetchCandidate
 
@@ -94,10 +99,17 @@ def _recs_trace_writer(path, records, status):
                 except queue.Empty:
                     record = None
                 if record is not None:
-                    clean = lambda value: None if isinstance(value, float) and not math.isfinite(value) else value
-                    values = [clean(value) for value in record[:-1]]
-                    values.append([dict(zip(_RECS_DECISION_KEYS, map(clean, item))) for item in record[-1]])
-                    stream.write(json.dumps(dict(zip(_RECS_TRACE_KEYS, values)), separators=(",", ":"), allow_nan=False) + "\n")
+                    def clean(value):
+                        return None if isinstance(value, float) and not math.isfinite(value) else value
+
+                    *values, decisions = record
+                    values = [clean(value) for value in values]
+                    values.append([
+                        dict(zip(_RECS_DECISION_KEYS, map(clean, item), strict=True))
+                        for item in decisions
+                    ])
+                    row = dict(zip(_RECS_TRACE_KEYS, values, strict=True))
+                    stream.write(json.dumps(row, separators=(",", ":"), allow_nan=False) + "\n")
                     count += 1
                 if count >= 32 or time.monotonic() >= deadline:
                     if count:
@@ -109,9 +121,27 @@ def _recs_trace_writer(path, records, status):
         logger.exception("RECS trace writer failed for %s", path)
 
 
-from flexkv.integration.sglang.direct_l3_publisher import (
-    pack_dsv4_indexer_full_pages as _pack_dsv4_indexer_full_pages,
-)
+def _dsv4_layer_group_specs(groups) -> List[LayerGroupSpec]:
+    specs = []
+    for group in groups:
+        sample = group["buffers"][0]
+        sub_page_size = group["sub_page_size"]
+        if sample.shape[1] % sub_page_size != 0:
+            raise RuntimeError(
+                f"FlexKV DSv4 group {group['name']!r} has page bytes "
+                f"{sample.shape[1]} not divisible by {sub_page_size}"
+            )
+        specs.append(
+            LayerGroupSpec(
+                num_layers=len(group["layer_ids"]),
+                num_kv_heads=1,
+                head_size=sample.shape[1] // sub_page_size,
+                layer_indices=list(group["layer_ids"]),
+                compress_ratio=group["ratio"],
+                dtype=group["dtype"],
+            )
+        )
+    return specs
 
 
 @dataclass
@@ -511,14 +541,19 @@ class FlexKVConnector:
         # 6. Bring up KVManager on the sync leader only.
         self.kv_manager: Optional[KVManager] = None
         if self._sync_ctx.is_sync_leader:
-            self.kv_manager = KVManager(
-                model_config=self.model_config,
-                cache_config=self.cache_config,
-                dp_client_id=self.rank_info.dp_client_id,
-                server_recv_port=self.flexkv_config.server_recv_port,
-                gpu_register_port=self.flexkv_config.gpu_register_port,
-            )
-            self.kv_manager.start()
+            self._prepare_shared_decode_l3_store(server_args)
+            try:
+                self.kv_manager = KVManager(
+                    model_config=self.model_config,
+                    cache_config=self.cache_config,
+                    dp_client_id=self.rank_info.dp_client_id,
+                    server_recv_port=self.flexkv_config.server_recv_port,
+                    gpu_register_port=self.flexkv_config.gpu_register_port,
+                )
+                self.kv_manager.start()
+            except BaseException:
+                self._decode_l3_store_owner = None
+                raise
 
         # 7. Per-rank TP client registers this rank's GPU buffers.
         self.tp_client = KVTPClient(
@@ -652,6 +687,63 @@ class FlexKVConnector:
             self._prefetch_enabled,
         )
 
+    def _prepare_shared_decode_l3_store(self, server_args: Any) -> None:
+        """Keep the native watch alive while query and publisher clients come and go."""
+        if getattr(self, "_decode_l3_store_owner", None) is not None:
+            return
+        self._decode_l3_store_owner = None
+        if not (
+            self.cache_config.use_mooncake_store_backend
+            and self.cache_config.enable_remote
+            and not GLOBAL_CONFIG_FROM_ENV.server_client_mode
+            and self.model_config.dp_size == self.model_config.instance_num == 1
+            and self._is_dsv4
+            and self.page_size == _DIRECT_L3_PAGE_SIZE
+            and getattr(server_args, "enable_dp_attention", False)
+            and not getattr(server_args, "strip_thinking_cache", False)
+            and getattr(server_args, "tp_size", None) == getattr(server_args, "dp_size", None) == 1
+            and getattr(server_args, "pp_size", None) == getattr(server_args, "attn_cp_size", None) == 1
+        ):
+            return
+        mode = getattr(server_args, "disaggregation_mode", None)
+        mode = getattr(mode, "value", mode)
+        write_enabled = os.getenv("SGLANG_DSV41_DECODE_L3", "1" if mode == "decode" else "0")
+        pull_enabled = os.getenv("SGLANG_DSV41_DECODE_L3_PULL", "0")
+        truthy = {"true", "1", "yes", "y"}
+        if mode not in ("decode", "null") or (
+            write_enabled.strip().lower() not in truthy
+            and pull_enabled.strip().lower() not in truthy
+        ):
+            return
+
+        from flexkv.external.mooncake_store_utils import (
+            MooncakeStoreClient, MooncakeStoreConfig, _canonical_master_addr,
+        )
+        from flexkv.integration.sglang.direct_l3_publisher import (
+            load_mooncake_store_config_and_settings as _default_load_store_config,
+        )
+        from flexkv.integration.sglang.dsv41_decode_l3_common import (
+            _load_store_config_and_settings,
+        )
+        try:
+            query_config = MooncakeStoreConfig.from_file(self.cache_config)
+            query_master = _canonical_master_addr(query_config.master_addr)
+            if not query_master.startswith("etcd://"):
+                return
+            if load_mooncake_store_config_and_settings is _default_load_store_config:
+                local_rank = getattr(getattr(self, "rank_info", None), "local_rank", 0)
+                ib_device = getattr(server_args, "disaggregation_ib_device", None)
+                publisher_config, _ = _load_store_config_and_settings(local_rank, ib_device)
+            else:
+                publisher_config, _ = load_mooncake_store_config_and_settings()
+            if query_master == _canonical_master_addr(publisher_config.master_addr):
+                owner = MooncakeStoreClient(publisher_config)
+                # This wrapper only owns the store. Each consumer has its own GET workers.
+                owner.shutdown_get_workers()
+                self._decode_l3_store_owner = owner
+        except Exception:
+            logger.warning("Could not prepare the shared Decode L3 store at startup", exc_info=True)
+
     def _maybe_bind_dsv4_full_only_namespace(
         self,
         kvcache: Any,
@@ -669,10 +761,9 @@ class FlexKVConnector:
         from flexkv.integration.sglang.direct_l3_publisher import (
             build_dsv4_full_groups,
             extract_pool_kv_dtype,
-            full_cache_format_namespace,
-            full_layout_fingerprint,
             resolve_kv_cache_dtype,
         )
+        from flexkv.integration.sglang.dsv41_decode_l3_common import full_cache_identity
 
         resolved_dtype = resolve_kv_cache_dtype(
             extract_pool_kv_dtype(kvcache),
@@ -694,13 +785,6 @@ class FlexKVConnector:
                 page_size=self.page_size,
                 allow_request_window=True,
             )
-            fp = full_layout_fingerprint(
-                full_groups,
-                resolved_dtype,
-                page_size=self.page_size,
-                model_path=getattr(server_args, "model_path", None),
-                revision=getattr(server_args, "revision", None),
-            )
         except (AttributeError, KeyError, RuntimeError, TypeError, ValueError) as exc:
             logger.warning(
                 "[FlexKV] Failed to bind FULL-only DSv4 cache_format_namespace "
@@ -709,7 +793,9 @@ class FlexKVConnector:
                 exc,
             )
             return
-        self.cache_format_namespace = full_cache_format_namespace(fp)
+        _, self.cache_format_namespace = full_cache_identity(
+            full_groups, resolved_dtype, server_args, target=kvcache, page_size=self.page_size
+        )
         logger.info(
             "[FlexKV] FULL-only DSv4 cache format=%s (dtype=%s groups=%d)",
             self.cache_format_namespace,
@@ -3648,6 +3734,7 @@ class FlexKVConnector:
                 f"[FLEXKV] connector shutdown skip kv_manager "
                 f"(leader={self._sync_ctx.is_sync_leader}) {self._label}",
             )
+        self._decode_l3_store_owner = None
         if self._remote_process is not None:
             try:
                 self._remote_process.terminate()
@@ -4135,26 +4222,7 @@ class FlexKVConnector:
         )
 
     def _build_dsv4_layer_group_specs(self) -> List[LayerGroupSpec]:
-        specs = []
-        for group in self._dsv4_layer_groups:
-            sample = group["buffers"][0]
-            sub_page_size = group["sub_page_size"]
-            if sample.shape[1] % sub_page_size != 0:
-                raise RuntimeError(
-                    f"FlexKV DSv4 group {group['name']!r} has page bytes "
-                    f"{sample.shape[1]} not divisible by {sub_page_size}"
-                )
-            specs.append(
-                LayerGroupSpec(
-                    num_layers=len(group["layer_ids"]),
-                    num_kv_heads=1,
-                    head_size=sample.shape[1] // sub_page_size,
-                    layer_indices=list(group["layer_ids"]),
-                    compress_ratio=group["ratio"],
-                    dtype=group["dtype"],
-                )
-            )
-        return specs
+        return _dsv4_layer_group_specs(self._dsv4_layer_groups)
 
     def _build_indexer_layer_group_specs(
         self,

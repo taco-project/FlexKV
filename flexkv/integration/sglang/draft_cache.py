@@ -12,6 +12,9 @@ import hashlib
 import json
 
 
+from flexkv.integration.sglang.weights_identity import draft_cache_identity
+
+
 def _normalize_pool_dtype(dtype) -> str | None:
     if dtype is None:
         return None
@@ -220,7 +223,7 @@ def build_draft_cache_plan(*, target_pool, draft_pools, target_layers, page_size
         raise ValueError("Draft and target buffers must belong to the same rank device")
     description = {
         "version": 1,
-        "identity": identity,
+        "identity": draft_cache_identity(identity),
         "target_layers": target_layers,
         "transfer_layers": tail,
         "full": [],

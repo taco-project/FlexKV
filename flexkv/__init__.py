@@ -5,7 +5,7 @@ import sys
 
 
 # Add package lib directory to system library path
-def _setup_library_path() -> None:
+def _setup_library_path(package_dir: str) -> None:
     """Setup library path to find shared libraries in the package.
 
     Note: Modifying LD_LIBRARY_PATH at runtime does NOT affect the current
@@ -14,7 +14,6 @@ def _setup_library_path() -> None:
     shared libraries via ctypes.CDLL with RTLD_GLOBAL so that subsequent
     dlopen() calls (e.g. when importing c_ext) can resolve them.
     """
-    package_dir = os.path.dirname(os.path.abspath(__file__))
     lib_dir = os.path.join(package_dir, "lib")
 
     if os.path.exists(lib_dir):
@@ -41,7 +40,7 @@ def _setup_library_path() -> None:
 
 
 # Call the setup function when the package is imported
-_setup_library_path()
+_setup_library_path(os.path.dirname(os.path.abspath(__file__)))
 
 # ``flexkv.c_ext`` is a PyTorch C++ extension and dynamically links against
 # ``libc10.so`` / ``libtorch*.so`` from the installed ``torch`` package. Those
@@ -51,3 +50,34 @@ _setup_library_path()
 # them without requiring the caller to ``import torch`` first or to set
 # ``LD_LIBRARY_PATH``.
 import torch  # noqa: E402,F401  (side-effect import: load libtorch/libc10)
+
+
+def _load_mounted_native_extension():
+    """Use the installed wheel's binary when a mounted Python checkout has none."""
+    from importlib import machinery, metadata, util
+    from pathlib import Path
+
+    package = Path(__file__).resolve().parent
+    if package != (Path(os.environ["FLEXKV_ROOT"]) / "flexkv").resolve():
+        return
+    name = "flexkv.c_ext"
+    if machinery.PathFinder.find_spec(name, [str(package)]) is not None:
+        return
+    for dist in metadata.distributions(name="flexkv"):
+        wheel_package = dist.locate_file("flexkv")
+        spec = machinery.PathFinder.find_spec(name, [str(wheel_package)])
+        if spec is None or not isinstance(spec.loader, machinery.ExtensionFileLoader):
+            continue
+        _setup_library_path(str(wheel_package))
+        # Only the extension comes from the wheel. Spawned scheduler workers
+        # perform the same selection when they import this package.
+        module = util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        sys.modules[name] = module
+        return module
+
+
+if os.environ.get("FLEXKV_ROOT"):
+    _mounted_native = _load_mounted_native_extension()
+    if _mounted_native is not None:
+        c_ext = _mounted_native

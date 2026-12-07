@@ -3,11 +3,15 @@
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, replace
 import math
+import os
+import time
 from typing import Callable, Optional, Tuple
 
 
 DEFAULT_STORAGE_BW_BPS = 4e9
 DEFAULT_STALL_THRESHOLD_S = 1.0
+DEFAULT_DEV_HALF_LIFE_S = 10.0
+DEFAULT_MAX_DEV_S = 15.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,6 +31,9 @@ class StorageRuntimeMetrics:
     fallback_sessions: int = 0
     deadline_sessions: int = 0
     max_reserved_bytes: int = 0
+    risk_sample_at: Optional[float] = None
+    risk_half_life_s: float = 0.0
+    risk_decay_min_dt_s: float = 0.0
 
     @property
     def scheduler_visible_bw_bps(self) -> float:
@@ -41,10 +48,36 @@ class RobustStorageBandwidthTracker:
     def __init__(
         self, *, initial_bw_bps: float = DEFAULT_STORAGE_BW_BPS, window: int = 32,
         alpha: float = 0.2, stall_threshold_s: float = DEFAULT_STALL_THRESHOLD_S,
+        clock: Callable[[], float] = time.monotonic,
+        dev_half_life_s: Optional[float] = None,
+        max_dev_s: Optional[float] = None,
     ):
-        if not (initial_bw_bps > 0 and window >= 4 and 0 < alpha <= 1 and stall_threshold_s > 0):
+        if dev_half_life_s is None:
+            dev_half_life_s = float(
+                os.getenv("FLEXKV_RECS_DEV_HALF_LIFE_S", str(DEFAULT_DEV_HALF_LIFE_S))
+            )
+        if max_dev_s is None:
+            max_dev_s = float(
+                os.getenv("FLEXKV_RECS_MAX_DEV_S", str(DEFAULT_MAX_DEV_S))
+            )
+        if not (
+            initial_bw_bps > 0
+            and window >= 4
+            and 0 < alpha <= 1
+            and stall_threshold_s > 0
+            and math.isfinite(dev_half_life_s)
+            and math.isfinite(max_dev_s)
+            and max_dev_s > 0
+        ):
             raise ValueError("invalid storage tracker settings")
         self.stall_threshold_s = stall_threshold_s
+        self._clock = clock
+        self._dev_half_life_s = float(dev_half_life_s)
+        self._decay_min_dt_s = (
+            min(1e-3, 1e-4 * self._dev_half_life_s) if self._dev_half_life_s > 0.0 else 0.0
+        )
+        self._max_dev_s = float(max_dev_s)
+        self._last_fault_ts = 0.0
         self._alpha = alpha
         self._bucket_size = max(1, (window + 3) // 4)
         self._bucket_index = 0
@@ -67,8 +100,36 @@ class RobustStorageBandwidthTracker:
     def stall_limit(self, expected_s: float) -> float:
         return max(self.stall_threshold_s, 3 * expected_s)
 
+    def _decayed_risk_state(self, now: Optional[float] = None) -> Tuple[float, float]:
+        dev_s = self.dev_s
+        stall_ewma = self.stall_ewma
+        if dev_s <= 0.0 and stall_ewma <= 0.0:
+            return 0.0, 0.0
+        half_life = self._dev_half_life_s
+        if half_life <= 0.0:
+            return dev_s, stall_ewma
+        if now is None:
+            now = float(self._clock())
+        dt = now - self._last_fault_ts
+        if dt > self._decay_min_dt_s:
+            decay = 0.5 ** (dt / half_life)
+            dev_s *= decay
+            stall_ewma *= decay
+            if dev_s < 1e-6:
+                dev_s = 0.0
+            if stall_ewma < 1e-6:
+                stall_ewma = 0.0
+        return dev_s, stall_ewma
+
     def note_stall(self) -> None:
+        now: Optional[float] = None
+        if self._dev_half_life_s > 0.0:
+            now = float(self._clock())
+            if self.dev_s > 0.0 or self.stall_ewma > 0.0:
+                self.dev_s, self.stall_ewma = self._decayed_risk_state(now)
         self.stall_ewma += self._alpha * (1 - self.stall_ewma)
+        if now is not None:
+            self._last_fault_ts = now
 
     def _update_visible(self, bw: float, *, regime_shift: bool = False) -> None:
         if regime_shift:
@@ -113,6 +174,7 @@ class RobustStorageBandwidthTracker:
         self, nbytes: int, elapsed_s: float, *, committed_bytes: int,
         expected_s: Optional[float] = None, native_bw_bps: float = 0.0,
         read_failed: bool = False, timed_out: bool = False, stall_observed: bool = False,
+        now: Optional[float] = None, clean_cache_miss: bool = False,
     ) -> None:
         self.completed_bytes += committed_bytes
         self.wasted_bytes += nbytes - committed_bytes
@@ -123,17 +185,24 @@ class RobustStorageBandwidthTracker:
         residual = max(0.0, elapsed_s - expected_s)
         if read_failed or timed_out:
             residual = max(residual, expected_s)
+        if (self.dev_s > 0.0 or self.stall_ewma > 0.0) and self._dev_half_life_s > 0.0:
+            now = float(self._clock()) if now is None else now
+            self.dev_s, self.stall_ewma = self._decayed_risk_state(now)
         self.dev_s += 0.5 * (residual - self.dev_s)
-        if self.dev_s < 1e-6:
+        if self.dev_s > self._max_dev_s:
+            self.dev_s = self._max_dev_s
+        elif self.dev_s < 1e-6:
             self.dev_s = 0.0
         if fault:
             if not stall_observed:
-                self.note_stall()
+                self.stall_ewma += self._alpha * (1 - self.stall_ewma)
         else:
             self.stall_ewma *= 1 - self._alpha
             if self.stall_ewma < 1e-6:
                 self.stall_ewma = 0.0
-        if not (read_failed or timed_out or stall_observed) and elapsed_s > 0:
+        if (self.dev_s > 0.0 or self.stall_ewma > 0.0) and self._dev_half_life_s > 0.0:
+            self._last_fault_ts = float(self._clock()) if now is None else now
+        if not (read_failed or timed_out or stall_observed or clean_cache_miss) and elapsed_s > 0:
             bw = nbytes / elapsed_s
             fast = (math.isfinite(bw) and bw > 4 * self.bw_eff_bps
                     and committed_bytes == nbytes and not slow)
@@ -161,11 +230,22 @@ class RobustStorageBandwidthTracker:
         else:
             self._consecutive_fast = self._consecutive_slow = 0
 
-    def metrics(self, *, reserved_bytes=0, query_p90_s=None, stalled_chunks=0, **session_counters) -> StorageRuntimeMetrics:
+    def metrics(
+        self, *, reserved_bytes=0, query_p90_s=None, stalled_chunks=0,
+        now: Optional[float] = None, snapshot_risk: bool = False, **session_counters,
+    ) -> StorageRuntimeMetrics:
+        risk_sample_at = None
+        dev_s, stall_ewma = self.dev_s, self.stall_ewma
+        if dev_s > 0.0 or stall_ewma > 0.0:
+            if snapshot_risk:
+                risk_sample_at = self._last_fault_ts
+            else:
+                dev_s, stall_ewma = self._decayed_risk_state(now)
         return StorageRuntimeMetrics(
-            self.bw_eff_bps, self.native_bw_bps, reserved_bytes, 2.0 * self.dev_s,
-            self.stall_ewma, self.wasted_bytes, self.completed_bytes, query_p90_s, stalled_chunks,
-            **session_counters,
+            self.bw_eff_bps, self.native_bw_bps, reserved_bytes, 2.0 * dev_s,
+            stall_ewma, self.wasted_bytes, self.completed_bytes, query_p90_s, stalled_chunks,
+            risk_sample_at=risk_sample_at, risk_half_life_s=self._dev_half_life_s,
+            risk_decay_min_dt_s=self._decay_min_dt_s, **session_counters,
         )
 
 
@@ -290,7 +370,7 @@ class RECSPrefetchAdvisor:
             object.__setattr__(signals, "pd_stall_s", pd_stall_s)
             self._signals_version += 1
 
-    def evaluate_batch(self, candidates, storage: StorageRuntimeMetrics, *, now: float = 0.0):
+    def evaluate_batch(self, candidates, storage: StorageRuntimeMetrics, *, now: Optional[float] = None):
         """Evaluate candidates in scheduler order; deadlines are absolute on the supplied clock."""
         signals = self.signals
         bandwidth = storage.bw_eff_bps or signals.initial_storage_bw_bps
@@ -319,6 +399,20 @@ class RECSPrefetchAdvisor:
         init_query_s = signals.initial_query_s
         tail_excess_s = storage.tail_excess_s
         stall_ewma = storage.stall_ewma
+        if storage.risk_sample_at is not None and storage.risk_half_life_s > 0.0:
+            if now is None:
+                now = time.monotonic()
+            age = now - storage.risk_sample_at
+            if age > storage.risk_decay_min_dt_s:
+                decay = 0.5 ** (age / storage.risk_half_life_s)
+                tail_excess_s *= decay
+                stall_ewma *= decay
+                if tail_excess_s < 2e-6:
+                    tail_excess_s = 0.0
+                if stall_ewma < 1e-6:
+                    stall_ewma = 0.0
+        if now is None:
+            now = 0.0
         stalled_chunks = storage.stalled_chunks
         base_ewma_risk = DEFAULT_STALL_THRESHOLD_S * stall_ewma if stall_ewma >= 0.05 else 0.0
         base_risk = base_ewma_risk if base_ewma_risk > tail_excess_s else tail_excess_s
