@@ -497,52 +497,53 @@ class HierarchyLRCacheEngine:
         if should_evict:
             if protected_node is not None:
                 self.local_index.lock(protected_node)
+            try:
+                # Calculate how many blocks to evict
+                # Goal: maintain free blocks above (1 - evict_start_threshold) ratio
+                target_free_blocks = int(self.mempool.num_total_blocks * (1.0 - self.evict_start_threshold))
+                evict_to_reach_target = max(0, target_free_blocks - self.mempool.num_free_blocks)
 
-            # Calculate how many blocks to evict
-            # Goal: maintain free blocks above (1 - evict_start_threshold) ratio
-            target_free_blocks = int(self.mempool.num_total_blocks * (1.0 - self.evict_start_threshold))
-            evict_to_reach_target = max(0, target_free_blocks - self.mempool.num_free_blocks)
-
-            evict_block_num = max(
-                num_required_blocks - self.mempool.num_free_blocks,  # At least meet current demand
-                evict_to_reach_target,                               # Or reach target free ratio
-                int(self.mempool.num_total_blocks * self.evict_ratio) if self.evict_ratio > 0 else 0  # Or minimum evict_ratio
-            )
-
-            if evict_block_num > 0:
-                free_before = self.mempool.num_free_blocks
-                start_ns = time.perf_counter_ns()
-                target_blocks = torch.zeros(evict_block_num, dtype=torch.int64)
-                # evict() resizes target_blocks in-place to the actual freed count
-                # (may EXCEED evict_block_num when the I2 tombstone cascade frees
-                # ancestors) and returns it — trust the returned count.
-                num_evicted = self.local_index.evict(target_blocks, evict_block_num)
-                if target_blocks.numel() != num_evicted:
-                    target_blocks.resize_(num_evicted)
-                evicted_np = target_blocks.numpy()
-                self.mempool.recycle_blocks(evicted_np)
-                free_after = self.mempool.num_free_blocks
-                eviction_log_aggregator.record(
-                    tier=self.device_type.name.lower(),
-                    scope="full",
-                    reason=(
-                        "capacity"
-                        if num_required_blocks > free_before
-                        else "threshold"
-                    ),
-                    requested_blocks=num_required_blocks,
-                    required_blocks=evict_block_num,
-                    evicted_blocks=num_evicted,
-                    free_blocks_before=free_before,
-                    free_blocks_after=free_after,
-                    total_blocks=self.mempool.num_total_blocks,
-                    duration_ms=(time.perf_counter_ns() - start_ns) / 1e6,
-                    target_met=free_after
-                    >= max(num_required_blocks, target_free_blocks),
+                evict_block_num = max(
+                    num_required_blocks - self.mempool.num_free_blocks,  # At least meet current demand
+                    evict_to_reach_target,                               # Or reach target free ratio
+                    # Or meet the minimum eviction ratio.
+                    int(self.mempool.num_total_blocks * self.evict_ratio) if self.evict_ratio > 0 else 0,
                 )
 
-            if protected_node is not None:
-                self.local_index.unlock(protected_node)
+                if evict_block_num > 0:
+                    free_before = self.mempool.num_free_blocks
+                    start_ns = time.perf_counter_ns()
+                    target_blocks = torch.zeros(evict_block_num, dtype=torch.int64)
+                    # evict() resizes target_blocks in-place to the actual freed count
+                    # (may EXCEED evict_block_num when the I2 tombstone cascade frees
+                    # ancestors) and returns it — trust the returned count.
+                    num_evicted = self.local_index.evict(target_blocks, evict_block_num)
+                    if target_blocks.numel() != num_evicted:
+                        target_blocks.resize_(num_evicted)
+                    evicted_np = target_blocks.numpy()
+                    self.mempool.recycle_blocks(evicted_np)
+                    free_after = self.mempool.num_free_blocks
+                    eviction_log_aggregator.record(
+                        tier=self.device_type.name.lower(),
+                        scope="full",
+                        reason=(
+                            "capacity"
+                            if num_required_blocks > free_before
+                            else "threshold"
+                        ),
+                        requested_blocks=num_required_blocks,
+                        required_blocks=evict_block_num,
+                        evicted_blocks=num_evicted,
+                        free_blocks_before=free_before,
+                        free_blocks_after=free_after,
+                        total_blocks=self.mempool.num_total_blocks,
+                        duration_ms=(time.perf_counter_ns() - start_ns) / 1e6,
+                        target_met=free_after
+                        >= max(num_required_blocks, target_free_blocks),
+                    )
+            finally:
+                if protected_node is not None:
+                    self.local_index.unlock(protected_node)
 
         if strict and num_required_blocks > self.mempool.num_free_blocks:
             raise ValueError(
@@ -689,4 +690,3 @@ class HierarchyLRCacheEngine:
                 meta=meta,
                 numa_block_ranges=numa_block_ranges,
             )
-            raise ValueError("Invalid device type: {cache_config.device_type}")

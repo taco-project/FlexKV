@@ -76,6 +76,9 @@ class HandoffRuntime:
         self._check()
         self.owner = threading.get_ident()
         try:
+            reap = getattr(self.engine, "_reap_unlaunched_tasks", None)
+            if reap is not None:
+                reap()
             return fn(*args, **kwargs)
         finally:
             self.owner = None
@@ -126,14 +129,7 @@ class HandoffRuntime:
         if not self.gate.acquire(blocking=False):
             return (False, None)
         try:
-            self._check()
-            self.owner = threading.get_ident()
-            try:
-                return (True, fn(*args, **kwargs))
-            finally:
-                self.owner = None
-                with self.changed:
-                    self.changed.notify_all()
+            return (True, self._execute_owned(fn, *args, **kwargs))
         finally:
             self.gate.release()
 

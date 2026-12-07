@@ -400,7 +400,8 @@ def _tree():
 def _insert(tree, ids, base, ready=True, match=None):
     n = len(ids) // TPB
     bh = _hashes(ids)
-    phys = torch.arange(base, base + n, dtype=torch.int64)
+    unmatched = n if match is None else n - match.num_matched_blocks
+    phys = torch.arange(base, base + unmatched, dtype=torch.int64)
     if match is None:
         return tree.insert(phys, bh, n, -1, ready)
     return tree.insert(phys, bh, n, -1, ready,
@@ -811,8 +812,7 @@ class _SWAWorkloadDriver:
             if phys_new.size < num_new:
                 self.engine.recycle(phys_new)
                 return
-            node = self.engine.insert(sm, phys_new, num_insert_blocks=num_new,
-                                      is_ready=True, match_result=mr)
+            node = self.engine.insert(sm, phys_new, is_ready=True, match_result=mr)
         else:
             node = mr.last_node
         if node is None:

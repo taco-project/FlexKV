@@ -1,6 +1,6 @@
 """CPU-probe negotiation, response validation and leader/follower manifests."""
 
-from contextlib import nullcontext
+from copy import copy
 from types import MethodType, SimpleNamespace as NS
 from unittest.mock import Mock
 
@@ -24,11 +24,8 @@ pytestmark = pytest.mark.unit
 
 def client(response=None):
     c = KVDPClient.__new__(KVDPClient)
-    c._rpc_lock = nullcontext()
     c.dp_client_id = 0
-    c.send_to_server = Mock()
-    c.recv_from_server = Mock()
-    c.recv_from_server.recv_pyobj.return_value = response or CpuPrefixProbeResponse([64], [None])
+    c._call_rpc = Mock(return_value=copy(response or CpuPrefixProbeResponse([64], [None])))
     c.prefetch_control = Mock(return_value={"protocol_version": 1, "supported": True})
     return c
 
@@ -44,8 +41,7 @@ def test_older_server_is_negotiated_once_without_sending_unknown_request_class()
         with pytest.raises(NotImplementedError, match="does not support"):
             c.peek_cpu_prefix_batch([query()])
     c.prefetch_control.assert_called_once_with("cpu_prefix_probe_capabilities")
-    c.send_to_server.send_pyobj.assert_not_called()
-    c.recv_from_server.recv_pyobj.assert_not_called()
+    c._call_rpc.assert_not_called()
 
 
 def test_supported_server_uses_one_discovery_then_persistent_batch_rpc():
@@ -53,8 +49,8 @@ def test_supported_server_uses_one_discovery_then_persistent_batch_rpc():
     for _ in range(2):
         assert c.peek_cpu_prefix_batch([query()]) == ([64], [None])
     c.prefetch_control.assert_called_once()
-    assert c.send_to_server.send_pyobj.call_count == 2
-    assert isinstance(c.send_to_server.send_pyobj.call_args.args[0], CpuPrefixProbeRequest)
+    assert c._call_rpc.call_count == 2
+    assert isinstance(c._call_rpc.call_args.args[0], CpuPrefixProbeRequest)
 
 
 @pytest.mark.parametrize("response", [
@@ -74,13 +70,13 @@ def test_empty_batch_does_not_create_control_or_probe_rpc():
     c = client()
     assert c.peek_cpu_prefix_batch([]) == ([], [])
     c.prefetch_control.assert_not_called()
-    c.send_to_server.send_pyobj.assert_not_called()
+    c._call_rpc.assert_not_called()
 
 
 def test_server_capability_does_not_require_chunked_prefetch():
     cache = NS(index_accel=True, tokens_per_block=64,
                cache_config=NS(enable_cpu=True, enable_p2p_cpu=False))
-    server = NS(client_manager=NS(client_dict={0: object()}),
+    server = NS(client_manager=NS(is_current=lambda req: True),
                 kv_task_engine=NS(cache_engine=cache), _reply_prefetch_control=Mock())
     req = PrefetchControlRequest(0, "ipc:///tmp/flexkv-prefetch-" + "0" * 32,
                                 "cpu_prefix_probe_capabilities")
@@ -93,6 +89,7 @@ def test_server_capability_does_not_require_chunked_prefetch():
 def test_server_rejects_unknown_probe_version_before_reading_index():
     reply, engine = Mock(), Mock()
     server = NS(kv_task_engine=engine, client_manager=NS(get_zmq=lambda _: reply))
+    server._reply = MethodType(KVServer._reply, server)
     KVServer._handle_cpu_prefix_probe_request(server, CpuPrefixProbeRequest(0, [query()], protocol_version=2))
     engine.peek_cpu_prefix_batch.assert_not_called()
     assert "protocol version" in reply.send_pyobj.call_args.args[0].error_msg
@@ -214,7 +211,7 @@ def test_window_rechecks_stale_negative_or_unknown_observations(changed):
     elif changed == "null_namespace":
         next_query[3] = []
     elif changed == "content":
-        ids[-1] += 1
+        ids[ids.size - 1] += 1
     assert window.peek(handle, tuple(next_query)) == 64
     assert [len(c.args[0]) for c in manager.peek_cpu_prefix_batch.call_args_list] == [2, 1]
     assert c._pending_lookups == {"live": 99}

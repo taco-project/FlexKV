@@ -23,7 +23,7 @@ from flexkv.prefetch.runtime import TaskRuntime
 from flexkv.prefetch.types import PrefetchOptions, PrefetchCapabilities
 from flexkv.server.client import KVDPClient
 from flexkv.server.server import KVServer
-from flexkv.server.request import PrefetchControlRequest, WaitRequest
+from flexkv.server.request import DP_TASK_SEQUENCE_BITS, PrefetchControlRequest, WaitRequest
 from test_coordinator import Backend, Clock
 
 
@@ -114,7 +114,10 @@ def test_connector_keeps_snapshot_budget_when_resolving_indexer_group(monkeypatc
     # and KVManager creation; no GPU registration is needed for this check.
     def check_geometry(self, buffers, indexer_group):
         assert buffers[0] is kvcache.kv_buffer[0]
-        assert indexer_group.layer_indices == ((0, 2) if dedup else (0, 1, 2))
+        if dedup:
+            assert indexer_group.layer_indices == (0, 2)
+        else:
+            assert indexer_group.layer_indices == (0, 1, 2)
         assert cfg.swa.snapshot_bytes == 44
         raise GeometryResolved
 
@@ -298,7 +301,7 @@ def test_real_zmq_control_is_independent_of_pending_legacy_wait(engine, tmp_path
     server._prefetch_clients = {}
     server._pending_waits = []
     server.client_manager = NS(
-        client_dict={0: None, 1: None},
+        is_current=lambda req: req.client_generation == req.dp_client_id + 1,
         get_zmq=lambda cid: NS(send_pyobj=legacy_responses.append),
     )
 
@@ -328,14 +331,17 @@ def test_real_zmq_control_is_independent_of_pending_legacy_wait(engine, tmp_path
     assert ready.wait(2)
     client = KVDPClient.__new__(KVDPClient)
     client.server_recv_port, client.dp_client_id = address, 0
+    client._registration = (1, "test-instance")
     other = KVDPClient.__new__(KVDPClient)
     other.server_recv_port, other.dp_client_id = address, 1
+    other._registration = (2, "test-instance")
     ctx = zmq.Context()
     send = ctx.socket(zmq.PUSH)
     send.connect(address)
     try:
         send.send_pyobj(
-            WaitRequest(dp_client_id=0, wait_task_ids=[99], wait_timeout=10)
+            WaitRequest(dp_client_id=0, client_generation=1,
+                        wait_task_ids=[(1 << DP_TASK_SEQUENCE_BITS) + 99], wait_timeout=10)
         )
         before = time.monotonic()
         assert client.prefetch_control("capabilities") == PrefetchCapabilities(
@@ -423,13 +429,17 @@ def test_failed_runtime_cannot_starve_control_receiver(engine):
         _wait_impl=Mock(),
         shutdown=lambda: None,
     )
-    server._pending_waits = [(WaitRequest(0, [7], 10), time.monotonic() + 10, {})]
+    task_id = (1 << DP_TASK_SEQUENCE_BITS) + 7
+    req = WaitRequest(0, [task_id], 10, rpc_id=11, client_generation=1)
+    server._pending_waits = [(req, time.monotonic() + 10, {})]
     server.client_manager = NS(
-        client_dict={0: None}, get_zmq=lambda cid: NS(send_pyobj=replies.append)
+        is_current=lambda request: request.client_generation == 1,
+        get_zmq=lambda cid: NS(send_pyobj=replies.append),
     )
     server._drain_pending_waits()
     assert not server._pending_waits
     assert len(replies) == 1 and replies[0].error_msg == "unhealthy"
+    assert replies[0].rpc_id == 11
 
 
 def test_running_legacy_cancel_retains_callbacks_until_terminal(engine):
