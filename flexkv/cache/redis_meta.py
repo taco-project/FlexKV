@@ -1,13 +1,11 @@
 from __future__ import annotations
 from typing import Iterable, List, Tuple, Optional, Union, Dict
 from dataclasses import dataclass
-from contextlib import suppress
 from enum import IntEnum
 from uuid import uuid1
 import threading
 import time
 import atexit
-import os
 import signal
 import sys
 try:  # redis-py
@@ -164,7 +162,6 @@ class RedisNodeInfo:
     # If a process crashes (kill -9), the key auto-expires after this period.
     DEFAULT_NODE_TTL_SECONDS: int = 30
     META_TTL_MULTIPLIER: int = 5
-    THREAD_JOIN_TIMEOUT_S = 2.0
     
     def __init__(self, host: str, port: int, local_ip: str, password: str = "", node_ttl_seconds: int = 0) -> None:
         if _redis is None:
@@ -179,11 +176,12 @@ class RedisNodeInfo:
         # Heartbeat interval – renew TTL at roughly 1/3 of the TTL period
         self.heartbeat_interval_seconds: float = max(1.0, self.node_ttl_seconds / 3.0)
         self._node_id: Optional[int] = None
-        self._stop_event: Optional[threading.Event] = None
-        self._background_threads: list[threading.Thread] = []
-        self._active_nodes_lock = threading.RLock()
+        self._running = False
+        self._listener_thread: Optional[threading.Thread] = None
+        self._heartbeat_thread: Optional[threading.Thread] = None
         self.current_node_id_set: set = set()
         self._client: Optional["_redis.Redis"] = None
+        self._sub_client: Optional["_redis.Redis"] = None
         self._cleanup_done = False
         self._meta_keys: set[str] = set()
         self._meta_keys_lock = threading.Lock()
@@ -206,62 +204,62 @@ class RedisNodeInfo:
             # ignore exceptions in destructor, avoid affecting program exit
             pass
     
-    def _get_client(self) -> _redis.Redis:
+    def _get_client(self) -> "_redis.Redis":
         """Get Redis client with connection settings"""
-        timeout_s = float(os.getenv("FLEXKV_REDIS_SOCKET_TIMEOUT_S", "5.0"))
         return _redis.Redis(
             host=self.host,
             port=self.port,
             password=self.password if self.password else None,
             decode_responses=True,
             health_check_interval=30,
-            socket_keepalive=True,
-            socket_timeout=timeout_s,
-            socket_connect_timeout=timeout_s,
+            socket_keepalive=True
         )
     
     def connect(self) -> bool:
         """Connect to Redis and start listener + heartbeat threads"""
-        if self._stop_event is not None:
-            return True
-        self._background_threads = [thread for thread in self._background_threads if thread.is_alive()]
         try:
             self._client = self._get_client()
             # Test connection
             self._client.ping()
+            
+            # Start listener thread
+            self._running = True
+            self._listener_thread = threading.Thread(
+                target=self._listener_worker,
+                name="redis-node-info-listener",
+                daemon=True
+            )
+            self._listener_thread.start()
 
-            stop_event = threading.Event()
-            self._stop_event = stop_event
-            for target, name in (
-                (self._listener_worker, "redis-node-info-listener"),
-                (self._heartbeat_worker, "redis-node-heartbeat"),
-            ):
-                thread = threading.Thread(target=target, args=(stop_event,), name=name, daemon=True)
-                self._background_threads.append(thread)
-                thread.start()
+            # Start heartbeat thread for TTL renewal
+            self._heartbeat_thread = threading.Thread(
+                target=self._heartbeat_worker,
+                name="redis-node-heartbeat",
+                daemon=True
+            )
+            self._heartbeat_thread.start()
+            
             return True
         except Exception:
-            with suppress(Exception):
-                self.disconnect()
             return False
     
     def disconnect(self) -> None:
         """Disconnect from Redis and stop listener + heartbeat threads"""
-        with self._active_nodes_lock:
-            if self._stop_event is not None:
-                self._stop_event.set()
-                self._stop_event = None
-        client, self._client = self._client, None
+        self._running = False
+        if self._listener_thread and self._listener_thread.is_alive():
+            self._listener_thread.join(timeout=2.0)
+        self._listener_thread = None
 
-        # A socket timeout can outlast this join. Retain still-exiting
-        # threads for the next disconnect, with their original stop event.
-        deadline = time.monotonic() + self.THREAD_JOIN_TIMEOUT_S
-        for thread in self._background_threads:
-            if thread.is_alive() and thread is not threading.current_thread():
-                thread.join(timeout=max(0.0, deadline - time.monotonic()))
-        self._background_threads = [thread for thread in self._background_threads if thread.is_alive()]
-        if client is not None:
-            client.close()
+        if self._heartbeat_thread and self._heartbeat_thread.is_alive():
+            self._heartbeat_thread.join(timeout=2.0)
+        self._heartbeat_thread = None
+        
+        if self._client:
+            self._client.close()
+            self._client = None
+        if self._sub_client:
+            self._sub_client.close()
+            self._sub_client = None
     
     def _signal_handler(self, signum: int, frame) -> None:
         """Signal handler for graceful shutdown"""
@@ -280,11 +278,16 @@ class RedisNodeInfo:
         
         self._cleanup_done = True
         
-        with suppress(Exception):
+        try:
+            # unregister node
             if self._node_id is not None:
                 self.unregister_node()
-        with suppress(Exception):
+            
+            # disconnect
             self.disconnect()
+        except Exception:
+            # ignore exceptions in cleanup
+            pass
     
     def register_node(self) -> Optional[int]:
         """Register a new node and get node_id, with TTL for automatic expiry on crash"""
@@ -297,24 +300,26 @@ class RedisNodeInfo:
 
             # Atomically increment global:node_id to get new node_id
             node_id = self._client.incr("global:node_id")
-            
-            # A lost reply must not leave a node hash without its lease.
-            node_key = f"node:{node_id}"
-            with self._client.pipeline(transaction=True) as pipe:
-                pipe.hset(node_key, mapping={
-                    "node_id": str(node_id),
-                    "ip": self.local_ip,
-                    "local_ip": self.local_ip,
-                    "uuid": self.uuid,
-                    "status": "active",
-                    "timestamp": str(int(time.time())),
-                    "pp_rank": str(getattr(self, 'pp_rank', 0)),
-                    "pp_size": str(getattr(self, 'pp_size', 1)),
-                })
-                pipe.expire(node_key, self.node_ttl_seconds)
-                pipe.publish("flexkv_node_id_updated", str(node_id))
-                pipe.execute()
             self._node_id = node_id
+            
+            # Store node information in node:node_id hash
+            node_key = f"node:{node_id}"
+            self._client.hset(node_key, mapping={
+                "node_id": str(node_id),
+                "ip": self.local_ip,  # Changed from "local_ip" to "ip" to match C++ code expectation
+                "local_ip": self.local_ip,  # Keep for backward compatibility
+                "uuid": self.uuid,
+                "status": "active",
+                "timestamp": str(int(time.time())),
+                "pp_rank": str(getattr(self, 'pp_rank', 0)),
+                "pp_size": str(getattr(self, 'pp_size', 1)),
+            })
+
+            # Set TTL so the key auto-expires if the process crashes
+            self._client.expire(node_key, self.node_ttl_seconds)
+            
+            # Publish node update event
+            self._client.publish("flexkv_node_id_updated", str(node_id))
             
             return node_id
         except Exception:
@@ -369,7 +374,7 @@ class RedisNodeInfo:
         with self._meta_keys_lock:
             self._meta_keys.discard(str(key))
     
-    def _heartbeat_worker(self, stop_event: threading.Event) -> None:
+    def _heartbeat_worker(self) -> None:
         """Background thread that periodically renews the TTL of node:<id> key.
         
         This ensures that if the process is alive, the node key never expires.
@@ -378,7 +383,7 @@ class RedisNodeInfo:
         detect the crash and stop using stale meta/block data.
         """
         heartbeat_client: Optional["_redis.Redis"] = None
-        while not stop_event.is_set():
+        while self._running:
             try:
                 if heartbeat_client is None:
                     heartbeat_client = self._get_client()
@@ -410,7 +415,11 @@ class RedisNodeInfo:
                         pass
                     heartbeat_client = None
 
-            stop_event.wait(self.heartbeat_interval_seconds)
+            # Sleep in small increments so we can exit quickly when _running becomes False
+            for _ in range(int(self.heartbeat_interval_seconds * 10)):
+                if not self._running:
+                    break
+                time.sleep(0.1)
 
         if heartbeat_client:
             try:
@@ -418,38 +427,43 @@ class RedisNodeInfo:
             except Exception:
                 pass
 
-    def _listener_worker(self, stop_event: threading.Event) -> None:
+    def _listener_worker(self) -> None:
         """Background thread that listens for node updates"""
         backoff = 0.5
-        while not stop_event.is_set():
-            sub_client = None
+        while self._running:
             try:
-                sub_client = self._get_client()
-                with sub_client.pubsub() as pubsub:
-                    pubsub.subscribe("flexkv_node_id_updated")
-                    # A quiet subscription is normal. Poll for messages so the
-                    # socket timeout only applies when a read is in progress.
-                    while not stop_event.is_set():
-                        message = pubsub.get_message(timeout=1.0)
-                        backoff = 0.5
-                        if (not stop_event.is_set() and message and message["type"] == "message"
-                                and message["channel"] == "flexkv_node_id_updated"):
-                            self.scan_active_nodes(client=sub_client, stop_event=stop_event)
+                # Create a separate connection for pub/sub
+                self._sub_client = self._get_client()
+                
+                # Subscribe to flexkv_node_id_updated channel
+                pubsub = self._sub_client.pubsub()
+                pubsub.subscribe("flexkv_node_id_updated")
+                
+                # Listen for messages with blocking read
+                for message in pubsub.listen():
+                    if not self._running:
+                        break
+                    
+                    if message["type"] == "message" and message["channel"] == "flexkv_node_id_updated":
+                        # Scan active nodes when we receive an update
+                        self.scan_active_nodes()
+                
+                # Normal exit from listen loop
                 break
+                
             except Exception:
-                pass
+                # Network/reconnection exception: exponential backoff
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 5.0)
             finally:
-                if sub_client is not None:
-                    with suppress(Exception):
-                        sub_client.close()
-            # Retry after a network failure, with an interruptible backoff.
-            if stop_event.wait(backoff):
-                break
-            backoff = min(backoff * 2, 5.0)
-
-    def scan_active_nodes(
-        self, *, client: Optional[_redis.Redis] = None, stop_event: Optional[threading.Event] = None,
-    ) -> None:
+                if self._sub_client:
+                    try:
+                        self._sub_client.close()
+                    except Exception:
+                        pass
+                self._sub_client = None
+    
+    def scan_active_nodes(self) -> None:
         """Scan Redis for active node keys and update current_node_id_set
         
         This method can be called externally to manually refresh the active nodes list.
@@ -459,9 +473,7 @@ class RedisNodeInfo:
         automatically removed by Redis.  SCAN will only return keys that are
         still alive, so stale/crashed nodes are naturally excluded.
         """
-        if client is None:
-            client = self._client
-        if client is None:
+        if not self._client:
             return
         
         try:
@@ -469,9 +481,7 @@ class RedisNodeInfo:
             cursor = 0
             
             while True:
-                cursor, keys = client.scan(cursor=cursor, match="node:*", count=100)
-                if stop_event is not None and stop_event.is_set():
-                    return
+                cursor, keys = self._client.scan(cursor=cursor, match="node:*", count=100)
                 
                 for key in keys:
                     if key.startswith("node:"):
@@ -490,15 +500,12 @@ class RedisNodeInfo:
             if disappeared:
                 # Clean up meta and block data for disappeared nodes
                 for stale_nid in disappeared:
-                    if stop_event is not None and stop_event.is_set():
-                        return
                     if stale_nid == self._node_id:
                         continue  # Don't clean up ourselves
-                    self._cleanup_node_data(stale_nid, client=client)
+                    self._cleanup_node_data(stale_nid)
 
-            with self._active_nodes_lock:
-                if stop_event is None or not stop_event.is_set():
-                    self.current_node_id_set = new_active_nodes
+            # lock-free RCU switch: atomic assignment
+            self.current_node_id_set = new_active_nodes
                 
         except Exception:
             # If scan fails, continue with current active nodes
@@ -566,38 +573,35 @@ class RedisNodeInfo:
         except Exception:
             pass
 
-    def _cleanup_node_data(self, node_id: int, *, client: Optional[_redis.Redis] = None) -> None:
+    def _cleanup_node_data(self, node_id: int) -> None:
         """Clean up meta:<node_id> and CPUB/SSDB/PCFSB block keys for a given node.
         
         This is called when:
         1. A node is unregistered (graceful shutdown)
         2. A stale node is detected (TTL expired / startup cleanup)
         """
-        if client is None:
-            client = self._client
-        if client is None:
+        if not self._client:
             return
 
         try:
             # Delete meta:<node_id> (and meta:<node_id>:pp* for pipeline parallel)
             cursor = 0
-            meta_key = f"meta:{node_id}"
-            meta_keys = [meta_key]
+            meta_keys = []
             while True:
-                cursor, keys = client.scan(cursor=cursor, match=f"{meta_key}:pp*", count=100)
+                cursor, keys = self._client.scan(cursor=cursor, match=f"meta:{node_id}*", count=100)
                 meta_keys.extend(keys)
                 if cursor == 0:
                     break
-            deleted = client.delete(*meta_keys)
-            if deleted:
-                print(f"[RedisNodeInfo] Deleted {deleted} meta key(s) for node {node_id}")
+            if meta_keys:
+                self._client.delete(*meta_keys)
+                print(f"[RedisNodeInfo] Deleted {len(meta_keys)} meta key(s) for node {node_id}")
 
             # Delete CPUB:block:<node_id>:* / SSDB:block:<node_id>:* / PCFSB:block:<node_id>:* keys
             for prefix in ("CPUB", "SSDB", "PCFSB"):
                 cursor = 0
                 block_keys = []
                 while True:
-                    cursor, keys = client.scan(cursor=cursor, match=f"{prefix}:block:{node_id}:*", count=500)
+                    cursor, keys = self._client.scan(cursor=cursor, match=f"{prefix}:block:{node_id}:*", count=500)
                     block_keys.extend(keys)
                     if cursor == 0:
                         break
@@ -605,7 +609,7 @@ class RedisNodeInfo:
                     # Delete in batches to avoid blocking Redis
                     batch_size = 500
                     for i in range(0, len(block_keys), batch_size):
-                        client.delete(*block_keys[i:i + batch_size])
+                        self._client.delete(*block_keys[i:i + batch_size])
                     print(f"[RedisNodeInfo] Deleted {len(block_keys)} {prefix}:block key(s) for node {node_id}")
 
         except Exception as e:
@@ -623,16 +627,6 @@ class RedisMeta:
         self.password = password
         self.decode_responses = bool(decode_responses)
         self._node_id: Optional[int] = None
-        timeout_s = float(os.getenv("FLEXKV_REDIS_SOCKET_TIMEOUT_S", "5.0"))
-        self._redis_client = _redis.Redis(
-            host=self.host,
-            port=self.port,
-            db=self.db,
-            password=self.password,
-            decode_responses=self.decode_responses,
-            socket_timeout=timeout_s,
-            socket_connect_timeout=timeout_s,
-        )
         
         # initialize state management
         self._init_lock = threading.Lock()
@@ -645,7 +639,7 @@ class RedisMeta:
         self._uuid = self.nodeinfo.get_uuid()
 
     def _client(self):
-        return self._redis_client
+        return _redis.Redis(host=self.host, port=self.port, db=self.db, password=self.password, decode_responses=self.decode_responses)
 
     def init_meta(self) -> Optional[int]:
         """Initialize Redis metadata. This method is thread-safe and can only be called once per instance.
@@ -679,15 +673,12 @@ class RedisMeta:
                 
                 # mark as initialized
                 self._initialized = True
-                self._init_error = None
                 
                 return node_id
                 
             except Exception as e:
                 # record initialization error
                 self._init_error = e
-                with suppress(Exception):
-                    self.nodeinfo.disconnect()
                 return None
 
     def get_node_id(self) -> int:

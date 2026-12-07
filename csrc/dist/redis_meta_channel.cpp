@@ -1,37 +1,17 @@
 #include "redis_meta_channel.h"
 
 #include <hiredis/hiredis.h>
-#include <sys/time.h>
 #include <sstream>
 #include <mutex>
 #include <iomanip>
 #include <cstring>
 #include <cerrno>
-#include <climits>
-#include <cstdlib>
 #include <thread>
 #include <chrono>
 #include <algorithm>
 #include <iostream>
 
 namespace flexkv {
-
-static struct timeval redis_command_timeout() {
-  constexpr long default_timeout_ms = 5000;
-  long timeout_ms = default_timeout_ms;
-  if (const char *value = std::getenv("FLEXKV_REDIS_COMMAND_TIMEOUT_MS")) {
-    char *end = nullptr;
-    errno = 0;
-    const long parsed = std::strtol(value, &end, 10);
-    if (errno == 0 && end != value && *end == '\0' && parsed > 0 && parsed <= INT_MAX) {
-      timeout_ms = parsed;
-    }
-  }
-  struct timeval timeout = {};
-  timeout.tv_sec = timeout_ms / 1000;
-  timeout.tv_usec = (timeout_ms % 1000) * 1000;
-  return timeout;
-}
 
 RedisHiredisClient::RedisHiredisClient() : context_(nullptr), port_(0), timeout_ms_(3000), password_("") {}
 
@@ -40,7 +20,6 @@ RedisHiredisClient::~RedisHiredisClient() {
 }
 
 bool RedisHiredisClient::connect(const std::string &host, int port, int timeout_ms, const std::string &password) {
-  close();
   host_ = host;
   port_ = port;
   timeout_ms_ = timeout_ms;
@@ -50,9 +29,11 @@ bool RedisHiredisClient::connect(const std::string &host, int port, int timeout_
   struct timeval timeout = { timeout_ms / 1000, (timeout_ms % 1000) * 1000 };
   context_ = redisConnectWithTimeout(host.c_str(), port, timeout);
   
-  if (context_ == nullptr || context_->err ||
-      redisSetTimeout(context_, redis_command_timeout()) != REDIS_OK) {
-    close();
+  if (context_ == nullptr || context_->err) {
+    if (context_) {
+      redisFree(context_);
+      context_ = nullptr;
+    }
     return false;
   }
   
@@ -60,7 +41,8 @@ bool RedisHiredisClient::connect(const std::string &host, int port, int timeout_
   if (!password_.empty()) {
     redisReply* reply = (redisReply*)redisCommand(context_, "AUTH %s", password_.c_str());
     if (!reply) {
-      close();
+      redisFree(context_);
+      context_ = nullptr;
       return false;
     }
     
@@ -69,7 +51,8 @@ bool RedisHiredisClient::connect(const std::string &host, int port, int timeout_
     freeReplyObject(reply);
     
     if (!auth_success) {
-      close();
+      redisFree(context_);
+      context_ = nullptr;
       return false;
     }
   }
@@ -85,15 +68,7 @@ void RedisHiredisClient::close() {
 }
 
 bool RedisHiredisClient::command(const std::vector<std::string> &argv, std::vector<std::string> &out) {
-  redisReply *reply = command_raw(argv);
-  if (!reply) return false;
-  bool result = parse_reply(reply, out);
-  freeReplyObject(reply);
-  return result;
-}
-
-redisReply* RedisHiredisClient::command_raw(const std::vector<std::string> &argv) {
-  if (!context_) return nullptr;
+  if (!context_) return false;
   
   // Convert vector<string> to char* array
   std::vector<const char*> args;
@@ -106,9 +81,12 @@ redisReply* RedisHiredisClient::command_raw(const std::vector<std::string> &argv
   
   redisReply* reply = (redisReply*)redisCommandArgv(context_, args.size(), args.data(), arglens.data());
   if (!reply) {
-    close();
+    return false;
   }
-  return reply;
+  
+  bool result = parse_reply(reply, out);
+  freeReplyObject(reply);
+  return result;
 }
 
 bool RedisHiredisClient::pipeline(const std::vector<std::vector<std::string>> &batch,
@@ -130,32 +108,31 @@ bool RedisHiredisClient::pipeline(const std::vector<std::vector<std::string>> &b
     
     int ret = redisAppendCommandArgv(context_, args.size(), args.data(), arglens.data());
     if (ret != REDIS_OK) {
-      close();
       return false;
     }
   }
   
   // Get all replies
-  bool success = true;
   for (size_t i = 0; i < batch.size(); ++i) {
     redisReply* reply = nullptr;
     int ret = redisGetReply(context_, (void**)&reply);
     if (ret != REDIS_OK || !reply) {
       if (reply) freeReplyObject(reply);
-      close();
       return false;
     }
     
     std::vector<std::string> reply_vec;
-    success = success && parse_reply(reply, reply_vec);
+    bool success = parse_reply(reply, reply_vec);
     freeReplyObject(reply);
-    // Drain replies after a Redis command error to keep the stream aligned.
-    if (success) {
-      replies.push_back(std::move(reply_vec));
+    
+    if (!success) {
+      return false;
     }
+    
+    replies.push_back(std::move(reply_vec));
   }
-
-  return success;
+  
+  return true;
 }
 
 redisContext* RedisHiredisClient::get_context() const {
@@ -398,8 +375,27 @@ bool RedisMetaChannel::list_keys(const std::string &pattern, std::vector<std::st
   const size_t kMaxScanIterations = 100000; // hard safety cap to prevent infinite loops
   
   do {
-    redisReply *reply = client.command_raw({"SCAN", cursor, "MATCH", pattern, "COUNT", "100"});
-    if (!reply) return false;
+    // Use raw command to get proper SCAN response parsing
+    std::vector<std::string> scan_cmd = {"SCAN", cursor, "MATCH", pattern, "COUNT", "100"};
+    
+    // Get raw response from Redis
+    redisContext* context = client.get_context();
+    if (!context) return false;
+    
+    // Prepare command arguments
+    std::vector<const char*> argv;
+    std::vector<size_t> arglen;
+    for (const auto& arg : scan_cmd) {
+      argv.push_back(arg.c_str());
+      arglen.push_back(arg.length());
+    }
+    
+    redisReply* reply = nullptr;
+    int result = redisAppendCommandArgv(context, argv.size(), argv.data(), arglen.data());
+    if (result != REDIS_OK) return false;
+    
+    result = redisGetReply(context, (void**)&reply);
+    if (result != REDIS_OK || !reply) return false;
     
     // Parse SCAN response: [cursor, [keys...]]
     if (reply->type == REDIS_REPLY_ARRAY && reply->elements >= 2) {
@@ -628,8 +624,30 @@ bool RedisMetaChannel::has_any_block_keys(bool &has_keys) {
   const size_t max_scan_iterations = 100000;
 
   do {
-    redisReply *reply = client.command_raw({"SCAN", cursor, "MATCH", pattern, "COUNT", "100"});
-    if (!reply) return false;
+    redisContext *context = client.get_context();
+    if (context == nullptr) return false;
+
+    const std::vector<std::string> scan_cmd = {
+        "SCAN", cursor, "MATCH", pattern, "COUNT", "100"};
+    std::vector<const char *> argv;
+    std::vector<size_t> arglen;
+    argv.reserve(scan_cmd.size());
+    arglen.reserve(scan_cmd.size());
+    for (const auto &arg : scan_cmd) {
+      argv.push_back(arg.c_str());
+      arglen.push_back(arg.length());
+    }
+
+    redisReply *reply = nullptr;
+    if (redisAppendCommandArgv(context, argv.size(), argv.data(),
+                              arglen.data()) != REDIS_OK) {
+      return false;
+    }
+    if (redisGetReply(context, reinterpret_cast<void **>(&reply)) != REDIS_OK ||
+        reply == nullptr) {
+      if (reply != nullptr) freeReplyObject(reply);
+      return false;
+    }
 
     bool valid_reply = reply->type == REDIS_REPLY_ARRAY && reply->elements >= 2;
     if (valid_reply) {

@@ -1,10 +1,9 @@
-"""Storage and IPC failure-path tests. No GPU or Redis server is required."""
+"""Shared-memory, FD, and TransferManager IPC failure-path tests."""
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 import ctypes
 import errno
-from fnmatch import fnmatchcase
 from importlib import import_module
 from importlib.util import find_spec
 import os
@@ -16,7 +15,7 @@ import tempfile
 import threading
 import time
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import Mock, patch
 
 import pytest
 import zmq
@@ -43,7 +42,6 @@ def _preload_storage_control_plane():
     sys.modules["flexkv.c_ext"] = import_module("flexkv").c_ext
     try:
         with patch.object(ctypes, "CDLL", load_library):
-            import_module("flexkv.cache.redis_meta")
             import_module("flexkv.transfer_manager")
     finally:
         del sys.modules["flexkv.c_ext"]
@@ -51,218 +49,9 @@ def _preload_storage_control_plane():
 
 _preload_storage_control_plane()
 
-from flexkv.cache import redis_meta  # noqa: E402
 from flexkv.common import memory_handle  # noqa: E402
 from flexkv.server.request import RegisterTPClientRequest  # noqa: E402
 import flexkv.transfer_manager as tm  # noqa: E402
-
-
-def test_redis_cleanup_matches_exact_node_and_its_pipeline_ranks():
-    owned = {"meta:1", "meta:1:pp0", "meta:1:pp3", "CPUB:block:1:abc", "PCFSB:block:1:456"}
-    other = {"meta:10", "meta:11", "meta:100", "meta:10:pp0", "meta:1:other", "CPUB:block:10:123", "node:1"}
-    keys = owned | other
-
-    def scan(cursor, match, count):
-        matching = sorted(key for key in keys if fnmatchcase(key, match))
-        return (1, matching[:1]) if cursor == 0 and len(matching) > 1 else (0, matching[cursor:])
-
-    def delete(*requested):
-        found = keys.intersection(requested)
-        keys.difference_update(requested)
-        return len(found)
-
-    node = redis_meta.RedisNodeInfo.__new__(redis_meta.RedisNodeInfo)
-    node._cleanup_done = True
-    node._client = SimpleNamespace(scan=scan, delete=delete)
-    node._cleanup_node_data(1)
-    assert keys == other
-
-
-@pytest.mark.parametrize("timeout", [None, "0.125"])
-def test_redis_clients_get_timeouts_and_meta_reuses_pool(monkeypatch, timeout):
-    if timeout is None:
-        monkeypatch.delenv("FLEXKV_REDIS_SOCKET_TIMEOUT_S", raising=False)
-    else:
-        monkeypatch.setenv("FLEXKV_REDIS_SOCKET_TIMEOUT_S", timeout)
-    factory = Mock(side_effect=lambda **kwargs: Mock())
-    monkeypatch.setattr(redis_meta, "_redis", SimpleNamespace(Redis=factory))
-    monkeypatch.setattr(redis_meta.atexit, "register", Mock())
-    monkeypatch.setattr(redis_meta.signal, "signal", Mock())
-
-    meta = redis_meta.RedisMeta("redis.test", 1234, password="pwd", decode_responses=False)
-    meta.set_node_id(7)
-    client = meta._client()
-    client.rpush.return_value = 2
-    assert meta.add_node_ids([15, 16]) == 2
-    client.hgetall.return_value = {}
-    assert meta.get_node_meta(9) == {}
-    assert meta._client() is client
-    node_client = meta.nodeinfo._get_client()
-    assert node_client is not client
-
-    assert factory.call_count == 2
-    expected = float(timeout or "5.0")
-    for call in factory.call_args_list:
-        assert call.kwargs["socket_timeout"] == call.kwargs["socket_connect_timeout"] == expected
-    assert factory.call_args_list[0].kwargs["decode_responses"] is False
-    assert factory.call_args_list[1].kwargs["decode_responses"] is True
-
-
-def test_redis_idle_subscription_keeps_connection():
-    node = redis_meta.RedisNodeInfo.__new__(redis_meta.RedisNodeInfo)
-    node._cleanup_done = True
-    stop_event = threading.Event()
-    node.scan_active_nodes = Mock()
-    client = MagicMock()
-    node._get_client = Mock(return_value=client)
-    pubsub = client.pubsub.return_value.__enter__.return_value
-
-    messages = iter([None, {"type": "message", "channel": "flexkv_node_id_updated"}])
-
-    def read_message(timeout):
-        assert timeout == 1.0
-        try:
-            return next(messages)
-        except StopIteration:
-            stop_event.set()
-            return None
-
-    pubsub.get_message.side_effect = read_message
-    node._listener_worker(stop_event)
-    node._get_client.assert_called_once()
-    node.scan_active_nodes.assert_called_once()
-    client.close.assert_called_once()
-    assert pubsub.get_message.call_count == 3
-
-
-def test_redis_subscription_reconnects_after_timeout():
-    node = redis_meta.RedisNodeInfo.__new__(redis_meta.RedisNodeInfo)
-    node._cleanup_done = True
-    stop_event = threading.Event()
-    stop_event.wait = Mock(return_value=False)
-    node.scan_active_nodes = Mock()
-    stalled, recovered = MagicMock(), MagicMock()
-    node._get_client = Mock(side_effect=[stalled, recovered])
-    stalled.pubsub.return_value.__enter__.return_value.get_message.side_effect = TimeoutError
-
-    messages = iter([{"type": "message", "channel": "flexkv_node_id_updated"}])
-
-    def receive(timeout):
-        message = next(messages, None)
-        if message is None:
-            stop_event.set()
-        return message
-
-    recovered.pubsub.return_value.__enter__.return_value.get_message.side_effect = receive
-    node._listener_worker(stop_event)
-    stop_event.wait.assert_called_once_with(0.5)
-    stalled.close.assert_called_once()
-    recovered.close.assert_called_once()
-    node.scan_active_nodes.assert_called_once()
-
-
-def test_redis_registration_retries_without_adopting_unconfirmed_node(monkeypatch):
-    monkeypatch.setattr(redis_meta, "_redis", SimpleNamespace(Redis=Mock()))
-    monkeypatch.setattr(redis_meta.atexit, "register", Mock())
-    monkeypatch.setattr(redis_meta.signal, "signal", Mock())
-    meta = redis_meta.RedisMeta("redis.test", 1234)
-    node = meta.nodeinfo
-    client = MagicMock()
-    client.incr.side_effect = [8, 9]
-    pipe = client.pipeline.return_value.__enter__.return_value
-    pipe.execute.side_effect = [TimeoutError("EXEC reply lost"), [1, True, 1]]
-
-    def connect():
-        node._client = client
-        return True
-
-    node.connect = connect
-    assert meta.init_meta() is None
-    assert not meta.is_initialized()
-    assert node.node_id is None
-    assert node._client is None
-    assert isinstance(meta.get_init_error(), RuntimeError)
-    client.close.assert_called_once()
-    pipe.expire.assert_called_once_with("node:8", node.node_ttl_seconds)
-    assert client.pipeline.call_args.kwargs["transaction"] is True
-    assert [call[0] for call in pipe.method_calls] == ["hset", "expire", "publish", "execute"]
-    client.hset.assert_not_called()
-
-    assert meta.init_meta() == 9
-    assert node.node_id == 9
-    assert meta.get_init_error() is None
-    pipe.expire.assert_called_with("node:9", node.node_ttl_seconds)
-    node._cleanup_done = True
-    node.disconnect()
-
-
-def test_redis_registration_retry_keeps_new_subscriber_open(monkeypatch):
-    monkeypatch.setattr(redis_meta, "_redis", SimpleNamespace(Redis=Mock()))
-    monkeypatch.setattr(redis_meta.atexit, "register", Mock())
-    monkeypatch.setattr(redis_meta.signal, "signal", Mock())
-    meta = redis_meta.RedisMeta("redis.test", 1234)
-    node = meta.nodeinfo
-    node.THREAD_JOIN_TIMEOUT_S = 0.025
-    old_sub, new_sub = MagicMock(), MagicMock()
-    subscriptions = iter([old_sub, new_sub])
-    node._get_client = lambda: (
-        next(subscriptions) if threading.current_thread().name == "redis-node-info-listener" else Mock()
-    )
-    node._heartbeat_worker = lambda stop_event: stop_event.wait()
-    node.scan_active_nodes = Mock()
-
-    old_polling, new_polling = threading.Event(), threading.Event()
-    release_old, release_new = threading.Event(), threading.Event()
-    new_received_update = threading.Event()
-    update = {"type": "message", "channel": "flexkv_node_id_updated"}
-
-    def read_old(timeout):
-        old_polling.set()
-        release_old.wait(3)
-        return update
-
-    def read_new(timeout):
-        new_polling.set()
-        if release_new.wait(0.05):
-            release_new.clear()
-            return update
-
-    def register():
-        assert old_polling.wait(1)
-        return None
-
-    def observe_scan(*, client=None, stop_event=None):
-        if client is new_sub:
-            new_received_update.set()
-
-    node.scan_active_nodes.side_effect = observe_scan
-    old_sub.pubsub.return_value.__enter__.return_value.get_message.side_effect = read_old
-    new_sub.pubsub.return_value.__enter__.return_value.get_message.side_effect = read_new
-    node.register_node = register
-    try:
-        assert meta.init_meta() is None
-        old_thread, = [thread for thread in node._background_threads if thread.name == "redis-node-info-listener"]
-        assert old_thread.is_alive()
-        old_sub.close.assert_not_called()
-        node.register_node = lambda: 9
-        assert meta.init_meta() == 9
-        assert new_polling.wait(1)
-        assert old_thread in node._background_threads
-
-        release_old.set()
-        old_thread.join(timeout=1)
-        assert not old_thread.is_alive()
-        old_sub.close.assert_called_once()
-        new_sub.close.assert_not_called()
-        release_new.set()
-        assert new_received_update.wait(1)
-        assert not any(call.kwargs.get("client") is old_sub for call in node.scan_active_nodes.call_args_list)
-    finally:
-        release_old.set()
-        node.THREAD_JOIN_TIMEOUT_S = 1.0
-        node.disconnect()
-    new_sub.close.assert_called_once()
-    assert node._background_threads == []
 
 
 @pytest.mark.parametrize("failure", ["registration", "granularity"])
