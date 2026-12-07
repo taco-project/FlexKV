@@ -32,6 +32,8 @@ jobs:
           set -euo pipefail
           TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-9.0}" \
           MAX_JOBS="${MAX_JOBS:-16}" \
+          FLEXKV_THIRD_PARTY_CACHE="${FLEXKV_THIRD_PARTY_CACHE:-/opt/flexkv-ci/third_party}" \
+          FLEXKV_PIP_NO_DEPS="${FLEXKV_PIP_NO_DEPS:-1}" \
           FLEXKV_ENABLE_METRICS=0 \
           python3 scripts/ci/verify.py \
             --tier 2 \
@@ -59,6 +61,8 @@ jobs:
       - name: Run FlexKV Tier 2 on A3X MI308X ROCm
         run: |
           set -euo pipefail
+          FLEXKV_THIRD_PARTY_CACHE="${FLEXKV_THIRD_PARTY_CACHE:-/opt/flexkv-ci/third_party}" \
+          FLEXKV_PIP_NO_DEPS="${FLEXKV_PIP_NO_DEPS:-1}" \
           FLEXKV_ENABLE_METRICS=0 \
           python3 scripts/ci/verify.py \
             --tier 2 \

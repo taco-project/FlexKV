@@ -11,6 +11,18 @@ cd "$REPO_ROOT"
 MODE="${1:-auto}"  # auto | full | tests-only
 BUILD_DIR="${FLEXKV_CPU_CPP_BUILD_DIR:-$REPO_ROOT/build-cpu-ci}"
 
+# Reuse host pre-cached third_party/{xxHash,spdlog} when available
+if [[ -n "${FLEXKV_THIRD_PARTY_CACHE:-}" && -d "${FLEXKV_THIRD_PARTY_CACHE}" ]]; then
+    if [[ ! -f third_party/xxHash/xxhash.c && -d "$FLEXKV_THIRD_PARTY_CACHE/xxHash" ]]; then
+        rm -rf third_party/xxHash
+        ln -s "$FLEXKV_THIRD_PARTY_CACHE/xxHash" third_party/xxHash
+    fi
+    if [[ ! -d third_party/spdlog/include && -d "$FLEXKV_THIRD_PARTY_CACHE/spdlog" ]]; then
+        rm -rf third_party/spdlog
+        ln -s "$FLEXKV_THIRD_PARTY_CACHE/spdlog" third_party/spdlog
+    fi
+fi
+
 has_submodules=0
 if [[ -f third_party/xxHash/xxhash.c && -d third_party/spdlog/include ]]; then
     has_submodules=1

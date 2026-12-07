@@ -38,6 +38,21 @@ fi
 export FLEXKV_ENABLE_METRICS="$METRICS"
 export FLEXKV_PIP_NO_DEPS="${FLEXKV_PIP_NO_DEPS:-1}"
 
+# Reuse host pre-cached third_party/{xxHash,spdlog} when available (avoids slow GitHub clones in CI)
+if [[ -n "${FLEXKV_THIRD_PARTY_CACHE:-}" && -d "${FLEXKV_THIRD_PARTY_CACHE}" ]]; then
+    if [[ ! -f third_party/xxHash/xxhash.c && -d "$FLEXKV_THIRD_PARTY_CACHE/xxHash" ]]; then
+        rm -rf third_party/xxHash
+        ln -s "$FLEXKV_THIRD_PARTY_CACHE/xxHash" third_party/xxHash
+    fi
+    if [[ ! -d third_party/spdlog/include && -d "$FLEXKV_THIRD_PARTY_CACHE/spdlog" ]]; then
+        rm -rf third_party/spdlog
+        ln -s "$FLEXKV_THIRD_PARTY_CACHE/spdlog" third_party/spdlog
+    fi
+    if [[ -f third_party/xxHash/xxhash.c && -d third_party/spdlog/include ]]; then
+        export FLEXKV_SKIP_SUBMODULE_UPDATE=1
+    fi
+fi
+
 printf '[native-build] Backend=%s Metrics=%s Wheel=%s\n' "$BACKEND" "$METRICS" "$BUILD_WHEEL"
 
 if [[ "$BACKEND" == "rocm" ]]; then
