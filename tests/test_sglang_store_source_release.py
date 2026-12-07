@@ -7,6 +7,7 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
+from flexkv.common.request import KVLaunchPreDispatchError
 from flexkv.common.transfer import (
     CompletedOp,
     TransferOp,
@@ -56,7 +57,7 @@ def _case(swa=True, handles=2, storage=True):
         sources.append(op(TransferType.D2H, is_swa=True))
         if storage:
             swa_remote = op(TransferType.H2REMOTE, is_swa=True)
-            graph.add_dependency(swa_remote.op_id, sources[-1].op_id)
+            graph.add_dependency(swa_remote.op_id, sources[len(sources) - 1].op_id)
     graph, end_id = add_virtual_op_for_multiple_finished_ops(
         graph, [source.op_id for source in sources], 0
     )
@@ -106,6 +107,21 @@ def _finish(engine, op_id, handle=None, failed=False):
     targets = engine.transfer_handles if handle is None else [engine.transfer_handles[handle]]
     for target in targets:
         target.completed.append(completion)
+
+
+def test_slot_mapping_rejection_cancels_task_before_dispatch():
+    _, engine, task, plan, _ = _case()
+    task.status = TaskStatus.UNREADY
+    engine.tracer = Mock()
+    engine.set_slot_mappings = Mock(side_effect=ValueError("invalid slot mapping"))
+    handle = Mock()
+    engine.transfer_handles = [handle]
+
+    with pytest.raises(KVLaunchPreDispatchError, match="invalid slot mapping"):
+        engine.launch_tasks([task.task_id], [np.array([1], dtype=np.int64)])
+    handle.submit_batch.assert_not_called()
+    assert task.task_id not in engine.tasks
+    plan.abort.assert_called_once_with()
 
 
 @pytest.mark.parametrize("swa", [False, True])
@@ -178,7 +194,8 @@ def test_reset_fences_released_source_tails_and_retains_them_on_timeout():
     assert 17 in connector._store_tail_tasks
     assert engine.tasks[17] is task
     assert not plan.called and not plan.abort.called
-    assert connector.kv_manager.waits[-1] == ([17], 30.0, True)
+    waits = connector.kv_manager.waits
+    assert waits[len(waits) - 1] == ([17], 30.0, True)
 
     _finish(engine, -1)
     connector.reset()

@@ -633,16 +633,15 @@ class KVTPClient:
             f"dp_client_id={dp_client_id}, pp_rank={pp_rank}, "
             f"intra_client_id={intra_client_id})")
 
-    def set_slot_mapping(self, task_id: int, slot_mapping: np.ndarray) -> None:
-        """Send set_slot_mapping message to TransferManagerOnRemote via existing ZMQ channel.
-
-        Reuses the same PUSH socket (send_to_server) that connects to
-        TransferManagerOnRemote's command_socket — no separate IPC socket needed.
-        """
+    def set_slot_mapping(
+        self, task_id: int, slot_mapping: np.ndarray | None, swa_slot_mapping: np.ndarray | None = None,
+    ) -> None:
+        """Send a task's local FULL and SWA mappings over the GPU-registration socket."""
         message = {
             'type': 'set_slot_mapping',
             'task_id': task_id,
             'slot_mapping': slot_mapping,
+            'swa_slot_mapping': swa_slot_mapping,
         }
         try:
             self.send_to_server.send_pyobj(message, flags=zmq.NOBLOCK)
@@ -659,6 +658,10 @@ class KVTPClient:
                 f"KVTPClient {self.device_id}: set_slot_mapping sent (blocking retry) "
                 f"for task_id={task_id}"
             )
+
+    def clear_slot_mapping(self, task_id: int) -> None:
+        """Discard an unpaired mapping over the same ordered scheduler socket."""
+        self.set_slot_mapping(task_id, None)
 
     def suspend_gpu_mappings(self) -> int:
         self.gpu_control_socket.send_pyobj({

@@ -1,5 +1,6 @@
 import os
 from contextlib import suppress
+from dataclasses import dataclass
 from math import ceil
 from uuid import uuid4
 
@@ -15,6 +16,7 @@ import signal
 import time
 import queue
 import selectors
+from collections import OrderedDict
 from queue import Queue
 from typing import Dict, Optional, List, Tuple, Any, Union
 from abc import ABC, abstractmethod
@@ -31,7 +33,7 @@ import subprocess
 import pickle
 import sys
 
-from flexkv.common.transfer import TransferOpGraph, CompletedOp, WorkerKey
+from flexkv.common.transfer import TransferOpGraph, CompletedOp, RemoteGpuBindings, WorkerKey
 from flexkv.common.config import (
     CacheConfig, LayerGroupSpec, ModelConfig,
     recompute_cache_block_counts, GLOBAL_CONFIG_FROM_ENV,
@@ -615,12 +617,23 @@ class TransferManager:
             self.gpu_control_socket.close(linger=0)
             self.context.term()
 
+@dataclass
+class _PendingRemoteGraph:
+    deadline: float
+    graph: TransferOpGraph
+    task_end_op_id: int
+    bindings: RemoteGpuBindings
+    task_ids: set[int]
+
+
 class TransferManagerOnRemote(TransferManager):
     """
     TransferManager for remote mode, used for multi-node tensor parallelism.
     """
     RESULT_SEND_TIMEOUT_MS = 2000
     HEARTBEAT_INTERVAL_S = 1.0
+    _PENDING_SLOT_MAPPING_TTL_S = 120.0
+    _MAX_PENDING_SLOT_MAPPINGS = 4096
 
     def __init__(
         self,
@@ -652,9 +665,13 @@ class TransferManagerOnRemote(TransferManager):
         self._active_graphs: Dict[int, int] = {}
         self._active_graphs_lock = threading.Lock()
 
-        self._pending_graphs: Dict[int, Tuple[TransferOpGraph, int]] = {}
-        self._pending_slot_mappings: Dict[int, np.ndarray] = {}
-        self._pending_lock = threading.Lock()
+        # Owned by the polling worker after startup. A fused graph can wait
+        # on more than one task's independently allocated pages.
+        self._pending_graphs: OrderedDict[int, _PendingRemoteGraph] = OrderedDict()
+        self._graph_by_task: Dict[int, int] = {}
+        self._pending_slot_mappings: OrderedDict[
+            int, Tuple[float, np.ndarray, Optional[np.ndarray]]
+        ] = OrderedDict()
 
         self._worker_thread: threading.Thread | None = None
         self._gpu_control_requests: Queue[Dict[str, Any]] = Queue(maxsize=1)
@@ -741,12 +758,15 @@ class TransferManagerOnRemote(TransferManager):
             poller.register(self.command_socket, zmq.POLLIN)
             poller.register(self.query_socket, zmq.POLLIN)
             poller.register(self.gpu_control_socket, zmq.POLLIN)
+            # The TP client keeps using the local GPU-registration PUSH socket.
+            poller.register(self.recv_from_client, zmq.POLLIN)
             next_heartbeat = 0.0
 
             while not self._stop_requested.is_set():
                 # The engine wait below already supplies the idle wait.
                 socks = dict(poller.poll(timeout=0))
                 now = time.monotonic()
+                self._expire_pending(now)
                 if now >= next_heartbeat:
                     # Send from this loop so a stalled completion path cannot
                     # keep the generation alive. Congestion can drop a heartbeat.
@@ -769,24 +789,35 @@ class TransferManagerOnRemote(TransferManager):
                                 task_end_op_id = message.get('task_end_op_id', -1)
 
                                 if graph is not None:
-                                    self._handle_submit(graph, task_end_op_id)
+                                    self._handle_submit(graph, task_end_op_id, message.get('slot_bindings'))
                                 else:
                                     flexkv_logger.warning("Received submit message without graph")
                             elif msg_type == 'submit_batch':
                                 graphs = message.get('graphs', [])
-                                for graph in graphs:
-                                    graph_id = graph.graph_id
-                                    with self._active_graphs_lock:
-                                        self._active_graphs[graph_id] = -1
-                                    self.submit(graph)
-                            elif msg_type == 'set_slot_mapping':
-                                task_id = message.get('task_id')
-                                slot_mapping = message.get('slot_mapping')
-                                self._handle_set_slot_mapping(task_id, slot_mapping)
+                                bindings = message.get('slot_bindings')
+                                if bindings is None:
+                                    bindings = [None] * len(graphs)
+                                end_ops = message.get('task_end_op_ids')
+                                if end_ops is None:
+                                    end_ops = [-1] * len(graphs)
+                                for graph, task_end_op_id, slot_bindings in zip(graphs, end_ops, bindings, strict=True):
+                                    self._handle_submit(graph, task_end_op_id, slot_bindings)
                             else:
                                 flexkv_logger.warning(f"Unexpected command message: {message}")
                         else:
                             flexkv_logger.warning(f"Unexpected command message type: {type(message)}")
+                    except zmq.Again:
+                        pass
+
+                if not control_pending and self.recv_from_client in socks:
+                    try:
+                        message = self.recv_from_client.recv_pyobj(zmq.NOBLOCK)
+                        if isinstance(message, dict) and message.get('type') == 'set_slot_mapping':
+                            self._handle_set_slot_mapping(
+                                message['task_id'], message['slot_mapping'], message.get('swa_slot_mapping')
+                            )
+                        else:
+                            flexkv_logger.warning("Unexpected message on remote GPU-registration socket")
                     except zmq.Again:
                         pass
 
@@ -870,64 +901,103 @@ class TransferManagerOnRemote(TransferManager):
                     (self._generation, TransferWorkerError(exit_reason)), flags=zmq.DONTWAIT,
                 )
 
-    def _handle_set_slot_mapping(self, task_id: int, slot_mapping: np.ndarray) -> None:
-        """Handle set_slot_mapping message from FlexKVConnector.
+    def _expire_pending(self, now: float) -> None:
+        mappings = self._pending_slot_mappings
+        while mappings and next(iter(mappings.values()))[0] <= now:
+            mappings.popitem(last=False)
+        while self._pending_graphs:
+            pending = next(iter(self._pending_graphs.values()))
+            if pending.deadline > now:
+                break
+            graph_id = pending.graph.graph_id
+            self._pop_pending_graph(graph_id)
+            self._fail_unsubmitted_graph(graph_id, "remote slot mappings timed out")
 
-        When the graph (with cleared GPU blocks) arrived earlier, we can immediately
-        set_gpu_blocks and submit.  Otherwise, store the slot_mapping and wait
-        for the graph to arrive later.
-        """
-        graph = None
-        task_end_op_id = -1
-        with self._pending_lock:
-            if task_id in self._pending_graphs:
-                # Graph already arrived, set GPU blocks and prepare for submit
-                graph, task_end_op_id = self._pending_graphs.pop(task_id)
-                graph.set_full_gpu_blocks(slot_mapping)
-                flexkv_logger.debug(
-                    f"[TransferManagerOnRemote] set_slot_mapping: "
-                    f"graph for task_id={task_id} submitted (graph arrived first)"
-                )
-            else:
-                # Graph not yet arrived, store slot_mapping for later matching
-                self._pending_slot_mappings[task_id] = slot_mapping
-                flexkv_logger.debug(
-                    f"[TransferManagerOnRemote] set_slot_mapping: "
-                    f"slot_mapping stored for task_id={task_id}, waiting for graph"
-                )
+    def _pop_pending_graph(self, graph_id: int) -> _PendingRemoteGraph:
+        pending = self._pending_graphs.pop(graph_id)
+        for task_id in pending.task_ids:
+            self._graph_by_task.pop(task_id, None)
+            self._pending_slot_mappings.pop(task_id, None)
+        return pending
+
+    def _handle_set_slot_mapping(
+        self, task_id: int, slot_mapping: Optional[np.ndarray], swa_slot_mapping: Optional[np.ndarray] = None
+    ) -> None:
+        graph_id = self._graph_by_task.get(task_id)
+        if slot_mapping is None:
+            self._pending_slot_mappings.pop(task_id, None)
+            if graph_id is not None:
+                self._pop_pending_graph(graph_id)
+                self._fail_unsubmitted_graph(graph_id, f"remote slot mapping for task {task_id} cancelled")
+            return
+
+        now = time.monotonic()
+        self._expire_pending(now)
+        stride = self.cache_config.tokens_per_block
+        swa_stride = getattr(self.cache_config.swa, "tokens_per_block", None) or stride
+        full = slot_mapping[::stride] // stride
+        swa = swa_slot_mapping[::swa_stride] // swa_stride if swa_slot_mapping is not None else None
+        mappings = self._pending_slot_mappings
+        mappings[task_id] = (now + self._PENDING_SLOT_MAPPING_TTL_S, full, swa)
+        mappings.move_to_end(task_id)
+        graph_id = self._graph_by_task.get(task_id)
+        if graph_id is not None:
+            self._try_submit_pending(graph_id)
+        if len(mappings) > self._MAX_PENDING_SLOT_MAPPINGS:
+            mappings.popitem(last=False)
+
+    def _handle_submit(
+        self, graph: TransferOpGraph, task_end_op_id: int = -1, slot_bindings: Optional[RemoteGpuBindings] = None
+    ) -> None:
+        task_ids = {task_id for spans in (slot_bindings or {}).values() for task_id, _, _ in spans}
+        if not task_ids or slot_bindings is None:
+            self._submit_bound_graph(graph, task_end_op_id)
+            return
+        now = time.monotonic()
+        self._expire_pending(now)
+        graph_id = graph.graph_id
+        self._pending_graphs[graph_id] = _PendingRemoteGraph(
+            now + self._PENDING_SLOT_MAPPING_TTL_S, graph, task_end_op_id, slot_bindings, task_ids,
+        )
+        for task_id in task_ids:
+            self._graph_by_task[task_id] = graph_id
+        self._try_submit_pending(graph_id)
+
+    def _try_submit_pending(self, graph_id: int) -> None:
+        pending = self._pending_graphs[graph_id]
+        mappings = self._pending_slot_mappings
+        if any(task_id not in mappings for task_id in pending.task_ids):
+            return
+        # Allocate and validate every operand before permitting any remote DMA.
+        operands = []
+        for (op_id, field), spans in pending.bindings.items():
+            if not spans:  # A fused layerwise op may have an empty FULL or SWA lane.
+                continue
+            parts = []
+            for task_id, is_swa, span in spans:
+                _, full, swa = mappings[task_id]
+                blocks = swa if is_swa else full
+                if blocks is None:
+                    return
+                parts.append(blocks[span])
+            op = pending.graph._op_map[op_id]
+            ids = parts[0] if len(parts) == 1 else np.concatenate(parts)
+            if ids.size != getattr(op, field).size or np.any(ids < 0):
+                self._pop_pending_graph(graph_id)
+                self._fail_unsubmitted_graph(graph_id, f"invalid remote GPU blocks for op {op_id}, {field}")
                 return
+            operands.append((op, field, ids))
 
-        # Submit graph to transfer engine
-        with self._active_graphs_lock:
-            self._active_graphs[graph.graph_id] = task_end_op_id
-        self.submit(graph)
+        self._pop_pending_graph(graph_id)
+        for op, field, ids in operands:
+            setattr(op, field, ids)
+        self._submit_bound_graph(pending.graph, pending.task_end_op_id)
 
-    def _handle_submit(self, graph: TransferOpGraph, task_end_op_id: int = -1) -> None:
-        """Handle submit message with pending matching support.
+    def _fail_unsubmitted_graph(self, graph_id: int, error: str) -> None:
+        flexkv_logger.warning(f"Remote graph {graph_id}: {error}")
+        self._send_result(CompletedOp.failed_graph(graph_id))
 
-        If slot_mapping already arrived, set_gpu_blocks and submit immediately.
-        Otherwise, store graph in pending_graphs for later matching.
-        """
-        task_id = graph.graph_id  # Use graph_id as task_id for matching
-        with self._pending_lock:
-            if task_id in self._pending_slot_mappings:
-                # slot_mapping already arrived, set GPU blocks and submit
-                slot_mapping = self._pending_slot_mappings.pop(task_id)
-                graph.set_full_gpu_blocks(slot_mapping)
-                flexkv_logger.debug(
-                    f"[TransferManagerOnRemote] submit: "
-                    f"graph for task_id={task_id} submitted (slot_mapping arrived first)"
-                )
-            else:
-                # slot_mapping not yet arrived, store graph and task_end_op_id for later matching
-                self._pending_graphs[task_id] = (graph, task_end_op_id)
-                flexkv_logger.debug(
-                    f"[TransferManagerOnRemote] submit: "
-                    f"graph stored for task_id={task_id}, waiting for slot_mapping"
-                )
-                return  # Don't submit yet, wait for slot_mapping
-
-        # Submit graph to transfer engine
+    def _submit_bound_graph(self, graph: TransferOpGraph, task_end_op_id: int) -> None:
         with self._active_graphs_lock:
             self._active_graphs[graph.graph_id] = task_end_op_id
         self.submit(graph)
@@ -1725,11 +1795,28 @@ class TransferManagerMultiNodeHandle(TransferManagerHandleBase):
                 error = str(self._worker_error)
             raise TransferWorkerError(error) from exc
 
-    def submit(self, transfer_graph: TransferOpGraph, task_end_op_id: int = -1) -> None:
-        self._submit({'type': 'submit', 'graph': transfer_graph, 'task_end_op_id': task_end_op_id})
+    def submit(
+        self, transfer_graph: TransferOpGraph, task_end_op_id: int = -1, *,
+        slot_bindings: Optional[RemoteGpuBindings] = None,
+    ) -> None:
+        self._submit({
+            'type': 'submit',
+            'graph': transfer_graph,
+            'task_end_op_id': task_end_op_id,
+            'slot_bindings': slot_bindings,
+        })
 
-    def submit_batch(self, transfer_graphs: List[TransferOpGraph]) -> None:
-        self._submit({'type': 'submit_batch', 'graphs': transfer_graphs})
+    def submit_batch(
+        self, transfer_graphs: List[TransferOpGraph], *,
+        slot_bindings: Optional[List[RemoteGpuBindings]] = None,
+        task_end_op_ids: Optional[List[int]] = None,
+    ) -> None:
+        self._submit({
+            'type': 'submit_batch',
+            'graphs': transfer_graphs,
+            'slot_bindings': slot_bindings,
+            'task_end_op_ids': task_end_op_ids,
+        })
 
     def wait(self, timeout: Optional[Union[int, float]] = None) -> List[CompletedOp]:
         deadline = None if timeout is None else time.monotonic() + timeout

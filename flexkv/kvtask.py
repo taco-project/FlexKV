@@ -30,6 +30,7 @@ from flexkv.common.transfer import (
     get_nvtx_default_color,
     invoke_op_callback,
     merge_to_batch_graph,
+    remote_gpu_bindings,
 )
 from flexkv.common.tracer import FlexKVTracer
 from flexkv.cache.cache_engine import (
@@ -39,7 +40,7 @@ from flexkv.cache.cache_engine import (
     CPUONLY_CACHE_STRATEGY,
 )
 from flexkv.transfer_manager import TransferManagerHandle, TransferManagerOnRemote
-from flexkv.common.request import KVResponseStatus, KVResponse
+from flexkv.common.request import KVLaunchPreDispatchError, KVResponseStatus, KVResponse
 from flexkv.server.request import DP_TASK_SEQUENCE_BITS
 from flexkv.cache.redis_meta import RedisMeta
 from flexkv.integration.dynamo.collector import KVEventCollector
@@ -566,28 +567,31 @@ class KVTaskManager:
         self._track_unlaunched_task(self.tasks[task_id])
         self._log_task_created(self.tasks[task_id])
 
+    def _cross_node_pp_handle(self) -> Optional[TransferManagerMultiNodeHandle]:
+        model = getattr(self, "model_config", None)
+        if getattr(model, "nnodes", 1) <= 1 or getattr(model, "pp_size", 1) <= 1:
+            return None
+        # Only the last handle spans machines. A TRT-LLM subprocess on the
+        # leader's node can also use ZMQ but shares its page mapping.
+        handle = getattr(self.transfer_handles[len(self.transfer_handles) - 1], "_handle", None)
+        return handle if isinstance(handle, TransferManagerMultiNodeHandle) else None
+
     def _launch_task(self, task_id: int) -> None:
         transfer_graph = self.check_task_ready(task_id)
         if transfer_graph is None:
             return
         nvtx.mark(f"launch task: task_id={task_id}, graph_id={transfer_graph.graph_id}")
         if transfer_graph.num_ops > 0:
-            for transfer_handle in self.transfer_handles:
-                # For remote handles: deepcopy graph and clear GPU blocks when
-                # it's a cross-machine PP handle (different PP stages have
-                # different GPU block_ids).  Cross-machine TP handles share
-                # the same slot_mapping, so no clear is needed.
-                if isinstance(transfer_handle._handle, TransferManagerMultiNodeHandle):
-                    if self.model_config.nnodes > 1 and self.model_config.pp_size > 1:
-                        # Cross-machine PP: each PP rank has different GPU blocks
-                        graph_copy = copy.deepcopy(transfer_graph)
-                        graph_copy.clear_gpu_blocks()
-                        transfer_handle.submit(graph_copy, task_end_op_id=self.tasks[task_id].task_end_op_id)
-                    else:
-                        # Cross-machine TP: same slot_mapping across TP ranks
-                        transfer_handle.submit(transfer_graph, task_end_op_id=self.tasks[task_id].task_end_op_id)
+            remote = self._cross_node_pp_handle()
+            task_end_op_id = self.tasks[task_id].task_end_op_id
+            for handle in self.transfer_handles:
+                if remote is not None and handle._handle is remote:
+                    remote.submit(
+                        transfer_graph, task_end_op_id,
+                        slot_bindings=remote_gpu_bindings(transfer_graph, [(task_id, transfer_graph)]),
+                    )
                 else:
-                    transfer_handle.submit(transfer_graph, task_end_op_id=self.tasks[task_id].task_end_op_id)
+                    handle.submit(transfer_graph, task_end_op_id=task_end_op_id)
 
     def _update_tasks(self, timeout: float = 0.001) -> None:
         completed_ops = self._get_completed_ops(timeout)
@@ -2115,18 +2119,19 @@ class KVTaskEngine(KVTaskManager):
         self.tracer.trace_launch_tasks(task_ids, slot_mappings, as_batch)
         try:
             self.set_slot_mappings(task_ids, slot_mappings, swa_slot_mappings)
-        except ValueError:
+        except ValueError as exc:
             # No graph has been dispatched. This also releases reservations
             # for RPC launches, which have no separate launch reply.
             for task_id in task_ids:
                 task = self.tasks.get(task_id)
                 if task is not None and task.status in (TaskStatus.UNREADY, TaskStatus.READY):
                     self._cancel_task(task_id)
-            raise
+            raise KVLaunchPreDispatchError(str(exc)) from exc
 
         # Batch optimization: collect all transfer graphs first
         nvtx_range = nvtx.start_range(message=f"KVTaskEngine.launch_tasks batch={len(task_ids)}", color="blue")
 
+        remote = self._cross_node_pp_handle()
         all_get = all(self.tasks[tid].task_type == TaskType.GET for tid in task_ids)
         all_put = all(self.tasks[tid].task_type == TaskType.PUT for tid in task_ids)
         if (len(task_ids) > 1 or layerwise_transfer) and as_batch and (all_get or all_put):
@@ -2140,23 +2145,42 @@ class KVTaskEngine(KVTaskManager):
                     flexkv_logger.warning("only support layerwise get")
                     layerwise_transfer = False
             batch_task_type = TaskType.BATCH_GET if all_get else TaskType.BATCH_PUT
+            child_graphs = []
+            if remote is not None:
+                for tid in task_ids:
+                    task = self.tasks[tid]
+                    if not task.is_completed() and task.graph is not None:
+                        child_graphs.append((tid, task.graph))
             batch_task_graph = self.merge_to_batch_kvtask(
                 batch_id, task_ids, batch_task_type, layerwise_transfer, counter_id
             )
             transfer_graphs = [batch_task_graph]
+            bindings = []
+            end_op_ids = []
+            if remote is not None:
+                bindings.append(remote_gpu_bindings(batch_task_graph, child_graphs))
+                end_op_ids.append(self.tasks[batch_id].task_end_op_id)
             self.tasks[batch_id].status = TaskStatus.RUNNING
             task_ids = [batch_id]
         else:
             transfer_graphs = []
+            bindings = []
+            end_op_ids = []
             for task_id in task_ids:
                 transfer_graph = self.check_task_ready(task_id)
                 if transfer_graph is not None and transfer_graph.num_ops > 0:
                     transfer_graphs.append(transfer_graph)
+                    if remote is not None:
+                        bindings.append(remote_gpu_bindings(transfer_graph, [(task_id, transfer_graph)]))
+                        end_op_ids.append(self.tasks[task_id].task_end_op_id)
 
         # Submit all graphs in batch to reduce IPC overhead
         if transfer_graphs:
             for transfer_handle in self.transfer_handles:
-                transfer_handle.submit_batch(transfer_graphs)
+                if remote is not None and transfer_handle._handle is remote:
+                    remote.submit_batch(transfer_graphs, slot_bindings=bindings, task_end_op_ids=end_op_ids)
+                else:
+                    transfer_handle.submit_batch(transfer_graphs)
 
         nvtx.end_range(nvtx_range)
         return task_ids

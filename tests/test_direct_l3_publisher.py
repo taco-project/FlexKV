@@ -247,7 +247,8 @@ class TestDirectL3Publisher(unittest.TestCase):
         with patch.object(pub._stop_event, "wait", return_value=False):
             acked = pub._put([("k1", 100, 16), ("k2", 200, 16)])
         self.assertEqual(acked, {"k1", "k2"})
-        self.assertEqual(pub.client.puts[-1][0], ["k2"])
+        puts = pub.client.puts
+        self.assertEqual(puts[len(puts) - 1][0], ["k2"])
         self.assertEqual(pub.stats["retry_objects"], 1)
 
         # 2. First FULL page failure marks prefix broken and gates subsequent SWA.
@@ -452,7 +453,8 @@ class TestDirectL3Publisher(unittest.TestCase):
                 mod.build_mooncake_key(int(expected_hashes[3]), mod.PoolKind.KV),
             }
             pub.client.exists_fn = lambda keys: [int(k in existing) for k in keys]
-            hit, hasher = mod._probe_prompt(pub.client, ["P"], ids, pub.page_size, pub._stop_event)
+            status, hit, hasher = mod._probe_prompt(pub.client, ["P"], ids, pub.page_size, pub._stop_event)
+            self.assertEqual(status, "hit")
             self.assertEqual(hit, 2)
             tail_hashes = mod.gen_hashes(ids[2 * 256 :], 256, hasher)
             np.testing.assert_array_equal(tail_hashes, expected_hashes[2:])
@@ -517,7 +519,7 @@ class TestDirectL3Publisher(unittest.TestCase):
                 self._publisher(
                     start_worker=True,
                     client_factory=lambda cfg, query_only=False: (
-                        created.append(_FakeMooncakeClient(cfg, query_only)) or created[-1]
+                        created.append(_FakeMooncakeClient(cfg, query_only)) or created[len(created) - 1]
                     ),
                 )
         self.assertEqual(len(created[0].unregistered), 1)
@@ -626,7 +628,7 @@ class TestDirectL3Publisher(unittest.TestCase):
         try:
             prefix = mod.PrefixState(["ns"])
             self.assertTrue(slow_pub.start_prompt_probe(prefix, list(range(256)), 1))
-            self.assertEqual(prefix.probe.result(timeout=1)[0], 1)
+            self.assertEqual(prefix.probe.result(timeout=1)[:2], ("hit", 1))
             slow_pub.client.batch_exists_impl.assert_called_once()
             with self.assertRaisesRegex(RuntimeError, "drain timed out"):
                 slow_pub.close()
@@ -959,6 +961,11 @@ class TestDirectL3Publisher(unittest.TestCase):
             "assert entered.wait(timeout=2.0)\n"
             "pub.close()\n"
         )
+        if "tests.flexkv_cpu_test_support" in sys.modules:
+            code = (
+                "from tests.flexkv_cpu_test_support import load_control_plane\n"
+                "load_control_plane()\n"
+            ) + code
         sub_t0 = time.monotonic()
         proc = subprocess.run([sys.executable, "-c", code], check=True, timeout=5.0)
         sub_elapsed = time.monotonic() - sub_t0

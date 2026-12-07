@@ -1,8 +1,20 @@
 """Batch producer-ready receipt messages without merging PUT ownership."""
 
+import logging
+import os
 import queue
 
 FRAME = "flexkv.async-store.batch-enqueue.v1"
+logger = logging.getLogger(__name__)
+
+
+def _fail_open_on_cache_error() -> bool:
+    return os.getenv("FLEXKV_FAIL_OPEN_ON_CACHE_ERROR", "1").strip().lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
 
 
 def enqueue_many(ledger, members):
@@ -34,7 +46,12 @@ def enqueue_many(ledger, members):
     )
     if sync.is_sync_leader:
         try:
-            limit = max(0, min(len(members), ledger.capacity - len(ledger.jobs)))
+            in_cooldown = getattr(ledger, "in_cooldown", None)
+            if in_cooldown is not None and in_cooldown():
+                ledger.cooldown_skips = getattr(ledger, "cooldown_skips", 0) + 1
+                limit = 0
+            else:
+                limit = max(0, min(len(members), ledger.capacity - len(ledger.jobs)))
             for index in range(limit):
                 try:
                     future = ledger.submit(members[index])
@@ -43,7 +60,18 @@ def enqueue_many(ledger, members):
                 owned[index]["future"] = future
                 frame["accepted"] += 1
         except Exception as exc:
-            frame["error"] = repr(exc)
+            if frame["accepted"] == 0 and _fail_open_on_cache_error():
+                # Zero futures were submitted, so no GPU D2H DMA could have started.
+                logger.warning(
+                    "[FlexKV] Async batch store submit failed before launch; "
+                    "skipping batch and entering cooldown: %s",
+                    exc,
+                )
+                trigger = getattr(ledger, "trigger_cooldown", None)
+                if trigger is not None:
+                    trigger(repr(exc))
+            else:
+                frame["error"] = repr(exc)
     try:
         frame = ledger._fanout(frame, Channel.STORE_START)
         error = None
