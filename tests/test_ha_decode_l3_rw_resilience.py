@@ -40,9 +40,7 @@ from flexkv.integration.sglang.dsv41_decode_l3_common import (
     full_cache_identity,
 )
 
-from test_dsv41_decode_l3_rw import pool, until
-
-pytest_plugins = ("test_dsv41_decode_l3_rw",)
+from tests.decode_l3_test_support import pool, until
 
 
 class MultiBufferMemoryStore(MooncakeStoreClient):
