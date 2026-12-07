@@ -1080,7 +1080,8 @@ class DirectL3Publisher:
                                     self._failed_close_streams.append(ev)
                                     self._slots_awaiting_close_fence.add(job.slot)
                                 continue
-                        self.free.put(job.slot)
+                        if self.free is not None:
+                            self.free.put(job.slot)
                 with self.lock:
                     self.stats["pending"] = max(0, self.stats["pending"] - len(aborted))
 
@@ -1158,8 +1159,9 @@ class DirectL3Publisher:
                             self._syncing_closes += 1
                     unregister = ready and not fences
                     if unregister:
-                        for slot in self._slots_awaiting_close_fence:
-                            self.free.put(slot)
+                        if self.free is not None:
+                            for slot in self._slots_awaiting_close_fence:
+                                self.free.put(slot)
                         self._slots_awaiting_close_fence.clear()
                         self._unregister_started = True
                 if fences:

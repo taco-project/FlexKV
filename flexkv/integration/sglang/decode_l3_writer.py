@@ -419,7 +419,11 @@ class DecodeL3Writer:
             self.enabled = False
         if already_closed:
             # A previous close may have retained staging after a failed stream drain.
-            if not self.thread.is_alive() and not self._teardown_claimed:
+            if (
+                self._stop_event.is_set()
+                and (self.thread is None or not self.thread.is_alive())
+                and not self._teardown_claimed
+            ):
                 self._finish_close()
             return
         try:
