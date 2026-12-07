@@ -85,15 +85,18 @@ def run_dataplane_smoke(gpu_index: int) -> Dict[str, Any]:
     device = torch.device(f"cuda:{gpu_index}")
     assertions: List[Dict[str, Any]] = []
 
-    # 1. Deterministic native Hasher check
+    # 1. Deterministic native Hasher check (supports both 64-bit and 128-bit hash contracts)
     hasher = c_ext.Hasher()
     tokens = torch.arange(64, dtype=torch.int64)
-    out1 = torch.empty(4, dtype=torch.int64)
-    out2 = torch.empty(4, dtype=torch.int64)
+    hash_words = max(1, int(c_ext.get_hash_size()) // 8) if hasattr(c_ext, "get_hash_size") else 1
+    out_shape = (4, hash_words) if hash_words > 1 else (4,)
+    out1 = torch.empty(out_shape, dtype=torch.int64)
+    out2 = torch.empty(out_shape, dtype=torch.int64)
     c_ext.gen_hashes(hasher, tokens, 16, out1)
     hasher.reset()
     c_ext.gen_hashes(hasher, tokens, 16, out2)
-    hash_ok = bool(torch.equal(out1, out2) and out1.unique().numel() == 4)
+    unique_rows = out1.unique(dim=0).shape[0] if out1.ndim > 1 else out1.unique().numel()
+    hash_ok = bool(torch.equal(out1, out2) and unique_rows == 4)
     assertions.append({"name": "native_hasher_determinism", "passed": hash_ok})
 
     # 2. Synthetic MLA & GQA GPU <-> Pinned CPU <-> GPU bit-exact checksum roundtrip

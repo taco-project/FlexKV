@@ -13,6 +13,7 @@ BUILD_DIR="${FLEXKV_CPU_CPP_BUILD_DIR:-$REPO_ROOT/build-cpu-ci}"
 
 # Reuse host pre-cached third_party/{xxHash,spdlog} when available
 if [[ -n "${FLEXKV_THIRD_PARTY_CACHE:-}" && -d "${FLEXKV_THIRD_PARTY_CACHE}" ]]; then
+    mkdir -p third_party
     if [[ ! -f third_party/xxHash/xxhash.c && -d "$FLEXKV_THIRD_PARTY_CACHE/xxHash" ]]; then
         rm -rf third_party/xxHash
         ln -s "$FLEXKV_THIRD_PARTY_CACHE/xxHash" third_party/xxHash

@@ -95,7 +95,7 @@ if ! docker ps --format '{{.Names}}' | grep -qx "$container"; then
 fi
 
 rm -rf "$ws_host"
-mkdir -p "$ws_host"
+mkdir -p "$ws_host/third_party"
 tar -xzf "$remote_tar" -C "$ws_host"
 rm -f -- "$remote_tar"
 

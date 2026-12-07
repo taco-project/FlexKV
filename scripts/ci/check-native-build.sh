@@ -40,6 +40,7 @@ export FLEXKV_PIP_NO_DEPS="${FLEXKV_PIP_NO_DEPS:-1}"
 
 # Reuse host pre-cached third_party/{xxHash,spdlog} when available (avoids slow GitHub clones in CI)
 if [[ -n "${FLEXKV_THIRD_PARTY_CACHE:-}" && -d "${FLEXKV_THIRD_PARTY_CACHE}" ]]; then
+    mkdir -p third_party
     if [[ ! -f third_party/xxHash/xxhash.c && -d "$FLEXKV_THIRD_PARTY_CACHE/xxHash" ]]; then
         rm -rf third_party/xxHash
         ln -s "$FLEXKV_THIRD_PARTY_CACHE/xxHash" third_party/xxHash
