@@ -1,0 +1,64 @@
+version: v2.0
+name: FlexKV Tier 2 Non-Blocking GPU Verification (H20 CUDA + A3X MI308X ROCm)
+
+on:
+  mr:
+    target-branches: [master]
+    action: [open, reopen, push-update]
+    report-commit-check: true
+    # Runs on every MR for full dual-arch GPU visibility, never blocks merge.
+    block-mr: false
+
+jobs:
+  gpu-smoke-h20-cuda:
+    name: Tier 2 CUDA (H20)
+    runs-on: docker
+    timeout-minutes: 25
+    steps:
+      - checkout: self
+        name: Check out the MR merge result
+        with:
+          strategy: FRESH_CHECKOUT
+          fetchDepth: 0
+          enableSubmodule: false
+          enableVirtualMergeBranch: true
+
+      - name: Dispatch FlexKV Tier 2 CUDA verification to fixed H20 container (GPU 0)
+        env:
+          GPU_SSH_HOST: "146.56.198.165"
+          GPU_SSH_PORT: "34"
+          GPU_SSH_USER: "root"
+          GPU_CONTAINER: "flexkv-ci-h20-cuda"
+          GPU_BACKEND: "cuda"
+          GPU_CUDA_ARCH_LIST: "9.0"
+          GPU_MAX_JOBS: "16"
+          GPU_SSH_KEY_B64: ${{ settings.FLEXKV_GPU_CI_SSH_KEY_B64.password }}
+        run: |
+          set -euo pipefail
+          bash scripts/ci/dispatch-gpu-ssh.sh
+
+  gpu-smoke-a3x-rocm:
+    name: Tier 2 ROCm (A3X MI308X)
+    runs-on: docker
+    timeout-minutes: 25
+    steps:
+      - checkout: self
+        name: Check out the MR merge result
+        with:
+          strategy: FRESH_CHECKOUT
+          fetchDepth: 0
+          enableSubmodule: false
+          enableVirtualMergeBranch: true
+
+      - name: Dispatch FlexKV Tier 2 ROCm verification to fixed A3X MI308X container (GPU 0)
+        env:
+          GPU_SSH_HOST: "43.180.254.48"
+          GPU_SSH_PORT: "22"
+          GPU_SSH_USER: "root"
+          GPU_CONTAINER: "flexkv-ci-a3x-rocm"
+          GPU_BACKEND: "rocm"
+          GPU_MAX_JOBS: "16"
+          GPU_SSH_KEY_B64: ${{ settings.FLEXKV_GPU_CI_SSH_KEY_B64.password }}
+        run: |
+          set -euo pipefail
+          bash scripts/ci/dispatch-gpu-ssh.sh
