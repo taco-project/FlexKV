@@ -321,7 +321,14 @@ def test_exit_fences_leases_and_respawn_restores_only_dead_slot(tmp_path, monkey
         assert op.op_id not in engine.op_id_to_op
         assert engine.pin_buffer.status()["used_slots"] == 0
 
-        _wait(lambda: len(list(tmp_path.glob("register-*"))) == (3 if shared else 2))
+        # The shared case deliberately fails the first replacement. Budget
+        # for both process startups before checking the next registration.
+        replacement_attempts = 2 if shared else 1
+        startup_budget = float(os.environ.get("FLEXKV_TEST_REMOTE_INIT_TIMEOUT_S", "12"))
+        _wait(
+            lambda: len(list(tmp_path.glob("register-*"))) == 1 + replacement_attempts,
+            timeout=max(12.0, replacement_attempts * startup_budget),
+        )
         # The replacement is still inside MR registration. No request may go
         # into either generation's pipe during this potentially long handshake.
         graph, _ = _graph(TransferType.REMOTE2H if shared else kind, swa=swa)
