@@ -29,6 +29,7 @@ import torch
 import xxhash
 
 from flexkv.common.block import SequenceMeta
+from flexkv.common.hash_utils import gen_hashes, hash_row_to_int
 from flexkv.external.mooncake_store_keys import PoolKind, build_key
 from flexkv.external import mooncake_store_utils
 from flexkv.external.mooncake_store_utils import MooncakeStoreClient, MooncakeStoreConfig
@@ -52,6 +53,9 @@ from flexkv.integration.sglang.dsv41_decode_l3_common import (
     cache_namespace,
     namespace_hasher,
 )
+
+
+from tests.decode_l3_test_support import pool, until
 
 
 class MemoryStore(MooncakeStoreClient):
@@ -109,32 +113,6 @@ class MemoryStore(MooncakeStoreClient):
         return [True] * len(key_strs)
 
 
-def pool(prefill, device="cpu"):
-    target = SimpleNamespace(
-        page_size=256,
-        request_window=object() if prefill else None,
-        swa_kv_pool=None if prefill else object(),
-        sources_by_ratio={1: [12, 21], 2: [4]},
-        kv_pools={},
-        index_pools={},
-    )
-    generator = torch.Generator().manual_seed(1234)
-    for ratio, layers in target.sources_by_ratio.items():
-        logical = PAGE // ratio
-
-        def rows(n, width):
-            if prefill:
-                return torch.randint(0, 256, (n, width), generator=generator, dtype=torch.uint8).to(device)
-            return torch.full((n, width), 0xCC, dtype=torch.uint8, device=device)
-
-        target.kv_pools[ratio] = SimpleNamespace(page_size=logical, kv_buffer=[rows(12, logical * 3) for _ in layers])
-        pieces = [rows(12 * logical // 64, 64 * w) for w in (4, 1) for _ in layers]
-        target.index_pools[ratio] = SimpleNamespace(
-            page_size=64, uses_aiter_fp4_layout=True, contiguous_page_row_buffers=lambda buffers=pieces: buffers
-        )
-    return target
-
-
 class Case:
     def __init__(self, tmp_path, *, device="cpu", args=None, reader_args=None, **options):
         self.src, self.dst = pool(True, device), pool(False, device)
@@ -157,12 +135,10 @@ class Case:
     def seed(self, namespace=None, salt="tenant"):
         ns = cache_namespace(namespace or self.ns, "model", salt)
         hashes = SequenceMeta(self.tokens, PAGE, ns).block_hashes
-        keys = [build_key(int(h), PoolKind.KV) for h in hashes]
-        # Independent XXH64 oracle, including the namespace's int64 byte expansion.
-        h = xxhash.xxh64(np.frombuffer("\x00".join(ns).encode(), dtype=np.uint8).astype(np.int64))
-        for page in range(7):
-            h.update(self.tokens[page * PAGE : (page + 1) * PAGE])
-            assert int(hashes[page]) == h.intdigest()
+        keys = [build_key(h, PoolKind.KV) for h in hashes]
+        assert hashes.shape == (7, 2)
+        ref_hashes = gen_hashes(self.tokens, PAGE, namespace_hasher(ns))
+        assert np.array_equal(hashes, ref_hashes)
         dev = self.source.buffers[0].device
         src_pages = torch.tensor([8, 2, 5, 1, 6, 7, 4], device=dev)
         packed = torch.empty((7, self.source.size), device=dev, dtype=torch.uint8)
@@ -191,60 +167,6 @@ def cases(tmp_path):
     yield make
     for case in created:
         case.reader.close()
-
-
-def until(fn):
-    deadline = time.monotonic() + 3
-    while not fn():
-        assert time.monotonic() < deadline
-        time.sleep(0.001)
-
-
-@pytest.fixture
-def mooncake_sdk(monkeypatch):
-    """Fake the native SDK boundary, keeping the real client and buffer lifetimes."""
-
-    class Store:
-        instances = []
-        setup = Mock(return_value=0)
-
-        def __init__(self):
-            self.instances.append(self)
-            self.buffers = {}
-            self.data = {}
-
-        def register_buffer(self, ptr, size):
-            assert ptr not in self.buffers
-            self.buffers[ptr] = size
-            return 0
-
-        def unregister_buffer(self, ptr):
-            del self.buffers[ptr]
-            return 0
-
-        def batch_is_exist(self, keys):
-            return [int(key in self.data) for key in keys]
-
-        def batch_put_from(self, keys, ptrs, sizes):
-            for key, ptr, size in zip(keys, ptrs, sizes, strict=True):
-                assert size <= self.buffers[ptr]
-                self.data[key] = ctypes.string_at(ptr, size)
-            return [0] * len(keys)
-
-        def batch_get_into(self, keys, ptrs, sizes):
-            for key, ptr, size in zip(keys, ptrs, sizes, strict=True):
-                assert len(self.data[key]) == size <= self.buffers[ptr]
-                ctypes.memmove(ptr, self.data[key], size)
-            return sizes
-
-    monkeypatch.setitem(sys.modules, "mooncake.store", SimpleNamespace(MooncakeDistributedStore=Store))
-    monkeypatch.delenv("MC_STORE_CLUSTER_ID", raising=False)
-    monkeypatch.delenv("FLEXKV_MOONCAKE_STRICT_SINGLE_CLIENT", raising=False)
-    mooncake_store_utils._reset_shared_mooncake_stores_for_test()
-    monkeypatch.setattr(MooncakeStoreClient, "check_server", Mock())
-    monkeypatch.setattr(MooncakeStoreClient, "warm_up", Mock())
-    yield Store
-    mooncake_store_utils._reset_shared_mooncake_stores_for_test()
 
 
 @pytest.mark.parametrize("stage", ["check_server", "warm_up"])
@@ -675,47 +597,6 @@ def test_fork_rejects_inherited_client_and_creates_new_client_under_parent_locks
     mooncake_sdk.setup.assert_called_once()
 
 
-@pytest.fixture
-def cpu_writer(monkeypatch, tmp_path):
-    cfg = tmp_path / "store.json"
-    cfg.write_text(json.dumps(vars(MooncakeStoreConfig(master_addr="etcd://master:2379", global_segment_size=0))))
-    monkeypatch.setenv("FLEXKV_MOONCAKE_STORE_CONFIG_PATH", str(cfg))
-    monkeypatch.setenv("FLEXKV_MOONCAKE_GET_CONCURRENCY", "2")
-    args = SimpleNamespace(pp_size=1, attn_cp_size=1, enable_dp_attention=True, tp_size=1, dp_size=1,
-                           model_path="flash", revision="v1")
-    scheduler = SimpleNamespace(
-        server_args=args, disaggregation_mode=SimpleNamespace(value="decode"), page_size=PAGE,
-        req_to_token_pool=SimpleNamespace(req_to_token=torch.empty(1)), token_to_kv_pool_allocator=None,
-        forward_stream=None, tp_worker=SimpleNamespace(model_runner=SimpleNamespace(token_to_kv_pool=pool(False))),
-    )
-    envs = Mock()
-    for name, value in {
-        "EXPORT_SWA": False, "SLOTS": 1, "GPU_STAGING_SLOTS": 1, "MAX_RETRIES": 0,
-        "PROBE_TIMEOUT_MS": 50, "FINISH_WAIT_MS": 0, "BACKFILL_PROMPT": True,
-        "PAGES_PER_STEP": 0, "AUDIT_DIR": None, "BLOCK_ON_BACKPRESSURE": False,
-    }.items():
-        getattr(envs, f"SGLANG_DSV41_DECODE_L3_{name}").get.return_value = value
-
-    def cpu_staging(writer):
-        writer.host_storage = torch.full((writer.capacity,), 37, dtype=torch.uint8)
-        writer.gpu_storage = torch.empty_like(writer.host_storage)
-        writer.host = writer.host_storage.view(1, -1)
-        writer.valid = torch.ones((1, 1), dtype=torch.bool)
-        writer.events = [Mock()]
-
-    monkeypatch.setattr(torch.cuda, "Stream", Mock())
-    monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
-    monkeypatch.setattr(DecodeL3Writer, "_allocate_staging", cpu_staging)
-    monkeypatch.setattr(DecodeL3Writer, "_prewarm_kernels", lambda self: None)
-    def make(**model_args):
-        for name, value in model_args.items():
-            setattr(args, name, value)
-        return DecodeL3Writer(scheduler, envs=envs, resolved_dtype="fp8_e4m3",
-                              strip_thinking_cache=False, rank=0, ib_device="nic0")
-
-    return make
-
-
 @pytest.mark.parametrize("reader_first", [True, False])
 def test_decode_l3_clients_close_independently(mooncake_sdk, cpu_writer, reader_first):
     cfg, _ = _load_store_config_and_settings(0, "nic0")
@@ -769,7 +650,7 @@ def test_writer_prompt_probe_overlaps_put_and_close(mooncake_sdk, cpu_writer, mo
     prompt = np.arange(PAGE, dtype=np.int64)
     prefix = Prefix(["model"])
     prompt_hash, = SequenceMeta(prompt, PAGE, prefix.namespace).block_hashes
-    prompt_key = build_key(int(prompt_hash), PoolKind.KV)
+    prompt_key = build_key(prompt_hash, PoolKind.KV)
     store.data[prompt_key] = b"cached prompt"
     req = SimpleNamespace(origin_input_ids=prompt)
 
@@ -811,7 +692,7 @@ def test_writer_prompt_probe_overlaps_put_and_close(mooncake_sdk, cpu_writer, mo
             writer.close()
     status, hit, hasher = prefix.probe.result(timeout=3)
     assert status == "hit"
-    assert hit == 1 and hasher.digest() == int(prompt_hash)
+    assert hit == 1 and hasher.digest() == hash_row_to_int(prompt_hash)
     writer.probes._thread.join(timeout=3)
     assert not writer.probes._thread.is_alive()
 
@@ -1437,7 +1318,7 @@ def test_stuck_copy_fails_but_timeout_cannot_prove_drain(cases):
 def test_raw_fallback_preserves_tenant_salt(cases):
     c = cases(compatible_namespaces=(None,))
     raw_scoped = SequenceMeta(c.tokens, PAGE, cache_namespace(None, "model", "tenant")).block_hashes
-    c.store.data[build_key(int(raw_scoped[0]), PoolKind.KV)] = bytes(c.source.size)
+    c.store.data[build_key(raw_scoped[0], PoolKind.KV)] = bytes(c.source.size)
     for attempt, salt, expected in ((1, "tenant", 1), (2, "other", 0)):
         assert c.reader.submit_prefetch(8, attempt, c.tokens, 0, 1, extra_key="model", cache_salt=salt)
         c.wait_get((8, attempt))
@@ -1864,7 +1745,7 @@ def test_130k_tokens_adopt_all_507_pages_across_32_waves(tmp_path, limit_mbps):
     settings = PullSettings(slot_bytes=pages * width, pod_lock_dir=str(tmp_path), bw_limit_mbps=limit_mbps)
     hashes = SequenceMeta(tokens, PAGE, cache_namespace(ns)).block_hashes
     for i, h in enumerate(hashes):
-        store.data[build_key(int(h), PoolKind.KV)] = bytes([i % 251]) * width
+        store.data[build_key(h, PoolKind.KV)] = bytes([i % 251]) * width
     reader = DecodeL3Reader(layout, ns, store._config, settings, client_factory=lambda _: store)
     try:
         assert reader.submit_prefetch(1, 1, tokens, 0, pages)
@@ -2056,7 +1937,9 @@ def test_session_mm_compatibility_is_rechecked_after_in_place_merge():
 
 
 @pytest.mark.parametrize("session", [None, object()])
-def test_writer_hashes_prompt_snapshot_without_locking_request_array(session):
+def test_writer_hashes_prompt_snapshot_without_locking_request_array(session, monkeypatch):
+    from flexkv.integration.sglang import decode_l3_writer as writer_module
+
     prompt = array("q", range(PAGE + 3))
     expected = np.array(prompt[:PAGE], dtype=np.int64, copy=True)
     req = SimpleNamespace(
@@ -2082,19 +1965,19 @@ def test_writer_hashes_prompt_snapshot_without_locking_request_array(session):
     state = req._decode_l3_prefix
     assert state.prompt_seed_len == PAGE
     oracle = namespace_hasher(state.namespace)
-    oracle.update(expected)
+    gen_hashes(expected, PAGE, oracle)
     if session is not None:
         del prompt[PAGE - 4 :]
         prompt.extend([-1] * 7)
-    hasher = namespace_hasher(state.namespace)
+    real_gen_hashes = writer_module.gen_hashes
 
-    def update(seed):
+    def checked_gen_hashes(tokens, page_size, hasher):
         assert state.prompt_seed_src is None
         del prompt[len(prompt) - 2 :]
         prompt.extend([1, 2, 3, 4])
-        hasher.update(seed)
+        return real_gen_hashes(tokens, page_size, hasher)
 
-    writer._hasher = lambda namespace: SimpleNamespace(update=update, digest=hasher.digest)
+    monkeypatch.setattr(writer_module, "gen_hashes", checked_gen_hashes)
     assert writer._ensure_hasher(state).digest() == oracle.digest()
     assert state.prompt_seed_len == 0
 
@@ -2138,7 +2021,7 @@ def test_image_prefill_reader_writer_keys_and_full_payload(
     keys = c.seed(connector.cache_format_namespace)
     publisher_hasher = publisher.DirectL3Publisher.make_hasher(cache_namespace(publisher_ns, "model", "tenant"))
     publisher_hashes = gen_hashes(c.tokens, PAGE, publisher_hasher)
-    assert keys == [build_key(int(h), PoolKind.KV) for h in publisher_hashes]
+    assert keys == [build_key(h, PoolKind.KV) for h in publisher_hashes]
     reference = c.store.data.copy()
     assert c.reader.submit_prefetch(
         5, 1, req.origin_input_ids, 0, 5, extra_key="model", cache_salt="tenant", mm_candidate_tokens=311
@@ -2653,7 +2536,7 @@ def test_flash_default_cost_policy_recovers_after_cold_misses(tmp_path, monkeypa
             assert reader.cost_model.snapshot()["cold_probe_skips"] == i + 1
         hashes = SequenceMeta(tokens, PAGE, [namespace]).block_hashes
         page = bytes(page_bytes)
-        store.data = {build_key(int(h), PoolKind.KV): page for h in hashes}
+        store.data = {build_key(h, PoolKind.KV): page for h in hashes}
         assert reader.submit_prefetch(2, 3, tokens, 0, pages)
         wait_get((2, 3))
         assert reader.ready_end(2, 3, 0, pages) == pages
@@ -2676,7 +2559,7 @@ def test_cold_probes_recover_in_one_wave(cases):
     assert [len(w) for w in c.store.waves] == [32, 32] + [16] * 10
     assert c.reader.cost_model.ewma_hit_rate < 0.025
     hashes = SequenceMeta(c.tokens, PAGE, cache_namespace(c.ns, "model", "tenant")).block_hashes
-    c.store.data = {build_key(int(h), PoolKind.KV): bytes(c.target.size) for h in hashes}
+    c.store.data = {build_key(h, PoolKind.KV): bytes(c.target.size) for h in hashes}
     assert c.submit((2, 1), end=pages)
     c.wait_get((2, 1))
     assert [len(w) for w in c.store.waves[12:]] == [16, 32, 64, 32]
@@ -2841,3 +2724,150 @@ def test_full_identity_rejects_unqualified_canonical_checkpoint(monkeypatch):
     for path in ("model/a", "model/b"):
         with pytest.raises(ValueError, match="FLEXKV_CANONICAL_MODEL_REVISION"):
             try_compute_full_cache_namespace(target, "fp8_e4m3", SimpleNamespace(model_path=path, revision=None))
+
+
+@pytest.mark.parametrize("backfill", [False, True])
+def test_decode_l3_partial_hit_continuation_kv_and_swa_key_parity(cases, backfill):
+    """Pre-seed page 1 in L3, let DecodeL3Writer continue from page 2 (both
+    partial-hit prompt probe and skip-prompt seeding), and verify full-sequence
+    DecodeL3Reader reads back page 2 and both FULL and SWA 128-bit keys match."""
+    from flexkv.integration.sglang import decode_l3_writer as writer_module
+
+    c = cases()
+    tokens = np.arange(2 * PAGE, dtype=np.int64)
+    ns = cache_namespace(c.ns, "model", "tenant")
+    full_hashes = gen_hashes(tokens, PAGE, namespace_hasher(ns))
+    assert full_hashes.shape == (2, 2)
+    expected_kv_keys = [build_key(h, PoolKind.KV) for h in full_hashes]
+    expected_swa_key_p2 = build_key(full_hashes[1], PoolKind.SWA)
+
+    # Pre-seed only page 1 in L3.
+    page1_payload = bytes([0x5A]) * c.target.size
+    c.store.data = {expected_kv_keys[0]: page1_payload}
+    c.store.batch_exists_impl = lambda keys: [1 if k in c.store.data else 0 for k in keys]
+
+    # Build a minimal SWA layout (single 16-byte buffer per page) alongside FULL.
+    swa_buf = torch.full((4, 16), 0x3C, dtype=torch.uint8)
+    swa_layout = PageLayout([{"buffers": [swa_buf]}])
+    for buf in c.target.buffers:
+        buf[1].fill_(0x7E)
+
+    writer = DecodeL3Writer.__new__(DecodeL3Writer)
+    writer.enabled = True
+    writer.backfill_prompt = backfill
+    writer.export_swa = True
+    writer.cache_format_namespace = c.ns
+    writer.client = c.store
+    writer.full = c.target
+    writer.swa = swa_layout
+    writer.lock = threading.Lock()
+    writer.stats = Counter()
+    writer.free = queue.Queue()
+    writer.free.put(0)
+    writer.host = torch.empty((1, c.target.size + swa_layout.size), dtype=torch.uint8)
+    writer.valid = torch.ones((1, 1), dtype=torch.bool)
+    writer.table = torch.arange(0, 2 * PAGE).view(1, -1)
+    writer.allocator = SimpleNamespace(translate_kv_indices_for_transfer=lambda rows: rows)
+
+    prefix = Prefix(ns)
+    if backfill:
+        # Exercise _probe_prompt partial-hit recovery (page 1 hits, page 2 misses).
+        probe_slots = threading.BoundedSemaphore(1)
+        assert probe_slots.acquire(blocking=False)
+        status, hit, hasher = writer_module._probe_prompt(
+            c.store, tokens, ns, threading.Event(), probe_slots
+        )
+        assert status == "hit" and hit == 1
+        prefix.hasher = hasher
+        prefix.emitted = PAGE
+    else:
+        # Exercise skip-prompt seeding via _ensure_hasher (page 1 skipped).
+        prefix.prompt_seed_src = tokens[:PAGE]
+        prefix.prompt_seed_len = PAGE
+        prefix.emitted = PAGE
+
+    # Gather page 2 FULL and SWA payloads into writer.host[0] and publish via writer._publish().
+    rows = torch.tensor([1], dtype=torch.int64)
+    writer.full.gather(rows, writer.host[0, : c.target.size].view(1, c.target.size))
+    writer.swa.gather(
+        rows,
+        writer.host[0, c.target.size : c.target.size + swa_layout.size].view(1, swa_layout.size),
+    )
+    writer._publish(
+        [
+            Transfer(
+                slot=0,
+                prefix=prefix,
+                tokens=tokens[PAGE : 2 * PAGE],
+                pages=1,
+                swa=True,
+                expected=None,
+                enqueued=time.monotonic(),
+            )
+        ]
+    )
+
+    assert expected_kv_keys[1] in c.store.data
+    assert expected_swa_key_p2 in c.store.data
+    assert len(c.store.data[expected_kv_keys[1]]) == c.target.size
+    assert c.store.data[expected_swa_key_p2] == bytes([0x3C]) * swa_layout.size
+
+    # Verify DecodeL3Reader reads back BOTH page 1 (pre-seeded) and page 2 (written by D)
+    # using the full 2-page token sequence.
+    assert c.reader.submit_prefetch(99, 1, tokens, 0, 2, extra_key="model", cache_salt="tenant")
+    c.wait_get((99, 1))
+    assert c.reader.ready_end(99, 1, 0, 2) == 2
+    c.reader.cancel_prefetch(99, 1)
+
+
+def test_native_cpp_128bit_chained_hash_equivalence(monkeypatch):
+    """Verify real C++ 128-bit chained hashing equivalence across:
+    1) incremental gen_hashes_chained vs full gen_hashes,
+    2) seeded Hasher continuation vs single-shot gen_hashes,
+    3) SequenceMeta.extend_from_prefix vs full SequenceMeta,
+    4) pure-Python fallback vs native C++ extension (both u32-packed and i64 fallback)."""
+    from flexkv.common import hash_utils
+
+    if hash_utils._native_hash_module() is None:
+        pytest.skip("requires native flexkv.c_ext")
+
+    ns = ["ns-v1", "salt-a"]
+    u32_tokens = np.arange(4 * PAGE, dtype=np.int64)
+    i64_tokens = u32_tokens.copy()
+    i64_tokens[0] = -7
+    i64_tokens[2 * PAGE + 3] = (1 << 40) + 123
+
+    for tokens in (u32_tokens, i64_tokens):
+        # Full single-shot computation via native C++ Hasher.
+        full_hashes = gen_hashes(tokens, PAGE, namespace_hasher(ns))
+        assert full_hashes.shape == (4, 2)
+
+        # 1) Seed first 2 pages, then continue last 2 pages with the same Hasher.
+        seeded_hasher = namespace_hasher(ns)
+        first_two = gen_hashes(tokens[: 2 * PAGE], PAGE, seeded_hasher)
+        last_two = gen_hashes(tokens[2 * PAGE :], PAGE, seeded_hasher)
+        np.testing.assert_array_equal(np.vstack([first_two, last_two]), full_hashes)
+
+        # 2) Delta continuation via gen_hashes_chained from page 2 anchor.
+        delta_two = hash_utils.gen_hashes_chained(
+            tokens[2 * PAGE :], PAGE, prior_hash=first_two[-1]
+        )
+        np.testing.assert_array_equal(delta_two, full_hashes[2:])
+
+        # 3) SequenceMeta.extend_from_prefix vs full SequenceMeta.
+        full_seq = SequenceMeta(tokens, PAGE, ns)
+        ext_seq = SequenceMeta.extend_from_prefix(tokens, PAGE, ns, first_two)
+        np.testing.assert_array_equal(full_seq.block_hashes, full_hashes)
+        np.testing.assert_array_equal(ext_seq.block_hashes, full_hashes)
+
+        # 4) Pure-Python fallback matches native C++ bit-for-bit.
+        monkeypatch.setattr(hash_utils, "_native_hash_module", lambda: None)
+        py_hasher = namespace_hasher(ns)
+        py_hashes = hash_utils.gen_hashes(tokens, PAGE, py_hasher)
+        py_delta = hash_utils.gen_hashes_chained(
+            tokens[2 * PAGE :], PAGE, prior_hash=py_hashes[1]
+        )
+        monkeypatch.undo()
+        np.testing.assert_array_equal(py_hashes, full_hashes)
+        np.testing.assert_array_equal(py_delta, full_hashes[2:])
+        assert py_hasher.digest() == seeded_hasher.digest()

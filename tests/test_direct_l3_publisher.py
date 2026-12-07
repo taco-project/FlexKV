@@ -448,9 +448,9 @@ class TestDirectL3Publisher(unittest.TestCase):
             ids = np.arange(4 * 256, dtype=np.int64)
             expected_hashes = SequenceMeta(ids, 256, ["P"]).block_hashes
             existing = {
-                mod.build_mooncake_key(int(expected_hashes[0]), mod.PoolKind.KV),
-                mod.build_mooncake_key(int(expected_hashes[1]), mod.PoolKind.KV),
-                mod.build_mooncake_key(int(expected_hashes[3]), mod.PoolKind.KV),
+                mod.build_mooncake_key(expected_hashes[0], mod.PoolKind.KV),
+                mod.build_mooncake_key(expected_hashes[1], mod.PoolKind.KV),
+                mod.build_mooncake_key(expected_hashes[3], mod.PoolKind.KV),
             }
             pub.client.exists_fn = lambda keys: [int(k in existing) for k in keys]
             status, hit, hasher = mod._probe_prompt(pub.client, ["P"], ids, pub.page_size, pub._stop_event)

@@ -15,25 +15,80 @@ from unittest.mock import patch
 
 
 class Hasher:
-    """Deterministic cumulative hashes with the native tensor interface."""
+    """Deterministic chained 128-bit hashes matching the native csrc/hash.cpp contract."""
 
     def __init__(self):
         self.reset()
 
     def reset(self):
-        self._state = hashlib.blake2b(digest_size=8)
+        self._state = hashlib.blake2b(digest_size=16)
+        self._chain_state = None
+        self._has_stream_data = False
 
     def update(self, tensor):
-        self._state.update(tensor.numpy().tobytes())
+        raw = tensor.numpy().tobytes()
+        if not raw:
+            return
+        if self._chain_state is not None and not self._has_stream_data:
+            self._state = hashlib.blake2b(self._chain_state, digest_size=16)
+            self._chain_state = None
+        self._state.update(raw)
+        self._has_stream_data = True
+
+    def _get_chain_bytes(self):
+        if self._chain_state is not None and not self._has_stream_data:
+            return self._chain_state
+        if self._has_stream_data:
+            return self._state.digest()
+        return None
+
+    def _set_chain_bytes(self, raw):
+        self._chain_state = raw
+        self._has_stream_data = False
+        self._state = hashlib.blake2b(digest_size=16)
 
     def digest(self):
-        return int.from_bytes(self._state.digest(), "little")
+        raw = (
+            self._chain_state
+            if self._chain_state is not None and not self._has_stream_data
+            else self._state.digest()
+        )
+        return int.from_bytes(raw, "little")
+
+
+def _chained_blocks(tokens_np, stride, prior_bytes, out):
+    prior = prior_bytes
+    for i in range(out.shape[0]):
+        blk = tokens_np[i * stride : (i + 1) * stride]
+        h = hashlib.blake2b(digest_size=16)
+        if prior is not None:
+            h.update(prior)
+        h.update(blk.tobytes())
+        prior = h.digest()
+        out[i, 0] = int.from_bytes(prior[:8], "little", signed=True)
+        out[i, 1] = int.from_bytes(prior[8:], "little", signed=True)
+    return prior
 
 
 def gen_hashes(hasher, tokens, stride, output):
-    for i in range(output.numel()):
-        hasher.update(tokens[i * stride:(i + 1) * stride])
-        output.numpy()[i] = hasher.digest()
+    out = output.numpy()
+    if out.shape[0] == 0:
+        return
+    prior = _chained_blocks(tokens.numpy(), stride, hasher._get_chain_bytes(), out)
+    if prior is not None:
+        hasher._set_chain_bytes(prior)
+
+
+def gen_hashes_chained(tokens, stride, prior_hash, output):
+    out = output.numpy()
+    if out.shape[0] == 0:
+        return
+    prior = (
+        prior_hash.numpy().tobytes()
+        if prior_hash is not None and prior_hash.numel() >= 2
+        else None
+    )
+    _chained_blocks(tokens.numpy(), stride, prior, out)
 
 
 class NativeOnly:
@@ -69,7 +124,8 @@ def load_control_plane():
     shim = ModuleType("flexkv.c_ext")
     shim.Hasher = Hasher
     shim.gen_hashes = gen_hashes
-    shim.get_hash_size = lambda: 8
+    shim.gen_hashes_chained = gen_hashes_chained
+    shim.get_hash_size = lambda: 16
     # Metadata-only capability flag checked by pure-Python layer-split planning.
     shim.supports_layer_sharded_kv = True
     for name in (

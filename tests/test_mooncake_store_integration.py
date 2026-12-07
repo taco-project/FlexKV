@@ -480,5 +480,5 @@ def test_mooncake_e2e_kv_only(mooncake_client, buffer_and_keys):
 
 def test_build_key_format_matches_worker_contract():
     """Centralised key builder must produce '<hash>_<suffix>' literally."""
-    assert build_key(123, PoolKind.KV) == "123_FlexKV"
+    assert build_key(123, PoolKind.KV) == f"{123:032x}_FlexKV"
     assert build_key("abc", PoolKind.SWA) == "abc_FlexKV_swa"

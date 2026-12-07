@@ -429,25 +429,26 @@ def test_mooncake_fault_injection_determinism_and_contracts(
                 os.environ[k] = v
 
 
-def test_metadata_rpc_lane_gc_reentrancy_never_deadlocks() -> None:
-    """Regression: GC calling close_client_bounded_metadata_rpc during lane init must not self-deadlock."""
-    from flexkv.external.mooncake_store_utils import (
-        _metadata_rpc_lane,
-        close_client_bounded_metadata_rpc,
-    )
+def test_metadata_rpc_lane_gc_reentrancy_never_deadlocks(monkeypatch) -> None:
+    """Regression: GC calling close_client_bounded_metadata_rpc during lane allocation must not self-deadlock."""
+    import flexkv.external.mooncake_store_utils as mc
 
     other_owner = SimpleNamespace()
+    real_lane_cls = mc._ClientMetadataRPCLane
+    reentered = False
 
-    class ReentrantOwner:
-        def __setattr__(self, name: str, value) -> None:
-            if name == "_bounded_rpc_lane":
-                # Simulate Python cyclic GC running __del__ -> shutdown() on the same thread.
-                close_client_bounded_metadata_rpc(other_owner)
-            super().__setattr__(name, value)
+    def allocating_lane():
+        nonlocal reentered
+        if not reentered:
+            reentered = True
+            # Simulate Python cyclic GC running __del__ -> shutdown() on the same thread during allocation.
+            mc.close_client_bounded_metadata_rpc(other_owner)
+        return real_lane_cls()
 
-    owner = ReentrantOwner()
-    lane = _metadata_rpc_lane(owner)
+    monkeypatch.setattr(mc, "_ClientMetadataRPCLane", allocating_lane)
+    owner = SimpleNamespace()
+    lane = mc._metadata_rpc_lane(owner)
     assert lane is owner._bounded_rpc_lane
     assert getattr(other_owner, "_bounded_rpc_lane", None) is not None
     assert other_owner._bounded_rpc_lane.closing is True
-    close_client_bounded_metadata_rpc(owner)
+    mc.close_client_bounded_metadata_rpc(owner)

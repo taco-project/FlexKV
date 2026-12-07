@@ -50,7 +50,7 @@ def _import_native_dependent_modules():
     shim = ModuleType("flexkv.c_ext")
     shim.Hasher = Hasher
     shim.gen_hashes = gen_hashes
-    shim.get_hash_size = lambda: 8
+    shim.get_hash_size = lambda: 16
     for name in (
         "CRadixNode",
         "CRadixTreeIndex",

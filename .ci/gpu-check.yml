@@ -8,7 +8,6 @@ on:
     report-commit-check: true
     # Runs on every MR for full visibility, never blocks merge.
     block-mr: false
-  manual: {}
 
 jobs:
   gpu-smoke-h20-cuda:

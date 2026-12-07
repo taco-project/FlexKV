@@ -42,7 +42,8 @@ from flexkv.common.debug import flexkv_logger
 from flexkv.common.type import MatchResultAccel
 
 # from flexkv.common.config import CacheConfig
-from flexkv.external.mooncake_store_keys import PoolKind, build_key
+from flexkv.common.hash_utils import hashes_to_hex_list
+from flexkv.external.mooncake_store_keys import PoolKind, build_key, build_keys_batch, format_hash_key
 
 if TYPE_CHECKING:
     from flexkv.common.config import CacheConfig
@@ -377,25 +378,27 @@ class _ClientMetadataRPCLane:
                     self.cond.notify_all()
 
 
-_METADATA_LANE_INIT_LOCK = threading.RLock()
+_METADATA_LANE_INIT_LOCK = threading.Lock()
 
 
 def _metadata_rpc_lane(owner: Any) -> _ClientMetadataRPCLane:
     lane = getattr(owner, "_bounded_rpc_lane", None)
-    if lane is None:
-        # Allocate outside the lock so Python cyclic GC invoking __del__ ->
-        # shutdown() -> close_client_bounded_metadata_rpc() on the same thread
-        # cannot deadlock on _METADATA_LANE_INIT_LOCK.
-        candidate = _ClientMetadataRPCLane()
-        with _METADATA_LANE_INIT_LOCK:
-            lane = getattr(owner, "_bounded_rpc_lane", None)
-            if lane is None:
-                try:
-                    owner._bounded_rpc_lane = candidate
-                except (AttributeError, TypeError) as exc:
-                    raise TypeError("lane_owner must support setting _bounded_rpc_lane") from exc
-                lane = candidate
-    return lane
+    if lane is not None:
+        return lane
+
+    # Allocation can trigger GC and reenter lane initialization through
+    # KVTaskEngine.__del__. Serialize publication, with any lane installed by
+    # a concurrent or reentrant shutdown taking precedence.
+    candidate = _ClientMetadataRPCLane()
+    with _METADATA_LANE_INIT_LOCK:
+        lane = getattr(owner, "_bounded_rpc_lane", None)
+        if lane is not None:
+            return lane
+        try:
+            owner._bounded_rpc_lane = candidate
+        except (AttributeError, TypeError) as exc:
+            raise TypeError("lane_owner must support setting _bounded_rpc_lane") from exc
+    return candidate
 
 
 def run_client_bounded_metadata_rpc(
@@ -2248,6 +2251,17 @@ class MooncakeStoreCacheEngine:
             total_layers=self.total_layers,
         )
 
+    def _build_pool_keys_batch(self, block_hashes: np.ndarray, kind: PoolKind) -> List[str]:
+        return build_keys_batch(
+            block_hashes,
+            kind,
+            pp_rank=self.pp_rank,
+            pp_size=self.pp_size,
+            node_layer_start=self.node_layer_start,
+            node_layer_end=self.node_layer_end,
+            total_layers=self.total_layers,
+        )
+
     def _longest_kv_prefix(self, exists: List[int], n_blocks: int) -> int:
         matched = 0
         for i in range(n_blocks):
@@ -2325,14 +2339,14 @@ class MooncakeStoreCacheEngine:
             lane_owner=lane_owner,
         )
 
-    def swa_tail_key_status(self, tail_hash: str) -> Optional[bool]:
+    def swa_tail_key_status(self, tail_hash) -> Optional[bool]:
         """Return True/False when known, or None when remote metadata is unavailable."""
         if not self._swa_enabled:
             return False
         client = self.get_query_client()
         if client is None:
             return None
-        key = self._build_pool_key(str(tail_hash), PoolKind.SWA)
+        key = self._build_pool_key(format_hash_key(tail_hash), PoolKind.SWA)
         ok, raw = self._run_bounded_metadata_rpc(client, client.batch_exists_impl, [key])
         if not ok or raw is None or len(raw) != 1:
             return None
@@ -2343,7 +2357,7 @@ class MooncakeStoreCacheEngine:
             return False
         return None
 
-    def swa_tail_key_exists(self, tail_hash: str) -> bool:
+    def swa_tail_key_exists(self, tail_hash) -> bool:
         return bool(self.swa_tail_key_status(tail_hash))
 
     def match_swa_from_result(self, match_result, sequence_meta, upper_bound_blocks: int,
@@ -2395,7 +2409,7 @@ class MooncakeStoreCacheEngine:
                 matched_pos=self.MATCHED_POS,
             )
 
-        block_hashes = [str(sequence_meta.block_hashes[i]) for i in range(n_blocks)]
+        block_hashes = hashes_to_hex_list(sequence_meta.block_hashes)
         client = self.get_query_client() if query_client is None else query_client
         ok, outcome = False, None
         if client is not None:

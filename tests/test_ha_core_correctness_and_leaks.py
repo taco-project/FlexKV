@@ -43,7 +43,7 @@ if "flexkv.c_ext" not in sys.modules and find_spec("flexkv.c_ext") is None:
     _shim = ModuleType("flexkv.c_ext")
     _shim.Hasher = Hasher
     _shim.gen_hashes = gen_hashes
-    _shim.get_hash_size = lambda: 8
+    _shim.get_hash_size = lambda: 16
     for _name in (
         "CRadixNode",
         "CRadixTreeIndex",

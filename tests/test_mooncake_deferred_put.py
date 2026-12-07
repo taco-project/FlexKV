@@ -430,9 +430,11 @@ def test_mooncake_put_repairs_missing_remote_swa_when_full_kv_already_exists():
 
     manager.swa_op_constructor = SimpleNamespace(enabled=True, build_put_chain=swa_chain)
 
+    from flexkv.external.mooncake_store_keys import format_hash_key
+
     # Case 1: Remote has FULL KV (kv_matched_blocks=3) but lacks SWA (swa_hit_blocks=0).
     plan = _plan(manager, 1, sequence)
-    assert recorded_tail_hashes[-1] == [str(sequence.block_hashes[2])]
+    assert recorded_tail_hashes[-1] == [format_hash_key(sequence.block_hashes[2])]
     swa_h2remote = [
         op
         for op in plan.transfer_graph._op_map.values()
