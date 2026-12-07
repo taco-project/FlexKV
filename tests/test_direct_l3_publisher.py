@@ -469,6 +469,28 @@ class TestDirectL3Publisher(unittest.TestCase):
         finally:
             pub.close()
 
+    def test_worker_exit_cannot_unregister_before_close_stream_drains(self):
+        pub = self._publisher(slots=1, start_worker=True)
+        ready = threading.Event()
+
+        def synchronize():
+            if not ready.is_set():
+                raise RuntimeError("D2H completion unknown")
+
+        stream = SimpleNamespace(synchronize=synchronize)
+        with self.assertLogs(mod.logger, level="ERROR"):
+            pub.close(extra_streams=[stream])
+        self.assertFalse(pub.thread.is_alive())
+        self.assertEqual(pub.client.unregistered, [])
+        # A retry must remember the original fence even without extra_streams.
+        with self.assertLogs(mod.logger, level="ERROR"):
+            pub.close()
+        self.assertEqual(pub.client.unregistered, [])
+        ready.set()
+        pub.close()
+        pub.close()
+        self.assertEqual(len(pub.client.unregistered), 1)
+
     def test_lifecycle_rollback_on_probe_or_thread_failure_and_nonblocking_close(self):
         # 1. probe_client failure rolls back registered buffer.
         created = []
@@ -596,6 +618,7 @@ class TestDirectL3Publisher(unittest.TestCase):
         borrowed_before_close = race_pub.try_borrow_slot()
         self.assertIsNotNone(borrowed_before_close)
         race_pub.close()
+        self.assertEqual(len(race_pub.client.unregistered), 0)
         self.assertIsNone(race_pub.try_borrow_slot())
         late_prefix = mod.PrefixState(["ns"])
         accepted = race_pub.submit_chunk(
@@ -606,6 +629,7 @@ class TestDirectL3Publisher(unittest.TestCase):
         self.assertTrue(late_prefix.broken)
         self.assertEqual(race_pub.stats["pending"], 0)
         self.assertEqual(race_pub.free.qsize(), 2)
+        self.assertEqual(len(race_pub.client.unregistered), 1)
 
         # 7. Worker-side slow unregister_buffer() does NOT block probe_client teardown in close().
         det_unreg_entered = threading.Event()
@@ -631,7 +655,7 @@ class TestDirectL3Publisher(unittest.TestCase):
         self.assertEqual(len(det_pub.client.unregistered), 1)
 
         # 8. GPU event.synchronize() failure after dequeue still decrements pending to 0,
-        #    returns the slot to free, and marks the prefix broken.
+        #    quarantines the uncertain slot, and marks the prefix broken.
         ev_pub = self._publisher(slots=2, start_worker=True)
 
         class _BoomEvent:
@@ -656,8 +680,14 @@ class TestDirectL3Publisher(unittest.TestCase):
         self.assertIn("simulated hipEventSynchronize failure", ev_pub.error)
         self.assertTrue(ev_prefix.broken)
         self.assertEqual(ev_pub.stats["pending"], 0)
-        self.assertEqual(ev_pub.free.qsize(), 2)
+        self.assertEqual(ev_pub.free.qsize(), 1)
         ev_pub.close()
+        self.assertEqual(len(ev_pub.client.unregistered), 0)
+        ev_pub.events[ev_slot].synchronize = lambda: None
+        ev_pub.close()
+        ev_pub.close()
+        self.assertEqual(ev_pub.free.qsize(), 2)
+        self.assertEqual(len(ev_pub.client.unregistered), 1)
 
         # 9. Subprocess normal exit is NOT delayed by an in-flight daemon probe RPC.
         import subprocess

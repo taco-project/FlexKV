@@ -38,29 +38,41 @@ class WakeupSocket:
         self._reader.setblocking(False)
         self._writer.setblocking(False)
         self._readers = (self._reader, *readers)
+        self._closed = False
 
     def fileno(self):
         return self._reader.fileno()
 
     def set(self):
-        # A full socket is already readable.
-        with suppress(BlockingIOError):
+        if self._closed:
+            return
+        # A full socket is already readable; tolerate concurrent close.
+        with suppress(BlockingIOError, OSError):
             self._writer.send(b"\0")
 
     def clear(self):
+        if self._closed:
+            return
         try:
             while self._reader.recv(65536):
                 pass
-        except BlockingIOError:
+        except (BlockingIOError, OSError):
             pass
 
     def wait(self, timeout, *, transfer_completions=True):
+        if self._closed:
+            return False
         readers = self._readers if transfer_completions else (self._reader,)
         return bool(wait_for_readers(readers, timeout))
 
     def close(self):
-        self._reader.close()
-        self._writer.close()
+        if self._closed:
+            return
+        self._closed = True
+        with suppress(OSError):
+            self._reader.close()
+        with suppress(OSError):
+            self._writer.close()
 
 
 class TaskRuntime:
@@ -507,8 +519,9 @@ class TaskRuntime:
                 future.set_exception(RuntimeError("FlexKV task runtime stopped"))
             with self.changed:
                 self.changed.notify_all()
-            if isinstance(self.wake, WakeupSocket):
-                self.wake.close()
+            with self.state_lock:
+                if isinstance(self.wake, WakeupSocket):
+                    self.wake.close()
 
     def stop(self):
         with self.state_lock:
@@ -517,7 +530,7 @@ class TaskRuntime:
                 if self._paused:
                     self._resume_locked()
                 self.wake.set()
-        if not self.is_owner:
+        if not self.is_owner and self.thread.ident is not None:
             self.thread.join()
 
 

@@ -4399,9 +4399,34 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
                 cond = self._read_lane_cond = threading.Condition(lock)
             max_lanes = int(getattr(self, "_read_lanes", 4) or 4)
             if isinstance(item, dict) and item.get("type") == "control":
+                client = getattr(self, "mooncake_client", None)
+                raw_timeout = os.getenv("FLEXKV_MOONCAKE_SHUTDOWN_TIMEOUT_S", "10.0")
+                try:
+                    drain_timeout_s = max(0.0, float(raw_timeout))
+                except ValueError:
+                    drain_timeout_s = 10.0
+                deadline = time.monotonic() + drain_timeout_s
                 with cond:
                     while self._inflight_read_items > 0:
-                        cond.wait(timeout=0.05)
+                        if client is not None and getattr(
+                            client, "all_read_lanes_wedged", lambda _n: False
+                        )(max_lanes):
+                            flexkv_logger.warning(
+                                "[MooncakeStoreTransferWorker] control drain bypassing %d "
+                                "wedged read lane(s)",
+                                self._inflight_read_items,
+                            )
+                            break
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            flexkv_logger.warning(
+                                "[MooncakeStoreTransferWorker] control drain timed out after "
+                                "%.2fs with %d read item(s) still in flight",
+                                drain_timeout_s,
+                                self._inflight_read_items,
+                            )
+                            break
+                        cond.wait(timeout=min(0.05, remaining))
                 super()._dispatch_transfer_item(item)
                 return
             is_read = (
@@ -4652,13 +4677,54 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
         try:
             read_executor = getattr(self, "_read_lane_executor", None)
             self._read_lane_executor = None
-            if read_executor is not None:
-                read_executor.shutdown(wait=True)
             client = getattr(self, "mooncake_client", None)
             regions = getattr(self, "_mooncake_registered_regions", [])
+            lanes_drained = True
+            if read_executor is not None:
+                cond = getattr(self, "_read_lane_cond", None)
+                if cond is not None:
+                    raw_timeout = os.getenv("FLEXKV_MOONCAKE_SHUTDOWN_TIMEOUT_S", "10.0")
+                    try:
+                        drain_timeout_s = max(0.0, float(raw_timeout))
+                    except ValueError:
+                        drain_timeout_s = 10.0
+                    max_lanes = int(getattr(self, "_read_lanes", 4) or 4)
+                    deadline = time.monotonic() + drain_timeout_s
+                    with cond:
+                        while getattr(self, "_inflight_read_items", 0) > 0:
+                            if client is not None and getattr(
+                                client, "all_read_lanes_wedged", lambda _n: False
+                            )(max_lanes):
+                                break
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                break
+                            cond.wait(timeout=min(0.05, remaining))
+                        lanes_drained = getattr(self, "_inflight_read_items", 0) == 0
+            client_drained = True
             if client is not None:
-                client.shutdown_get_workers()
-                _unregister_mooncake_regions(client, regions)
+                res = client.shutdown_get_workers()
+                if res is False:
+                    client_drained = False
+            drained = lanes_drained and client_drained
+            if read_executor is not None:
+                if drained:
+                    read_executor.shutdown(wait=True)
+                else:
+                    flexkv_logger.warning(
+                        "[MooncakeStoreTransferWorker] skipping blocking read_lane_executor "
+                        "join due to wedged GET call(s)"
+                    )
+                    read_executor.shutdown(wait=False, cancel_futures=True)
+            if client is not None:
+                if drained:
+                    _unregister_mooncake_regions(client, regions)
+                elif regions:
+                    flexkv_logger.warning(
+                        "[MooncakeStoreTransferWorker] skipping MR unregister for %d region(s) "
+                        "while wedged GET call(s) remain in flight to avoid RDMA UAF",
+                        len(regions),
+                    )
             self._mooncake_registered_regions = []
         finally:
             super().shutdown()
@@ -4755,6 +4821,7 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
             )
             normalized_results = (False,) * expected_blocks
         if not all(normalized_results):
+            native_bw_bps = 0.0
             flexkv_logger.warning(
                 "Mooncake transfer partially failed: "
                 f"op_id={transfer_op.transfer_op_id}, "

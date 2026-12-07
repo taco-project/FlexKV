@@ -68,6 +68,7 @@ from flexkv.integration.dynamo.collector import KVEventCollector
 from flexkv.metrics import FlexKVMetricsCollector, init_global_collector, get_global_collector
 
 DEVICE_TYPE: List[str] = ['CPU', 'GPU', 'SSD', 'REMOTE']
+_RETRY_AT_GRAPH_END = object()
 _VALID_EVICTION_POLICIES = {'lru', 'lfu', 'slru', 'fifo', 'mru', 'filo'}
 
 
@@ -134,9 +135,9 @@ class DeferredCacheInsert:
     """Detached tier blocks published by the graph-completion callback.
 
     ``load_result`` is present for Mooncake reads, where only the longest
-    successful remote prefix is valid.  PUT staging has already completed all
-    of its graph consumers when this record is committed, so ``None`` means the
-    complete staged range is valid.
+    successful remote prefix is valid. For PUT, ``None`` means the complete
+    staged range is valid after its producer finishes. Storage-reader leases
+    may outlive CPU radix publication.
 
     ``swa_anchor_block`` / ``swa_load_result`` support joint Full+SWA prefetch:
     the SWA snapshot is a single-block window keyed at position
@@ -243,12 +244,20 @@ class SWAReadSource:
         return self.host_slot >= 0 and self.node is not None
 
 
-@dataclass(frozen=True)
+@dataclass
 class SWAReadReservation:
     """Pinned SWA source plus any transient CPU staging slot and graph op."""
     source: SWAReadSource
     staging_slot: int
     h2d_id: int
+    _released: bool = field(default=False, init=False, repr=False, compare=False)
+
+    def claim_release(self) -> bool:
+        """Idempotent guard so completion callback and abort rollback never double-release."""
+        if self._released:
+            return False
+        self._released = True
+        return True
 
 
 class TransferPlanHandle:
@@ -523,81 +532,82 @@ class CacheEngineAccel:
         if should_evict:
             if protected_node is not None:
                 self.index.lock(protected_node)
+            try:
+                # Calculate how many blocks to evict
+                # Goal: maintain free blocks above (1 - evict_start_threshold) ratio
+                target_free_blocks = int(self.mempool.num_total_blocks * (1.0 - self.evict_start_threshold))
+                evict_to_reach_target = max(0, target_free_blocks - self.mempool.num_free_blocks)
 
-            # Calculate how many blocks to evict
-            # Goal: maintain free blocks above (1 - evict_start_threshold) ratio
-            target_free_blocks = int(self.mempool.num_total_blocks * (1.0 - self.evict_start_threshold))
-            evict_to_reach_target = max(0, target_free_blocks - self.mempool.num_free_blocks)
+                evict_block_num = max(
+                    num_required_blocks - self.mempool.num_free_blocks,  # At least meet current demand
+                    evict_to_reach_target,                               # Or reach target free ratio
+                    # Or minimum evict_ratio
+                    int(self.mempool.num_total_blocks * self.evict_ratio) if self.evict_ratio > 0 else 0
+                )
 
-            evict_block_num = max(
-                num_required_blocks - self.mempool.num_free_blocks,  # At least meet current demand
-                evict_to_reach_target,                               # Or reach target free ratio
-                # Or minimum evict_ratio
-                int(self.mempool.num_total_blocks * self.evict_ratio) if self.evict_ratio > 0 else 0
-            )
+                if evict_block_num > 0:
+                    free_before = self.mempool.num_free_blocks
+                    start_ns = time.perf_counter_ns()
+                    target_blocks = torch.zeros(evict_block_num, dtype=torch.int64)
+                    evicted_block_hashes = torch.zeros(evict_block_num, dtype=torch.int64)
+                    # evict() resizes both tensors in-place to the actual freed count
+                    # (which may EXCEED evict_block_num when the I2 tombstone cascade
+                    # frees ancestors) and returns that count. Trust it, don't assume
+                    # evict_block_num.
+                    num_evicted = self.index.evict(target_blocks, evicted_block_hashes, evict_block_num)
+                    if target_blocks.numel() != num_evicted:
+                        target_blocks.resize_(num_evicted)
+                        evicted_block_hashes.resize_(num_evicted)
+                    target_blocks = target_blocks.numpy()
+                    self.mempool.recycle_blocks(target_blocks)
 
-            if evict_block_num > 0:
-                free_before = self.mempool.num_free_blocks
-                start_ns = time.perf_counter_ns()
-                target_blocks = torch.zeros(evict_block_num, dtype=torch.int64)
-                evicted_block_hashes = torch.zeros(evict_block_num, dtype=torch.int64)
-                # evict() resizes both tensors in-place to the actual freed count
-                # (which may EXCEED evict_block_num when the I2 tombstone cascade
-                # frees ancestors) and returns that count. Trust it, don't assume
-                # evict_block_num.
-                num_evicted = self.index.evict(target_blocks, evicted_block_hashes, evict_block_num)
-                if target_blocks.numel() != num_evicted:
-                    target_blocks.resize_(num_evicted)
-                    evicted_block_hashes.resize_(num_evicted)
-                target_blocks = target_blocks.numpy()
-                self.mempool.recycle_blocks(target_blocks)
+                    # SWA node-mount: full eviction may have connected-freed SWA
+                    # slots (record_freed_swa_slot in split/evict). Return them to the
+                    # SWA host pool so the two pools stay in lock-step (I1). No-op when
+                    # SWA is disabled.
+                    self._drain_unmounted_swa_slots()
 
-                # SWA node-mount: full eviction may have connected-freed SWA
-                # slots (record_freed_swa_slot in split/evict). Return them to the
-                # SWA host pool so the two pools stay in lock-step (I1). No-op when
-                # SWA is disabled.
-                self._drain_unmounted_swa_slots()
+                    # Record eviction metrics
+                    if self._metrics_collector is not None and num_evicted > 0:
+                        self._metrics_collector.record_eviction(DEVICE_TYPE[self.device_type].lower(), num_evicted)
 
-                # Record eviction metrics
-                if self._metrics_collector is not None and num_evicted > 0:
-                    self._metrics_collector.record_eviction(DEVICE_TYPE[self.device_type].lower(), num_evicted)
-
-                if self.event_collector is not None:
-                    self.event_collector.publish_removed(
-                        block_hashes=evicted_block_hashes.numpy(),
-                        medium=DEVICE_TYPE[self.device_type]
+                    if self.event_collector is not None:
+                        self.event_collector.publish_removed(
+                            block_hashes=evicted_block_hashes.numpy(),
+                            medium=DEVICE_TYPE[self.device_type]
+                        )
+                    free_after = self.mempool.num_free_blocks
+                    target_met = free_after >= max(
+                        num_required_blocks, target_free_blocks
                     )
-                free_after = self.mempool.num_free_blocks
-                target_met = free_after >= max(
-                    num_required_blocks, target_free_blocks
-                )
-                sample_block_hashes = None
-                batch_level = logging.DEBUG if target_met else logging.WARNING
-                if flexkv_logger.is_enabled_for(batch_level):
-                    sample_block_hashes = [
-                        format_block_hash(value)
-                        for value in evicted_block_hashes[:3].tolist()
-                    ]
-                eviction_log_aggregator.record(
-                    tier=DEVICE_TYPE[self.device_type].lower(),
-                    scope="full",
-                    reason=(
-                        "capacity"
-                        if num_required_blocks > free_before
-                        else "threshold"
-                    ),
-                    requested_blocks=num_required_blocks,
-                    required_blocks=evict_block_num,
-                    evicted_blocks=num_evicted,
-                    free_blocks_before=free_before,
-                    free_blocks_after=free_after,
-                    total_blocks=self.mempool.num_total_blocks,
-                    duration_ms=(time.perf_counter_ns() - start_ns) / 1e6,
-                    sample_block_hashes=sample_block_hashes,
-                    target_met=target_met,
-                )
-            if protected_node is not None:
-                self.index.unlock(protected_node)
+                    sample_block_hashes = None
+                    batch_level = logging.DEBUG if target_met else logging.WARNING
+                    if flexkv_logger.is_enabled_for(batch_level):
+                        sample_block_hashes = [
+                            format_block_hash(value)
+                            for value in evicted_block_hashes[:3].tolist()
+                        ]
+                    eviction_log_aggregator.record(
+                        tier=DEVICE_TYPE[self.device_type].lower(),
+                        scope="full",
+                        reason=(
+                            "capacity"
+                            if num_required_blocks > free_before
+                            else "threshold"
+                        ),
+                        requested_blocks=num_required_blocks,
+                        required_blocks=evict_block_num,
+                        evicted_blocks=num_evicted,
+                        free_blocks_before=free_before,
+                        free_blocks_after=free_after,
+                        total_blocks=self.mempool.num_total_blocks,
+                        duration_ms=(time.perf_counter_ns() - start_ns) / 1e6,
+                        sample_block_hashes=sample_block_hashes,
+                        target_met=target_met,
+                    )
+            finally:
+                if protected_node is not None:
+                    self.index.unlock(protected_node)
 
         if strict and num_required_blocks > self.mempool.num_free_blocks:
             raise RuntimeError(f"Not enough free blocks to take, "
@@ -616,20 +626,30 @@ class CacheEngineAccel:
         self.mempool.recycle_blocks(physical_blocks)
         self._drain_unmounted_swa_slots()
 
+    def detach_unready_insert(self, node: Optional[CRadixNode]) -> np.ndarray:
+        """Detach an ``is_ready=False`` unlocked leaf and return its freed blocks
+        without recycling them yet so callers can defer recycle until active
+        readers drain."""
+        if node is None:
+            return np.array([], dtype=np.int64)
+        freed = torch.zeros(node.size(), dtype=torch.int64)
+        num_freed = self.index.remove_unready_leaf(node, freed)
+        if freed.numel() != num_freed:
+            freed.resize_(num_freed)
+        self._drain_unmounted_swa_slots()
+        if num_freed > 0:
+            return freed.numpy().copy()
+        return np.array([], dtype=np.int64)
+
     def rollback_unready_insert(self, node: Optional[CRadixNode]) -> int:
         """Undo an ``is_ready=False`` insert whose completion callback will
         never run (plan aborted before launch). No-op for ready nodes, so it is
         safe to call on every entry of a plan's node_to_unlock: only nodes this
         plan inserted are unready. Recycles the freed blocks."""
-        if node is None:
-            return 0
-        freed = torch.zeros(node.size(), dtype=torch.int64)
-        num_freed = self.index.remove_unready_leaf(node, freed)
-        if freed.numel() != num_freed:
-            freed.resize_(num_freed)
-        if num_freed > 0:
-            self.recycle(freed.numpy())
-        return num_freed
+        freed = self.detach_unready_insert(node)
+        if freed.size > 0:
+            self.recycle(freed)
+        return int(freed.size)
 
 class CacheEngine:
     def __init__(self,
@@ -810,65 +830,66 @@ class CacheEngine:
         if should_evict:
             if protected_node is not None:
                 self.index.lock(protected_node)
+            try:
+                # Calculate how many blocks to evict
+                # Goal: maintain free blocks above (1 - evict_start_threshold) ratio
+                target_free_blocks = int(self.mempool.num_total_blocks * (1.0 - self.evict_start_threshold))
+                evict_to_reach_target = max(0, target_free_blocks - self.mempool.num_free_blocks)
 
-            # Calculate how many blocks to evict
-            # Goal: maintain free blocks above (1 - evict_start_threshold) ratio
-            target_free_blocks = int(self.mempool.num_total_blocks * (1.0 - self.evict_start_threshold))
-            evict_to_reach_target = max(0, target_free_blocks - self.mempool.num_free_blocks)
-
-            evict_block_num = max(
-                num_required_blocks - self.mempool.num_free_blocks,  # At least meet current demand
-                evict_to_reach_target,                               # Or reach target free ratio
-                # Or minimum evict_ratio
-                int(self.mempool.num_total_blocks * self.evict_ratio) if self.evict_ratio > 0 else 0
-            )
-            if evict_block_num > 0:
-                free_before = self.mempool.num_free_blocks
-                start_ns = time.perf_counter_ns()
-                evicted_blocks, evicted_block_hashes = self.index.evict(evict_block_num)
-                self.mempool.recycle_blocks(evicted_blocks)
-
-                # SWA node-mount: return connected-freed SWA slots to the pool (I1).
-                self._drain_unmounted_swa_slots()
-
-                # Record eviction metrics
-                if self._metrics_collector is not None and len(evicted_blocks) > 0:
-                    self._metrics_collector.record_eviction(DEVICE_TYPE[self.device_type].lower(), len(evicted_blocks))
-
-                if self.event_collector is not None:
-                    self.event_collector.publish_removed(block_hashes=evicted_block_hashes,
-                                                         medium=DEVICE_TYPE[self.device_type])
-                free_after = self.mempool.num_free_blocks
-                target_met = free_after >= max(
-                    num_required_blocks, target_free_blocks
+                evict_block_num = max(
+                    num_required_blocks - self.mempool.num_free_blocks,  # At least meet current demand
+                    evict_to_reach_target,                               # Or reach target free ratio
+                    # Or minimum evict_ratio
+                    int(self.mempool.num_total_blocks * self.evict_ratio) if self.evict_ratio > 0 else 0
                 )
-                sample_block_hashes = None
-                batch_level = logging.DEBUG if target_met else logging.WARNING
-                if flexkv_logger.is_enabled_for(batch_level):
-                    sample_block_hashes = [
-                        format_block_hash(value)
-                        for value in evicted_block_hashes[:3].tolist()
-                    ]
-                eviction_log_aggregator.record(
-                    tier=DEVICE_TYPE[self.device_type].lower(),
-                    scope="full",
-                    reason=(
-                        "capacity"
-                        if num_required_blocks > free_before
-                        else "threshold"
-                    ),
-                    requested_blocks=num_required_blocks,
-                    required_blocks=evict_block_num,
-                    evicted_blocks=len(evicted_blocks),
-                    free_blocks_before=free_before,
-                    free_blocks_after=free_after,
-                    total_blocks=self.mempool.num_total_blocks,
-                    duration_ms=(time.perf_counter_ns() - start_ns) / 1e6,
-                    sample_block_hashes=sample_block_hashes,
-                    target_met=target_met,
-                )
-            if protected_node is not None:
-                self.index.unlock(protected_node)
+                if evict_block_num > 0:
+                    free_before = self.mempool.num_free_blocks
+                    start_ns = time.perf_counter_ns()
+                    evicted_blocks, evicted_block_hashes = self.index.evict(evict_block_num)
+                    self.mempool.recycle_blocks(evicted_blocks)
+
+                    # SWA node-mount: return connected-freed SWA slots to the pool (I1).
+                    self._drain_unmounted_swa_slots()
+
+                    # Record eviction metrics
+                    if self._metrics_collector is not None and len(evicted_blocks) > 0:
+                        self._metrics_collector.record_eviction(DEVICE_TYPE[self.device_type].lower(), len(evicted_blocks))
+
+                    if self.event_collector is not None:
+                        self.event_collector.publish_removed(block_hashes=evicted_block_hashes,
+                                                             medium=DEVICE_TYPE[self.device_type])
+                    free_after = self.mempool.num_free_blocks
+                    target_met = free_after >= max(
+                        num_required_blocks, target_free_blocks
+                    )
+                    sample_block_hashes = None
+                    batch_level = logging.DEBUG if target_met else logging.WARNING
+                    if flexkv_logger.is_enabled_for(batch_level):
+                        sample_block_hashes = [
+                            format_block_hash(value)
+                            for value in evicted_block_hashes[:3].tolist()
+                        ]
+                    eviction_log_aggregator.record(
+                        tier=DEVICE_TYPE[self.device_type].lower(),
+                        scope="full",
+                        reason=(
+                            "capacity"
+                            if num_required_blocks > free_before
+                            else "threshold"
+                        ),
+                        requested_blocks=num_required_blocks,
+                        required_blocks=evict_block_num,
+                        evicted_blocks=len(evicted_blocks),
+                        free_blocks_before=free_before,
+                        free_blocks_after=free_after,
+                        total_blocks=self.mempool.num_total_blocks,
+                        duration_ms=(time.perf_counter_ns() - start_ns) / 1e6,
+                        sample_block_hashes=sample_block_hashes,
+                        target_met=target_met,
+                    )
+            finally:
+                if protected_node is not None:
+                    self.index.unlock(protected_node)
 
         if strict and num_required_blocks > self.mempool.num_free_blocks:
             raise RuntimeError("Not enough free blocks to take, ",
@@ -887,14 +908,22 @@ class CacheEngine:
         self.mempool.recycle_blocks(physical_blocks)
         self._drain_unmounted_swa_slots()
 
+    def detach_unready_insert(self, node: Optional[RadixNode]) -> np.ndarray:
+        """Detach an ``is_ready=False`` unlocked leaf and return its freed blocks
+        without recycling them yet so callers can defer recycle until active
+        readers drain."""
+        if node is None:
+            return np.array([], dtype=np.int64)
+        freed = self.index.remove_unready_leaf(node)
+        self._drain_unmounted_swa_slots()
+        return freed
+
     def rollback_unready_insert(self, node: Optional[RadixNode]) -> int:
         """Undo an ``is_ready=False`` insert whose completion callback will
         never run (plan aborted before launch). No-op for ready nodes, so it is
         safe to call on every entry of a plan's node_to_unlock: only nodes this
         plan inserted are unready. Recycles the freed blocks."""
-        if node is None:
-            return 0
-        freed = self.index.remove_unready_leaf(node)
+        freed = self.detach_unready_insert(node)
         if freed.size > 0:
             self.recycle(freed)
         return int(freed.size)
@@ -1860,10 +1889,8 @@ class GlobalCacheEngine:
             assert num_gpu_blocks_to_transfer > 0
             finished_ops_ids.append(swa_reservation.h2d_id)
             op_callback_dict[swa_reservation.h2d_id] = partial(
-                self._swa_release_load_lock,
-                node=swa_reservation.source.node,
-                staging_slot=swa_reservation.staging_slot,
-                engine=swa_reservation.source.engine,
+                self._release_swa_read_reservation,
+                swa_reservation,
             )
 
         return GetTransferPlan(
@@ -2155,10 +2182,8 @@ class GlobalCacheEngine:
             assert num_gpu_blocks_to_transfer > 0
             finished_ops_ids.append(swa_reservation.h2d_id)
             op_callback_dict[swa_reservation.h2d_id] = partial(
-                self._swa_release_load_lock,
-                node=swa_reservation.source.node,
-                staging_slot=swa_reservation.staging_slot,
-                engine=swa_reservation.source.engine,
+                self._release_swa_read_reservation,
+                swa_reservation,
             )
         nvtx.end_range(nvtx_range)
         return GetTransferPlan(
@@ -2769,12 +2794,25 @@ class GlobalCacheEngine:
                 if (put_to_remote or (cpu_swa_slot >= 0 and swa_ops.h2remote_id is not None))
                 else 0
             )
+            buffer_to_free = {}
+            has_storage_tail = (
+                op_h2remote is not None or op_h2disk is not None
+                or (cpu_swa_slot >= 0 and
+                    (swa_ops.h2remote_id is not None or swa_ops.h2disk_id is not None))
+            )
+            if op_d2h is not None and has_storage_tail:
+                # Register on the real FULL D2H op so batch merging and the
+                # multi-rank completion reducer preserve the publication fence.
+                op_callback_dict[op_d2h.op_id] = partial(
+                    self._publish_local_put, deferred_inserts[0], deferred_inserts,
+                    node_to_unlock, buffer_to_free, getattr(self, "_cache_reset_epoch", 0),
+                )
             return PutTransferPlan(
                 transfer_graph=transfer_graph,
                 finished_ops_ids=finished_ops_ids,
                 node_to_unlock=node_to_unlock,
                 op_callback_dict=op_callback_dict,
-                buffer_to_free={},
+                buffer_to_free=buffer_to_free,
                 num_gpu_blocks_to_transfer=len(fragment12_gpu_blocks),
                 skipped_gpu_blocks=skipped_gpu_blocks,
                 deferred_inserts=deferred_inserts,
@@ -3167,7 +3205,68 @@ class GlobalCacheEngine:
         publish_result.record(
             published_remote, reason=reason, failed=failed)
 
-    def _commit_deferred_insert(self, pending: DeferredCacheInsert):
+    @_synchronized_cache_tree
+    def _publish_local_put(self, pending, deferred_inserts, node_to_unlock,
+                           buffer_to_free, epoch):
+        """Publish completed FULL D2H data without releasing storage-reader leases."""
+        if (epoch != getattr(self, "_cache_reset_epoch", 0) or
+                not deferred_inserts or deferred_inserts[0] is not pending):
+            return
+        original = deferred_inserts.pop(0)
+        if pending.swa_slot >= 0:
+            # SWA has its own D2H op, and storage may still be reading its slot.
+            # Rematch just the SWA boundary after all consumers have drained.
+            deferred_inserts.insert(0, replace(
+                pending, staged_start_block=pending.requested_end_block,
+                remote_start_block=pending.requested_end_block,
+                physical_blocks=pending.physical_blocks[:0], publish_to_peer=False,
+            ))
+            pending = replace(pending, swa_slot=-1)
+
+        def hold_unused(blocks):
+            # The graph still holds the original physical addresses, even when
+            # a concurrent PUT won the radix rematch or early publish rolls back.
+            # Recycle them at graph end after all storage readers drain.
+            blocks = np.asarray(blocks, dtype=np.int64)
+            if blocks.size == 0:
+                return
+            existing = buffer_to_free.get(DeviceType.CPU)
+            if existing is not None and len(existing) > 0:
+                buffer_to_free[DeviceType.CPU] = np.concatenate((existing, blocks))
+            else:
+                buffer_to_free[DeviceType.CPU] = blocks
+
+        def pin_inserted(node):
+            engine = self.cpu_cache_engine
+            engine.lock_node(node)
+
+            def commit_pin():
+                previous = node_to_unlock.get(DeviceType.CPU)
+                node_to_unlock[DeviceType.CPU] = (node, 0)
+                if previous is not None:
+                    engine.unlock(previous[0])
+
+            return commit_pin
+
+        try:
+            result = self._commit_deferred_insert(pending, recycle_blocks=hold_unused,
+                                                  pin_inserted=pin_inserted)
+        except Exception:
+            flexkv_logger.error(
+                "Early local PUT publication failed: "
+                f"device={pending.device_type.name}",
+                exc_info=True,
+            )
+            return
+        if result is _RETRY_AT_GRAPH_END:
+            # A conflicting writer may finish before our storage tail does.
+            # No staging ownership changed during the early attempt.
+            if original.swa_slot >= 0:
+                deferred_inserts.pop(0)
+            deferred_inserts.insert(0, original)
+
+    def _commit_deferred_insert(self, pending: DeferredCacheInsert, *,
+                                recycle_blocks=None, pin_inserted=None):
         """Fresh-rematch and atomically publish one valid staging prefix.
 
         When ``pending.publish_result`` is set (CPU Mooncake loads), every
@@ -3177,12 +3276,19 @@ class GlobalCacheEngine:
         """
         engine = self.cache_engines[pending.device_type]
         physical_blocks = np.asarray(pending.physical_blocks, dtype=np.int64)
+        if recycle_blocks is None:
+            recycle_blocks = engine.recycle
+
+        def discard_staging():
+            recycle_blocks(physical_blocks)
+            self._release_pending_swa_slot(engine, pending)
+
         staged_blocks = pending.requested_end_block - pending.staged_start_block
         remote_blocks = pending.requested_end_block - pending.remote_start_block
         if (staged_blocks != len(physical_blocks)
                 or pending.staged_start_block > pending.remote_start_block
                 or remote_blocks < 0):
-            self._discard_deferred_insert(engine, pending, physical_blocks)
+            discard_staging()
             flexkv_logger.error(
                 "Invalid deferred cache insert range: "
                 f"staged=[{pending.staged_start_block}, "
@@ -3230,7 +3336,7 @@ class GlobalCacheEngine:
                              else engine.match(sequence))
         except Exception:
             # No radix mutation has started, so all staging is still ours.
-            self._discard_deferred_insert(engine, pending, physical_blocks)
+            discard_staging()
             self._record_deferred_publish(
                 pending, pending.remote_start_block, "rematch_error", failed=True)
             raise
@@ -3241,13 +3347,15 @@ class GlobalCacheEngine:
         # unready node. The staged allocation remains ours and is safe to recycle.
         if (current_blocks != ready_blocks
                 or current_blocks < pending.staged_start_block):
-            self._discard_deferred_insert(engine, pending, physical_blocks)
+            if pin_inserted is not None:
+                return _RETRY_AT_GRAPH_END
+            discard_staging()
             self._record_deferred_publish(
                 pending, pending.remote_start_block, "rematch_stale")
             return None
 
         if current_blocks >= publish_end:
-            engine.recycle(physical_blocks)
+            recycle_blocks(physical_blocks)
             boundary_node = self._matched_boundary_node(
                 current_match, pending.requested_end_block,
                 split_engine=engine if pending.swa_slot >= 0 and publish_end == pending.requested_end_block else None,
@@ -3265,7 +3373,7 @@ class GlobalCacheEngine:
 
         successful_staged_blocks = publish_end - pending.staged_start_block
         if successful_staged_blocks <= 0:
-            self._discard_deferred_insert(engine, pending, physical_blocks)
+            discard_staging()
             self._record_deferred_publish(
                 pending, pending.remote_start_block, "zero_prefix")
             return None
@@ -3291,7 +3399,7 @@ class GlobalCacheEngine:
                 self._record_deferred_publish(
                     pending, pending.remote_start_block, "insert_error", failed=True)
                 raise
-            self._discard_deferred_insert(engine, pending, physical_blocks)
+            discard_staging()
             self._record_deferred_publish(
                 pending, pending.remote_start_block, "insert_conflict")
             return None
@@ -3301,7 +3409,7 @@ class GlobalCacheEngine:
                 pending, pending.remote_start_block, "insert_error", failed=True)
             raise
         if node is None:
-            self._discard_deferred_insert(engine, pending, physical_blocks)
+            discard_staging()
             self._record_deferred_publish(
                 pending, pending.remote_start_block, "insert_none")
             return None
@@ -3311,19 +3419,54 @@ class GlobalCacheEngine:
             physical_blocks[successful_staged_blocks:],
         ))
         if len(unused_blocks) > 0:
-            engine.recycle(unused_blocks)
+            recycle_blocks(unused_blocks)
 
         # Keep the inserted length explicit. set_ready supports split fragments,
-        # while this transaction keeps rematch, insert, and readiness atomic.
+        # while this transaction keeps rematch, insert, pin, and readiness atomic.
+        # Pin BEFORE marking ready: while is_ready is False the node is
+        # non-evictable (in_use() == True), so a lock_node failure in pin_inserted
+        # cannot expose an unlocked ready node whose pages are still being read by
+        # H2REMOTE. On any failure, detach the unready leaf and hand its blocks to
+        # recycle_blocks (immediate recycle at graph end; deferred in
+        # buffer_to_free until H2REMOTE finishes during early D2H publish) so L2
+        # capacity is never leaked while active readers remain protected.
+        commit_pin = None
+        locked_new_node = False
         try:
+            if pin_inserted is not None:
+                commit_pin = pin_inserted(node)
+                locked_new_node = True
             engine.set_ready(node, True, len(blocks_to_insert))
         except Exception:
-            # Inserted blocks now belong to the unready tree node and must not
-            # be recycled, but the detached SWA slot is still ours.
+            if locked_new_node:
+                try:
+                    engine.unlock(node)
+                except Exception:
+                    flexkv_logger.error(
+                        "Failed to unlock inserted node during rollback: "
+                        f"device={pending.device_type.name}",
+                        exc_info=True,
+                    )
+            detached = self._rollback_unready_node(engine, node, recycle_blocks)
+            if locked_new_node and detached == 0:
+                # set_ready mutated readiness before raising so the leaf was not
+                # removed; re-pin it until graph end to protect active readers.
+                try:
+                    engine.lock_node(node)
+                    if callable(commit_pin):
+                        commit_pin()
+                except Exception:
+                    flexkv_logger.error(
+                        "Failed to re-pin inserted node after set_ready error: "
+                        f"device={pending.device_type.name}",
+                        exc_info=True,
+                    )
             self._release_pending_swa_slot(engine, pending)
             self._record_deferred_publish(
                 pending, pending.remote_start_block, "set_ready_error", failed=True)
             raise
+        if callable(commit_pin):
+            commit_pin()
 
         if pending.swa_slot >= 0:
             if publish_end == pending.requested_end_block:
@@ -3335,6 +3478,20 @@ class GlobalCacheEngine:
             engine.local_index.insert_and_publish(node)
         self._record_deferred_publish(pending, publish_end, "ok")
         return node
+
+    @staticmethod
+    def _rollback_unready_node(engine, node, recycle_blocks) -> int:
+        detach_fn = getattr(engine, "detach_unready_insert", None)
+        if callable(detach_fn):
+            freed = detach_fn(node)
+            if freed is not None and len(freed) > 0:
+                recycle_blocks(freed)
+                return int(len(freed))
+            return 0
+        rollback_fn = getattr(engine, "rollback_unready_insert", None)
+        if callable(rollback_fn) and recycle_blocks == getattr(engine, "recycle", None):
+            return int(rollback_fn(node))
+        return 0
 
     def _can_admit_mooncake_remote_put(self, required_cpu_blocks: int) -> bool:
         inflight_ops = int(getattr(self, "_inflight_mooncake_put_ops", 0))
@@ -3424,6 +3581,8 @@ class GlobalCacheEngine:
                         exc_info=True,
                     )
         finally:
+            if is_put and deferred_inserts is not None:
+                deferred_inserts.clear()
             self._release_remote_put_credit(remote_put_credit)
             self._release_put_plan_credit(put_plan_credit)
             for node in swa_nodes_to_unpin or ():
@@ -3505,6 +3664,8 @@ class GlobalCacheEngine:
             physical_blocks = np.asarray(
                 pending.physical_blocks, dtype=np.int64)
             self._discard_deferred_insert(engine, pending, physical_blocks)
+        if put_plan_credit is not None and deferred_inserts is not None:
+            deferred_inserts.clear()
         if swa_reservation is not None:
             self._release_swa_read_reservation(swa_reservation)
         # Publication removes slots from this list. The tree can keep those
@@ -3723,7 +3884,7 @@ class GlobalCacheEngine:
 
     def _release_swa_read_reservation(
         self, reservation: Optional[SWAReadReservation]) -> None:
-        if reservation is None:
+        if reservation is None or not reservation.claim_release():
             return
         self._swa_release_load_lock(
             node=reservation.source.node,

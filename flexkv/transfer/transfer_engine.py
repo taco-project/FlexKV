@@ -1300,7 +1300,9 @@ class TransferEngine:
                     for op in next_ops:
                         if op.transfer_type == TransferType.VIRTUAL:
                             self.completed_queue.put(CompletedOp(graph_id=op.graph_id, op_id=op.op_id))
-                        else:
+                            continue
+                        registered_here = False
+                        try:
                             self.op_id_to_op[op.op_id] = op
                             # Unified rule for both main-KV and SWA paths:
                             # only register here when the resolved worker_map
@@ -1310,7 +1312,31 @@ class TransferEngine:
                             # _assign_swa_op_to_worker per PP sibling.
                             if self._op_buffer_registered_here(op):
                                 register_op_to_buffer(op, self.pin_buffer)
+                                registered_here = True
                             self._assign_op_to_worker(op)
+                        except TransferWorkerError:
+                            raise
+                        except Exception as exc:
+                            flexkv_logger.error(
+                                f"[TransferEngine] failed to dispatch op {op.op_id} "
+                                f"of graph {op.graph_id} ({op.transfer_type}): "
+                                f"{type(exc).__name__}: {exc!r}; failing its graph "
+                                f"without dropping sibling ops",
+                                exc_info=True,
+                            )
+                            if op.pending_count > 0:
+                                # Partial fan-out already dispatched sibling replica(s);
+                                # keep parent tracked so in-flight replicas drain cleanly
+                                # before emitting the graph failure.
+                                self._failed_parent_op_ids.add(op.op_id)
+                            else:
+                                if registered_here:
+                                    free_op_from_buffer(op, self.pin_buffer)
+                                if op.op_id in self.op_id_to_nvtx_range:
+                                    nvtx.end_range(self.op_id_to_nvtx_range.pop(op.op_id))
+                                self.op_id_to_op.pop(op.op_id, None)
+                            self._failed_graph_ids.add(op.graph_id)
+                            self.scheduler.fail_graph(op.graph_id)
                     # Handle completed graphs
                     for graph_id in completed_graph_ids:
                         self.completed_queue.put(CompletedOp.completed_graph(graph_id))
@@ -1675,7 +1701,16 @@ class TransferEngine:
                     f"graph_id: {replica.graph_id}, worker_key={wk}",
                     color=get_nvtx_range_color(replica.graph_id))
                 op.pending_count += 1
-                worker[wk].submit_transfer(replica)
+                try:
+                    worker[wk].submit_transfer(replica)
+                except Exception:
+                    op.pending_count = max(0, op.pending_count - 1)
+                    self._child_to_parent_op_id.pop(replica.op_id, None)
+                    self._child_id_to_child.pop(replica.op_id, None)
+                    free_op_from_buffer(replica, self.pin_buffer)
+                    if replica.op_id in self.op_id_to_nvtx_range:
+                        nvtx.end_range(self.op_id_to_nvtx_range.pop(replica.op_id))
+                    raise
                 flexkv_logger.debug(
                     f"[TransferEngine] MAIN_KV_{op.transfer_type.name} fan-out: "
                     f"parent_op_id={op.op_id}, replica_op_id={replica.op_id}, "
@@ -1688,7 +1723,13 @@ class TransferEngine:
                 color=get_nvtx_range_color(op.graph_id),
             )
             op.pending_count += 1
-            worker.submit_transfer(op)
+            try:
+                worker.submit_transfer(op)
+            except Exception:
+                op.pending_count = max(0, op.pending_count - 1)
+                if op.op_id in self.op_id_to_nvtx_range:
+                    nvtx.end_range(self.op_id_to_nvtx_range.pop(op.op_id))
+                raise
 
     def submit_transfer_graph(self, transfer_graph: Union[TransferOpGraph, List[TransferOpGraph]]) -> None:
         """Submit a transfer graph for execution"""

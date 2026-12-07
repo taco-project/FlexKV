@@ -197,7 +197,14 @@ class StoreLedger:
                 rid, job = self._ready_lookups[0]
                 if not job.future.done():
                     return
-                submitted = self._submit_resolved_lookup(rid, job, runtime)
+                try:
+                    submitted = self._submit_resolved_lookup(rid, job, runtime)
+                except Exception as exc:
+                    # Do not wedge the head of _ready_lookups on a non-retryable
+                    # runtime submission failure; surface it through the job future.
+                    failed = Future()
+                    failed.set_exception(exc)
+                    submitted = failed
                 if submitted is None:
                     return
                 job.submitted = submitted
