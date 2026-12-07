@@ -43,7 +43,7 @@ import numpy as np
 import torch
 
 from flexkv.common.block import SequenceMeta
-from flexkv.common.hash_utils import HashType, Hasher
+from flexkv.common.hash_utils import HashType, Hasher, hash_row_to_int
 from flexkv.common.transfer import DeviceType
 
 
@@ -95,20 +95,24 @@ class RadixNode:
     swa_lru_next: Optional['RadixNode'] = None
     on_swa_lru: bool = False
     _path_lock_cnt: int = field(default=0, init=False)
+    _split_prefix: bool = field(default=False, init=False)
+    _aborted: bool = field(default=False, init=False)
 
     def __post_init__(self) -> None:
-        assert self.block_hashes.ndim == 1
+        if self.block_hashes.ndim == 1 and self.block_hashes.size == 0:
+            self.block_hashes = np.empty((0, 2), dtype=np.uint64)
+        assert self.block_hashes.ndim in (1, 2)
         assert self.physical_blocks.ndim == 1
-        assert self.block_hashes.size == self.physical_blocks.size
+        assert len(self.block_hashes) == self.physical_blocks.size
 
     def __lt__(self, other: 'RadixNode') -> bool:
         return self.grace_time < other.grace_time
 
     def size(self) -> int:
-        return self.block_hashes.size
+        return len(self.block_hashes)
 
     def head_hash(self) -> HashType:
-        return HashType(int(self.block_hashes[0])) if self.size() > 0 else HashType(0)
+        return HashType(hash_row_to_int(self.block_hashes[0])) if self.size() > 0 else HashType(0)
 
     def num_children(self) -> int:
         return len(self.children)
@@ -124,9 +128,14 @@ class RadixNode:
 
     def in_use(self) -> bool:
         # A node is in use (not full-evictable) if its Full KV is locked, its SWA
-        # is locked (I3: swa_lock_ref>0 implies it must stay), or it is not ready.
+        # is locked (I3: swa_lock_ref>0 implies it must stay), or it is an active
+        # (non-aborted) unready node.
         assert 0 <= self._path_lock_cnt <= self.lock_cnt
-        return self.lock_cnt > 0 or self.swa_lock_ref > 0 or not self.is_ready
+        return (
+            self.lock_cnt > 0
+            or self.swa_lock_ref > 0
+            or (not self.is_ready and not self._aborted)
+        )
 
     def has_swa(self) -> bool:
         """True iff this node carries a live (non-tombstone) SWA slot."""
@@ -174,6 +183,9 @@ class RadixNode:
         )
         # Only locks released by an ancestor walk also cover the new parent.
         new_node._path_lock_cnt = self._path_lock_cnt
+        if not self.is_ready:
+            new_node._split_prefix = True
+            new_node._aborted = self._aborted
         # new_node (prefix) inherits NO SWA — its trailing page is an interior
         # page of the original node, which never carried a window.
         assert new_node.swa_host_slot == -1 and new_node.swa_tombstone
@@ -192,7 +204,7 @@ class RadixNode:
         assert length < self.size()
         assert length > 0
         assert self.is_leaf()
-        assert not self.in_use()
+        assert self.is_ready and not self.in_use()
         remaining_length = self.size() - length
         physical_blocks = self.physical_blocks[remaining_length:]
         evicted_block_hashes = self.block_hashes[remaining_length:]
@@ -203,8 +215,8 @@ class RadixNode:
     def merge_child(self) -> None:
         assert self.num_children() == 1
         child = list(self.children.values())[0]
-        assert not self.in_use()
-        assert child.is_leaf() and not child.in_use()
+        assert self.is_ready and not self.in_use()
+        assert child.is_leaf() and child.is_ready and not child.in_use()
         self.block_hashes = np.concatenate([self.block_hashes, child.block_hashes])
         self.physical_blocks = np.concatenate([self.physical_blocks, child.physical_blocks])
         self.grace_time = max(self.grace_time, child.grace_time)
@@ -257,6 +269,8 @@ class RadixTreeIndex:
         # a tombstone and an unconditional cascade would over-evict valid
         # ancestors. evict_swa() needs no gate (it only runs when SWA is enabled).
         self._swa_enabled: bool = False
+        self._aborted_node_count: int = 0
+        self._pruned_blocks: List[np.ndarray] = []
 
     def reset(self) -> None:
         self.root_node = RadixNode(block_hashes=np.array([], dtype=np.int64),
@@ -268,6 +282,8 @@ class RadixTreeIndex:
         self._swa_lru_head.swa_lru_next = self._swa_lru_tail
         self._swa_lru_tail.swa_lru_prev = self._swa_lru_head
         self._freed_swa_slots.clear()
+        self._pruned_blocks.clear()
+        self._aborted_node_count = 0
         # keep _swa_enabled sticky across reset (mirrors C++: the pool geometry /
         # SWA usage is a deployment property, not per-tree-generation state)
 
@@ -436,7 +452,7 @@ class RadixTreeIndex:
                     right = cmp_length
                     while left < right:
                         mid = (left + right) // 2
-                        if current_node.block_hashes[mid] == sequence.get_hash(prefix_blocks_num+mid):
+                        if hash_row_to_int(current_node.block_hashes[mid]) == sequence.get_hash(prefix_blocks_num+mid):
                             left = mid + 1
                         else:
                             right = mid
@@ -493,13 +509,16 @@ class RadixTreeIndex:
         assert physical_block_ids.dtype == np.int64
 
         sequence_meta.gen_hashes()
-        if match_result is None:
+        pruned = self._aborted_node_count > 0 and self.prune_aborted_prefix(sequence_meta)
+        if match_result is None or pruned:
             match_result = self.match_prefix(sequence_meta)
         num_matched_blocks = match_result.num_matched_blocks
         last_node = match_result.last_node
         assert last_node is not None
         last_node_matched_length = match_result.last_node_matched_length
 
+        if pruned and len(physical_block_ids) != num_insert_blocks - num_matched_blocks:
+            raise RuntimeError("radix insert conflict: aborted prefix was pruned; rematch before retrying")
         assert len(physical_block_ids) == num_insert_blocks - num_matched_blocks, \
             f"num_insert_blocks = {num_insert_blocks}, " \
             f"num_matched_blocks = {num_matched_blocks}, " \
@@ -543,6 +562,8 @@ class RadixTreeIndex:
         if is_leaf:
             self.leaf_nodes.pop(node.head_hash(), None)
         prefix = node.split(prefix_length)
+        if prefix._aborted:
+            self._aborted_node_count += 1
         if is_leaf:
             self.leaf_nodes[node.head_hash()] = node
         return prefix
@@ -594,53 +615,139 @@ class RadixTreeIndex:
         if last_node_matched_length < node_size:
             # A valid partial match diverges at the split point.  Equality means
             # that the supplied match result no longer describes this node.
-            if last_node.block_hashes[last_node_matched_length] == target_hash:
+            if hash_row_to_int(last_node.block_hashes[last_node_matched_length]) == target_hash:
                 raise RuntimeError(conflict)
         elif target_hash in last_node.children:
             raise RuntimeError(
                 "radix insert conflict: target child already exists; "
                 "rematch before retrying")
 
+    def _mark_node_aborted(self, node: RadixNode) -> None:
+        if not node.is_ready and not node._aborted:
+            node._aborted = True
+            self._aborted_node_count += 1
+
+    def _clear_node_aborted(self, node: RadixNode) -> None:
+        if node._aborted:
+            node._aborted = False
+            if self._aborted_node_count > 0:
+                self._aborted_node_count -= 1
+
+    def _has_aborted_ancestor(self, node: RadixNode) -> bool:
+        cur: Optional[RadixNode] = node
+        while cur is not None and not cur.is_root():
+            if cur._aborted:
+                return True
+            cur = cur.parent
+        return False
+
+    def _delete_leaf_node(
+        self, node: RadixNode
+    ) -> Tuple[np.ndarray, np.ndarray, Optional[RadixNode]]:
+        assert node._path_lock_cnt == node.lock_cnt == 0
+        parent = node.parent
+        assert parent is not None
+        parent.children.pop(node.head_hash(), None)
+        self.leaf_nodes.pop(node.head_hash(), None)
+        self.record_freed_swa_slot(node)
+        self._clear_node_aborted(node)
+        freed_blocks = node.physical_blocks
+        freed_hashes = node.block_hashes
+        node.parent = None
+        if parent.is_leaf() and not parent.is_root():
+            self.leaf_nodes[parent.head_hash()] = parent
+        return freed_blocks, freed_hashes, parent
+
+    def _cascade_delete_leaves(
+        self, node: Optional[RadixNode], *, swa_enabled: bool
+    ) -> Tuple[np.ndarray, np.ndarray, Optional[RadixNode]]:
+        """Reclaim consecutive aborted leaves and, with SWA, ready tombstones."""
+        freed = np.array([], dtype=np.int64)
+        freed_hashes = np.empty((0, 2), dtype=np.uint64)
+        while (node is not None and not node.is_root() and node.is_leaf()
+               and not node.in_use()
+               and (node._aborted or (swa_enabled and node.is_ready and node.swa_tombstone))):
+            blocks, hashes, node = self._delete_leaf_node(node)
+            freed = np.concatenate([freed, blocks])
+            freed_hashes = np.concatenate([freed_hashes, hashes])
+        return freed, freed_hashes, node
+
+    @staticmethod
+    def _subtree_is_dead_and_unlocked(root: RadixNode) -> bool:
+        """True iff every node in ``root``'s subtree is unlocked and has no
+        active (non-aborted) unready writer."""
+        stack = [root]
+        while stack:
+            cur = stack.pop()
+            if cur.lock_cnt > 0 or cur.swa_lock_ref > 0:
+                return False
+            if not cur.is_ready and not cur._aborted:
+                return False
+            for child in cur.children.values():
+                stack.append(child)
+        return True
+
+    def _delete_subtree(self, root: RadixNode) -> np.ndarray:
+        """Iteratively delete ``root`` and all descendants in post-order."""
+        stack = [(root, False)]
+        chunks: List[np.ndarray] = []
+        while stack:
+            cur, visited = stack.pop()
+            if visited:
+                blocks, _, _ = self._delete_leaf_node(cur)
+                if blocks.size:
+                    chunks.append(blocks)
+            else:
+                stack.append((cur, True))
+                for child in list(cur.children.values()):
+                    stack.append((child, False))
+        if not chunks:
+            return np.array([], dtype=np.int64)
+        if len(chunks) == 1:
+            return chunks[0]
+        return np.concatenate(chunks)
+
     def evict(self, num_evicted: int) -> Tuple[np.ndarray, np.ndarray]:
+        use_aborted_priority = self._aborted_node_count > 0
         candidates = []
         for node in self.leaf_nodes.values():
             if node.evictable():
                 priority = self._get_eviction_priority(node)
-                candidates.append((priority, node))
+                if use_aborted_priority:
+                    dead_rank = 0 if self._has_aborted_ancestor(node) else 1
+                    candidates.append((dead_rank, priority, node))
+                else:
+                    candidates.append((priority, node))
         heapq.heapify(candidates)
         evicted_blocks = np.array([], dtype=np.int64)
-        evicted_block_hashes = np.array([], dtype=np.int64)
+        evicted_block_hashes = np.empty((0, 2), dtype=np.uint64)
         while len(evicted_blocks) < num_evicted and candidates:
-            priority, node = heapq.heappop(candidates)
+            if use_aborted_priority:
+                dead_rank, priority, node = heapq.heappop(candidates)
+            else:
+                dead_rank = 1
+                priority, node = heapq.heappop(candidates)
             # A shortened SWA leaf would lose its snapshot and violate I2.
-            if not self._swa_enabled and node.size() > num_evicted - len(evicted_blocks):
+            # Never shrink an aborted unready node or a dead subtree leaf.
+            if (not self._swa_enabled and node.is_ready and dead_rank == 1
+                    and node.size() > num_evicted - len(evicted_blocks)):
                 physical_blocks, _block_hashes = node.shrink(num_evicted - len(evicted_blocks))
                 self.record_freed_swa_slot(node)
             else:
-                assert node._path_lock_cnt == node.lock_cnt == 0
-                parent = node.parent
-                assert parent is not None  # node is not root
-                parent.children.pop(node.head_hash())
-                self.leaf_nodes.pop(node.head_hash(), None)
-                physical_blocks = node.physical_blocks
-                _block_hashes = node.block_hashes
-                # SWA: node is deleted; release its slot so it is not leaked (I1).
-                self.record_freed_swa_slot(node)
-                node.parent = None
-                if parent.is_leaf() and not parent.is_root():
-                    self.leaf_nodes[parent.head_hash()] = parent
-                if self._swa_enabled:
-                    # I2: a parent that just became a tombstone leaf (Full but no
-                    # SWA, not locked) is meaningless — cascade-delete it and its
-                    # tombstone ancestors. Their blocks append beyond num_evicted.
-                    cascade_blocks, cascade_hashes, parent = \
-                        self._iteratively_delete_tombstone_leaf(parent)
-                    if cascade_blocks.size:
-                        physical_blocks = np.concatenate([physical_blocks, cascade_blocks])
-                        _block_hashes = np.concatenate([_block_hashes, cascade_hashes])
+                physical_blocks, _block_hashes, parent = self._delete_leaf_node(node)
+                cascade_blocks, cascade_hashes, parent = self._cascade_delete_leaves(
+                    parent, swa_enabled=self._swa_enabled,
+                )
+                if cascade_blocks.size:
+                    physical_blocks = np.concatenate([physical_blocks, cascade_blocks])
+                    _block_hashes = np.concatenate([_block_hashes, cascade_hashes])
                 if parent is not None and parent.evictable():
                     priority = self._get_eviction_priority(parent)
-                    heapq.heappush(candidates, (priority, parent))
+                    if use_aborted_priority:
+                        parent_dead_rank = 0 if self._has_aborted_ancestor(parent) else 1
+                        heapq.heappush(candidates, (parent_dead_rank, priority, parent))
+                    else:
+                        heapq.heappush(candidates, (priority, parent))
 
             evicted_blocks = np.concatenate([evicted_blocks, physical_blocks])
             evicted_block_hashes = np.concatenate([evicted_block_hashes, _block_hashes])
@@ -673,97 +780,63 @@ class RadixTreeIndex:
             if x is None:
                 break
             assert x.has_swa(), "node on SWA-LRU must carry a live SWA slot"
-            if not x.is_leaf():
-                # Internal node: drop SWA only, keep Full KV.
+            slots_before = len(self._freed_swa_slots)
+            if not x.is_leaf() or x.in_use():
                 self.record_freed_swa_slot(x)
-                num_swa_freed += 1
-            elif x.lock_cnt > 0:
-                # Leaf whose Full is still locked: drop SWA only.
-                self.record_freed_swa_slot(x)
-                num_swa_freed += 1
             else:
-                # Leaf, Full unlocked: delete the whole node (Full + SWA).
-                assert x._path_lock_cnt == x.lock_cnt == 0
-                self.record_freed_swa_slot(x)
-                num_swa_freed += 1
-                parent = x.parent
-                assert parent is not None
-                parent.children.pop(x.head_hash())
-                self.leaf_nodes.pop(x.head_hash(), None)
-                evicted_full_blocks = np.concatenate([evicted_full_blocks, x.physical_blocks])
-                x.parent = None
-                if parent.is_leaf() and not parent.is_root():
-                    self.leaf_nodes[parent.head_hash()] = parent
-                # Cascade: a parent that just became a tombstone leaf is
-                # meaningless (I2) — delete it and continue up.
-                freed_full, _freed_hashes, _survivor = \
-                    self._iteratively_delete_tombstone_leaf(parent)
-                if freed_full.size:
-                    evicted_full_blocks = np.concatenate([evicted_full_blocks, freed_full])
+                blocks, _, parent = self._delete_leaf_node(x)
+                cascade, _, _ = self._cascade_delete_leaves(parent, swa_enabled=True)
+                evicted_full_blocks = np.concatenate([evicted_full_blocks, blocks, cascade])
+            num_swa_freed += len(self._freed_swa_slots) - slots_before
         return evicted_full_blocks, num_swa_freed
 
-    def remove_unready_leaf(self, node: Optional[RadixNode]) -> np.ndarray:
-        """Roll back a not-yet-ready inserted leaf, returning its blocks.
+    def _prune_aborted_ancestors(self, node: RadixNode) -> Optional[np.ndarray]:
+        root = None
+        cur = node
+        while cur is not None and not cur.is_root():
+            if cur._aborted:
+                if not self._subtree_is_dead_and_unlocked(cur):
+                    break
+                root = cur
+            cur = cur.parent
+        if root is None:
+            return None
+        parent = root.parent
+        freed = self._delete_subtree(root)
+        cascade, _, _ = self._cascade_delete_leaves(parent, swa_enabled=self._swa_enabled)
+        return np.concatenate([freed, cascade]) if cascade.size else freed
 
-        Used when a planned transfer is aborted before launch: the node was
-        inserted with ``is_ready=False`` and its completion callback (which
-        would have marked it ready) will never run. Left alone it can never be
-        evicted (``in_use`` is true for unready nodes) and it shadows future
-        puts of the same prefix, so the blocks and the prefix are both lost.
+    def _prune_after_unlock(self, node: RadixNode) -> bool:
+        if self._aborted_node_count and not node.in_use():
+            freed = self._prune_aborted_ancestors(node)
+            if freed is not None:
+                self._pruned_blocks.append(freed)
+                return True
+        return False
 
-        Only removes the node when doing so is unambiguously safe: it must
-        still be an unready, unlocked, SWA-unlocked leaf. If another request
-        split it or inserted below it in the create-to-cancel window, the node
-        is left in place (pre-existing behavior) rather than risk detaching
-        blocks another plan references. Returns the physical blocks to recycle
-        (empty when nothing was removed).
-        """
-        if (node is None or node.is_root() or node.is_ready
-                or node.lock_cnt > 0 or node.swa_lock_ref > 0
-                or not node.is_leaf()):
-            return np.array([], dtype=np.int64)
-        assert node._path_lock_cnt == node.lock_cnt == 0
-        parent = node.parent
-        assert parent is not None
-        parent.children.pop(node.head_hash(), None)
-        self.leaf_nodes.pop(node.head_hash(), None)
-        self.record_freed_swa_slot(node)
-        freed = node.physical_blocks
-        node.parent = None
-        if parent.is_leaf() and not parent.is_root():
-            self.leaf_nodes[parent.head_hash()] = parent
-        if self._swa_enabled:
-            cascade_blocks, _hashes, _survivor = \
-                self._iteratively_delete_tombstone_leaf(parent)
-            if cascade_blocks.size:
-                freed = np.concatenate([freed, cascade_blocks])
+    def prune_aborted_prefix(self, sequence: SequenceMeta) -> bool:
+        if not self._aborted_node_count:
+            return False
+        match = self.match_prefix(sequence, update_cache_info=False)
+        return self._prune_after_unlock(match.last_node)
+
+    def drain_pruned_blocks(self) -> np.ndarray:
+        freed = np.concatenate(self._pruned_blocks) if self._pruned_blocks else np.empty(0, dtype=np.int64)
+        self._pruned_blocks.clear()
         return freed
 
-    def _iteratively_delete_tombstone_leaf(
-            self, node: RadixNode) -> Tuple[np.ndarray, np.ndarray, Optional[RadixNode]]:
-        """Delete ``node`` and its ancestors while they are tombstone leaves with
-        no Full lock (a leaf without SWA is meaningless, I2). Returns the Full
-        physical blocks freed, their block hashes, and the last surviving
-        ancestor (a non-tombstone leaf, a locked/unready node, an internal node,
-        or root) so the caller can reconsider it for eviction."""
-        freed = np.array([], dtype=np.int64)
-        freed_hashes = np.array([], dtype=np.int64)
-        while (node is not None and not node.is_root() and node.is_leaf()
-               and node.swa_tombstone and node.lock_cnt == 0 and node.is_ready):
-            assert node._path_lock_cnt == 0
-            parent = node.parent
-            assert parent is not None
-            parent.children.pop(node.head_hash(), None)
-            self.leaf_nodes.pop(node.head_hash(), None)
-            # tombstone node has no SWA slot, but call for uniformity / LRU safety
-            self.record_freed_swa_slot(node)
-            freed = np.concatenate([freed, node.physical_blocks])
-            freed_hashes = np.concatenate([freed_hashes, node.block_hashes])
-            node.parent = None
-            if parent.is_leaf() and not parent.is_root():
-                self.leaf_nodes[parent.head_hash()] = parent
-            node = parent
-        return freed, freed_hashes, node
+    def remove_unready_leaf(self, node: Optional[RadixNode]) -> np.ndarray:
+        """Abort an insertion and reclaim its subtree once its last reference drains."""
+        if node is None or node.is_root() or node.is_ready:
+            return np.empty(0, dtype=np.int64)
+        self._mark_node_aborted(node)
+        cur = node.parent
+        while (cur is not None and not cur.is_root()
+               and not cur.is_ready and cur._split_prefix):
+            self._mark_node_aborted(cur)
+            cur = cur.parent
+        freed = self._prune_aborted_ancestors(node)
+        return freed if freed is not None else np.empty(0, dtype=np.int64)
 
     # ===== SWA dual lock (mirror of sglang inc/dec_lock_ref) ==============
     # FlexKV's SWA window == one page == one node's trailing page, so sglang's
@@ -809,6 +882,7 @@ class RadixTreeIndex:
                 cur.swa_lock_ref -= 1
             assert cur.lock_cnt >= cur.swa_lock_ref  # I3
             cur = cur.parent
+        self._prune_after_unlock(node)
 
     def dec_swa_lock_only(self, swa_boundary: Optional[RadixNode]) -> None:
         """Early-release ONLY the SWA lock on the boundary node (Full lock
@@ -828,7 +902,7 @@ class RadixTreeIndex:
             # Leaf: free SWA now (Full stays until the full lock drops).
             # An internal node keeps its SWA, staying evictable on the SWA-LRU.
             self.record_freed_swa_slot(cur)
-
+        self._prune_after_unlock(cur)
 
     def _get_eviction_priority(self, node: RadixNode):
         """Get the eviction priority for a node based on the configured policy.
@@ -857,11 +931,15 @@ class RadixTreeIndex:
     def lock(self, node: RadixNode) -> None:
         node.lock()
 
-    def unlock(self, node: RadixNode) -> None:
+    def unlock(self, node: RadixNode) -> bool:
         node.unlock()
+        return self._prune_after_unlock(node)
 
     def set_ready(self, node: RadixNode, is_ready: bool = True, ready_length: int = -1) -> None:
         node.is_ready = is_ready
+        if is_ready:
+            node._split_prefix = False
+            self._clear_node_aborted(node)
         if ready_length > 0:
             ready_length -= node.size()
             num_node = 1
@@ -870,6 +948,8 @@ class RadixTreeIndex:
                 node = node.parent
                 ready_length -= node.size()
                 node.is_ready = True
+                node._split_prefix = False
+                self._clear_node_aborted(node)
                 num_node += 1
             assert ready_length == 0
 

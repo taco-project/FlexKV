@@ -121,7 +121,7 @@ def test_radix_mixed_locks_survive_split_eviction_merge_and_reset():
     tree.inc_lock_ref(unready)
     assert tree.remove_unready_leaf(unready).size == 0
     tree.dec_lock_ref(unready)
-    assert tree.remove_unready_leaf(unready).tolist() == [20]
+    assert tree.drain_pruned_blocks().tolist() == [20]
     assert (prefix.lock_cnt, prefix._path_lock_cnt) == (0, 0)
     assert tree.leaf_nodes == {prefix.head_hash(): prefix}
     tree.reset()
@@ -223,11 +223,14 @@ def test_mooncake_cpu_hit_repairs_local_and_exact_remote_swa(remote_swa_end):
     assert [op.transfer_type for op in ops] == (
         [TransferType.D2H] if remote_swa_end == 4 else [TransferType.D2H, TransferType.H2REMOTE]
     )
+    from flexkv.external.mooncake_store_keys import format_hash_key
+
+    expected_tail = format_hash_key(prompt.block_hashes[-1])
     if len(ops) == 2:
         assert ops[1].predecessors == {ops[0].op_id}
-        assert ops[1].mooncake_store_swa_block_hashes == [str(prompt.block_hashes[-1])]
+        assert ops[1].mooncake_store_swa_block_hashes == [expected_tail]
     if remote_swa_end == 5:
-        remote.swa_tail_key_exists.assert_called_once_with(str(prompt.block_hashes[-1]))
+        remote.swa_tail_key_exists.assert_called_once_with(expected_tail)
     slot = ops[0].dst_block_ids[0]
     assert not boundary.has_swa()
     callbacks[ops[0].op_id]()
@@ -371,6 +374,7 @@ def test_prefetch_first_read_recovers_evicted_unpinned_prefix(eviction, expected
 
 def test_rpc_put_match_reports_empty_without_discarding_nonempty_zero_mask_tasks():
     from flexkv.server.client import KVDPClient
+    from flexkv.server.request import DP_TASK_SEQUENCE_BITS
     from flexkv.server.server import KVServer
 
     prompt = sequence(8)
@@ -383,15 +387,21 @@ def test_rpc_put_match_reports_empty_without_discarding_nonempty_zero_mask_tasks
     server.client_manager = NS(get_zmq=lambda client_id: socket)
     client = KVDPClient.__new__(KVDPClient)
     client.dp_client_id = 0
-    client._get_task_id = Mock(side_effect=[17, 18])
-    client.send_to_server = NS(send_pyobj=server._handle_put_match_request)
-    client.recv_from_server = NS(recv_pyobj=lambda: socket.send_pyobj.call_args.args[0])
+    task_id_base = 1 << DP_TASK_SEQUENCE_BITS
+    client._get_task_id = Mock(side_effect=[task_id_base + 17, task_id_base + 18])
+    def call_rpc(req, op_name):
+        assert op_name == "put_match"
+        req.client_generation = 1
+        server._handle_put_match_request(req)
+        return socket.send_pyobj.call_args.args[0]
+
+    client._call_rpc = call_rpc
     manager = KVManager.__new__(KVManager)
     manager.server_client_mode = True
     manager.dp_client = client
 
     task_id, mask = manager.put_match(prompt.token_ids, skip_empty=True)
-    assert task_id == 17 and not mask.any()
+    assert task_id == task_id_base + 17 and not mask.any()
     graph = engine.tasks[task_id].graph
     finish_ops(graph, engine.tasks[task_id].op_callback_dict)
     engine._mark_completed(task_id)

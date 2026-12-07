@@ -19,9 +19,13 @@ namespace flexkv {
 class CRadixTreeIndex;
 
 class CRadixNode {
+  friend class CRadixTreeIndex;
+
 private:
   bool on_leaf;
   bool ready;
+  bool split_prefix = false;
+  bool aborted = false;
   int lock_cnt;
   int path_lock_cnt = 0;
   uint64_t grace_time;
@@ -46,7 +50,7 @@ private:
   CRadixNode *swa_lru_next = nullptr;
   bool on_swa_lru = false;
 
-  std::deque<int64_t> block_hashes;
+  std::deque<HashType> block_hashes;
   std::deque<int64_t> physical_blocks;
   std::unordered_map<HashType, CRadixNode *> children;
   std::deque<uint32_t> *block_node_ids;
@@ -201,7 +205,7 @@ public:
 
   int get_num_children() { return children.size(); }
 
-  std::deque<int64_t> &get_block_hashes() { return block_hashes; }
+  std::deque<HashType> &get_block_hashes() { return block_hashes; }
 
   std::deque<int64_t> &get_physical_blocks() { return physical_blocks; }
 
@@ -230,10 +234,10 @@ public:
   bool is_leaf() { return get_num_children() == 0; }
 
   // A node is in use (not full-evictable) if its Full KV is locked, its SWA is
-  // locked (I3: swa_lock_ref>0 implies it must stay), or it is not ready.
+  // locked (I3: swa_lock_ref>0 implies it must stay), or a writer is active.
   bool in_use() {
     assert(0 <= path_lock_cnt && path_lock_cnt <= lock_cnt);
-    return lock_cnt > 0 || swa_lock_ref > 0 || !ready;
+    return lock_cnt > 0 || swa_lock_ref > 0 || (!ready && !aborted);
   }
 
   bool evictable();
@@ -307,6 +311,8 @@ public:
 };
 
 class CRadixTreeIndex {
+  friend class CRadixNode;
+
 protected:
   CRadixNode *root;
   std::list<CRadixNode *> node_list;
@@ -337,6 +343,16 @@ protected:
   // an unconditional cascade would over-evict valid ancestors. evict_swa() needs
   // no gate (it only runs when the SWA-LRU is non-empty, i.e. SWA is enabled).
   bool swa_enabled_ = false;
+  int aborted_node_count_ = 0;
+  std::vector<int64_t> pruned_blocks_;
+
+  void mark_aborted(CRadixNode *node);
+  void clear_aborted(CRadixNode *node);
+  bool has_aborted_ancestor(CRadixNode *node);
+  static bool subtree_is_dead_and_unlocked(CRadixNode *root);
+  void delete_subtree(CRadixNode *root, std::vector<int64_t> &out_blocks);
+  bool prune_aborted_ancestors(CRadixNode *node, std::vector<int64_t> &out_blocks);
+  bool prune_after_unlock(CRadixNode *node);
 
   // Detach a leaf node: remove it from its parent, collect its full physical
   // blocks into out_blocks (+ hashes into out_hashes when non-null), free any
@@ -344,17 +360,13 @@ protected:
   // Shared by evict() and evict_swa().
   CRadixNode *detach_leaf_collect(CRadixNode *node,
                                   std::vector<int64_t> &out_blocks,
-                                  std::vector<int64_t> *out_hashes);
+                                  std::vector<HashType> *out_hashes);
 
-  // Walk up from `parent`, deleting each ancestor that is a meaningless
-  // tombstone leaf (leaf && swa_tombstone && lock_cnt==0 && ready) — invariant
-  // I2. Freed blocks/hashes append to out_blocks/out_hashes. Returns the last
-  // surviving ancestor (a non-tombstone leaf, a locked node, root, or a
-  // still-internal node) so the caller can reconsider it for eviction. The
-  // caller gates the SWA-enabled decision (evict() guards on swa_enabled_).
-  CRadixNode *cascade_delete_tombstone_leaves(CRadixNode *parent,
-                                              std::vector<int64_t> &out_blocks,
-                                              std::vector<int64_t> *out_hashes);
+  // Reclaim consecutive aborted leaves and, with SWA, ready tombstones.
+  CRadixNode *cascade_delete_leaves(CRadixNode *parent,
+                                    std::vector<int64_t> &out_blocks,
+                                    std::vector<HashType> *out_hashes,
+                                    bool swa_enabled);
 
   // Validate a caller-supplied match anchor before any split, allocation, or
   // child-map mutation. A conflict raises std::runtime_error; ownership of the
@@ -415,6 +427,8 @@ public:
 
   void reset() {
     leaf_list.clear();
+    aborted_node_count_ = 0;
+    pruned_blocks_.clear();
 
     while (node_list.size()) {
       auto node = node_list.front();
@@ -441,6 +455,7 @@ public:
     assert(node != root);
     assert(node->get_parent() == nullptr);
 
+    clear_aborted(node);
     node_list.erase(node->get_node_list_it());
     delete node;
   }
@@ -488,7 +503,19 @@ public:
 
   virtual void lock(CRadixNode *node) { node->lock(); }
 
-  virtual void unlock(CRadixNode *node) { node->unlock(); }
+  virtual void unlock(CRadixNode *node) { unlock_and_prune(node); }
+
+  bool unlock_and_prune(CRadixNode *node) {
+    node->unlock();
+    return aborted_node_count_ > 0 && prune_after_unlock(node);
+  }
+
+  bool prune_aborted_prefix(torch::Tensor &block_hashes, int num_blocks);
+  std::vector<int64_t> drain_pruned_blocks() {
+    std::vector<int64_t> out;
+    out.swap(pruned_blocks_);
+    return out;
+  }
 
   virtual bool is_empty() { return node_list.size() == 1; }
 
@@ -621,6 +648,10 @@ public:
   virtual void set_ready(CRadixNode *node, bool ready = true,
                          int ready_length = -1) {
     node->set_ready(ready);
+    if (ready) {
+      node->split_prefix = false;
+      clear_aborted(node);
+    }
     if (ready_length > 0) {
       ready_length -= node->size();
       while (ready_length > 0) {
@@ -628,6 +659,8 @@ public:
         node = node->get_parent();
         ready_length -= node->size();
         node->set_ready(true);
+        node->split_prefix = false;
+        clear_aborted(node);
       }
       assert(ready_length == 0);
     }
@@ -661,13 +694,8 @@ public:
   virtual int evict(torch::Tensor &evicted_blocks, int num_evicted);
   virtual int evict(torch::Tensor &evicted_blocks,
                     torch::Tensor &evicted_block_hashes, int num_evicted);
-  // Roll back a not-yet-ready inserted leaf whose completion callback will
-  // never run (planned transfer aborted before launch). Removes the node only
-  // when unambiguously safe (still an unready, unlocked, SWA-unlocked leaf)
-  // and publishes its physical blocks into freed_blocks (resized; possibly
-  // plus a tombstone-leaf cascade, mirroring evict()). Returns the number of
-  // freed blocks; 0 when the node was left in place. Mirrors
-  // flexkv/cache/radixtree.py::remove_unready_leaf (the executable spec).
+  // Abort an unready insertion and reclaim it once all writers and locks drain.
+  // Returns the number of physical blocks written into freed_blocks.
   virtual int remove_unready_leaf(CRadixNode *node,
                                   torch::Tensor &freed_blocks);
   virtual std::shared_ptr<CMatchResult>

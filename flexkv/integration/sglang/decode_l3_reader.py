@@ -19,7 +19,7 @@ import numpy as np
 import torch
 
 from flexkv.common.hash_utils import gen_hashes
-from flexkv.external.mooncake_store_keys import PoolKind, build_key
+from flexkv.external.mooncake_store_keys import PoolKind, build_key, build_keys_batch
 from flexkv.external.mooncake_store_utils import MooncakeStoreClient, MooncakeStoreConfig
 
 from .decode_l3_cost_model import DecodeL3CostModel
@@ -701,7 +701,7 @@ class DecodeL3Reader:
                         if job.stop:
                             return
                         job.in_store = True
-                    keys = [build_key(int(h), PoolKind.KV) for h in hashes[start:stop]]
+                    keys = build_keys_batch(hashes[start:stop], PoolKind.KV)
                     ptrs = [base + (i - job.start) * size for i in range(start, stop)]
                     started = time.monotonic()
                     if hasattr(type(self.client), "batch_get_with_errors"):

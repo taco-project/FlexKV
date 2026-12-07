@@ -53,6 +53,14 @@ class KVEventCollector:
         self._work_queue.put(None)
         self._worker.join()
 
+    @staticmethod
+    def _encode_event_hashes(block_hashes: np.ndarray) -> list[int]:
+        if isinstance(block_hashes, np.ndarray) and block_hashes.ndim == 2 and block_hashes.shape[1] == 2:
+            # MessagePack (used by vLLM KVEventPublisher) supports up to 64-bit integers.
+            # Emit the low 64 bits as an unsigned uint64 int to match prior event schema.
+            return [int(lo) & 0xFFFFFFFFFFFFFFFF for lo, _ in block_hashes.tolist()]
+        return [int(h) & 0xFFFFFFFFFFFFFFFF for h in block_hashes.tolist()]
+
     def _create_event(
         self,
         event_type: str,
@@ -63,9 +71,10 @@ class KVEventCollector:
     ) -> 'KVCacheEvent':
         from vllm.distributed.kv_events import BlockRemoved, BlockStored
 
+        encoded_hashes = self._encode_event_hashes(block_hashes)
         if event_type == 'BlockStored':
             return BlockStored(
-                block_hashes=block_hashes.tolist(),
+                block_hashes=encoded_hashes,
                 parent_block_hash=None,
                 token_ids=[],
                 block_size=block_size,
@@ -75,7 +84,7 @@ class KVEventCollector:
             )
         elif event_type == 'BlockRemoved':
             return BlockRemoved(
-                block_hashes=block_hashes.tolist(),
+                block_hashes=encoded_hashes,
                 medium=medium,
             )
 

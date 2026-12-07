@@ -44,6 +44,7 @@ from flexkv.cache.mempool import Mempool
 from flexkv.cache.radixtree import RadixTreeIndex, RadixNode, MatchResult
 from flexkv.cache.swa_cache_engine import SWAOpConstructor
 from flexkv.common.block import SequenceMeta, format_block_hash
+from flexkv.external.mooncake_store_keys import format_hash_key
 from flexkv.common.config import CacheConfig, ModelConfig, GLOBAL_CONFIG_FROM_ENV, SWAPoolConfig
 from flexkv.common import numa
 from flexkv.common.storage import KVCacheLayoutType
@@ -250,14 +251,7 @@ class SWAReadReservation:
     source: SWAReadSource
     staging_slot: int
     h2d_id: int
-    _released: bool = field(default=False, init=False, repr=False, compare=False)
-
-    def claim_release(self) -> bool:
-        """Idempotent guard so completion callback and abort rollback never double-release."""
-        if self._released:
-            return False
-        self._released = True
-        return True
+    released: bool = False
 
 
 class TransferPlanHandle:
@@ -271,12 +265,19 @@ class TransferPlanHandle:
     cancel racing a completion cannot double-unlock.
     """
 
-    __slots__ = ("_complete", "_abort", "_consumed")
+    __slots__ = ("_complete", "_abort", "_consumed", "allow_partial_commit")
 
-    def __init__(self, complete: Callable[[], None], abort: Callable[[], None]):
+    def __init__(
+        self,
+        complete: Callable[[], None],
+        abort: Callable[[], None],
+        *,
+        allow_partial_commit: bool = False,
+    ):
         self._complete = complete
         self._abort = abort
         self._consumed = False
+        self.allow_partial_commit = bool(allow_partial_commit)
 
     def __call__(self) -> None:
         if self._consumed:
@@ -447,6 +448,12 @@ class CacheEngineAccel:
     def match(self, sequence_meta: SequenceMeta) -> MatchResultAccel:
         return self._materialize_match(self._match_index(sequence_meta))
 
+    def match_for_insert(self, sequence_meta: SequenceMeta) -> MatchResultAccel:
+        hashes = sequence_meta.block_hashes_i64()
+        if self.index.prune_aborted_prefix(hashes, sequence_meta.num_blocks):
+            self.recycle(np.asarray(self.index.drain_pruned_blocks(), dtype=np.int64))
+        return self.match(sequence_meta)
+
     def _materialize_match(self, match_result) -> MatchResultAccel:
         # physical blocks (torch.Tensor -> numpy, zero-copy on CPU)
         phys = match_result.physical_blocks.cpu().numpy()
@@ -482,6 +489,12 @@ class CacheEngineAccel:
                match_result: Optional[MatchResultAccel] = None) -> Optional[CRadixNode]:
         sequence_meta.gen_hashes()
         hashes_i64 = sequence_meta.block_hashes_i64()
+        if self.index.prune_aborted_prefix(hashes_i64, sequence_meta.num_blocks):
+            self.recycle(np.asarray(self.index.drain_pruned_blocks(), dtype=np.int64))
+            match_result = self.match(sequence_meta)
+            insert_end = sequence_meta.num_blocks if num_insert_blocks == -1 else num_insert_blocks
+            if len(physical_block_ids) != insert_end - match_result.num_matched_blocks:
+                raise RuntimeError("radix insert conflict: aborted prefix was pruned; rematch before retrying")
         if match_result is None:
             node = self.index.insert(torch.from_numpy(physical_block_ids).to(torch.int64),
                                      hashes_i64,
@@ -511,7 +524,8 @@ class CacheEngineAccel:
         self.index.lock(node)
 
     def unlock(self, node: CRadixNode) -> None:
-        self.index.unlock(node)
+        if self.index.unlock_and_prune(node):
+            self.recycle(np.asarray(self.index.drain_pruned_blocks(), dtype=np.int64))
 
     def set_ready(self, node: CRadixNode, ready: bool, ready_length: int) -> None:
         self.index.set_ready(node, ready, ready_length)
@@ -549,7 +563,7 @@ class CacheEngineAccel:
                     free_before = self.mempool.num_free_blocks
                     start_ns = time.perf_counter_ns()
                     target_blocks = torch.zeros(evict_block_num, dtype=torch.int64)
-                    evicted_block_hashes = torch.zeros(evict_block_num, dtype=torch.int64)
+                    evicted_block_hashes = torch.zeros((evict_block_num, 2), dtype=torch.int64)
                     # evict() resizes both tensors in-place to the actual freed count
                     # (which may EXCEED evict_block_num when the I2 tombstone cascade
                     # frees ancestors) and returns that count. Trust it, don't assume
@@ -557,7 +571,7 @@ class CacheEngineAccel:
                     num_evicted = self.index.evict(target_blocks, evicted_block_hashes, evict_block_num)
                     if target_blocks.numel() != num_evicted:
                         target_blocks.resize_(num_evicted)
-                        evicted_block_hashes.resize_(num_evicted)
+                        evicted_block_hashes.resize_((num_evicted, 2))
                     target_blocks = target_blocks.numpy()
                     self.mempool.recycle_blocks(target_blocks)
 
@@ -585,7 +599,7 @@ class CacheEngineAccel:
                     if flexkv_logger.is_enabled_for(batch_level):
                         sample_block_hashes = [
                             format_block_hash(value)
-                            for value in evicted_block_hashes[:3].tolist()
+                            for value in evicted_block_hashes[:3]
                         ]
                     eviction_log_aggregator.record(
                         tier=DEVICE_TYPE[self.device_type].lower(),
@@ -632,7 +646,7 @@ class CacheEngineAccel:
         readers drain."""
         if node is None:
             return np.array([], dtype=np.int64)
-        freed = torch.zeros(node.size(), dtype=torch.int64)
+        freed = torch.empty(0, dtype=torch.int64)
         num_freed = self.index.remove_unready_leaf(node, freed)
         if freed.numel() != num_freed:
             freed.resize_(num_freed)
@@ -787,12 +801,23 @@ class CacheEngine:
                                               update_cache_info=True)
         return match_result
 
+    def match_for_insert(self, sequence_meta: SequenceMeta) -> MatchResult:
+        if self.index.prune_aborted_prefix(sequence_meta):
+            self.recycle(self.index.drain_pruned_blocks())
+        return self.match(sequence_meta)
+
     def insert(self,
                sequence_meta: SequenceMeta,
                physical_block_ids: np.ndarray,
                num_insert_blocks: int = -1,
                is_ready: bool = True,
                match_result: Optional[MatchResult] = None) -> Optional[RadixNode]:
+        if self.index.prune_aborted_prefix(sequence_meta):
+            self.recycle(self.index.drain_pruned_blocks())
+            match_result = self.match(sequence_meta)
+            insert_end = sequence_meta.num_blocks if num_insert_blocks == -1 else num_insert_blocks
+            if len(physical_block_ids) != insert_end - match_result.num_matched_blocks:
+                raise RuntimeError("radix insert conflict: aborted prefix was pruned; rematch before retrying")
         node = self.index.insert(sequence_meta,
                                  physical_block_ids,
                                  num_insert_blocks=num_insert_blocks,
@@ -809,7 +834,8 @@ class CacheEngine:
         self.index.lock(node)
 
     def unlock(self, node: RadixNode) -> None:
-        self.index.unlock(node)
+        if self.index.unlock(node):
+            self.recycle(self.index.drain_pruned_blocks())
 
     def set_ready(self, node: RadixNode, ready: bool, ready_length: int) -> None:
         self.index.set_ready(node, ready, ready_length)
@@ -853,7 +879,9 @@ class CacheEngine:
 
                     # Record eviction metrics
                     if self._metrics_collector is not None and len(evicted_blocks) > 0:
-                        self._metrics_collector.record_eviction(DEVICE_TYPE[self.device_type].lower(), len(evicted_blocks))
+                        self._metrics_collector.record_eviction(
+                            DEVICE_TYPE[self.device_type].lower(), len(evicted_blocks),
+                        )
 
                     if self.event_collector is not None:
                         self.event_collector.publish_removed(block_hashes=evicted_block_hashes,
@@ -867,7 +895,7 @@ class CacheEngine:
                     if flexkv_logger.is_enabled_for(batch_level):
                         sample_block_hashes = [
                             format_block_hash(value)
-                            for value in evicted_block_hashes[:3].tolist()
+                            for value in evicted_block_hashes[:3]
                         ]
                     eviction_log_aggregator.record(
                         tier=DEVICE_TYPE[self.device_type].lower(),
@@ -1395,6 +1423,9 @@ class GlobalCacheEngine:
         for device_type in plan.node_to_unlock:
             self.cache_engines[device_type].lock_node(plan.node_to_unlock[device_type][0])
 
+        allow_partial_commit = any(
+            pending.load_result is not None for pending in plan.deferred_inserts
+        )
         callback = TransferPlanHandle(
             complete=partial(self._transfer_callback,
                              node_to_unlock=plan.node_to_unlock,
@@ -1405,6 +1436,7 @@ class GlobalCacheEngine:
                           buffer_to_free=plan.buffer_to_free,
                           deferred_inserts=plan.deferred_inserts,
                           swa_reservation=plan.swa_reservation),
+            allow_partial_commit=allow_partial_commit,
         )
 
         op_callback_dict = plan.op_callback_dict
@@ -1889,8 +1921,11 @@ class GlobalCacheEngine:
             assert num_gpu_blocks_to_transfer > 0
             finished_ops_ids.append(swa_reservation.h2d_id)
             op_callback_dict[swa_reservation.h2d_id] = partial(
-                self._release_swa_read_reservation,
-                swa_reservation,
+                self._swa_release_load_lock,
+                node=swa_reservation.source.node,
+                staging_slot=swa_reservation.staging_slot,
+                engine=swa_reservation.source.engine,
+                reservation=swa_reservation,
             )
 
         return GetTransferPlan(
@@ -2182,8 +2217,11 @@ class GlobalCacheEngine:
             assert num_gpu_blocks_to_transfer > 0
             finished_ops_ids.append(swa_reservation.h2d_id)
             op_callback_dict[swa_reservation.h2d_id] = partial(
-                self._release_swa_read_reservation,
-                swa_reservation,
+                self._swa_release_load_lock,
+                node=swa_reservation.source.node,
+                staging_slot=swa_reservation.staging_slot,
+                engine=swa_reservation.source.engine,
+                reservation=swa_reservation,
             )
         nvtx.end_range(nvtx_range)
         return GetTransferPlan(
@@ -2389,10 +2427,16 @@ class GlobalCacheEngine:
                 is_get=False,
                 prepared_remote_match=None if suppress_mooncake_remote else prepared_remote_match,
             )
+        elif "match_all" in self.__dict__:
+            cpu_matched_result, ssd_matched_result, remote_matched_result = self.match_all(
+                sequence_meta,
+                temp_cache_strategy=match_strategy,
+            )
         else:
             cpu_matched_result, ssd_matched_result, remote_matched_result = self.match_all(
                 sequence_meta,
                 temp_cache_strategy=match_strategy,
+                is_put=True,
             )
         if defer_put_commit and getattr(remote_matched_result, "remote_unavailable", False):
             suppress_mooncake_remote = True
@@ -2478,7 +2522,7 @@ class GlobalCacheEngine:
                     if remote_swa_exists is not None and tail_idx < len(remote_swa_exists):
                         repair_remote_swa = remote_swa_exists[tail_idx] == 0
                     else:
-                        tail_hash = str(sequence_meta.block_hashes[tail_idx])
+                        tail_hash = format_hash_key(sequence_meta.block_hashes[tail_idx])
                         status_fn = getattr(self.remote_cache_engine, "swa_tail_key_status", None)
                         if callable(status_fn):
                             tail_status = status_fn(tail_hash)
@@ -2595,7 +2639,7 @@ class GlobalCacheEngine:
                 if self.use_mooncake_store_backend:
                     if want_mooncake_swa_put:
                         tail_idx = block_mask_start + len(gpu_block_ids) - 1
-                        mooncake_swa_tail_hash = str(
+                        mooncake_swa_tail_hash = format_hash_key(
                             sequence_meta.block_hashes[tail_idx])
                 else:
                     remote_swa_slot = self.remote_cache_engine._alloc_swa_slot(
@@ -3592,32 +3636,37 @@ class GlobalCacheEngine:
             if DeviceType.CPU in node_to_unlock:
                 assert self.cpu_cache_engine is not None
                 cpu_node = node_to_unlock[DeviceType.CPU][0]
-                self.cpu_cache_engine.unlock(cpu_node)
-                ready_length = node_to_unlock[DeviceType.CPU][1]
-                if ready_length > 0:
-                    self.cpu_cache_engine.set_ready(cpu_node, True, ready_length)
-                if (is_put and ready_length > 0
-                        and self.cache_config.enable_p2p_cpu):
-                    self.cpu_cache_engine.local_index.insert_and_publish(cpu_node)
+                try:
+                    ready_length = node_to_unlock[DeviceType.CPU][1]
+                    if ready_length > 0:
+                        self.cpu_cache_engine.set_ready(cpu_node, True, ready_length)
+                    if (is_put and ready_length > 0
+                            and self.cache_config.enable_p2p_cpu):
+                        self.cpu_cache_engine.local_index.insert_and_publish(cpu_node)
+                finally:
+                    self.cpu_cache_engine.unlock(cpu_node)
             if DeviceType.SSD in node_to_unlock:
                 assert self.ssd_cache_engine is not None
                 ssd_node = node_to_unlock[DeviceType.SSD][0]
-                self.ssd_cache_engine.unlock(ssd_node)
-                ready_length = node_to_unlock[DeviceType.SSD][1]
-                if ready_length > 0:
-                    self.ssd_cache_engine.set_ready(ssd_node, True, ready_length)
-                if (is_put and ready_length > 0
-                        and self.cache_config.enable_p2p_ssd):
-                    self.ssd_cache_engine.local_index.insert_and_publish(node_to_unlock[DeviceType.SSD][0])
+                try:
+                    ready_length = node_to_unlock[DeviceType.SSD][1]
+                    if ready_length > 0:
+                        self.ssd_cache_engine.set_ready(ssd_node, True, ready_length)
+                    if (is_put and ready_length > 0
+                            and self.cache_config.enable_p2p_ssd):
+                        self.ssd_cache_engine.local_index.insert_and_publish(node_to_unlock[DeviceType.SSD][0])
+                finally:
+                    self.ssd_cache_engine.unlock(ssd_node)
             if DeviceType.REMOTE in node_to_unlock:
                 assert self.remote_cache_engine is not None
-                self.remote_cache_engine.unlock(node_to_unlock[DeviceType.REMOTE][0])
-                ready_length = node_to_unlock[DeviceType.REMOTE][1]
-                if ready_length > 0:
-                    self.remote_cache_engine.set_ready(
-                        node_to_unlock[DeviceType.REMOTE][0], True, ready_length)
-                if is_put and self.enable_kv_sharing:
-                    self.remote_cache_engine.insert_and_publish(node_to_unlock[DeviceType.REMOTE][0])
+                remote_node, ready_length = node_to_unlock[DeviceType.REMOTE]
+                try:
+                    if ready_length > 0:
+                        self.remote_cache_engine.set_ready(remote_node, True, ready_length)
+                    if is_put and self.enable_kv_sharing:
+                        self.remote_cache_engine.insert_and_publish(remote_node)
+                finally:
+                    self.remote_cache_engine.unlock(remote_node)
             if buffer_to_free is not None:
                 if DeviceType.CPU in buffer_to_free:
                     assert self.cpu_cache_engine is not None
@@ -3651,10 +3700,13 @@ class GlobalCacheEngine:
             return
         for node in swa_nodes_to_unpin or ():
             node.dec_swa_lock_ref()
-        for device_type, (node, _ready_length) in node_to_unlock.items():
+        for device_type, (node, ready_length) in node_to_unlock.items():
             engine = self.cache_engines[device_type]
-            engine.unlock(node)
-            engine.rollback_unready_insert(node)
+            try:
+                if ready_length > 0:
+                    engine.rollback_unready_insert(node)
+            finally:
+                engine.unlock(node)
         if buffer_to_free is not None:
             for device_type, blocks in buffer_to_free.items():
                 if blocks is not None and len(blocks) > 0:
@@ -3685,6 +3737,11 @@ class GlobalCacheEngine:
             assert self.remote_cache_engine is not None
             self.remote_cache_engine.set_ready(node_to_ready, True, ready_length)
 
+    @staticmethod
+    def _match_for_put(engine, sequence_meta: SequenceMeta):
+        match = getattr(engine, "match_for_insert", engine.match)
+        return match(sequence_meta)
+
     @nvtx.annotate("Match Prefix Accel", color="yellow")
     def match_local_accel(self,
                         sequence_meta: SequenceMeta,
@@ -3709,7 +3766,10 @@ class GlobalCacheEngine:
                         return cpu_matched_result, ssd_matched_result
                     cpu_matched_result = self.cpu_cache_engine._materialize_match(raw)
                 else:
-                    cpu_matched_result = self.cpu_cache_engine.match(sequence_meta)
+                    cpu_matched_result = (
+                        self._match_for_put(self.cpu_cache_engine, sequence_meta)
+                        if is_put else self.cpu_cache_engine.match(sequence_meta)
+                    )
             else:
                 #flexkv_logger.info(f"[MATCH DEBUG] CPU P2P enabled, calling match_all() instead of match_local()")
                 if is_put:
@@ -3721,7 +3781,10 @@ class GlobalCacheEngine:
         #TODO: we assume that ssd and gds are not enabled at the same time
         if self.ssd_cache_engine:
             if not self.cache_config.enable_p2p_ssd:
-                ssd_matched_result = self.ssd_cache_engine.match(sequence_meta)
+                ssd_matched_result = (
+                    self._match_for_put(self.ssd_cache_engine, sequence_meta)
+                    if is_put else self.ssd_cache_engine.match(sequence_meta)
+                )
             else:
                 #flexkv_logger.info(f"[MATCH DEBUG] SSD P2P enabled, calling match_all() instead of match_local()")
                 if is_put:
@@ -3780,7 +3843,7 @@ class GlobalCacheEngine:
                 assert sequence_meta is not None, (
                     "mooncake SWA source selection requires sequence_meta "
                     "for the tail hash")
-                tail_hash = str(sequence_meta.block_hashes[usable_end - 1])
+                tail_hash = format_hash_key(sequence_meta.block_hashes[usable_end - 1])
                 return usable_end, SWAReadSource(
                     hit_blocks=usable_end,
                     device_type=device_type,
@@ -3884,12 +3947,13 @@ class GlobalCacheEngine:
 
     def _release_swa_read_reservation(
         self, reservation: Optional[SWAReadReservation]) -> None:
-        if reservation is None or not reservation.claim_release():
+        if reservation is None or reservation.released:
             return
         self._swa_release_load_lock(
             node=reservation.source.node,
             staging_slot=reservation.staging_slot,
             engine=reservation.source.engine,
+            reservation=reservation,
         )
 
     # The GPU-side SWA slot is a size-1 placeholder here (window == one page ==
@@ -3900,7 +3964,13 @@ class GlobalCacheEngine:
     _SWA_GPU_PLACEHOLDER = np.array([0], dtype=np.int64)
 
     @_synchronized_cache_tree
-    def _swa_release_load_lock(self, node, staging_slot: int = -1, engine=None) -> None:
+    def _swa_release_load_lock(
+        self,
+        node,
+        staging_slot: int = -1,
+        engine=None,
+        reservation: Optional[SWAReadReservation] = None,
+    ) -> None:
         """SWA H2D completion callback: release the source pin and free any
         transient CPU staging slot.
 
@@ -3910,12 +3980,21 @@ class GlobalCacheEngine:
         (SSD/REMOTE) source, ``node`` is the source-tier node (same pin release)
         and ``staging_slot`` is the transient CPU SWA slot used as the DISK2H/
         REMOTE2H destination — it is unmounted (not a cached entry), so free it
-        back to the CPU SWA pool. No-op on parts that are absent."""
+        back to the CPU SWA pool. No-op on parts that are absent.
+
+        When called with ``reservation``, release is idempotent so a partial
+        GET failure (SWA H2D succeeded, Full H2D failed -> ``_abort_transfer_plan``)
+        never double-decrements ``swa_lock_ref``/``lock_cnt`` or frees another
+        request's active staging slot."""
+        if reservation is not None:
+            if reservation.released:
+                return
+            reservation.released = True
         try:
             if node is not None and getattr(node, "swa_lock_ref", 0) > 0:
                 node.dec_swa_lock_ref()
                 if engine is not None:
-                    engine.index.unlock(node)
+                    engine.unlock(node)
                 elif hasattr(node, "unlock"):
                     node.unlock()
                 else:
@@ -3939,9 +4018,15 @@ class GlobalCacheEngine:
         cpu_matched_result = MatchResult()
         ssd_matched_result = MatchResult()
         if self.cpu_cache_engine:
-            cpu_matched_result = self.cpu_cache_engine.match(sequence_meta)
+            cpu_matched_result = (
+                self._match_for_put(self.cpu_cache_engine, sequence_meta)
+                if is_put else self.cpu_cache_engine.match(sequence_meta)
+            )
         if self.ssd_cache_engine and not temp_cache_strategy.ignore_ssd:
-            ssd_matched_result = self.ssd_cache_engine.match(sequence_meta)
+            ssd_matched_result = (
+                self._match_for_put(self.ssd_cache_engine, sequence_meta)
+                if is_put else self.ssd_cache_engine.match(sequence_meta)
+            )
 
         return cpu_matched_result, ssd_matched_result
 
@@ -3957,9 +4042,15 @@ class GlobalCacheEngine:
         ssd_matched_result = MatchResultAccel()
         remote_matched_result = MatchResultAccel()
         if self.cpu_cache_engine:
-            cpu_matched_result = self.cpu_cache_engine.match(sequence_meta)
+            cpu_matched_result = (
+                self._match_for_put(self.cpu_cache_engine, sequence_meta)
+                if not is_get else self.cpu_cache_engine.match(sequence_meta)
+            )
         if self.ssd_cache_engine and not temp_cache_strategy.ignore_ssd:
-            ssd_matched_result = self.ssd_cache_engine.match(sequence_meta)
+            ssd_matched_result = (
+                self._match_for_put(self.ssd_cache_engine, sequence_meta)
+                if not is_get else self.ssd_cache_engine.match(sequence_meta)
+            )
         if self.remote_cache_engine and not temp_cache_strategy.ignore_remote:
             if prepared_remote_match is not None:
                 remote_matched_result = prepared_remote_match
@@ -3976,15 +4067,22 @@ class GlobalCacheEngine:
     @nvtx.annotate("Match All Prefix", color="yellow")
     def match_all(self,
                   sequence_meta: SequenceMeta,
-                  temp_cache_strategy: CacheStrategy = DEFAULT_CACHE_STRATEGY) \
+                  temp_cache_strategy: CacheStrategy = DEFAULT_CACHE_STRATEGY,
+                  *, is_put: bool = False) \
                       -> Tuple[MatchResult, MatchResult, MatchResult]:
         cpu_matched_result = MatchResult()
         ssd_matched_result = MatchResult()
         remote_matched_result = MatchResult()
         if self.cpu_cache_engine:
-            cpu_matched_result = self.cpu_cache_engine.match(sequence_meta)
+            cpu_matched_result = (
+                self._match_for_put(self.cpu_cache_engine, sequence_meta)
+                if is_put else self.cpu_cache_engine.match(sequence_meta)
+            )
         if self.ssd_cache_engine and not temp_cache_strategy.ignore_ssd:
-            ssd_matched_result = self.ssd_cache_engine.match(sequence_meta)
+            ssd_matched_result = (
+                self._match_for_put(self.ssd_cache_engine, sequence_meta)
+                if is_put else self.ssd_cache_engine.match(sequence_meta)
+            )
         if self.remote_cache_engine and not temp_cache_strategy.ignore_remote:
             remote_matched_result = self.remote_cache_engine.match(sequence_meta)
 
@@ -4038,7 +4136,7 @@ class GlobalCacheEngine:
 
     def _get_block_range(self,
                          token_mask: np.ndarray) -> Tuple[int, int]:
-        if token_mask.dtype == np.bool_ and token_mask.size and token_mask[-1]:
+        if token_mask.dtype == np.bool_ and token_mask.size and token_mask[token_mask.size - 1]:
             # The final token already gives the upper bound, even with holes.
             first = int(token_mask.argmax())
             return first // self.tokens_per_block, (token_mask.size - 1) // self.tokens_per_block + 1
@@ -4046,7 +4144,7 @@ class GlobalCacheEngine:
         if len(mask_idx) == 0:
             return 0, 0
         start_idx = mask_idx[0].item() // self.tokens_per_block
-        end_idx = mask_idx[-1].item() // self.tokens_per_block
+        end_idx = mask_idx[mask_idx.size - 1].item() // self.tokens_per_block
         return start_idx, end_idx + 1
 
     @_synchronized_cache_tree
@@ -4067,8 +4165,9 @@ class GlobalCacheEngine:
                         or not isinstance(spec.tokens_per_block, (int, np.integer))
                         or spec.tokens_per_block != self.tokens_per_block):
                     raise ValueError("probe page size differs from cache geometry")
-                if not isinstance(hashes, np.ndarray) or hashes.dtype != np.int64 or hashes.ndim != 1:
-                    raise ValueError("probe hashes must be a one-dimensional int64 array")
+                if (not isinstance(hashes, np.ndarray) or hashes.dtype != np.int64
+                        or hashes.ndim != 2 or hashes.shape[1] != 2):
+                    raise ValueError("probe hashes must be a two-dimensional (N, 2) int64 array")
                 if any(isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, np.integer)) for v in (begin, end)):
                     raise ValueError("probe bounds must be integers")
                 if not 0 <= begin <= end <= len(hashes):

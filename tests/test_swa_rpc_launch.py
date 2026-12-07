@@ -44,12 +44,11 @@ def test_server_launch_handler_uses_keywords_for_swa_slot_mappings():
         def launch_tasks(self, **kwargs):
             calls.update(kwargs)
 
-    class _Server:
-        kv_task_engine = _Engine()
-
     from flexkv.server.server import KVServer
 
-    KVServer._handle_launch_task_request(_Server(), req)
+    server = KVServer.__new__(KVServer)
+    server.kv_task_engine = _Engine()
+    server._handle_launch_task_request(req)
 
     assert calls == {
         "task_ids": [1],

@@ -127,7 +127,8 @@ def write_and_report(env, graph, bitmap=None, missing=False):
         op.mooncake_store_block_hashes, op.dst_block_ids, bitmap
     ):
         if ok:
-            env.data[dst] = int(hash_value) & 255
+            from flexkv.common.hash_utils import hash_row_to_int
+            env.data[dst] = hash_row_to_int(hash_value) & 255
     if not missing:
         env.c.on_completion(
             CompletedOp(
@@ -467,7 +468,7 @@ def test_real_data_chunk_hash_offsets_and_invisible_staging(env):
     prefix = env.cpu.match(seq)
     assert prefix.num_ready_matched_blocks == 4
     expected_prefix = np.repeat(
-        (seq.block_hashes[:4].astype(np.uint64) & 255)[:, None], 16, axis=1
+        (seq.block_hashes[:4, 0].astype(np.uint64) & 255)[:, None], 16, axis=1
     )
     np.testing.assert_array_equal(env.data[prefix.physical_blocks[:4]], expected_prefix)
     for _ in range(20):
@@ -485,7 +486,7 @@ def test_real_data_chunk_hash_offsets_and_invisible_staging(env):
     match = env.cpu.match(seq)
     assert match.num_ready_matched_blocks == 10
     expected = np.repeat(
-        (seq.block_hashes.astype(np.uint64) & 255)[:, None], 16, axis=1
+        (seq.block_hashes[:, 0].astype(np.uint64) & 255)[:, None], 16, axis=1
     )
     np.testing.assert_array_equal(env.data[match.physical_blocks], expected)
     assert env.cpu.mempool.num_used_blocks == 10
@@ -674,7 +675,8 @@ def _cpu_pipe_worker(command, result, shared, allow):
             assert allow.wait(10)
             op = next(iter(graph._op_map.values()))
             for h, dst in zip(op.mooncake_store_block_hashes, op.dst_block_ids):
-                data[dst] = int(h) & 255
+                from flexkv.common.hash_utils import hash_row_to_int
+                data[dst] = hash_row_to_int(h) & 255
             result.send(
                 [
                     CompletedOp(
@@ -765,7 +767,7 @@ def test_actual_graph_ipc_runtime_drain_and_cpu_bytes_without_polling(env):
             match.physical_blocks
         ]
         expected = np.repeat(
-            (sequence.block_hashes[:4].astype(np.uint64) & 255)[:, None], 16, axis=1
+            (sequence.block_hashes[:4, 0].astype(np.uint64) & 255)[:, None], 16, axis=1
         )
         np.testing.assert_array_equal(actual, expected)
         engine.release_prefetch(h)
@@ -826,7 +828,8 @@ def swa_env(env):
         lambda h, kind: f"{kind.name}:{h}"
     )
     seq = SequenceMeta(env.tokens, 4)
-    env.checkpoints = {str(seq.block_hashes[i]) for i in (3, 7)}
+    from flexkv.external.mooncake_store_keys import format_hash_key
+    env.checkpoints = {format_hash_key(seq.block_hashes[i]) for i in (3, 7)}
     env.planner._query_client = NS(
         batch_exists_impl=lambda keys: [
             int(key.startswith("KV:") or key.split(":")[1] in env.checkpoints)

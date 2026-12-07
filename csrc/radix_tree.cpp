@@ -16,8 +16,16 @@ namespace flexkv {
 // _has_hashes branch Returns std::nullopt if block_id is out of bounds (like
 // Python returning None) If has_hashes is true, reads from block_hashes_ptr;
 // otherwise computes from token_ids
+static inline const HashType *block_hashes_as_ptr(const torch::Tensor &t,
+                                                  int num_blocks) {
+  TORCH_CHECK(t.is_contiguous(), "block_hashes must be contiguous");
+  TORCH_CHECK(t.nbytes() >= static_cast<size_t>(num_blocks) * sizeof(HashType),
+              "block_hashes buffer too small for 128-bit hashes");
+  return reinterpret_cast<const HashType *>(t.data_ptr());
+}
+
 static std::optional<HashType>
-get_hash_safe(int64_t *block_hashes_ptr,
+get_hash_safe(const HashType *block_hashes_ptr,
               int64_t *token_ids_ptr, // Can be nullptr if has_hashes is true
               int block_id, int num_blocks, bool has_hashes,
               int tokens_per_block) {
@@ -28,7 +36,7 @@ get_hash_safe(int64_t *block_hashes_ptr,
   if (has_hashes) {
     // Read from pre-computed block_hashes (matching Python: if
     // self._has_hashes)
-    return HashType(block_hashes_ptr[block_id]);
+    return block_hashes_ptr[block_id];
   } else {
     // Compute hash from token_ids (matching Python:
     // hash_array(self.token_ids[...]))
@@ -106,6 +114,12 @@ CRadixNode *CRadixNode::split(int prefix_length) {
   auto new_node = new CRadixNode(index, is_ready(), path_lock_cnt,
                                  enable_block_node_ids);
   new_node->path_lock_cnt = path_lock_cnt;
+  if (!ready) {
+    new_node->split_prefix = true;
+    if (aborted) {
+      index->mark_aborted(new_node);
+    }
+  }
   new_node->set_time(get_time());
   new_node->set_last_access_time(get_last_access_time());
   new_node->set_creation_time(get_creation_time());
@@ -155,8 +169,8 @@ CRadixNode *CRadixNode::split(int prefix_length) {
 void CRadixNode::merge_child() {
   assert(get_num_children() == 1);
   auto child = children.begin()->second;
-  assert(!in_use());
-  assert(child->is_leaf() && !child->in_use());
+  assert(is_ready() && !in_use());
+  assert(child->is_leaf() && child->is_ready() && !child->in_use());
 
   block_hashes.insert(block_hashes.end(), child->get_block_hashes().cbegin(),
                       child->get_block_hashes().cend());
@@ -216,7 +230,7 @@ CRadixNode::shrink(int length) {
   assert(length < size());
   assert(length > 0);
   assert(is_leaf());
-  assert(in_use() == false);
+  assert(is_ready() && !in_use());
 
   auto remaining_length = size() - length;
   auto shrink_blocks = new std::deque<int64_t>();
@@ -245,7 +259,7 @@ std::deque<int64_t> *CRadixNode::shrink_simple(int length) {
   assert(length < size());
   assert(length > 0);
   assert(is_leaf());
-  assert(in_use() == false);
+  assert(is_ready() && !in_use());
 
   auto remaining_length = size() - length;
   auto shrink_blocks = new std::deque<int64_t>();
@@ -279,7 +293,7 @@ void CRadixTreeIndex::validate_insert_target(
   }
 
   const int node_size = last_node->size();
-  auto *block_hashes_ptr = block_hashes.data_ptr<int64_t>();
+  const auto *block_hashes_ptr = block_hashes_as_ptr(block_hashes, num_blocks);
   if (is_root(last_node)) {
     if (last_node_matched_length != 0 || num_matched_blocks != 0) {
       throw std::runtime_error(stale_match_error);
@@ -300,15 +314,13 @@ void CRadixTreeIndex::validate_insert_target(
       throw std::runtime_error(stale_match_error);
     }
     for (int i = 0; i < last_node_matched_length; ++i) {
-      if (last_node->get_hash(i) !=
-          HashType(block_hashes_ptr[matched_start + i])) {
+      if (last_node->get_hash(i) != block_hashes_ptr[matched_start + i]) {
         throw std::runtime_error(stale_match_error);
       }
     }
   }
 
-  const HashType target_hash =
-      HashType(block_hashes_ptr[num_matched_blocks]);
+  const HashType target_hash = block_hashes_ptr[num_matched_blocks];
   if (last_node_matched_length < node_size) {
     // A valid partial match diverges at the split point. Equality means the
     // supplied match result no longer describes this node.
@@ -333,9 +345,11 @@ CRadixNode *CRadixTreeIndex::insert(torch::Tensor &physical_block_ids,
   }
   assert(num_insert_blocks >= 0);
   assert(num_insert_blocks <= num_blocks);
-  assert(physical_block_ids.ndim() == 1);
+  assert(physical_block_ids.dim() == 1);
 
-  if (last_node == nullptr) {
+  const bool pruned = aborted_node_count_ > 0 &&
+                      prune_aborted_prefix(block_hashes, num_blocks);
+  if (last_node == nullptr || pruned) {
     auto match_result = match_prefix(block_hashes, num_blocks, true);
     num_matched_blocks = match_result->num_matched_blocks;
     last_node_matched_length = match_result->last_node_matched_length;
@@ -343,7 +357,11 @@ CRadixNode *CRadixTreeIndex::insert(torch::Tensor &physical_block_ids,
   }
 
   assert(last_node != nullptr);
-  assert(physical_block_ids.size() == num_insert_blocks - num_matched_blocks);
+  if (pruned && physical_block_ids.size(0) != num_insert_blocks - num_matched_blocks) {
+    throw std::runtime_error(
+        "radix insert conflict: aborted prefix was pruned; rematch before retrying");
+  }
+  assert(physical_block_ids.size(0) == num_insert_blocks - num_matched_blocks);
 
   if (num_matched_blocks >= num_insert_blocks) {
     return nullptr;
@@ -358,7 +376,7 @@ CRadixNode *CRadixTreeIndex::insert(torch::Tensor &physical_block_ids,
   auto &new_block_hashes = new_node->get_block_hashes();
   auto &new_physical_blocks = new_node->get_physical_blocks();
 
-  auto block_hashes_ptr = block_hashes.data_ptr<int64_t>();
+  const auto *block_hashes_ptr = block_hashes_as_ptr(block_hashes, num_blocks);
   auto physical_block_ids_ptr = physical_block_ids.data_ptr<int64_t>();
   for (auto i = 0; i + num_matched_blocks < num_insert_blocks; i++) {
     new_block_hashes.insert(new_block_hashes.end(),
@@ -377,7 +395,7 @@ CRadixNode *CRadixTreeIndex::insert(torch::Tensor &physical_block_ids,
     assert(last_node != nullptr);
   }
 
-  if (last_node->is_leaf()) {
+  if (last_node->get_leaf_state()) {
     remove_leaf(last_node);
   }
 
@@ -389,14 +407,71 @@ CRadixNode *CRadixTreeIndex::insert(torch::Tensor &physical_block_ids,
   return new_node;
 }
 
+void CRadixTreeIndex::mark_aborted(CRadixNode *node) {
+  if (!node->is_ready() && !node->aborted) {
+    node->aborted = true;
+    ++aborted_node_count_;
+  }
+}
+
+void CRadixTreeIndex::clear_aborted(CRadixNode *node) {
+  if (node->aborted) {
+    assert(aborted_node_count_ > 0);
+    node->aborted = false;
+    --aborted_node_count_;
+  }
+}
+
+bool CRadixTreeIndex::has_aborted_ancestor(CRadixNode *node) {
+  for (; node != nullptr && !is_root(node); node = node->get_parent()) {
+    if (node->aborted) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool CRadixTreeIndex::subtree_is_dead_and_unlocked(CRadixNode *root) {
+  std::vector<CRadixNode *> pending{root};
+  while (!pending.empty()) {
+    auto node = pending.back();
+    pending.pop_back();
+    if (node->in_use()) {
+      return false;
+    }
+    node->for_each_child([&](HashType, CRadixNode *child) {
+      pending.push_back(child);
+    });
+  }
+  return true;
+}
+
+void CRadixTreeIndex::delete_subtree(CRadixNode *root,
+                                   std::vector<int64_t> &out_blocks) {
+  std::vector<std::pair<CRadixNode *, bool>> pending{{root, false}};
+  while (!pending.empty()) {
+    auto [node, expanded] = pending.back();
+    pending.pop_back();
+    if (expanded) {
+      detach_leaf_collect(node, out_blocks, nullptr);
+    } else {
+      pending.emplace_back(node, true);
+      node->for_each_child([&](HashType, CRadixNode *child) {
+        pending.emplace_back(child, false);
+      });
+    }
+  }
+}
+
 // Detach a leaf: remove it from its parent, collect its full blocks (+ hashes
 // when out_hashes != nullptr), release any SWA slot, unlink from leaf/node
 // lists. Returns the parent. Shared by evict() and evict_swa().
 CRadixNode *
 CRadixTreeIndex::detach_leaf_collect(CRadixNode *node,
                                      std::vector<int64_t> &out_blocks,
-                                     std::vector<int64_t> *out_hashes) {
-  assert(node->get_lock_cnt() == 0 && node->get_path_lock_cnt() == 0);
+                                     std::vector<HashType> *out_hashes) {
+  assert(node->is_leaf() && node->get_lock_cnt() == 0 &&
+         node->get_path_lock_cnt() == 0 && node->get_swa_lock_ref() == 0);
   auto parent = node->get_parent();
   assert(parent != nullptr);
   parent->remove_child(node->get_head_hash());
@@ -415,38 +490,62 @@ CRadixTreeIndex::detach_leaf_collect(CRadixNode *node,
   node->clear_parent();
   remove_leaf(node);
   remove_node(node);
+  if (parent->is_leaf() && !is_root(parent)) {
+    add_leaf(parent);
+  }
   return parent;
 }
 
-// Walk up from `parent`, deleting each ancestor that is a meaningless tombstone
-// leaf (leaf && swa_tombstone && lock_cnt==0 && ready) — invariant I2. Freed
-// blocks/hashes append to out_blocks/out_hashes. Returns the last surviving
-// ancestor (still-internal node, locked node, non-tombstone leaf, or root) so
-// the caller can reconsider it. Caller gates the SWA-enabled decision.
-CRadixNode *CRadixTreeIndex::cascade_delete_tombstone_leaves(
+CRadixNode *CRadixTreeIndex::cascade_delete_leaves(
     CRadixNode *parent, std::vector<int64_t> &out_blocks,
-    std::vector<int64_t> *out_hashes) {
-  if (parent != nullptr && parent->is_leaf() && !is_root(parent)) {
-    add_leaf(parent);
-  }
+    std::vector<HashType> *out_hashes, bool swa_enabled) {
   while (parent != nullptr && !is_root(parent) && parent->is_leaf() &&
-         parent->get_swa_tombstone() && parent->get_lock_cnt() == 0 &&
-         parent->is_ready()) {
-    CRadixNode *grandparent = parent->get_parent();
+         !parent->in_use() &&
+         (parent->aborted ||
+          (swa_enabled && parent->is_ready() && parent->get_swa_tombstone()))) {
     parent = detach_leaf_collect(parent, out_blocks, out_hashes);
-    parent = grandparent;
-    if (parent != nullptr && parent->is_leaf() && !is_root(parent)) {
-      add_leaf(parent);
-    }
   }
   return parent;
+}
+
+bool CRadixTreeIndex::prune_aborted_ancestors(
+    CRadixNode *node, std::vector<int64_t> &out_blocks) {
+  CRadixNode *dead_root = nullptr;
+  for (auto cur = node; cur != nullptr && !is_root(cur); cur = cur->get_parent()) {
+    if (cur->aborted) {
+      if (!subtree_is_dead_and_unlocked(cur)) {
+        break;
+      }
+      dead_root = cur;
+    }
+  }
+  if (dead_root == nullptr) {
+    return false;
+  }
+  auto parent = dead_root->get_parent();
+  delete_subtree(dead_root, out_blocks);
+  cascade_delete_leaves(parent, out_blocks, nullptr, swa_enabled_);
+  return true;
+}
+
+bool CRadixTreeIndex::prune_after_unlock(CRadixNode *node) {
+  return node != nullptr && !node->in_use() &&
+         prune_aborted_ancestors(node, pruned_blocks_);
+}
+
+bool CRadixTreeIndex::prune_aborted_prefix(torch::Tensor &block_hashes, int num_blocks) {
+  if (aborted_node_count_ == 0) {
+    return false;
+  }
+  auto match = match_prefix(block_hashes, num_blocks, false);
+  return prune_after_unlock(match->last_node);
 }
 
 int CRadixTreeIndex::evict(torch::Tensor &evicted_blocks, int num_evicted) {
   auto options = torch::TensorOptions()
                      .dtype(torch::kInt64)
                      .device(evicted_blocks.device());
-  torch::Tensor dummy_hashes = torch::empty({num_evicted}, options);
+  torch::Tensor dummy_hashes = torch::empty({num_evicted, 2}, options);
   return evict(evicted_blocks, dummy_hashes, num_evicted);
 }
 
@@ -456,56 +555,56 @@ int CRadixTreeIndex::evict(torch::Tensor &evicted_blocks,
   // A whole SWA leaf and its tombstone ancestors can exceed num_evicted.
   // Accumulate all blocks/hashes, then resize the output tensors as in evict_swa().
   std::vector<int64_t> freed_blocks;
-  std::vector<int64_t> freed_hashes;
-  int has_evicted = 0; // counts primary leaf evictions, excluding cascades
+  std::vector<HashType> freed_hashes;
+  if (num_evicted > 0) {
+    const bool prioritize_aborted = aborted_node_count_ > 0;
+    struct Candidate {
+      CRadixNode *node;
+      bool dead;
+    };
+    const auto compare = [](const Candidate &a, const Candidate &b) {
+      if (a.dead != b.dead) {
+        return !a.dead;
+      }
+      return CRadixNode::Compare()(a.node, b.node);
+    };
+    const auto make_candidate = [&](CRadixNode *node) {
+      return Candidate{node, prioritize_aborted && has_aborted_ancestor(node)};
+    };
 
-  // Optimization: Batch build the priority queue to reduce overhead from O(N
-  // log N) to O(N)
-  std::vector<CRadixNode *> candidates;
-  candidates.reserve(leaf_list.size());
-  for (auto node : leaf_list) {
-    if (node->evictable()) {
-      candidates.push_back(node);
+    // Build the heap in O(number of leaves).
+    std::vector<Candidate> leaves;
+    leaves.reserve(leaf_list.size());
+    for (auto node : leaf_list) {
+      if (node->evictable()) {
+        leaves.push_back(make_candidate(node));
+      }
     }
-  }
+    std::priority_queue<Candidate, std::vector<Candidate>, decltype(compare)>
+        candidates(compare, std::move(leaves));
 
-  std::priority_queue<CRadixNode *, std::vector<CRadixNode *>,
-                      CRadixNode::Compare>
-      candidate(CRadixNode::Compare(), std::move(candidates));
+    while (freed_blocks.size() < static_cast<size_t>(num_evicted) &&
+           !candidates.empty()) {
+      auto [node, dead] = candidates.top();
+      candidates.pop();
 
-  while ((has_evicted < num_evicted) && candidate.size()) {
-    auto node = candidate.top();
-    candidate.pop();
-
-    // Shrinking a ready SWA leaf would invalidate its tail snapshot and
-    // leave an unlocked tombstone leaf (I2). Evict the whole leaf instead.
-    if (!swa_enabled_ && node->size() > num_evicted - has_evicted) {
-      auto [blocks, block_hashes] = node->shrink(num_evicted - has_evicted);
-      for (auto it = blocks->begin(); it != blocks->end(); it++) {
-        freed_blocks.push_back(*it);
+      // Shortening a SWA leaf would lose its snapshot. A dead branch can only
+      // be reclaimed by removing its leaves and any abandoned prefix.
+      const int remaining = num_evicted - static_cast<int>(freed_blocks.size());
+      if (!swa_enabled_ && node->is_ready() && !dead && node->size() > remaining) {
+        auto [blocks, hashes] = node->shrink(remaining);
+        freed_blocks.insert(freed_blocks.end(), blocks->begin(), blocks->end());
+        freed_hashes.insert(freed_hashes.end(), hashes->begin(), hashes->end());
+        delete blocks;
+        delete hashes;
+        record_freed_swa_slot(node);
+        continue;
       }
-      for (auto it = block_hashes->begin(); it != block_hashes->end();
-           it++, has_evicted++) {
-        freed_hashes.push_back(*it);
-      }
-      delete blocks;
-      delete block_hashes;
-      record_freed_swa_slot(node);
-    } else {
-      has_evicted += node->size();
+
       auto parent = detach_leaf_collect(node, freed_blocks, &freed_hashes);
-
-      if (swa_enabled_) {
-        // I2: a parent that just became a tombstone leaf (Full but no SWA, not
-        // locked) is meaningless — cascade-delete it and its tombstone
-        // ancestors. Their blocks append beyond num_evicted.
-        parent = cascade_delete_tombstone_leaves(parent, freed_blocks,
-                                                 &freed_hashes);
-      } else if (parent->is_leaf() && !is_root(parent)) {
-        add_leaf(parent);
-      }
+      parent = cascade_delete_leaves(parent, freed_blocks, &freed_hashes, swa_enabled_);
       if (parent != nullptr && parent->evictable()) {
-        candidate.push(parent);
+        candidates.push(make_candidate(parent));
       }
     }
   }
@@ -513,10 +612,10 @@ int CRadixTreeIndex::evict(torch::Tensor &evicted_blocks,
   // Publish all freed blocks/hashes into the (resized) output tensors.
   int n = static_cast<int>(freed_blocks.size());
   evicted_blocks.resize_({n});
-  evicted_block_hashes.resize_({n});
+  evicted_block_hashes.resize_({n, 2});
   if (n > 0) {
     auto *blk = evicted_blocks.data_ptr<int64_t>();
-    auto *hsh = evicted_block_hashes.data_ptr<int64_t>();
+    auto *hsh = reinterpret_cast<HashType *>(evicted_block_hashes.data_ptr());
     for (int i = 0; i < n; ++i) {
       blk[i] = freed_blocks[i];
       hsh[i] = freed_hashes[i];
@@ -555,21 +654,14 @@ int CRadixTreeIndex::evict_swa(torch::Tensor &evicted_full_blocks,
       break;
     }
     assert(x->has_swa()); // nodes on the SWA-LRU always carry a live slot
-    if (!x->is_leaf()) {
-      // Internal node: drop SWA only, keep Full KV.
-      record_freed_swa_slot(x); // also unlinks from SWA-LRU
-      num_swa_freed++;
-    } else if (x->get_lock_cnt() > 0) {
-      // Leaf whose Full is still locked: drop SWA only.
+    const auto slots_before = freed_swa_slots.size();
+    if (!x->is_leaf() || x->in_use()) {
       record_freed_swa_slot(x);
-      num_swa_freed++;
     } else {
-      // Leaf, Full unlocked: delete the whole node (Full + SWA), then cascade
-      // the resulting tombstone leaves (I2) via the shared helper.
-      num_swa_freed++;
-      CRadixNode *parent = detach_leaf_collect(x, freed_full, nullptr);
-      cascade_delete_tombstone_leaves(parent, freed_full, nullptr);
+      auto parent = detach_leaf_collect(x, freed_full, nullptr);
+      cascade_delete_leaves(parent, freed_full, nullptr, true);
     }
+    num_swa_freed += static_cast<int>(freed_swa_slots.size() - slots_before);
   }
 
   // Publish the freed full blocks into the (resized) output tensor.
@@ -616,6 +708,9 @@ void CRadixTreeIndex::dec_lock_ref(CRadixNode *node, CRadixNode *swa_boundary,
     assert(cur->get_lock_cnt() >= cur->get_swa_lock_ref()); // I3
     cur = cur->get_parent();
   }
+  if (aborted_node_count_ > 0) {
+    prune_after_unlock(node);
+  }
 }
 
 void CRadixTreeIndex::dec_swa_lock_only(CRadixNode *swa_boundary) {
@@ -630,6 +725,9 @@ void CRadixTreeIndex::dec_swa_lock_only(CRadixNode *swa_boundary) {
       record_freed_swa_slot(swa_boundary);
     }
     // internal: keep SWA, stays evictable on the SWA-LRU
+  }
+  if (aborted_node_count_ > 0) {
+    prune_after_unlock(swa_boundary);
   }
 }
 
@@ -652,7 +750,7 @@ CRadixTreeIndex::match_prefix(torch::Tensor &block_hashes, int num_blocks,
       torch::empty({num_blocks}, torch::dtype(torch::kInt64));
   auto *pb_out = physical_blocks_tensor.data_ptr<int64_t>();
   int64_t pb_write = 0;
-  auto block_hashes_ptr = block_hashes.data_ptr<int64_t>();
+  const auto *block_hashes_ptr = block_hashes_as_ptr(block_hashes, num_blocks);
   HashType child_hash;
 
   // In C++ version, block_hashes is always pre-computed (has_hashes = true)
@@ -675,7 +773,7 @@ CRadixTreeIndex::match_prefix(torch::Tensor &block_hashes, int num_blocks,
       auto &dq = current_node->get_physical_blocks();
       for (int i = 0; i < cmp_len; ++i) {
         if (current_node->get_hash(i) ==
-            HashType(block_hashes_ptr[prefix_blocks_num + i])) {
+            block_hashes_ptr[prefix_blocks_num + i]) {
           pb_out[pb_write++] = dq[i];
           matched_length++;
         } else {
@@ -811,28 +909,22 @@ CRadixTreeIndex::match_prefix(torch::Tensor &block_hashes, int num_blocks,
       last_swa_node, swa_hit_blocks);
 }
 
-// Roll back a not-yet-ready inserted leaf (planned transfer aborted before
-// launch). Only removes the node when unambiguously safe: it must still be an
-// unready, unlocked, SWA-unlocked leaf. If another request split it or
-// inserted below it in the create-to-cancel window, it is left in place
-// (pre-existing behavior) rather than risk detaching blocks another plan
-// references. Mirrors flexkv/cache/radixtree.py::remove_unready_leaf.
 int CRadixTreeIndex::remove_unready_leaf(CRadixNode *node,
-                                         torch::Tensor &freed_blocks) {
-  if (node == nullptr || is_root(node) || node->is_ready() ||
-      node->get_lock_cnt() > 0 || node->get_swa_lock_ref() > 0 ||
-      !node->is_leaf()) {
+                                        torch::Tensor &freed_blocks) {
+  if (node == nullptr || is_root(node) || node->is_ready()) {
     freed_blocks.resize_({0});
     return 0;
   }
-  std::vector<int64_t> freed;
-  auto parent = detach_leaf_collect(node, freed, nullptr);
-  if (swa_enabled_) {
-    // I2 cascade, exactly as evict() does after a leaf deletion.
-    cascade_delete_tombstone_leaves(parent, freed, nullptr);
-  } else if (parent != nullptr && parent->is_leaf() && !is_root(parent)) {
-    add_leaf(parent);
+
+  mark_aborted(node);
+  for (auto parent = node->get_parent();
+       parent != nullptr && !is_root(parent) && !parent->is_ready() &&
+       parent->split_prefix;
+       parent = parent->get_parent()) {
+    mark_aborted(parent);
   }
+  std::vector<int64_t> freed;
+  prune_aborted_ancestors(node, freed);
   int n = static_cast<int>(freed.size());
   freed_blocks.resize_({n});
   if (n > 0) {

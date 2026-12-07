@@ -56,10 +56,13 @@ def test_default_put_task_mask_survives_batch_concatenation(length):
     tokens = np.arange(length, dtype=np.int64)
     cache = Mock(tokens_per_block=4)
     cache.put.return_value = (Mock(graph_id=4), None, None, {}, -1)
-    owner = SimpleNamespace(tasks={}, cache_engine=cache,
-                            _register_graph_mapping=Mock(), _log_task_created=Mock())
-    KVTaskManager.create_put_task(owner, 7, tokens, np.zeros_like(tokens), 0,
-                                  is_fake_slot_mapping=True, compact_result=True)
+    owner = KVTaskManager.__new__(KVTaskManager)
+    owner.tasks = {}
+    owner.cache_engine = cache
+    owner._register_graph_mapping = Mock()
+    owner._log_task_created = Mock()
+    owner.create_put_task(7, tokens, np.zeros_like(tokens), 0,
+                          is_fake_slot_mapping=True, compact_result=True)
     mask = owner.tasks[7].token_mask
     expected = np.ones_like(tokens)
     expected[length // 4 * 4:] = 0

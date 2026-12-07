@@ -10,8 +10,8 @@ from flexkv.common.block import (
 class TestNamespace:
     def test_block_hash_format_is_fixed_width_unsigned_hex(self):
         assert format_block_hash(None) == "-"
-        assert format_block_hash(1) == "0x0000000000000001"
-        assert format_block_hash(-1) == "0xffffffffffffffff"
+        assert format_block_hash(1) == "0x00000000000000000000000000000001"
+        assert format_block_hash(-1) == "0xffffffffffffffffffffffffffffffff"
 
     def test_different_namespace_different_hash(self):
         tokens_per_block = 4

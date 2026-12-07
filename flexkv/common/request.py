@@ -30,6 +30,11 @@ class KVResponseStatus(Enum):
     CANCELLED = "cancelled"
     FAILED = "failed"
 
+
+class KVLaunchPreDispatchError(ValueError):
+    """Launch was rejected before any transfer graph was dispatched."""
+
+
 @dataclass
 class KVResponse:
     status: KVResponseStatus

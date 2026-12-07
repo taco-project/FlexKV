@@ -146,10 +146,10 @@ CRadixNode *LocalRadixTree::insert(torch::Tensor &physical_block_ids,
 
   auto &new_block_hashes = new_node->get_block_hashes();
   auto &new_physical_blocks = new_node->get_physical_blocks();
-  auto block_hashes_ptr = block_hashes.data_ptr<int64_t>();
+  auto *block_hashes_ptr = reinterpret_cast<const HashType *>(block_hashes.data_ptr<int64_t>());
   auto physical_block_ids_ptr = physical_block_ids.data_ptr<int64_t>();
   for (auto i = 0; i + num_matched_blocks < num_insert_blocks; i++) {
-    new_block_hashes.insert(new_block_hashes.end(), block_hashes_ptr[i + num_matched_blocks]);
+    new_block_hashes.push_back(block_hashes_ptr[i + num_matched_blocks]);
     new_physical_blocks.insert(new_physical_blocks.end(), physical_block_ids_ptr[i]);
   }
 
@@ -287,7 +287,7 @@ bool LocalRadixTree::publish_single_node(CRadixNode *src) {
   CRadixNode* parent = src->get_parent();
   // Use tail_hash (last block's hash) for parent_hash, because DFS rebuild
   // uses tail_hash to find children (compressed nodes chain by tail)
-  cp->parent_hash = (parent != nullptr) ? parent->get_tail_hash() : 0;
+  cp->parent_hash = (parent != nullptr) ? static_cast<int64_t>(parent->get_tail_hash().lo) : 0;
   
   // Copy block hashes and physical blocks
   auto &dst_hashes = cp->block_hashes;
@@ -297,7 +297,9 @@ bool LocalRadixTree::publish_single_node(CRadixNode *src) {
   // we set lease_time on redis to be the actual lease time minus safety_ttl_ms, 
   // so that we can ensure the block is still in the cache after lease_time of redis
   cp->lease_meta.lease_time = src_lm->lease_time - safety_ttl_ms;
-  dst_hashes.insert(dst_hashes.end(), src_hashes.begin(), src_hashes.end());
+  for (const auto &h : src_hashes) {
+    dst_hashes.push_back(static_cast<int64_t>(h.lo));
+  }
   dst_phys.insert(dst_phys.end(), src_phys.begin(), src_phys.end());
   
   
@@ -540,7 +542,9 @@ int LocalRadixTree::evict(torch::Tensor &evicted_blocks, int num_evicted) {
     if (node->size() > need) {
       auto hashs = node->get_block_hashes();
       auto remaining = node->size() - need;
-      evicted_q->insert(evicted_q->end(), hashs.begin() + remaining, hashs.end());
+      for (auto it = hashs.begin() + remaining; it != hashs.end(); ++it) {
+        evicted_q->push_back(static_cast<int64_t>(it->lo));
+      }
       
       auto blocks = node->shrink_simple(need);
       for (auto it = blocks->begin(); it != blocks->end(); ++it) {
@@ -552,7 +556,9 @@ int LocalRadixTree::evict(torch::Tensor &evicted_blocks, int num_evicted) {
       auto parent = node->get_parent();
       auto &blocks = node->get_physical_blocks();
       auto hashs = node->get_block_hashes();
-      evicted_q->insert(evicted_q->end(), hashs.begin(), hashs.end());
+      for (const auto &h : hashs) {
+        evicted_q->push_back(static_cast<int64_t>(h.lo));
+      }
       
       if (parent != nullptr) {
         parent->remove_child(node->get_head_hash());
@@ -611,7 +617,9 @@ int LocalRadixTree::evict(torch::Tensor &evicted_blocks, int num_evicted) {
         assert(lm->state == NODE_STATE_NORMAL);
         lm->state = NODE_STATE_ABOUT_TO_EVICT;
         auto hashs = node->get_block_hashes();
-        about_to_evict_q->insert(about_to_evict_q->end(), hashs.begin(), hashs.end());
+        for (const auto &h : hashs) {
+          about_to_evict_q->push_back(static_cast<int64_t>(h.lo));
+        }
         remaining = 0;
       } else {
         // Mark whole node (fresh_q中已经只包含NORMAL节点)
@@ -620,7 +628,9 @@ int LocalRadixTree::evict(torch::Tensor &evicted_blocks, int num_evicted) {
         assert(lm->state == NODE_STATE_NORMAL);
         lm->state = NODE_STATE_ABOUT_TO_EVICT;
         auto hashs = node->get_block_hashes();
-        about_to_evict_q->insert(about_to_evict_q->end(), hashs.begin(), hashs.end());
+        for (const auto &h : hashs) {
+          about_to_evict_q->push_back(static_cast<int64_t>(h.lo));
+        }
         remaining -= node_sz;
       }
     }

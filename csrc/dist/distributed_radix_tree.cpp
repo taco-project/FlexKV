@@ -222,7 +222,7 @@ void DistributedRadixTree::refresh_nodes_lease_from_redis(const std::vector<CRad
     
     valid_nodes.push_back(n);
     for (size_t i = 0; i < hashes.size(); ++i) {
-      keys.push_back(channel->make_block_key(bnis->at(i), (uint64_t)hashes[i]));
+      keys.push_back(channel->make_block_key(bnis->at(i), hashes[i].lo));
     }
   }
 
@@ -604,7 +604,7 @@ std::shared_ptr<CMatchResult> RefRadixTree::match_prefix(
   auto physical_blocks_tensor = torch::empty({num_blocks}, torch::dtype(torch::kInt64));
   auto *pb_out = physical_blocks_tensor.data_ptr<int64_t>();
   int64_t pb_write = 0;
-  auto block_hashes_ptr = block_hashes.data_ptr<int64_t>();
+  auto *block_hashes_ptr = reinterpret_cast<const HashType *>(block_hashes.data_ptr<int64_t>());
   HashType child_hash;
   
   // node ids stored as int32 tensor (PyTorch lacks uint32 dtype)
@@ -633,7 +633,7 @@ std::shared_ptr<CMatchResult> RefRadixTree::match_prefix(
       // Find how many blocks match
       int matched = 0;
       for (int i = 0; i < blocks_to_check; ++i) {
-        if (current_node->get_hash(i) == HashType(block_hashes_ptr[prefix_blocks_num + i])) {
+        if (current_node->get_hash(i) == HashType(block_hashes_ptr[prefix_blocks_num + i].lo)) {
           matched++;
         } else {
           break;
@@ -693,7 +693,7 @@ std::shared_ptr<CMatchResult> RefRadixTree::match_prefix(
     }
 
     // Look for the next child node
-    child_hash = HashType(block_hashes_ptr[prefix_blocks_num]);
+    child_hash = HashType(block_hashes_ptr[prefix_blocks_num].lo);
     
     if (current_node->lookup_child(child_hash)) {
       current_node = current_node->get_child(child_hash);
@@ -780,7 +780,7 @@ CRadixNode* dfs_build_subtree_from_meta(const BlockMeta* current_meta,
   lm->lease_time = current_meta->lt;
   if (parent_node != nullptr) {
     child_node->set_parent(parent_node);
-    parent_node->set_child(static_cast<HashType>(current_meta->hash), child_node);
+    parent_node->set_child(HashType(static_cast<uint64_t>(current_meta->hash)), child_node);
     // Add node to the index's node_list (must be after setting parent)
     index->add_node(child_node);
   }
@@ -791,7 +791,7 @@ CRadixNode* dfs_build_subtree_from_meta(const BlockMeta* current_meta,
   if (bni == nullptr) {
     // Clean up to prevent memory leak
     if (parent_node != nullptr) {
-      parent_node->remove_child(static_cast<HashType>(current_meta->hash));
+      parent_node->remove_child(HashType(static_cast<uint64_t>(current_meta->hash)));
       // Detach from index's node_list
       RefRadixTree* ref_idx = dynamic_cast<RefRadixTree*>(index);
       if (ref_idx != nullptr) {
@@ -806,7 +806,7 @@ CRadixNode* dfs_build_subtree_from_meta(const BlockMeta* current_meta,
   }
 
   // Seed with the current meta
-  cbh.push_back(current_meta->hash);
+  cbh.push_back(HashType(static_cast<uint64_t>(current_meta->hash)));
   cpb.push_back(current_meta->pb);
   bni->push_back(current_meta->nid);  // IMPORTANT: Add node_id for the first block!
   processed_hashes.insert(current_meta->hash);
@@ -827,7 +827,7 @@ CRadixNode* dfs_build_subtree_from_meta(const BlockMeta* current_meta,
     if (processed_hashes.find(next_meta->hash) != processed_hashes.end()) break;
 
     // Append into the same CRadixNode
-    cbh.push_back(next_meta->hash);
+    cbh.push_back(HashType(static_cast<uint64_t>(next_meta->hash)));
     cpb.push_back(next_meta->pb);
     bni->push_back(next_meta->nid);
     if (next_meta->lt < min_lease_time) min_lease_time = next_meta->lt;

@@ -857,6 +857,10 @@ PYBIND11_MODULE(c_ext, m) {
   m.def("gen_hashes", &flexkv::gen_hashes, "Generate hashes for a tensor",
         py::arg("hasher"), py::arg("token_ids"), py::arg("tokens_per_block"),
         py::arg("block_hashes"));
+  m.def("gen_hashes_chained", &flexkv::gen_hashes_chained,
+        "Generate 128-bit chained block hashes from an optional 16-byte prior hash",
+        py::arg("token_ids"), py::arg("tokens_per_block"),
+        py::arg("prior_hash"), py::arg("block_hashes"));
 
   py::class_<flexkv::SSDIOCTX>(m, "SSDIOCTX")
       .def(
@@ -991,7 +995,17 @@ PYBIND11_MODULE(c_ext, m) {
            py::overload_cast<const void *, size_t>(&flexkv::Hasher::update),
            "Update the hasher with pointer and size", py::arg("input"),
            py::arg("size"))
-      .def("digest", &flexkv::Hasher::digest, "Return the hash value");
+      .def("digest", [](flexkv::Hasher &self) -> py::int_ {
+        const flexkv::HashType h = self.digest();
+        uint64_t words[2] = {h.lo, h.hi};
+        PyObject *obj = _PyLong_FromByteArray(
+            reinterpret_cast<const unsigned char *>(words), sizeof(words),
+            /*little_endian=*/1, /*is_signed=*/0);
+        if (obj == nullptr) {
+          throw py::error_already_set();
+        }
+        return py::reinterpret_steal<py::int_>(obj);
+      }, "Return the 128-bit hash value as an unsigned Python int");
 #ifdef FLEXKV_ENABLE_CFS
   py::class_<flexkv::Pcfs>(m, "Pcfs")
       .def(py::init<const std::string &, uint32_t, const std::string &, bool,
@@ -1048,6 +1062,10 @@ PYBIND11_MODULE(c_ext, m) {
       .def("reset", &flexkv::CRadixTreeIndex::reset)
       .def("lock", &flexkv::CRadixTreeIndex::lock, py::arg("node"))
       .def("unlock", &flexkv::CRadixTreeIndex::unlock, py::arg("node"))
+      .def("unlock_and_prune", &flexkv::CRadixTreeIndex::unlock_and_prune, py::arg("node"))
+      .def("prune_aborted_prefix", &flexkv::CRadixTreeIndex::prune_aborted_prefix,
+           py::arg("block_hashes"), py::arg("num_blocks"))
+      .def("drain_pruned_blocks", &flexkv::CRadixTreeIndex::drain_pruned_blocks)
       .def("set_ready", &flexkv::CRadixTreeIndex::set_ready, py::arg("node"),
            py::arg("ready"), py::arg("ready_length"))
       .def("insert", &flexkv::CRadixTreeIndex::insert,

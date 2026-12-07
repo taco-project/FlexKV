@@ -224,39 +224,33 @@ def _split_mooncake_registration_regions(
 
 
 def _register_mooncake_regions(
-    client: Any, regions: List[Tuple[int, int]]
-) -> List[Tuple[int, int]]:
-    """Register regions transactionally and roll back a partial failure."""
-    registered: List[Tuple[int, int]] = []
+    client: Any, regions: List[Tuple[int, int]], registered: List[Tuple[int, int]],
+) -> None:
+    """Record successful registrations even if a later rollback fails."""
     try:
         for ptr, size in regions:
             client.register_buffer(ptr, size)
             registered.append((ptr, size))
     except Exception:
-        for ptr, _ in reversed(registered):
-            try:
-                client.unregister_buffer(ptr)
-            except Exception as rollback_error:
-                flexkv_logger.error(
-                    "Mooncake MR rollback failed for "
-                    f"ptr=0x{ptr:x}: {rollback_error}"
-                )
+        _unregister_mooncake_regions(client, registered)
         raise
-    return registered
 
 
 def _unregister_mooncake_regions(
     client: Any, regions: List[Tuple[int, int]]
 ) -> None:
-    """Best-effort reverse-order cleanup for registered Mooncake MRs."""
+    """Unregister in reverse order and keep regions without confirmed cleanup."""
+    failed = []
     for ptr, size in reversed(regions):
         try:
             client.unregister_buffer(ptr)
         except Exception as error:
+            failed.append((ptr, size))
             flexkv_logger.error(
                 "Mooncake MR unregister failed for "
                 f"ptr=0x{ptr:x} size={size}: {error}"
             )
+    regions[:] = reversed(failed)
 
 
 def _validate_multi_group_chunk_layout(
@@ -328,6 +322,7 @@ except ImportError:
 # Failed drains must not release registered backing storage during object GC.
 # These references live until this worker process exits.
 _undrained_host_regions: List[List[Tuple[torch.Tensor, str]]] = []
+_retained_mooncake_workers: Set["MooncakeStoreTransferWorker"] = set()
 
 
 class _RemoteWorkerReady:
@@ -4412,6 +4407,11 @@ def _append_mooncake_kv_segment(items, segment, mixed):
         items.append(segment[0] if len(segment) == 1 else segment)
         return
 
+    def _hash_key_iter(arr):
+        if isinstance(arr, np.ndarray) and arr.ndim == 2:
+            return map(tuple, arr.tolist())
+        return arr
+
     reads, writes = [], []
     write_hashes, write_sources = set(), set()
     for op in segment:
@@ -4419,13 +4419,13 @@ def _append_mooncake_kv_segment(items, segment, mixed):
             reads.append(op)
         else:
             writes.append(op)
-            write_hashes.update(op.mooncake_store_block_hashes)
+            write_hashes.update(_hash_key_iter(op.mooncake_store_block_hashes))
             source = getattr(op, "src_block_ids", None)
             if source is not None:
                 write_sources.update(source)
     for op in reads:
         destination = getattr(op, "dst_block_ids", None)
-        if (not write_hashes.isdisjoint(op.mooncake_store_block_hashes)
+        if (not write_hashes.isdisjoint(_hash_key_iter(op.mooncake_store_block_hashes))
                 or (destination is not None and not write_sources.isdisjoint(destination))):
             begin = 0
             for end in range(1, len(segment)):
@@ -4616,7 +4616,7 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
         sizes: List[int] = []
         keys: List[str] = []
         results: List[bool] = []
-        read_completed_cleanly = False
+        read_errors: List[bool] = []
         try:
             for op in ops:
                 cpu_ptrs, block_sizes, op_keys = self._preprocess_kv(op)
@@ -4629,7 +4629,7 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
                 sizes.extend(block_sizes)
                 keys.extend(op_keys)
             native_start_ns = time.perf_counter_ns() if is_read else 0
-            raw, read_completed_cleanly = self._transfer_impl(
+            raw, read_errors = self._transfer_impl(
                 pointers, sizes, keys, ops[0].transfer_type)
             native_elapsed_ns = max(1, time.perf_counter_ns() - native_start_ns) if is_read else 1
             if len(raw) != len(keys):
@@ -4646,7 +4646,7 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
                 exc_info=True,
             )
             results = []
-            read_completed_cleanly = False
+            read_errors = [True] * len(keys)
         reported = set()
         total_bytes = sum(sizes)
         offset = 0
@@ -4661,7 +4661,10 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
                 WorkerTransferResult(
                     transfer_op_id=op.transfer_op_id,
                     block_results=block_results,
-                    clean_cache_miss=read_completed_cleanly and not all(block_results),
+                    clean_cache_miss=(
+                        is_read and not all(block_results)
+                        and not any(read_errors[offset - count:offset])
+                    ),
                     native_bw_bps=(
                         native_bw_bps * sum(sizes[offset - count:offset]) / total_bytes
                         if total_bytes else 0.0
@@ -4745,7 +4748,10 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
             self.cache_config,
             override_global_segment_size=override_global_segment_size,
         )
-        self.mooncake_client = MooncakeStoreClient(store_config)
+        self.mooncake_client = (
+            MooncakeStoreClient(store_config, read_only=True)
+            if read_only else MooncakeStoreClient(store_config)
+        )
         cfg_lanes = int(os.getenv("FLEXKV_MOONCAKE_READ_LANES", "4"))
         if cfg_lanes < 1:
             raise ValueError("FLEXKV_MOONCAKE_READ_LANES must be >= 1")
@@ -4765,9 +4771,19 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
         self._control_drain_timeout = max(0.0, float(os.getenv(
             "FLEXKV_MOONCAKE_CONTROL_DRAIN_TIMEOUT_S", "5.0")))
         self._mooncake_registered_regions: List[Tuple[int, int]] = []
-        self._mooncake_registered_regions = _register_mooncake_regions(
-            self.mooncake_client, self._registration_regions(mapped_size)
-        )
+        regions = self._registration_regions(mapped_size)
+        try:
+            _register_mooncake_regions(
+                self.mooncake_client, regions, self._mooncake_registered_regions,
+            )
+        except Exception:
+            # A failed native register may also have failed its own rollback.
+            # No unregister API can certify a pointer the SDK never recorded.
+            self._uncertain_mooncake_registration = True
+            if getattr(self, "_in_worker_process", False):
+                self._stop_with_unknown_dma("Mooncake MR registration failed")
+            _retained_mooncake_workers.add(self)
+            raise
 
         if getattr(self, "_in_worker_process", False):
             self._put_timeout = 0.0 if read_only else float(os.getenv(
@@ -4903,13 +4919,18 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
                 # Pool threads (including the SDK's) may be joined by Python
                 # during interpreter shutdown, even after shutdown(wait=False).
                 os._exit(1)
+            _retained_mooncake_workers.add(self)
             return
-        try:
-            if client is not None:
-                _unregister_mooncake_regions(client, getattr(self, "_mooncake_registered_regions", []))
-                self._mooncake_registered_regions = []
-        finally:
-            super().shutdown()
+        regions = getattr(self, "_mooncake_registered_regions", [])
+        if client is not None:
+            _unregister_mooncake_regions(client, regions)
+        if regions or getattr(self, "_uncertain_mooncake_registration", False):
+            if getattr(self, "_in_worker_process", False):
+                self._stop_with_unknown_dma("Mooncake MR unregistration failed")
+            _retained_mooncake_workers.add(self)
+            return
+        _retained_mooncake_workers.discard(self)
+        super().shutdown()
 
     @staticmethod
     def _block_size_bytes(cpu_kv_layout: "KVCacheLayout", dtype: torch.dtype) -> int:
@@ -4925,7 +4946,7 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
         return int(cpu_kv_layout.get_elements_per_block() * dtype.itemsize)
 
     def _transfer_impl(self, cpu_ptrs, block_sizes, keys,
-                       transfer_type: TransferType) -> Tuple[List[bool], bool]:
+                       transfer_type: TransferType) -> Tuple[List[bool], List[bool]]:
         if transfer_type == TransferType.H2REMOTE:
             self._put_started_at = time.monotonic()
             try:
@@ -4936,25 +4957,39 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
                     self._put_overdue.value = False
             if not all(put_results):
                 flexkv_logger.warning(f"Mooncake-store batch put partially failed: {put_results}")
-            return put_results, False
+            return put_results, [False] * len(put_results)
         elif transfer_type == TransferType.REMOTE2H:
-            if hasattr(type(self.mooncake_client), "batch_get_with_errors"):
+            if hasattr(type(self.mooncake_client), "batch_get_with_status"):
+                from flexkv.external.mooncake_store_utils import _is_mooncake_get_transport_error
+
+                codes = self.mooncake_client.batch_get_with_status(keys, cpu_ptrs, block_sizes)
+                get_results = [code == size for code, size in zip(codes, block_sizes, strict=True)]
+                read_errors = [
+                    _is_mooncake_get_transport_error(code, size)
+                    for code, size in zip(codes, block_sizes, strict=True)
+                ]
+            elif hasattr(type(self.mooncake_client), "batch_get_with_errors"):
                 get_results, transport_error = self.mooncake_client.batch_get_with_errors(
                     keys, cpu_ptrs, block_sizes)
+                read_errors = [transport_error and not ok for ok in get_results]
             else:
                 get_results = self.mooncake_client.batch_get(keys, cpu_ptrs, block_sizes)
-                transport_error = True  # This client cannot attest that a failed block was a miss.
+                # The legacy client cannot attest that a failed block was a miss.
+                read_errors = [not ok for ok in get_results]
 
             if is_mooncake_fault_inject_enabled():
                 injected_results = inject_mooncake_fault(get_results, transfer_type)
-                transport_error |= injected_results != get_results
+                read_errors = [
+                    error or injected != ok
+                    for error, injected, ok in zip(read_errors, injected_results, get_results, strict=True)
+                ]
                 get_results = injected_results
                 flexkv_logger.info(f"Mooncake-store batch get results after fault injection: {get_results}")
 
             if not all(get_results):
                 flexkv_logger.warning(
                     f"Mooncake-store batch get partially failed: {get_results}")
-            return get_results, not transport_error
+            return get_results, read_errors
         else:
             raise ValueError(
                 f"MooncakeStoreTransferWorker only supports H2REMOTE/REMOTE2H, got {transfer_type}")
@@ -4976,8 +5011,9 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
                     "Mooncake key count does not match transfer block count: "
                     f"keys={len(keys)}, blocks={expected_blocks}")
             native_start_ns = time.perf_counter_ns() if is_read else 0
-            block_results, read_completed_cleanly = self._transfer_impl(
+            block_results, read_errors = self._transfer_impl(
                 cpu_ptrs, block_sizes, keys, transfer_op.transfer_type)
+            read_completed_cleanly = is_read and not any(read_errors)
             native_elapsed_ns = max(1, time.perf_counter_ns() - native_start_ns) if is_read else 1
             if len(block_results) != expected_blocks:
                 raise ValueError(

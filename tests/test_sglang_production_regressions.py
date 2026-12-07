@@ -102,7 +102,8 @@ def test_invalid_snapshot_cancels_reserved_put():
     assert not conn._inflight_stores
 
 
-def test_queued_failure_is_retired_and_releases_piggyback():
+def test_queued_failure_is_retired_and_releases_piggyback(monkeypatch):
+    monkeypatch.setenv("FLEXKV_FAIL_OPEN_ON_CACHE_ERROR", "0")
     conn = leader()
     conn._queued_prefetch_cmd_lock = Lock()
     conn._queued_prefetch_enabled = conn._chunked_prefetch = True
@@ -202,7 +203,9 @@ def test_candidate_lookup_releases_only_on_consumption_when_requested(defer):
 @pytest.mark.parametrize("status", [
     KVResponseStatus.SUCCESS, KVResponseStatus.TIMEOUT, KVResponseStatus.FAILED, None,
 ])
-def test_retrieve_broadcasts_leader_outcome_to_followers(status):
+def test_retrieve_broadcasts_leader_outcome_to_followers(status, monkeypatch):
+    if status is None:
+        monkeypatch.setenv("FLEXKV_FAIL_OPEN_ON_CACHE_ERROR", "0")
     packets = []
 
     def send(outcome, *, channel):
@@ -215,18 +218,21 @@ def test_retrieve_broadcasts_leader_outcome_to_followers(status):
         conn._pending_lookups = {"r": 17}
         conn._pending_lookup_contexts = {}
         conn._sync_ctx.needs_sync = True
+        conn._sync_ctx.all_reduce_min = lambda value: value
     lead._sync_ctx.scatter = send
     follow._sync_ctx.is_sync_leader = False
     follow._sync_ctx.scatter = lambda outcome, *, channel: packets.pop()
     slots = torch.arange(4)
     if status is None:
         lead.kv_manager.wait.side_effect = TimeoutError("backend wait raised")
-        with pytest.raises(TimeoutError, match="backend wait raised"):
-            lead.retrieve_kv("r", slots)
-        with pytest.raises(RuntimeError, match="backend wait raised"):
-            follow.retrieve_kv("r", slots)
     else:
         lead.kv_manager.wait.return_value = {17: KVResponse(status, 17, None)}
+    if status in (None, KVResponseStatus.TIMEOUT):
+        error = "backend wait raised" if status is None else "timeout without confirming H2D drain"
+        for conn in (lead, follow):
+            with pytest.raises(RuntimeError, match=error):
+                conn.retrieve_kv("r", slots)
+    else:
         expected = 4 if status is KVResponseStatus.SUCCESS else 0
         assert lead.retrieve_kv("r", slots) == follow.retrieve_kv("r", slots) == expected
     follow.kv_manager.launch.assert_not_called()

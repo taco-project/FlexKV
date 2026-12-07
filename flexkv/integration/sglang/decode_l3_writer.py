@@ -21,7 +21,7 @@ from typing import Optional
 import numpy as np
 import torch
 from flexkv.common.hash_utils import Hasher, gen_hashes
-from flexkv.external.mooncake_store_keys import PoolKind, build_key
+from flexkv.external.mooncake_store_keys import PoolKind, build_key, build_keys_batch
 from flexkv.external.mooncake_store_utils import (
     MooncakeStoreClient,
 )
@@ -155,7 +155,7 @@ def _probe_prompt(client, ids, namespace, stop_event, probe_slots):
         ids = np.asarray(ids, dtype=np.int64)
         hasher = namespace_hasher(namespace)
         hashes = gen_hashes(ids, PAGE, hasher)
-        keys = [build_key(int(h), PoolKind.KV) for h in hashes]
+        keys = build_keys_batch(hashes, PoolKind.KV)
         statuses = client.batch_exists_impl(keys)
         if len(statuses) != len(keys) or any(status not in (0, 1) for status in statuses):
             return "error", 0, None
@@ -164,7 +164,7 @@ def _probe_prompt(client, ids, namespace, stop_event, probe_slots):
             return "miss", 0, None
         if hit != len(hashes):
             hasher = namespace_hasher(namespace)
-            hasher.update(ids[: hit * PAGE])
+            gen_hashes(ids[: hit * PAGE], PAGE, hasher)
         return "hit", hit, hasher
     except Exception:
         logger.exception("Decode L3 prompt probe failed; backfilling from GPU")
@@ -1437,7 +1437,7 @@ class DecodeL3Writer:
                 seed_arr = np.array(state.prompt_seed_src[: state.prompt_seed_len], dtype=np.int64, copy=True)
                 state.prompt_seed_src = None
                 state.prompt_seed_len = 0
-                state.hasher.update(seed_arr)
+                gen_hashes(seed_arr, PAGE, state.hasher)
         return state.hasher
 
     @staticmethod
@@ -1497,13 +1497,13 @@ class DecodeL3Writer:
                         item_base = base + item.full_off
                         full_objs = []
                         for i, h in enumerate(hashes):
-                            key = build_key(int(h), PoolKind.KV)
+                            key = build_key(h, PoolKind.KV)
                             obj = (key, item_base + i * self.full.size, self.full.size)
                             full.setdefault(key, obj)
                             full_objs.append(obj)
                         swa_obj = None
                         if item.swa and swa_size > 0 and item.swa_off >= 0 and len(hashes) > 0:
-                            key = build_key(int(hashes[len(hashes) - 1]), PoolKind.SWA)
+                            key = build_key(hashes[len(hashes) - 1], PoolKind.SWA)
                             swa_obj = (key, base + item.swa_off, swa_size)
                             swa.setdefault(key, swa_obj)
                         receipts.append((state, full_objs, swa_obj, item.expected, job.enqueued))
@@ -1526,13 +1526,13 @@ class DecodeL3Writer:
                     hashes = gen_hashes(np.frombuffer(job.tokens, dtype=np.int64), PAGE, hasher)
                     full_objs = []
                     for i, h in enumerate(hashes):
-                        key = build_key(int(h), PoolKind.KV)
+                        key = build_key(h, PoolKind.KV)
                         obj = (key, base + i * self.full.size, self.full.size)
                         full.setdefault(key, obj)
                         full_objs.append(obj)
                     swa_obj = None
                     if job.swa and swa_size > 0 and len(hashes) > 0:
-                        key = build_key(int(hashes[len(hashes) - 1]), PoolKind.SWA)
+                        key = build_key(hashes[len(hashes) - 1], PoolKind.SWA)
                         swa_obj = (key, base + len(hashes) * self.full.size, swa_size)
                         swa.setdefault(key, swa_obj)
                     receipts.append((state, full_objs, swa_obj, job.expected, job.enqueued))

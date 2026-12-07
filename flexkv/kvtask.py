@@ -1,7 +1,8 @@
 import logging
 import os
+from contextlib import suppress
 from queue import Full
-from collections import deque
+from collections import OrderedDict, deque
 from concurrent.futures import Future, ThreadPoolExecutor
 import time
 from types import SimpleNamespace
@@ -17,7 +18,7 @@ import numpy as np
 
 from flexkv.prefetch.types import PrefetchCapabilities, PrefetchHandle, PrefetchOptions, PrefetchSnapshot
 from flexkv.common.config import CacheConfig, ModelConfig, GLOBAL_CONFIG_FROM_ENV
-from flexkv.prefetch.runtime import on_runtime
+from flexkv.prefetch.runtime import TaskRuntime, on_runtime
 from flexkv.common.debug import flexkv_logger
 from flexkv.common.block import SequenceMeta, hash_token
 from flexkv.common.type import MatchResultAccel, PutTokenRange, PreparedStoreMatch, StoreMatch
@@ -29,6 +30,7 @@ from flexkv.common.transfer import (
     get_nvtx_default_color,
     invoke_op_callback,
     merge_to_batch_graph,
+    remote_gpu_bindings,
 )
 from flexkv.common.tracer import FlexKVTracer
 from flexkv.cache.cache_engine import (
@@ -38,7 +40,8 @@ from flexkv.cache.cache_engine import (
     CPUONLY_CACHE_STRATEGY,
 )
 from flexkv.transfer_manager import TransferManagerHandle, TransferManagerOnRemote
-from flexkv.common.request import KVResponseStatus, KVResponse
+from flexkv.common.request import KVLaunchPreDispatchError, KVResponseStatus, KVResponse
+from flexkv.server.request import DP_TASK_SEQUENCE_BITS
 from flexkv.cache.redis_meta import RedisMeta
 from flexkv.integration.dynamo.collector import KVEventCollector
 from flexkv.integration.sglang.lookup_metadata import (
@@ -100,6 +103,9 @@ class KVTask:
     # the SWA counterpart to slot_mapping. None when the request has no SWA ops.
     swa_slot_mapping: Optional[np.ndarray] = None
     created_ns: int = field(default_factory=time.perf_counter_ns)
+    created_at: float = field(default_factory=time.monotonic)
+    dp_client_id: int = 0
+    allow_partial_commit_callback: bool = False
     # True after wait()/try_wait() has produced a response for this task.
     request_returned: bool = False
 
@@ -158,6 +164,20 @@ def _longest_success_prefix(block_results: Tuple[bool, ...]) -> int:
             break
         prefix += 1
     return prefix
+
+
+def _get_unlaunched_task_ttl_s() -> float:
+    raw = os.environ.get("FLEXKV_UNLAUNCHED_TASK_TTL_S", "300.0")
+    try:
+        value = float(raw)
+    except ValueError:
+        flexkv_logger.warning(
+            f"Invalid FLEXKV_UNLAUNCHED_TASK_TTL_S={raw!r}; defaulting to 300.0s"
+        )
+        return 300.0
+    if value <= 0.0:
+        return 0.0
+    return value
 
 
 class KVTaskManager:
@@ -267,6 +287,9 @@ class KVTaskManager:
         self.task_id_lock = threading.Lock()
 
         self.running_tasks: int = 0
+        self._unlaunched_task_ttl_s: float = _get_unlaunched_task_ttl_s()
+        self._unlaunched_tasks = OrderedDict()
+        self._wait_results = OrderedDict()
 
     def start(self) -> None:
         for transfer_handle in self.transfer_handles:
@@ -287,16 +310,26 @@ class KVTaskManager:
         cache_engine = getattr(self, "cache_engine", None)
         remote_engine = getattr(cache_engine, "remote_cache_engine", None)
         if remote_engine is not None and hasattr(remote_engine, "stop"):
-            remote_engine.stop()
+            try:
+                remote_engine.stop()
+            except Exception:
+                flexkv_logger.error("Failed to stop remote_cache_engine during shutdown", exc_info=True)
         if hasattr(self, "transfer_handles") and self.transfer_handles is not None:
             for transfer_handle in self.transfer_handles:
-                transfer_handle.shutdown()
+                try:
+                    transfer_handle.shutdown()
+                except Exception:
+                    flexkv_logger.error("Failed to shut down transfer handle", exc_info=True)
         if hasattr(self, "remote_process") and self.remote_process is not None:
-            assert self.remote_process.is_alive()
-            self.remote_process.terminate()
-            self.remote_process.join()
-            self.remote_process.close()
+            proc = self.remote_process
             self.remote_process = None
+            try:
+                if proc.is_alive():
+                    proc.terminate()
+                proc.join(timeout=5)
+                proc.close()
+            except Exception:
+                flexkv_logger.error("Failed to terminate remote_process during shutdown", exc_info=True)
 
     @staticmethod
     def _operation_name(task_type: TaskType) -> str:
@@ -415,9 +448,15 @@ class KVTaskManager:
             graph=graph,
             return_mask=return_mask,
             callback=callback,
-            op_callback_dict=op_callback_dict)
+            op_callback_dict=op_callback_dict,
+            dp_client_id=dp_client_id,
+            allow_partial_commit_callback=bool(
+                getattr(callback, "allow_partial_commit", False)
+            ),
+        )
 
         self._register_graph_mapping(graph.graph_id, task_id)
+        self._track_unlaunched_task(self.tasks[task_id])
         self._log_task_created(self.tasks[task_id])
 
     def create_put_task(self,
@@ -465,8 +504,11 @@ class KVTaskManager:
             graph=graph,
             return_mask=return_mask,
             callback=callback,
-            op_callback_dict=op_callback_dict)
+            op_callback_dict=op_callback_dict,
+            dp_client_id=dp_client_id,
+        )
         self._register_graph_mapping(graph.graph_id, task_id)
+        self._track_unlaunched_task(self.tasks[task_id])
         self._log_task_created(self.tasks[task_id])
 
     def create_prefetch_task(self,
@@ -509,6 +551,10 @@ class KVTaskManager:
             return_mask=return_mask,
             callback=callback,
             op_callback_dict=op_callback_dict,
+            dp_client_id=dp_client_id,
+            allow_partial_commit_callback=bool(
+                getattr(callback, "allow_partial_commit", False)
+            ),
             prefetch_has_swa_remote=prefetch_has_swa_remote,
             prefetch_namespace=namespace,
             prefetch_swa_aware=swa_aware)
@@ -518,7 +564,17 @@ class KVTaskManager:
         self.prefetch_tasks[key] = task_id
 
         self._register_graph_mapping(graph.graph_id, task_id)
+        self._track_unlaunched_task(self.tasks[task_id])
         self._log_task_created(self.tasks[task_id])
+
+    def _cross_node_pp_handle(self) -> Optional[TransferManagerMultiNodeHandle]:
+        model = getattr(self, "model_config", None)
+        if getattr(model, "nnodes", 1) <= 1 or getattr(model, "pp_size", 1) <= 1:
+            return None
+        # Only the last handle spans machines. A TRT-LLM subprocess on the
+        # leader's node can also use ZMQ but shares its page mapping.
+        handle = getattr(self.transfer_handles[len(self.transfer_handles) - 1], "_handle", None)
+        return handle if isinstance(handle, TransferManagerMultiNodeHandle) else None
 
     def _launch_task(self, task_id: int) -> None:
         transfer_graph = self.check_task_ready(task_id)
@@ -526,22 +582,16 @@ class KVTaskManager:
             return
         nvtx.mark(f"launch task: task_id={task_id}, graph_id={transfer_graph.graph_id}")
         if transfer_graph.num_ops > 0:
-            for transfer_handle in self.transfer_handles:
-                # For remote handles: deepcopy graph and clear GPU blocks when
-                # it's a cross-machine PP handle (different PP stages have
-                # different GPU block_ids).  Cross-machine TP handles share
-                # the same slot_mapping, so no clear is needed.
-                if isinstance(transfer_handle._handle, TransferManagerMultiNodeHandle):
-                    if self.model_config.nnodes > 1 and self.model_config.pp_size > 1:
-                        # Cross-machine PP: each PP rank has different GPU blocks
-                        graph_copy = copy.deepcopy(transfer_graph)
-                        graph_copy.clear_gpu_blocks()
-                        transfer_handle.submit(graph_copy, task_end_op_id=self.tasks[task_id].task_end_op_id)
-                    else:
-                        # Cross-machine TP: same slot_mapping across TP ranks
-                        transfer_handle.submit(transfer_graph, task_end_op_id=self.tasks[task_id].task_end_op_id)
+            remote = self._cross_node_pp_handle()
+            task_end_op_id = self.tasks[task_id].task_end_op_id
+            for handle in self.transfer_handles:
+                if remote is not None and handle._handle is remote:
+                    remote.submit(
+                        transfer_graph, task_end_op_id,
+                        slot_bindings=remote_gpu_bindings(transfer_graph, [(task_id, transfer_graph)]),
+                    )
                 else:
-                    transfer_handle.submit(transfer_graph, task_end_op_id=self.tasks[task_id].task_end_op_id)
+                    handle.submit(transfer_graph, task_end_op_id=task_end_op_id)
 
     def _update_tasks(self, timeout: float = 0.001) -> None:
         completed_ops = self._get_completed_ops(timeout)
@@ -674,7 +724,7 @@ class KVTaskManager:
             pending = self.tasks.get(task_id)
             if pending is None or pending.is_completed():
                 continue
-            self.tasks.pop(task_id)
+            self._release_task(task_id)
             self.create_prefetch_task(task_id, pending.token_ids,
                 dp_client_id=pending.prefetch_dp_client_id,
                 namespace=pending.prefetch_namespace,
@@ -700,7 +750,7 @@ class KVTaskManager:
         if true_idx.size == 0:
             return
         start = int(true_idx[0])
-        orig_end = int(true_idx[-1]) + 1
+        orig_end = int(true_idx[true_idx.size - 1]) + 1
         tpb = self.cache_config.tokens_per_block
         end = min(start + num_success_blocks * tpb, orig_end, mask.shape[0])
         new_mask = np.zeros_like(mask, dtype=np.bool_)
@@ -864,13 +914,14 @@ class KVTaskManager:
             self._release_task(task_id)
 
     def _cancel_task(self, task_id: int) -> None:
+        self._forget_unlaunched_task(task_id)
         task = self.tasks.get(task_id)
         if task is None:
             return
-        task.request_returned = True
         if task.status == TaskStatus.RUNNING:
             # Submitted DMA cannot be cancelled by deleting bookkeeping.
             # Keep graph ownership and allocations until all handles drain.
+            task.request_returned = True
             task.cancel_requested = True
             return
         if not task.is_completed():
@@ -951,6 +1002,7 @@ class KVTaskManager:
         if task.status != TaskStatus.READY:
             raise ValueError(f"Task {task_id} status is {task.status}, cannot launch")
         task.status = TaskStatus.RUNNING
+        self._forget_unlaunched_task(task_id)
         if flexkv_logger.is_enabled_for(logging.DEBUG):
             flexkv_logger.debug(
                 "[FlexKV-IO] operation=%s act=launch status=running "
@@ -962,9 +1014,15 @@ class KVTaskManager:
         return task.graph
 
     def _release_task(self, task_id: int) -> None:
+        self._forget_unlaunched_task(task_id)
         if task_id not in self.tasks:
             return
         task = self.tasks[task_id]
+        if task.request_returned and task.is_completed():
+            # An early wait may have returned while this graph was still running.
+            self._remember_wait_result(KVResponse(
+                convert_to_response_status(task.status), task_id, task.response_mask(),
+            ))
         if task.graph is not None:
             self._remove_graph_mapping(task.graph.graph_id, task_id)
         if task.prefetch_key is not None and self.prefetch_tasks.get(task.prefetch_key) == task_id:
@@ -973,14 +1031,88 @@ class KVTaskManager:
         if hasattr(self, "_terminal_tasks"):
             self._terminal_tasks.pop(task_id, None)
 
+    def _track_unlaunched_task(self, task: KVTask) -> None:
+        if getattr(self, "_unlaunched_task_ttl_s", 0) > 0:
+            queue = getattr(self, "_unlaunched_tasks", None)
+            if queue is None:
+                queue = self._unlaunched_tasks = OrderedDict()
+            first = not queue
+            queue[task.task_id] = task.created_at
+            runtime = getattr(self, "_runtime", None)
+            if first and isinstance(runtime, TaskRuntime):
+                # Inline GET can install the first deadline while the owner sleeps.
+                runtime.notify()
+
+    def _forget_unlaunched_task(self, task_id: int) -> None:
+        queue = getattr(self, "_unlaunched_tasks", None)
+        if queue:
+            queue.pop(task_id, None)
+
+    # RPC task IDs embed the server-wide client generation, so a separate
+    # namespace field in the key is unnecessary within this task engine.
+    _WAIT_RESULT_TTL_S = 60.0
+    _WAIT_RESULT_MAX_ENTRIES = 4096
+
+    def _prune_wait_results(self, now: float) -> None:
+        results = getattr(self, "_wait_results", None)
+        while results:
+            _, expires_at = next(iter(results.values()))
+            if expires_at > now and len(results) <= self._WAIT_RESULT_MAX_ENTRIES:
+                break
+            results.popitem(last=False)
+
+    def _remember_wait_result(self, response: KVResponse) -> None:
+        results = getattr(self, "_wait_results", None)
+        if results is None:
+            results = self._wait_results = OrderedDict()
+        now = time.monotonic()
+        results[response.task_id] = (response, now + self._WAIT_RESULT_TTL_S)
+        results.move_to_end(response.task_id)
+        self._prune_wait_results(now)
+
     def _reap_completed_tasks(self):
         terminal = getattr(self, "_terminal_tasks", {})
         now = time.monotonic()
+        if getattr(self, "_wait_results", None):
+            self._prune_wait_results(now)
         while terminal:
             task_id, completed_at = next(iter(terminal.items()))
             if len(terminal) <= 100000 and now - completed_at < 1800:
                 break
             self._release_task(task_id)
+        self._reap_unlaunched_tasks(now)
+
+    def _next_unlaunched_expiry(self) -> Optional[float]:
+        queue = getattr(self, "_unlaunched_tasks", None)
+        if not queue or self._unlaunched_task_ttl_s <= 0:
+            return None
+        return next(iter(queue.values())) + self._unlaunched_task_ttl_s
+
+    def _reap_unlaunched_tasks(self, now: Optional[float] = None) -> None:
+        expires_at = self._next_unlaunched_expiry()
+        if expires_at is None:
+            return
+        if now is None:
+            now = time.monotonic()
+        if now < expires_at:
+            return
+        queue = getattr(self, "_unlaunched_tasks", None)
+        while queue:
+            task_id, created_at = next(iter(queue.items()))
+            if now < created_at + self._unlaunched_task_ttl_s:
+                break
+            task = self.tasks.get(task_id)
+            if (task is None or task.created_at != created_at
+                    or task.status not in (TaskStatus.UNREADY, TaskStatus.READY)):
+                queue.popitem(last=False)
+                continue
+            age = now - created_at
+            flexkv_logger.warning(
+                f"[KVTaskEngine] reaping abandoned unlaunched task "
+                f"task_id={task_id} status={task.status.value} "
+                f"dp_client_id={task.dp_client_id} age_s={age:.2f}"
+            )
+            self._cancel_task(task_id)
 
     def _mark_completed(self, task_id: int) -> None:
         task = self.tasks[task_id]
@@ -988,12 +1120,53 @@ class KVTaskManager:
             return
         if task.cancel_requested:
             self._abort_task_plans(task)
+        elif task.transfer_failed:
+            if task.callback:
+                callbacks = (
+                    task.callback if isinstance(task.callback, list)
+                    else [task.callback]
+                )
+                task_allow_partial = bool(
+                    getattr(task, "allow_partial_commit_callback", False)
+                )
+                for callback in callbacks:
+                    if callback is None:
+                        continue
+                    allow_partial = task_allow_partial or bool(
+                        getattr(callback, "allow_partial_commit", False)
+                    )
+                    if allow_partial:
+                        try:
+                            callback()
+                        except Exception:
+                            task.transfer_failed = True
+                            flexkv_logger.error(
+                                f"Transfer graph callback failed for task_id={task_id}",
+                                exc_info=True,
+                            )
+                    else:
+                        abort = getattr(callback, "abort", None)
+                        if abort is not None:
+                            try:
+                                abort()
+                            except Exception:
+                                flexkv_logger.error(
+                                    f"Transfer plan abort failed for task_id={task_id}",
+                                    exc_info=True,
+                                )
+                        else:
+                            flexkv_logger.warning(
+                                f"Skipping non-deferred completion callback on failed "
+                                f"task_id={task_id}"
+                            )
         elif task.callback:
             callbacks = (
                 task.callback if isinstance(task.callback, list)
                 else [task.callback]
             )
             for callback in callbacks:
+                if callback is None:
+                    continue
                 try:
                     callback()
                 except Exception:
@@ -1009,6 +1182,7 @@ class KVTaskManager:
             self._finalize_prefetch_return_mask(task)
         task.status = (TaskStatus.CANCELLED if task.cancel_requested else
             TaskStatus.FAILED if task.transfer_failed else TaskStatus.COMPLETED)
+        self._forget_unlaunched_task(task_id)
         task.task_end_op_finished = True
         self._log_task_terminal(task, task.status)
         self._remove_graph_mapping(task.graph.graph_id, task_id)
@@ -1186,7 +1360,6 @@ class KVTaskEngine(KVTaskManager):
             )
             # Active graph/callback ownership must never be evicted by TTL.
             self.tasks = {}
-            from collections import OrderedDict
             self._terminal_tasks = OrderedDict()
 
     def start(self) -> None:
@@ -1213,7 +1386,7 @@ class KVTaskEngine(KVTaskManager):
         super().start()
         if async_l2 and self._runtime is None and not hasattr(self, "_prefetch"):
             from flexkv.prefetch.handoff import HandoffRuntime
-            from flexkv.prefetch.runtime import QueuedTransferHandle, TaskRuntime
+            from flexkv.prefetch.runtime import QueuedTransferHandle
 
             if Switch("FLEXKV_L2_ASYNC_HANDOFF").exists():
                 self._runtime = HandoffRuntime(self)
@@ -1224,7 +1397,7 @@ class KVTaskEngine(KVTaskManager):
                 self._runtime = TaskRuntime(self)
             self._runtime.start()
         if (async_mooncake or hasattr(self, "_prefetch")) and self._runtime is None:
-            from flexkv.prefetch.runtime import QueuedTransferHandle, TaskRuntime
+            from flexkv.prefetch.runtime import QueuedTransferHandle
             self.transfer_handles = [QueuedTransferHandle(h) for h in self.transfer_handles]
             self._runtime = TaskRuntime(self)
             self._runtime.start()
@@ -1300,15 +1473,26 @@ class KVTaskEngine(KVTaskManager):
     def _next_runtime_wakeup(self, poll_s):
         # Held GET plans have no submitted I/O. Only RUNNING graphs require
         # completion polling, including async PUT tails after request return.
+        coordinator = getattr(self, "_prefetch", None)
         if any(self.tasks[tid].status == TaskStatus.RUNNING
                for tid in self.graph_to_task.values()):
-            return poll_s
-        coordinator = getattr(self, "_prefetch", None)
-        delay = coordinator.next_wakeup(poll_s) if coordinator is not None else 1.0
+            delay = poll_s
+        else:
+            delay = coordinator.next_wakeup(poll_s) if coordinator is not None else 1.0
+        now = time.monotonic()
+        unlaunched_expiry = self._next_unlaunched_expiry()
+        if unlaunched_expiry is not None:
+            expiry = max(0, unlaunched_expiry - now)
+            delay = expiry if delay is None else min(delay, expiry)
         terminal = getattr(self, "_terminal_tasks", {})
         if terminal:
             completed_at = next(iter(terminal.values()))
-            expiry = max(0, completed_at + 1800 - time.monotonic())
+            expiry = max(0, completed_at + 1800 - now)
+            delay = expiry if delay is None else min(delay, expiry)
+        results = getattr(self, "_wait_results", None)
+        if results:
+            _, expires_at = next(iter(results.values()))
+            expiry = max(0, expires_at - now)
             delay = expiry if delay is None else min(delay, expiry)
         return delay
 
@@ -1377,65 +1561,73 @@ class KVTaskEngine(KVTaskManager):
         return responses
 
     def shutdown(self) -> None:
-        executor = getattr(self, "_store_lookup_executor", None)
-        if executor is not None:
-            with self._bg_pause_cond:
-                self._store_lookup_closing = True
-                self._bg_pause_cond.notify_all()
-        if hasattr(self, "_store_lookup_rpc_lane"):
-            from flexkv.external.mooncake_store_utils import close_client_bounded_metadata_rpc
+        try:
+            executor = getattr(self, "_store_lookup_executor", None)
+            if executor is not None:
+                with self._bg_pause_cond:
+                    self._store_lookup_closing = True
+                    self._bg_pause_cond.notify_all()
+            if hasattr(self, "_store_lookup_rpc_lane"):
+                from flexkv.external.mooncake_store_utils import close_client_bounded_metadata_rpc
 
-            close_client_bounded_metadata_rpc(self._store_lookup_rpc_lane)
-        remote = getattr(getattr(self, "cache_engine", None), "remote_cache_engine", None)
-        if remote is not None:
-            from flexkv.external.mooncake_store_utils import MooncakeStoreCacheEngine
+                close_client_bounded_metadata_rpc(self._store_lookup_rpc_lane)
+            remote = getattr(getattr(self, "cache_engine", None), "remote_cache_engine", None)
+            if remote is not None:
+                from flexkv.external.mooncake_store_utils import MooncakeStoreCacheEngine
 
-            if isinstance(remote, MooncakeStoreCacheEngine):
-                # The runtime owner may itself be waiting inside remote.match().
-                remote.close_foreground_metadata_lane()
-        if executor is not None:
-            # Finish lookup callbacks before fencing the PUT commands they
-            # could already have submitted to the runtime.
-            executor.shutdown(wait=True, cancel_futures=True)
-            self._store_lookup_executor = None
-            self._store_lookup_client = None
-        runtime = getattr(self, "_runtime", None)
-        if runtime is not None:
-            if runtime.error:
-                raise RuntimeError(
-                    "runtime failed: registered buffers retained"
-                ) from runtime.error
-            coordinator = getattr(self, "_prefetch", None)
-            if coordinator is not None:
-                runtime.call(coordinator.stop_all, "shutdown")
-            if hasattr(runtime, "flush"):
-                runtime.flush(timeout=30)
-            deadline = time.monotonic() + 30
+                if isinstance(remote, MooncakeStoreCacheEngine):
+                    # The runtime owner may itself be waiting inside remote.match().
+                    remote.close_foreground_metadata_lane()
+            if executor is not None:
+                # Finish lookup callbacks before fencing the PUT commands they
+                # could already have submitted to the runtime.
+                executor.shutdown(wait=True, cancel_futures=True)
+                self._store_lookup_executor = None
+                self._store_lookup_client = None
+            runtime = getattr(self, "_runtime", None)
+            if runtime is not None:
+                coordinator = getattr(self, "_prefetch", None)
+                try:
+                    if runtime.error:
+                        raise RuntimeError(
+                            "runtime failed: registered buffers retained"
+                        ) from runtime.error
+                    if coordinator is not None:
+                        runtime.call(coordinator.stop_all, "shutdown")
+                    if hasattr(runtime, "flush"):
+                        runtime.flush(timeout=30)
+                    deadline = time.monotonic() + 30
 
-            def drained():
-                return (coordinator is None or coordinator.drained) and all(
-                    t.status != TaskStatus.RUNNING for t in self.tasks.values()
-                )
+                    def drained():
+                        return (coordinator is None or coordinator.drained) and all(
+                            t.status != TaskStatus.RUNNING for t in self.tasks.values()
+                        )
 
-            while not runtime.call(drained):
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(
-                        "shutdown drain timed out; inflight buffers retained"
-                    )
-                if coordinator is None:
-                    runtime.call(self._update_tasks, timeout=0)
-                with runtime.changed:
-                    runtime.changed.wait(0.01)
-            runtime.call(lambda: [self._cancel_task(tid) for tid in list(self.tasks)])
-            if coordinator is not None:
-                runtime.call(
-                    lambda: [coordinator.release(h) for h in list(coordinator.sessions)]
-                )
-            runtime.stop()
-            self._runtime = None
-            if coordinator is not None:
-                self._prefetch_backend.shutdown()
-        super().shutdown()
+                    while not runtime.call(drained):
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(
+                                "shutdown drain timed out; inflight buffers retained"
+                            )
+                        if coordinator is None:
+                            runtime.call(self._update_tasks, timeout=0)
+                        with runtime.changed:
+                            runtime.changed.wait(0.01)
+                    runtime.call(lambda: [self._cancel_task(tid) for tid in list(self.tasks)])
+                    if coordinator is not None:
+                        runtime.call(
+                            lambda: [coordinator.release(h) for h in list(coordinator.sessions)]
+                        )
+                finally:
+                    with suppress(Exception):
+                        runtime.stop()
+                    self._runtime = None
+                    if coordinator is not None:
+                        prefetch_backend = getattr(self, "_prefetch_backend", None)
+                        if prefetch_backend is not None:
+                            with suppress(Exception):
+                                prefetch_backend.shutdown()
+        finally:
+            super().shutdown()
 
     @on_runtime
     def get_async(self,
@@ -1502,20 +1694,22 @@ class KVTaskEngine(KVTaskManager):
         start_time = time.time()
         is_timeout = timeout == 0.0
 
+        if getattr(self, "_runtime", None) is None:
+            self._reap_unlaunched_tasks()
         self._update_tasks(timeout=0)
 
         for task_id in task_ids:
             nvtx_range = nvtx.start_range(message=f"KVTask.wait[{task_id}]", color="red")
             while True:
                 if task_id not in self.tasks:
-                    # Early PUT responses may precede graph retirement. A later
-                    # tail sweep can legitimately find the drained task gone.
-                    flexkv_logger.debug(f"task_id {task_id} is no longer active")
-                    return_responses[task_id] = KVResponse(
-                        status=KVResponseStatus.NOTFOUND,
-                        task_id=task_id,
-                        return_mask=None
-                    )
+                    cached = getattr(self, "_wait_results", {}).get(task_id)
+                    if cached is not None and cached[1] > time.monotonic():
+                        return_responses[task_id] = cached[0]
+                    else:
+                        flexkv_logger.debug(f"task_id {task_id} is no longer active")
+                        return_responses[task_id] = KVResponse(
+                            KVResponseStatus.NOTFOUND, task_id, None,
+                        )
                     break
                 elif self.tasks[task_id].status == TaskStatus.UNREADY:
                     flexkv_logger.warning(f"task_id {task_id} is unready")
@@ -1527,11 +1721,12 @@ class KVTaskEngine(KVTaskManager):
                     break
                 elif self.check_completed(task_id, completely=completely):
                     task = self.tasks[task_id]
-                    return_responses[task_id] = KVResponse(
+                    response = KVResponse(
                         status=convert_to_response_status(task.status),
                         task_id=task_id,
                         return_mask=task.response_mask()
                     )
+                    return_responses[task_id] = response
                     task.request_returned = True
                     if task.is_completed():
                         self._release_task(task_id)
@@ -1813,7 +2008,8 @@ class KVTaskEngine(KVTaskManager):
                 status=TaskStatus.READY, token_ids=token_ids.copy(),
                 slot_mapping=None, token_mask=None, graph=None,
                 return_mask=np.zeros_like(token_ids, dtype=np.bool_),
-                callback=None, op_callback_dict={}, prefetch_queued=True,
+                callback=None, op_callback_dict={}, dp_client_id=dp_client_id,
+                prefetch_queued=True,
                 prefetch_namespace=copy.deepcopy(namespace),
                 prefetch_swa_aware=swa_aware,
                 prefetch_dp_client_id=dp_client_id)
@@ -1871,6 +2067,7 @@ class KVTaskEngine(KVTaskManager):
             layerwise_transfer,
             counter_id,
         )
+        batch_dp_client_id = self.tasks[task_ids[0]].dp_client_id if task_ids else 0
         self.tasks[batch_id] = KVTask(
             task_id=batch_id,
             token_ids=np.concatenate([self.tasks[task_id].token_ids for task_id in task_ids]),
@@ -1884,16 +2081,14 @@ class KVTaskEngine(KVTaskManager):
             return_mask=return_masks,
             callback=callbacks,
             op_callback_dict=op_callback_dict,
+            dp_client_id=batch_dp_client_id,
         )
         # A batch graph has its own globally unique graph id. Register it before
         # dropping the children so an unexpected collision fails without
         # destroying any existing mappings.
         self._register_graph_mapping(batch_task_graph.graph_id, batch_id)
         for task_id in task_ids:
-            child_task = self.tasks[task_id]
-            if child_task.graph is not None:
-                self._remove_graph_mapping(child_task.graph.graph_id, task_id)
-            self.tasks.pop(task_id, None)
+            self._release_task(task_id)
         if flexkv_logger.is_enabled_for(logging.INFO):
             operation = self._operation_name(batch_task_type)
             flexkv_logger.info(
@@ -1924,18 +2119,19 @@ class KVTaskEngine(KVTaskManager):
         self.tracer.trace_launch_tasks(task_ids, slot_mappings, as_batch)
         try:
             self.set_slot_mappings(task_ids, slot_mappings, swa_slot_mappings)
-        except ValueError:
+        except ValueError as exc:
             # No graph has been dispatched. This also releases reservations
             # for RPC launches, which have no separate launch reply.
             for task_id in task_ids:
                 task = self.tasks.get(task_id)
                 if task is not None and task.status in (TaskStatus.UNREADY, TaskStatus.READY):
                     self._cancel_task(task_id)
-            raise
+            raise KVLaunchPreDispatchError(str(exc)) from exc
 
         # Batch optimization: collect all transfer graphs first
         nvtx_range = nvtx.start_range(message=f"KVTaskEngine.launch_tasks batch={len(task_ids)}", color="blue")
 
+        remote = self._cross_node_pp_handle()
         all_get = all(self.tasks[tid].task_type == TaskType.GET for tid in task_ids)
         all_put = all(self.tasks[tid].task_type == TaskType.PUT for tid in task_ids)
         if (len(task_ids) > 1 or layerwise_transfer) and as_batch and (all_get or all_put):
@@ -1949,23 +2145,42 @@ class KVTaskEngine(KVTaskManager):
                     flexkv_logger.warning("only support layerwise get")
                     layerwise_transfer = False
             batch_task_type = TaskType.BATCH_GET if all_get else TaskType.BATCH_PUT
+            child_graphs = []
+            if remote is not None:
+                for tid in task_ids:
+                    task = self.tasks[tid]
+                    if not task.is_completed() and task.graph is not None:
+                        child_graphs.append((tid, task.graph))
             batch_task_graph = self.merge_to_batch_kvtask(
                 batch_id, task_ids, batch_task_type, layerwise_transfer, counter_id
             )
             transfer_graphs = [batch_task_graph]
+            bindings = []
+            end_op_ids = []
+            if remote is not None:
+                bindings.append(remote_gpu_bindings(batch_task_graph, child_graphs))
+                end_op_ids.append(self.tasks[batch_id].task_end_op_id)
             self.tasks[batch_id].status = TaskStatus.RUNNING
             task_ids = [batch_id]
         else:
             transfer_graphs = []
+            bindings = []
+            end_op_ids = []
             for task_id in task_ids:
                 transfer_graph = self.check_task_ready(task_id)
                 if transfer_graph is not None and transfer_graph.num_ops > 0:
                     transfer_graphs.append(transfer_graph)
+                    if remote is not None:
+                        bindings.append(remote_gpu_bindings(transfer_graph, [(task_id, transfer_graph)]))
+                        end_op_ids.append(self.tasks[task_id].task_end_op_id)
 
         # Submit all graphs in batch to reduce IPC overhead
         if transfer_graphs:
             for transfer_handle in self.transfer_handles:
-                transfer_handle.submit_batch(transfer_graphs)
+                if remote is not None and transfer_handle._handle is remote:
+                    remote.submit_batch(transfer_graphs, slot_bindings=bindings, task_end_op_ids=end_op_ids)
+                else:
+                    transfer_handle.submit_batch(transfer_graphs)
 
         nvtx.end_range(nvtx_range)
         return task_ids
@@ -1976,6 +2191,26 @@ class KVTaskEngine(KVTaskManager):
             task_ids = [task_ids]
         for task_id in task_ids:
             self._cancel_task(task_id)
+
+    @on_runtime
+    def cancel_unlaunched_tasks_for_client(self, dp_client_id: int, client_generation: int) -> int:
+        """Abort unlaunched tasks owned by the departing DP client registration."""
+        cancelled = 0
+        for task_id, task in list(self.tasks.items()):
+            if (task.dp_client_id == dp_client_id
+                    and task_id >> DP_TASK_SEQUENCE_BITS == client_generation
+                    and task.status in (TaskStatus.UNREADY, TaskStatus.READY)):
+                self._cancel_task(task_id)
+                cancelled += 1
+        return cancelled
+
+    @on_runtime
+    def clear_client_task_results(self, client_generation: int) -> None:
+        results = getattr(self, "_wait_results", None)
+        if results:
+            for task_id in list(results):
+                if task_id >> DP_TASK_SEQUENCE_BITS == client_generation:
+                    results.pop(task_id)
 
     def _clear_cpu_cache(self) -> None:
         self.cache_engine.cpu_cache_engine.reset()

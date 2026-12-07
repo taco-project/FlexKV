@@ -1,9 +1,13 @@
 from flexkv.server.request import CpuPrefixProbeRequest, CpuPrefixProbeResponse
 import time
+from itertools import count
 import os
 from contextlib import suppress
+from concurrent.futures import Future
 import uuid
-from multiprocessing import Lock, Queue
+from multiprocessing import Queue
+import socket
+from threading import Lock, Thread
 from multiprocessing.connection import Connection
 from queue import Queue as ThreadQueue
 from typing import Dict, List, Optional, Tuple, Callable
@@ -20,7 +24,9 @@ from flexkv.common.storage import KVCacheLayout
 from flexkv.common.request import KVResponseStatus, KVResponse
 from flexkv.server.utils import get_zmq_socket
 from flexkv.server.request import (
+    DP_TASK_SEQUENCE_BITS,
     RegisterDPClientRequest,
+    RegisterDPClientResponse,
     RegisterTPClientRequest,
     IsReadyRequest,
     PutRequest,
@@ -40,6 +46,88 @@ from flexkv.server.request import (
     Response
 )
 
+_RPC_IDS = count(1)
+_SHUTDOWN_RPC_TIMEOUT_MS = 1000
+
+
+def _get_server_rpc_timeout_ms() -> int:
+    raw = os.environ.get("FLEXKV_SERVER_RPC_TIMEOUT_MS", "30000")
+    try:
+        value = int(raw)
+    except ValueError:
+        flexkv_logger.warning(
+            f"Invalid FLEXKV_SERVER_RPC_TIMEOUT_MS={raw!r}; defaulting to 30000 ms"
+        )
+        return 30000
+    # ZMQ uses -1 for infinite timeout and 0 for non-blocking; map <=0 to infinite.
+    return -1 if value <= 0 else value
+
+
+class _RPCReceiver:
+    """Own the PULL socket after startup and deliver replies by RPC ID."""
+
+    def __init__(self, reply_socket):
+        self._pending = {}
+        self._lock = Lock()
+        self._error = None
+        stop_read, self._stop_write = socket.socketpair()
+        self.thread = Thread(
+            target=self._run, args=(reply_socket, stop_read),
+            name="flexkv-dp-rpc-receiver", daemon=True,
+        )
+        try:
+            self.thread.start()
+        except BaseException:
+            stop_read.close()
+            self._stop_write.close()
+            raise
+
+    def expect(self, rpc_id):
+        future = Future()
+        with self._lock:
+            if self._error is not None:
+                raise RuntimeError(self._error)
+            self._pending[rpc_id] = future
+        return future
+
+    def forget(self, rpc_id):
+        with self._lock:
+            self._pending.pop(rpc_id, None)
+
+    def _run(self, reply_socket, stop_read):
+        error = "FlexKV DP client is closed"
+        try:
+            poller = zmq.Poller()
+            poller.register(reply_socket, zmq.POLLIN)
+            stop_fd = stop_read.fileno()
+            poller.register(stop_fd, zmq.POLLIN)
+            while True:
+                ready = dict(poller.poll())
+                if stop_fd in ready:
+                    break
+                response = reply_socket.recv_pyobj()
+                with self._lock:
+                    future = self._pending.pop(getattr(response, "rpc_id", None), None)
+                if future is not None:
+                    future.set_result(response)
+        except Exception as exc:
+            error = f"FlexKV DP receiver failed: {exc}"
+        finally:
+            with self._lock:
+                self._error = error
+                pending = self._pending
+                self._pending = {}
+            for future in pending.values():
+                future.set_exception(RuntimeError(error))
+            reply_socket.close(linger=0)
+            stop_read.close()
+
+    def close(self):
+        # Closing the writer signals EOF to the poller, including when idle.
+        self._stop_write.close()
+        self.thread.join()
+
+
 class KVDPClient:
     def __init__(
         self,
@@ -48,23 +136,133 @@ class KVDPClient:
         dp_client_id: int,
     ):
         # Init inter-process communication
-        context = zmq.Context(2)
-        self.send_to_server = get_zmq_socket(
-            context, zmq.SocketType.PUSH, server_recv_port, False
-        )
-        self.client_recv_port = f"ipc://{tempfile.NamedTemporaryFile(delete=True).name}"
-        self.recv_from_server = get_zmq_socket(
-            context, zmq.SocketType.PULL, self.client_recv_port, True
-        )
+        self._context = zmq.Context(2)
+        self._context.setsockopt(zmq.LINGER, 0)
+        self._owns_context = True
+        self._closed = False
+        self._send_lock = Lock()
+        self._registration_lock = Lock()
+        self._receiver = None
+        self._rpc_timeout_ms = _get_server_rpc_timeout_ms()
+        self.send_to_server = None
+        self.recv_from_server = None
+        self._client_recv_path: Optional[str] = None
+
+        try:
+            self.send_to_server = get_zmq_socket(
+                self._context, zmq.SocketType.PUSH, server_recv_port, False
+            )
+            self.send_to_server.setsockopt(zmq.SNDTIMEO, self._rpc_timeout_ms)
+            self.send_to_server.setsockopt(zmq.LINGER, 0)
+
+            tmp_file = tempfile.NamedTemporaryFile(delete=True)
+            self._client_recv_path = tmp_file.name
+            tmp_file.close()
+            self.client_recv_port = f"ipc://{self._client_recv_path}"
+            self.recv_from_server = get_zmq_socket(
+                self._context, zmq.SocketType.PULL, self.client_recv_port, True
+            )
+            self.recv_from_server.setsockopt(zmq.RCVTIMEO, self._rpc_timeout_ms)
+            self.recv_from_server.setsockopt(zmq.LINGER, 0)
+            self._receiver = _RPCReceiver(self.recv_from_server)
+        except Exception:
+            self.close()
+            raise
+
         self.dp_client_id = dp_client_id
         self.server_recv_port = server_recv_port
         self.model_config = model_config
 
-        self._task_id_range = (self.dp_client_id * 10000000, (self.dp_client_id + 1) * 10000000)
-        self._task_id_counter = self._task_id_range[0]
+        self._registration = (0, "")
+        self._task_id_counter = 0
         self._task_id_lock = Lock()
-        self._rpc_lock = Lock()
         flexkv_logger.info(f"KVDPClient Initialized! [DP Client ID]: {self.dp_client_id}")
+
+    def close(self) -> None:
+        """Close ZMQ sockets, terminate owned context, and unlink IPC file."""
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
+        receiver = getattr(self, "_receiver", None)
+        if receiver is not None:
+            receiver.close()
+        elif self.recv_from_server is not None:
+            self.recv_from_server.close(linger=0)
+        self.recv_from_server = None
+        with self._send_lock:
+            if self.send_to_server is not None:
+                self.send_to_server.close(linger=0)
+                self.send_to_server = None
+        ctx = getattr(self, "_context", None)
+        if ctx is not None and getattr(self, "_owns_context", False):
+            with suppress(Exception):
+                ctx.destroy(linger=0)
+            self._context = None
+        ipc_path = getattr(self, "_client_recv_path", None)
+        if ipc_path:
+            with suppress(FileNotFoundError, OSError):
+                os.unlink(ipc_path)
+            self._client_recv_path = None
+
+    def __del__(self) -> None:
+        if getattr(self, "_owns_context", False):
+            self.close()
+
+    @property
+    def _client_generation(self) -> int:
+        return self._registration[0]
+
+    @property
+    def _server_instance_id(self) -> str:
+        return self._registration[1]
+
+    def _send_rpc(self, req, op_name: str = "RPC", *, timeout_ms: Optional[int] = None) -> None:
+        timeout_ms = self._rpc_timeout_ms if timeout_ms is None else timeout_ms
+        deadline = time.monotonic() + timeout_ms / 1000 if timeout_ms >= 0 else None
+        timeout_error = f"KVDPClient {self.dp_client_id}: {op_name} send timed out after {timeout_ms} ms"
+        if not self._send_lock.acquire(timeout=timeout_ms / 1000 if deadline is not None else -1):
+            raise TimeoutError(timeout_error)
+        try:
+            if self._closed:
+                raise RuntimeError("FlexKV DP client is closed")
+            req.client_generation, req.server_instance_id = self._registration
+            sock = self.send_to_server
+            try:
+                sock.send_pyobj(req, flags=zmq.DONTWAIT)
+                return
+            except zmq.Again:
+                pass
+
+            while not self._closed:
+                remaining = 100 if deadline is None else int((deadline - time.monotonic()) * 1000)
+                if remaining <= 0:
+                    raise TimeoutError(timeout_error)
+                if sock.poll(min(remaining, 100), zmq.POLLOUT):
+                    try:
+                        sock.send_pyobj(req, flags=zmq.DONTWAIT)
+                        return
+                    except zmq.Again:
+                        continue
+            raise RuntimeError("FlexKV DP client is closed")
+        finally:
+            self._send_lock.release()
+
+    def _call_rpc(self, req, op_name: str, timeout_ms: Optional[int] = None):
+        req.rpc_id = next(_RPC_IDS)
+        receiver = self._receiver
+        future = receiver.expect(req.rpc_id)
+        try:
+            self._send_rpc(req, op_name, timeout_ms=timeout_ms)
+            effective = self._rpc_timeout_ms if timeout_ms is None else timeout_ms
+            try:
+                return future.result(timeout=None if effective < 0 else effective / 1000)
+            except TimeoutError as exc:
+                raise TimeoutError(
+                    f"KVDPClient {self.dp_client_id}: {op_name} recv timed out after {effective} ms"
+                ) from exc
+        except BaseException:
+            receiver.forget(req.rpc_id)
+            raise
 
     def prefetch_control(self, action, **payload):
         """Isolated control RPC; a legacy wait never owns this reply socket.
@@ -80,10 +278,17 @@ class KVDPClient:
         send = get_zmq_socket(context, zmq.SocketType.PUSH, self.server_recv_port, False)
         try:
             send.setsockopt(zmq.SNDTIMEO, 1000)
-            send.send_pyobj(PrefetchControlRequest(self.dp_client_id, reply_port, action, payload))
+            generation, instance_id = self._registration
+            req = PrefetchControlRequest(
+                self.dp_client_id, reply_port, action, payload,
+                rpc_id=next(_RPC_IDS), client_generation=generation, server_instance_id=instance_id,
+            )
+            send.send_pyobj(req)
             if not reply.poll(30000):
                 raise TimeoutError("prefetch control RPC timed out; submission outcome may be unknown")
             response = reply.recv_pyobj()
+            if getattr(response, "rpc_id", None) != req.rpc_id:
+                raise RuntimeError("unexpected prefetch control RPC response ID")
             if response.error:
                 raise RuntimeError(response.error)
             return response.result
@@ -95,16 +300,19 @@ class KVDPClient:
 
     def _get_task_id(self) -> int:
         with self._task_id_lock:
-            old_value = self._task_id_counter
+            generation, _ = self._registration
+            if not generation:
+                raise RuntimeError("DP client has not registered")
+            if self._task_id_counter >= 1 << DP_TASK_SEQUENCE_BITS:
+                raise OverflowError("DP client task ID sequence exhausted")
+            task_id = (generation << DP_TASK_SEQUENCE_BITS) | self._task_id_counter
             self._task_id_counter += 1
-            if self._task_id_counter >= self._task_id_range[1]:
-                self._task_id_counter = self._task_id_range[0]
-            return old_value
+            return task_id
 
     def start_server_and_register(self) -> None:
-        #start server and register
+        # start server and register
         req = StartRequest(self.dp_client_id)
-        self.send_to_server.send_pyobj(req)
+        self._send_rpc(req, "start")
         self.register_to_server(self.model_config, self.client_recv_port)
 
     def register_to_server(
@@ -117,15 +325,28 @@ class KVDPClient:
             model_config=model_config,
             client_recv_port=client_recv_port,
         )
-        self.send_to_server.send_pyobj(register_req)
-        flexkv_logger.info(f"DP client {self.dp_client_id} registered to server request sent!")
+        with self._registration_lock:
+            response = self._call_rpc(register_req, "register")
+            if response.error_msg:
+                raise RuntimeError(f"DP client registration failed: {response.error_msg}")
+            if (not isinstance(response, RegisterDPClientResponse)
+                    or response.client_generation <= 0 or not response.server_instance_id):
+                raise RuntimeError("missing DP client registration identity")
+            registration = (response.client_generation, response.server_instance_id)
+            with self._task_id_lock:
+                if registration != self._registration:
+                    self._registration = registration
+                    self._task_id_counter = 0
+                    self._cpu_prefix_probe_supported = None
+        flexkv_logger.info(f"DP client {self.dp_client_id} registered to server")
 
     def is_ready(
         self,
     ) -> bool:
         req = IsReadyRequest(self.dp_client_id)
-        self.send_to_server.send_pyobj(req)
-        response: Response = self.recv_from_server.recv_pyobj()
+        response: Response = self._call_rpc(req, "is_ready")
+        if response.error_msg:
+            raise RuntimeError(f"flexkv is_ready failed on server: {response.error_msg}")
         return response.is_ready
 
     def reset(self) -> None:
@@ -137,8 +358,7 @@ class KVDPClient:
         global to the server process.
         """
         req = ResetRequest(self.dp_client_id)
-        self.send_to_server.send_pyobj(req)
-        response: Response = self.recv_from_server.recv_pyobj()
+        response: Response = self._call_rpc(req, "reset")
         if response.error_msg:
             raise RuntimeError(f"flexkv reset failed on server: {response.error_msg}")
 
@@ -157,7 +377,7 @@ class KVDPClient:
             task_id=self._get_task_id(),
             namespace=namespace,
         )
-        self.send_to_server.send_pyobj(req)
+        self._send_rpc(req, "put_async")
         return req.task_id
 
     def put_match(
@@ -176,13 +396,11 @@ class KVDPClient:
             namespace=namespace,
             skip_empty=skip_empty,
         )
-        self.send_to_server.send_pyobj(req)
-        response: Response = self.recv_from_server.recv_pyobj()
-        if response.error_msg is None:
-            return response.task_id, response.mask
-        else:
+        response: Response = self._call_rpc(req, "put_match")
+        if response.error_msg is not None:
             flexkv_logger.error(f"put_match failed, error_msg: {response.error_msg}")
-            return None
+            raise RuntimeError(f"put_match failed on server: {response.error_msg}")
+        return response.task_id, response.mask
 
     def prefetch_async(
         self,
@@ -197,7 +415,7 @@ class KVDPClient:
             namespace=namespace,
             swa_aware=swa_aware,
         )
-        self.send_to_server.send_pyobj(req)
+        self._send_rpc(req, "prefetch_async")
         return req.task_id
 
     def get_async(
@@ -215,7 +433,7 @@ class KVDPClient:
             task_id=self._get_task_id(),
             namespace=namespace,
         )
-        self.send_to_server.send_pyobj(req)
+        self._send_rpc(req, "get_async")
         return req.task_id
 
     def get_match(
@@ -235,13 +453,11 @@ class KVDPClient:
             namespace=namespace,
             swa_aware=swa_aware,
         )
-        self.send_to_server.send_pyobj(req)
-        response: Response = self.recv_from_server.recv_pyobj()
-        if response.error_msg is None:
-            return req.task_id, response.mask
-        else:
+        response: Response = self._call_rpc(req, "get_match")
+        if response.error_msg is not None:
             flexkv_logger.error(f"get_match failed, error_msg: {response.error_msg}")
-            return None
+            raise RuntimeError(f"get_match failed on server: {response.error_msg}")
+        return req.task_id, response.mask
 
     def launch_tasks(
         self,
@@ -252,29 +468,28 @@ class KVDPClient:
         counter_id: int = 0,
         swa_slot_mappings: Optional[List[Optional[np.ndarray]]] = None,
     ) -> List[int]:
-        with self._rpc_lock:
-            batch_id = -1
-            if as_batch:
-                batch_id = self._get_task_id()
-            req = LaunchTaskRequest(
-                dp_client_id=self.dp_client_id,
-                task_ids=task_ids,
-                slot_mappings=slot_mappings,
-                swa_slot_mappings=swa_slot_mappings,
-                as_batch=as_batch,
-                batch_id=batch_id,
-                layerwise_transfer=layerwise_transfer,
-                counter_id=counter_id,
-            )
-            self.send_to_server.send_pyobj(req)
-            return [batch_id] if as_batch else task_ids
+        batch_id = -1
+        if as_batch:
+            batch_id = self._get_task_id()
+        req = LaunchTaskRequest(
+            dp_client_id=self.dp_client_id,
+            task_ids=task_ids,
+            slot_mappings=slot_mappings,
+            swa_slot_mappings=swa_slot_mappings,
+            as_batch=as_batch,
+            batch_id=batch_id,
+            layerwise_transfer=layerwise_transfer,
+            counter_id=counter_id,
+        )
+        self._send_rpc(req, "launch_tasks")
+        return [batch_id] if as_batch else task_ids
 
     def cancel_tasks(
         self,
         task_ids: List[int],
     ) -> None:
         req = CancelTaskRequest(self.dp_client_id, task_ids)
-        self.send_to_server.send_pyobj(req)
+        self._send_rpc(req, "cancel_tasks")
 
     def wait(
         self,
@@ -283,16 +498,26 @@ class KVDPClient:
         completely: bool = False,
     ) -> Optional[Dict[int, KVResponse]]:
         req = WaitRequest(self.dp_client_id, wait_task_ids, wait_timeout, completely)
-        self.send_to_server.send_pyobj(req)
-        response: Response = self.recv_from_server.recv_pyobj()
+        base_timeout_ms = getattr(self, "_rpc_timeout_ms", 30000)
+        effective_timeout_ms: Optional[int] = None
+        if base_timeout_ms > 0 and wait_timeout is not None:
+            caller_ms = int(max(0.0, float(wait_timeout)) * 1000)
+            if caller_ms >= base_timeout_ms:
+                effective_timeout_ms = caller_ms + min(base_timeout_ms, 5000)
+        response: Response = self._call_rpc(req, "wait", timeout_ms=effective_timeout_ms)
         if response.status is not None:
             for k, v in response.status.items():
                 if v.status != KVResponseStatus.SUCCESS:
                     flexkv_logger.error(f"wait task {k} failed: {v.status}")
             return response.status
-        else:
-            flexkv_logger.error(f"wait tasks: {wait_task_ids} in dp_client_id={self.dp_client_id} failed.")
-            return None
+        if response.error_msg is not None:
+            flexkv_logger.error(
+                f"wait tasks: {wait_task_ids} in dp_client_id={self.dp_client_id} "
+                f"failed on server: {response.error_msg}"
+            )
+            raise RuntimeError(f"wait failed on server: {response.error_msg}")
+        flexkv_logger.error(f"wait tasks: {wait_task_ids} in dp_client_id={self.dp_client_id} failed.")
+        return None
 
     def try_wait(
         self,
@@ -300,49 +525,66 @@ class KVDPClient:
     ) -> Optional[Dict[int, KVResponse]]:
         req = TryWaitRequest(self.dp_client_id, try_wait_task_ids)
 
-        with self._rpc_lock:
-            self.send_to_server.send_pyobj(req)
-            response: Response = self.recv_from_server.recv_pyobj()
+        response: Response = self._call_rpc(req, "try_wait")
         if response.status is not None:
             for k, v in response.status.items():
                 if v.status != KVResponseStatus.SUCCESS:
                     flexkv_logger.error(f"try_wait task {k} failed: {v.status}")
             return response.status
-        else:
-            flexkv_logger.error(f"try_wait tasks: {try_wait_task_ids} in dp_client_id={self.dp_client_id} failed.")
-            return None
+        if response.error_msg is not None:
+            flexkv_logger.error(
+                f"try_wait tasks: {try_wait_task_ids} in dp_client_id={self.dp_client_id} "
+                f"failed on server: {response.error_msg}"
+            )
+            raise RuntimeError(f"try_wait failed on server: {response.error_msg}")
+        flexkv_logger.error(f"try_wait tasks: {try_wait_task_ids} in dp_client_id={self.dp_client_id} failed.")
+        return None
 
     def shutdown(self) -> None:
         req = ShutdownRequest(self.dp_client_id)
-        self.send_to_server.send_pyobj(req)
+        self._send_rpc(req, "shutdown", timeout_ms=_SHUTDOWN_RPC_TIMEOUT_MS)
 
     def unregister(self) -> None:
         """Detach this client without stopping the shared KVServer."""
         req = UnregisterDPClientRequest(self.dp_client_id)
-        self.send_to_server.send_pyobj(req)
+        if not self._registration_lock.acquire(timeout=_SHUTDOWN_RPC_TIMEOUT_MS / 1000):
+            raise TimeoutError("FlexKV DP client unregister timed out waiting for registration")
+        try:
+            if not self._client_generation:
+                return
+            response = self._call_rpc(req, "unregister", timeout_ms=_SHUTDOWN_RPC_TIMEOUT_MS)
+            if response.error_msg:
+                raise RuntimeError(f"FlexKV DP client unregister failed: {response.error_msg}")
+            with self._task_id_lock:
+                self._registration = (0, "")
+        finally:
+            self._registration_lock.release()
 
     def peek_cpu_prefix_batch(self, specs):
         if not specs:
             return [], []
-        with self._rpc_lock:
-            supported = getattr(self, "_cpu_prefix_probe_supported", None)
-            if supported is None:
-                # Use the existing isolated control envelope first. Older
-                # servers reject its unknown action with an ordinary response,
-                # rather than receiving a request class they cannot unpickle.
-                try:
-                    caps = self.prefetch_control("cpu_prefix_probe_capabilities")
-                    supported = (isinstance(caps, dict)
-                                 and caps.get("protocol_version") == 1
-                                 and caps.get("supported") is True)
-                except (RuntimeError, TimeoutError):
-                    supported = False
-                self._cpu_prefix_probe_supported = supported
-            if not supported:
-                raise NotImplementedError("server does not support local no-pin CPU probes")
-            self.send_to_server.send_pyobj(CpuPrefixProbeRequest(self.dp_client_id, specs))
-            response = self.recv_from_server.recv_pyobj()
+        supported = getattr(self, "_cpu_prefix_probe_supported", None)
+        if supported is None:
+            # Use the existing isolated control envelope first. Older
+            # servers reject its unknown action with an ordinary response,
+            # rather than receiving a request class they cannot unpickle.
+            try:
+                caps = self.prefetch_control("cpu_prefix_probe_capabilities")
+                supported = (isinstance(caps, dict)
+                             and caps.get("protocol_version") == 1
+                             and caps.get("supported") is True)
+            except (RuntimeError, TimeoutError):
+                supported = False
+            self._cpu_prefix_probe_supported = supported
+        if not supported:
+            raise NotImplementedError("server does not support local no-pin CPU probes")
+        response = self._call_rpc(
+            CpuPrefixProbeRequest(self.dp_client_id, specs), "peek_cpu_prefix_batch",
+        )
         if not isinstance(response, CpuPrefixProbeResponse):
+            err = getattr(response, "error_msg", None)
+            if err:
+                raise RuntimeError(f"CPU probe failed on server: {err}")
             raise RuntimeError("unexpected CPU probe response")
         if response.error_msg is not None:
             raise RuntimeError(response.error_msg)
@@ -391,16 +633,15 @@ class KVTPClient:
             f"dp_client_id={dp_client_id}, pp_rank={pp_rank}, "
             f"intra_client_id={intra_client_id})")
 
-    def set_slot_mapping(self, task_id: int, slot_mapping: np.ndarray) -> None:
-        """Send set_slot_mapping message to TransferManagerOnRemote via existing ZMQ channel.
-
-        Reuses the same PUSH socket (send_to_server) that connects to
-        TransferManagerOnRemote's command_socket — no separate IPC socket needed.
-        """
+    def set_slot_mapping(
+        self, task_id: int, slot_mapping: np.ndarray | None, swa_slot_mapping: np.ndarray | None = None,
+    ) -> None:
+        """Send a task's local FULL and SWA mappings over the GPU-registration socket."""
         message = {
             'type': 'set_slot_mapping',
             'task_id': task_id,
             'slot_mapping': slot_mapping,
+            'swa_slot_mapping': swa_slot_mapping,
         }
         try:
             self.send_to_server.send_pyobj(message, flags=zmq.NOBLOCK)
@@ -417,6 +658,10 @@ class KVTPClient:
                 f"KVTPClient {self.device_id}: set_slot_mapping sent (blocking retry) "
                 f"for task_id={task_id}"
             )
+
+    def clear_slot_mapping(self, task_id: int) -> None:
+        """Discard an unpaired mapping over the same ordered scheduler socket."""
+        self.set_slot_mapping(task_id, None)
 
     def suspend_gpu_mappings(self) -> int:
         self.gpu_control_socket.send_pyobj({

@@ -96,6 +96,25 @@ def test_concurrent_clients_initialize_one_store(sdk, config, query_only):
     sdk.setup.assert_called_once()
 
 
+
+def test_read_only_store_setup_does_not_gate_on_http_or_write_warmup(sdk, config):
+    mc.MooncakeStoreClient.check_server.side_effect = RuntimeError("metrics unavailable")
+    mc.MooncakeStoreClient.warm_up.side_effect = RuntimeError("PUT unavailable")
+    reader = mc.MooncakeStoreClient(config, read_only=True)
+
+    assert reader.batch_exists_impl(["existing"]) == [1]
+    assert sdk.setup.call_args.args[4] == "rdma"
+    mc.MooncakeStoreClient.check_server.assert_not_called()
+    mc.MooncakeStoreClient.warm_up.assert_not_called()
+
+    mc.MooncakeStoreClient.check_server.side_effect = None
+    with pytest.raises(RuntimeError, match="PUT unavailable"):
+        mc.MooncakeStoreClient(config)
+    mc.MooncakeStoreClient.check_server.assert_called_once()
+    mc.MooncakeStoreClient.warm_up.assert_called_once()
+    assert reader.batch_exists_impl(["existing"]) == [1]
+
+
 @pytest.mark.parametrize("mismatch", [
     None, {"protocol": "tcp"}, {"device_name": "mlx5_2"},
     {"local_hostname": "host2"}, {"global_segment_size": 0}, {"metadata_server": "other"},
@@ -387,6 +406,35 @@ def test_lane_closed_before_first_submission_stays_closed():
     assert mc.run_client_bounded_metadata_rpc(owner, rpc, timeout_s=5) == (False, None)
     rpc.assert_not_called()
     assert owner._bounded_rpc_lane.thread is None
+
+
+@pytest.mark.parametrize("same_owner", [False, True])
+def test_lane_allocation_allows_reentrant_l2_shutdown(monkeypatch, same_owner):
+    engine = object.__new__(kvtask.KVTaskEngine)
+    closing_owner = engine._store_lookup_rpc_lane = SimpleNamespace()
+    owner = closing_owner if same_owner else SimpleNamespace()
+    new_lane = mc._ClientMetadataRPCLane
+    shutdown_started = False
+
+    def allocate():
+        nonlocal shutdown_started
+        # GC can run KVTaskEngine.__del__ while allocating the lane. Fail
+        # before reentering the old lock so a regression cannot hang pytest.
+        assert not mc._METADATA_LANE_INIT_LOCK.locked()
+        if not shutdown_started:
+            shutdown_started = True
+            engine.__del__()
+        return new_lane()
+
+    monkeypatch.setattr(mc, "_ClientMetadataRPCLane", allocate)
+    try:
+        result = mc.run_client_bounded_metadata_rpc(owner, lambda: 42, timeout_s=1)
+        assert result == ((False, None) if same_owner else (True, 42))
+        assert closing_owner._bounded_rpc_lane.closing
+    finally:
+        monkeypatch.setattr(mc, "_ClientMetadataRPCLane", new_lane)
+        del engine._store_lookup_rpc_lane
+        mc.close_client_bounded_metadata_rpc(owner)
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")

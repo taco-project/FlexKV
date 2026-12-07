@@ -2,13 +2,22 @@ import ctypes
 from copy import copy
 from dataclasses import dataclass, field
 from enum import Enum, auto
+from functools import lru_cache
 from threading import Lock
 from typing import Any, List, NewType, Optional
 
 import numpy as np
 import torch
 
-from flexkv.common.hash_utils import HashType, Hasher, gen_hashes, get_hash_size
+from flexkv.common.hash_utils import (
+    HashType,
+    Hasher,
+    gen_hashes,
+    gen_hashes_chained,
+    get_hash_size,
+    hash_row_to_hex,
+    hash_row_to_int,
+)
 
 
 def as_immutable_int64_tokens(token_ids: Any) -> np.ndarray:
@@ -29,13 +38,28 @@ def as_immutable_int64_tokens(token_ids: Any) -> np.ndarray:
 def _get_namespace_hash_key(namespace: Optional[List[str]]) -> Optional[np.ndarray]:
     if not namespace or len(namespace) == 0:
         return None
-    
+
     # Use null character as delimiter to prevent ambiguity
-    # e.g. ["a:b", "c"] → "a:b\x00c" != ["a", "b:c"] → "a\x00b:c"
+    # e.g. ["a:b", "c"] -> "a:b\x00c" != ["a", "b:c"] -> "a\x00b:c"
     namespace_key = "\x00".join(namespace)
-    namespace_bytes = namespace_key.encode('utf-8')
+    namespace_bytes = namespace_key.encode("utf-8")
     namespace_array = np.frombuffer(namespace_bytes, dtype=np.uint8).astype(np.int64)
     return namespace_array
+
+
+@lru_cache(maxsize=64)
+def _namespace_seed_hash(namespace_tuple: tuple[str, ...]) -> Optional[np.ndarray]:
+    if not namespace_tuple:
+        return None
+    ns_key = _get_namespace_hash_key(list(namespace_tuple))
+    if ns_key is None:
+        return None
+    hasher = Hasher()
+    hasher.update(ns_key)
+    digest = int(hasher.digest())
+    arr = np.array([digest & ((1 << 64) - 1), (digest >> 64) & ((1 << 64) - 1)], dtype=np.uint64)
+    arr.setflags(write=False)
+    return arr
 
 
 def hash_token(token_ids: np.ndarray, namespace: Optional[List[str]]) -> HashType:
@@ -52,11 +76,19 @@ def hash_token(token_ids: np.ndarray, namespace: Optional[List[str]]) -> HashTyp
     return HashType(hasher.digest())
 
 
-def format_block_hash(value: Optional[int]) -> str:
-    """Format signed or unsigned 64-bit hashes as fixed-width hex."""
+def format_block_hash(value: Any) -> str:
+    """Format 128-bit (or 64-bit) hashes as fixed-width hex."""
     if value is None:
         return "-"
-    return f"0x{int(value) & ((1 << 64) - 1):016x}"
+    if isinstance(value, torch.Tensor):
+        value = value.detach().cpu().numpy()
+    if isinstance(value, np.ndarray):
+        return f"0x{hash_row_to_hex(value)}"
+    if isinstance(value, (list, tuple)) and len(value) == 2:
+        lo = int(value[0]) & ((1 << 64) - 1)
+        hi = int(value[1]) & ((1 << 64) - 1)
+        return f"0x{hi:016x}{lo:016x}"
+    return f"0x{int(value) & ((1 << 128) - 1):032x}"
 
 
 @dataclass
@@ -66,25 +98,77 @@ class SequenceMeta:
 
     tokens_per_block: int
 
-    block_hashes: np.ndarray = field(default_factory=lambda: np.array([], dtype=np.int64))
+    block_hashes: np.ndarray = field(
+        default_factory=lambda: np.empty((0, 2), dtype=np.uint64)
+    )
 
     _has_hashes: bool = False
 
     namespace_id: Optional[int] = None
 
-    def __init__(self, token_ids: np.ndarray, tokens_per_block: int, namespace: Optional[List[str]] = None):
+    def __init__(
+        self,
+        token_ids: np.ndarray,
+        tokens_per_block: int,
+        namespace: Optional[List[str]] = None,
+        *,
+        precomputed_hashes: Optional[np.ndarray] = None,
+    ):
         assert token_ids.ndim == 1
         assert tokens_per_block > 0
-        
+
         self.token_ids = token_ids
         self.tokens_per_block = tokens_per_block
         self.namespace_id = None
-        self.block_hashes = np.array([], dtype=np.int64)
+        self.block_hashes = np.empty((0, 2), dtype=np.uint64)
         self._has_hashes = False
 
         self._namespace = namespace
 
-        self.gen_hashes()
+        if precomputed_hashes is not None:
+            self._set_precomputed_hashes(precomputed_hashes)
+        else:
+            self.gen_hashes()
+
+    def _set_precomputed_hashes(self, block_hashes: np.ndarray) -> None:
+        arr = np.ascontiguousarray(block_hashes, dtype=np.uint64)
+        assert arr.ndim == 2 and arr.shape == (self.num_blocks, 2)
+        self.block_hashes = arr
+        self._block_hashes_i64 = torch.from_numpy(self.block_hashes.view(np.int64))
+        self._has_hashes = True
+
+    @classmethod
+    def extend_from_prefix(
+        cls,
+        token_ids: np.ndarray,
+        tokens_per_block: int,
+        namespace: Optional[List[str]],
+        prefix_hashes: np.ndarray,
+    ) -> "SequenceMeta":
+        """Reuse cached prefix hashes and only delta-hash the remaining blocks."""
+        num_blocks = len(token_ids) // tokens_per_block
+        prefix_blocks = min(len(prefix_hashes), num_blocks)
+        if prefix_blocks == 0:
+            return cls(token_ids, tokens_per_block, namespace)
+        if prefix_blocks == num_blocks:
+            return cls(
+                token_ids,
+                tokens_per_block,
+                namespace,
+                precomputed_hashes=prefix_hashes[:num_blocks],
+            )
+        anchor = prefix_hashes[prefix_blocks - 1]
+        suffix_tokens = token_ids[prefix_blocks * tokens_per_block : num_blocks * tokens_per_block]
+        suffix_hashes = gen_hashes_chained(suffix_tokens, tokens_per_block, anchor)
+        combined = np.empty((num_blocks, 2), dtype=np.uint64)
+        combined[:prefix_blocks] = prefix_hashes[:prefix_blocks]
+        combined[prefix_blocks:] = suffix_hashes
+        return cls(
+            token_ids,
+            tokens_per_block,
+            namespace,
+            precomputed_hashes=combined,
+        )
 
     @property
     def num_blocks(self) -> int:
@@ -111,7 +195,7 @@ class SequenceMeta:
         if block_id >= self.num_blocks:
             return None
         assert self._has_hashes, "Hashes should be generated during initialization"
-        return HashType(int(self.block_hashes[block_id].item()))
+        return HashType(hash_row_to_int(self.block_hashes[block_id]))
 
     def gen_hashes(self) -> None:
         if self._has_hashes:
@@ -119,18 +203,17 @@ class SequenceMeta:
         assert self.token_ids.ndim == 1
 
         hasher = self._create_initialized_hasher()
-
         self.block_hashes = gen_hashes(self.token_ids, self.tokens_per_block, hasher)
 
-        assert self.block_hashes.ndim == 1
-        assert self.block_hashes.size == self.num_blocks
-        assert self.block_hashes.itemsize == get_hash_size()
+        assert self.block_hashes.ndim == 2
+        assert self.block_hashes.shape == (self.num_blocks, 2)
+        assert self.block_hashes.nbytes == self.num_blocks * get_hash_size()
         self._block_hashes_i64 = torch.from_numpy(self.block_hashes.view(np.int64))
         self._has_hashes = True
 
     def block_hashes_i64(self) -> torch.Tensor:
         tensor = getattr(self, "_block_hashes_i64", None)
-        if tensor is None or tensor.numel() != self.block_hashes.size:
+        if tensor is None or tensor.shape[0] != self.block_hashes.shape[0]:
             self.gen_hashes()
             tensor = torch.from_numpy(self.block_hashes.view(np.int64))
             self._block_hashes_i64 = tensor
@@ -163,11 +246,28 @@ def _same_token_prefix(stored, tokens, end):
 class PreparedPrefix:
     """One immutable token key shared by the L2 owner and the L3 query worker."""
 
-    def __init__(self, token_ids, tokens_per_block, namespace, *, cache_remote=False):
+    def __init__(
+        self,
+        token_ids,
+        tokens_per_block,
+        namespace,
+        *,
+        cache_remote=False,
+        precomputed_hashes: Optional[np.ndarray] = None,
+    ):
         self.tokens = as_immutable_int64_tokens(token_ids)
         self.tokens_per_block = tokens_per_block
         self.namespace = tuple(namespace or ())
-        self._sequence = None
+        self._sequence = (
+            SequenceMeta(
+                self.tokens,
+                self.tokens_per_block,
+                list(self.namespace) if self.namespace else None,
+                precomputed_hashes=precomputed_hashes,
+            )
+            if precomputed_hashes is not None
+            else None
+        )
         self._hash_lock = Lock()
         # Immutable successful metadata from a complete speculative pass.
         self.cache_remote = cache_remote

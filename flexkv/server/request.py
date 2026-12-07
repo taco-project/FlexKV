@@ -11,9 +11,21 @@ from flexkv.common.request import KVResponseStatus
 
 RegistrationKey = Tuple[int, int]
 
+# Task IDs remain signed int64 for callers that exchange them as tensors.
+# The server assigns generations globally, so the upper bits also distinguish DP clients.
+DP_TASK_SEQUENCE_BITS = 32
+MAX_DP_CLIENT_GENERATION = (1 << (63 - DP_TASK_SEQUENCE_BITS)) - 1
+
+
+@dataclass(kw_only=True)
+class DPRequest:
+    rpc_id: int = 0
+    client_generation: int = 0
+    server_instance_id: str = ""
+
 
 @dataclass
-class PrefetchControlRequest:
+class PrefetchControlRequest(DPRequest):
     dp_client_id: int
     reply_port: str
     action: str
@@ -25,13 +37,23 @@ class PrefetchControlRequest:
 class PrefetchControlResponse:
     result: object = None
     error: Optional[str] = None
+    rpc_id: int = 0
 
 
 @dataclass
-class RegisterDPClientRequest:
+class RegisterDPClientRequest(DPRequest):
     dp_client_id: int
     model_config: ModelConfig
     client_recv_port: str
+
+
+@dataclass
+class RegisterDPClientResponse:
+    dp_client_id: int
+    client_generation: int
+    server_instance_id: str
+    rpc_id: int = 0
+    error_msg: Optional[str] = None
 
 
 @dataclass
@@ -64,22 +86,12 @@ class RegisterTPClientRequest:
 
 
 @dataclass
-class IsReadyRequest:
+class IsReadyRequest(DPRequest):
     dp_client_id: int
 
 
 @dataclass
-class PutRequest:
-    dp_client_id: int
-    token_ids: np.ndarray
-    slot_mapping: np.ndarray
-    token_mask: Optional[np.ndarray]
-    task_id: int = -1
-    namespace: Optional[List[str]] = None
-
-
-@dataclass
-class GetRequest:
+class PutRequest(DPRequest):
     dp_client_id: int
     token_ids: np.ndarray
     slot_mapping: np.ndarray
@@ -89,7 +101,17 @@ class GetRequest:
 
 
 @dataclass
-class PrefetchRequest:
+class GetRequest(DPRequest):
+    dp_client_id: int
+    token_ids: np.ndarray
+    slot_mapping: np.ndarray
+    token_mask: Optional[np.ndarray]
+    task_id: int = -1
+    namespace: Optional[List[str]] = None
+
+
+@dataclass
+class PrefetchRequest(DPRequest):
     dp_client_id: int
     token_ids: np.ndarray
     task_id: int = -1
@@ -99,7 +121,7 @@ class PrefetchRequest:
 
 
 @dataclass
-class PutMatchRequest:
+class PutMatchRequest(DPRequest):
     dp_client_id: int
     token_ids: np.ndarray
     token_mask: Optional[np.ndarray]
@@ -109,7 +131,7 @@ class PutMatchRequest:
 
 
 @dataclass
-class GetMatchRequest:
+class GetMatchRequest(DPRequest):
     dp_client_id: int
     token_ids: np.ndarray
     token_mask: Optional[np.ndarray]
@@ -123,7 +145,7 @@ class GetMatchRequest:
 
 
 @dataclass
-class LaunchTaskRequest:
+class LaunchTaskRequest(DPRequest):
     dp_client_id: int
     task_ids: List[int]
     slot_mappings: List[np.ndarray]
@@ -135,13 +157,13 @@ class LaunchTaskRequest:
 
 
 @dataclass
-class CancelTaskRequest:
+class CancelTaskRequest(DPRequest):
     dp_client_id: int
     task_ids: List[int]
 
 
 @dataclass
-class WaitRequest:
+class WaitRequest(DPRequest):
     dp_client_id: int
     wait_task_ids: List[int]
     wait_timeout: float = 20.0
@@ -150,7 +172,7 @@ class WaitRequest:
 
 # Used for async put/get
 @dataclass
-class TryWaitRequest:
+class TryWaitRequest(DPRequest):
     dp_client_id: int
     try_wait_task_ids: List[int]
 
@@ -163,6 +185,7 @@ class Response:
     status: Optional[Dict[int, KVResponseStatus]] = None
     is_ready: bool = False
     error_msg: Optional[str] = None
+    rpc_id: int = 0
 
     @property
     def success(self) -> bool:
@@ -171,27 +194,27 @@ class Response:
 
 
 @dataclass
-class StartRequest:
+class StartRequest(DPRequest):
     dp_client_id: int
 
 
 @dataclass
-class ShutdownRequest:
+class ShutdownRequest(DPRequest):
     dp_client_id: int
 
 
 @dataclass
-class UnregisterDPClientRequest:
+class UnregisterDPClientRequest(DPRequest):
     dp_client_id: int
 
 
 @dataclass
-class ResetRequest:
+class ResetRequest(DPRequest):
     dp_client_id: int
 
 
 @dataclass
-class CheckRunningRequest:
+class CheckRunningRequest(DPRequest):
     dp_client_id: int
 
 
@@ -206,7 +229,7 @@ class CpuPrefixProbeSpec:
 
 
 @dataclass
-class CpuPrefixProbeRequest:
+class CpuPrefixProbeRequest(DPRequest):
     dp_client_id: int
     specs: List[CpuPrefixProbeSpec]
     protocol_version: int = 1
@@ -218,3 +241,4 @@ class CpuPrefixProbeResponse:
     hits: List[Optional[int]] = field(default_factory=list)
     errors: List[Optional[str]] = field(default_factory=list)
     error_msg: Optional[str] = None
+    rpc_id: int = 0

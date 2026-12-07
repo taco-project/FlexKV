@@ -21,6 +21,10 @@ def on_runtime(method=None, *, inline=False):
             runtime = getattr(self, "_runtime", None)
             if runtime is not None and not runtime.is_owner:
                 return runtime.call(fn, self, *args, **kwargs)
+            if runtime is None:
+                reap = getattr(self, "_reap_unlaunched_tasks", None)
+                if reap is not None:
+                    reap()
             return fn(self, *args, **kwargs)
 
         return call

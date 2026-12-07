@@ -101,7 +101,7 @@ def test_rollback_is_noop_on_ready_node(tier_engine):
     assert tier_engine.index.total_ready_blocks() == 4
 
 
-def test_rollback_is_noop_while_node_is_locked(tier_engine):
+def test_rollback_defers_reclamation_until_node_unlocks(tier_engine):
     blocks = tier_engine.take(4)
     node = tier_engine.insert(_seq(_tokens(4, seed=3)), blocks, is_ready=False)
     tier_engine.lock_node(node)
@@ -110,26 +110,22 @@ def test_rollback_is_noop_while_node_is_locked(tier_engine):
     assert tier_engine.index.total_unready_blocks() == 4
 
     tier_engine.unlock(node)
-    assert tier_engine.rollback_unready_insert(node) == 4
     assert tier_engine.index.total_unready_blocks() == 0
+    assert tier_engine.mempool.num_used_blocks == 0
 
 
-def test_rollback_is_noop_when_node_gained_children(tier_engine):
-    """The raced case: another request inserted below the unready node in the
-    create-to-cancel window. The node is no longer a leaf, so rollback must
-    leave it alone rather than detach blocks a descendant depends on."""
+def test_rollback_waits_until_descendant_is_unlocked(tier_engine):
     toks = _tokens(4, seed=4)
-    blocks = tier_engine.take(4)
-    node = tier_engine.insert(_seq(toks), blocks, is_ready=False)
-
+    node = tier_engine.insert(_seq(toks), tier_engine.take(4), is_ready=False)
     longer = np.concatenate([toks, _tokens(2, seed=5)])
-    blocks2 = tier_engine.take(2)
-    child = tier_engine.insert(_seq(longer), blocks2, is_ready=True)
-    assert child is not None
+    child = tier_engine.insert(_seq(longer), tier_engine.take(2), is_ready=True)
+    tier_engine.lock_node(child)
 
     free_before = tier_engine.mempool.num_free_blocks
     assert tier_engine.rollback_unready_insert(node) == 0
     assert tier_engine.mempool.num_free_blocks == free_before
+    tier_engine.unlock(child)
+    assert tier_engine.mempool.num_free_blocks == free_before + 6
 
 
 # --------------------------------------------------------------------------
@@ -332,47 +328,30 @@ def test_cancel_task_leaves_running_tasks_alone(global_engine):
 # Raced plans: cancel one while an overlapping plan is pending
 # --------------------------------------------------------------------------
 
-def test_cancel_with_pending_extension_leaves_bounded_hole(global_engine):
-    """The documented residual case, pinned so it is not overstated.
-
-    Put B (prefix + extension) arrives while put A (prefix) is pending; B
-    skips A's blocks because A's unready insert claims them, so A's content
-    is never written by anyone. Cancelling A then backs off the rollback
-    (A's node gained B's child and is no longer a leaf) and the prefix stays
-    an unready hole -- semantically forced, since marking it ready would
-    publish blocks whose transfer never ran. What the fix guarantees here is
-    strictly-no-worse than before: the hole is the same size as upstream's,
-    bounded by A's node, and unlike upstream it is no longer locked.
-    """
+def test_cancel_with_pending_extension_reclaims_after_writer_and_put_retries(global_engine):
     engine = global_engine
     cpu = engine.cpu_cache_engine
+    free_before = cpu.mempool.num_free_blocks
     prefix = _tokens(4, seed=61)
     extension = np.concatenate([prefix, _tokens(2, seed=62)])
 
-    mask_a, callback_a, _ops_a = _run_put(engine, prefix, request_id=1,
-                                          complete=False)
+    mask_a, callback_a, _ops_a = _run_put(engine, prefix, request_id=1, complete=False)
     assert mask_a.any()
-    _mask_b, callback_b, ops_b = _run_put(engine, extension, request_id=2,
-                                          complete=False)
-
+    _mask_b, callback_b, ops_b = _run_put(engine, extension, request_id=2, complete=False)
     callback_a.abort()
-    # B saw A's pending insert and skipped the prefix; complete it normally.
+
+    assert cpu.match(_seq(extension)).num_matched_blocks == 6
+    assert cpu.match(_seq(extension)).num_ready_matched_blocks == 0
+    assert cpu.mempool.num_free_blocks == free_before - 6
     for op_callback in ops_b.values():
         op_callback()
     callback_b()
+    assert cpu.match(_seq(extension)).num_matched_blocks == 0
+    assert cpu.mempool.num_free_blocks == free_before
 
-    # A's node was extended by B, so the rollback must have backed off: the
-    # hole is exactly A's insert (4 blocks per tier), bounded and no larger.
-    # Upstream leaves the same 4-block hole PLUS a leaked lock on it; here
-    # nothing may stay locked once both plans are resolved.
-    assert cpu.index.total_unready_blocks() == 4
-
-    if hasattr(cpu.index, "root_node"):  # python index exposes the tree
-        stack = [cpu.index.root_node]
-        while stack:
-            node = stack.pop()
-            assert node.lock_cnt == 0, "no plan may leave a lock behind"
-            stack.extend(node.children.values())
+    retry_mask, _, _ = _run_put(engine, extension, request_id=3, complete=True)
+    assert retry_mask.all()
+    assert cpu.match(_seq(extension)).num_ready_matched_blocks == 6
 
 
 def test_cancel_get_with_racing_put_leaves_no_residue(global_engine):

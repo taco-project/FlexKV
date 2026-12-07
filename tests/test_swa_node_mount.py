@@ -400,7 +400,8 @@ def _tree():
 def _insert(tree, ids, base, ready=True, match=None):
     n = len(ids) // TPB
     bh = _hashes(ids)
-    phys = torch.arange(base, base + n, dtype=torch.int64)
+    unmatched = n if match is None else n - match.num_matched_blocks
+    phys = torch.arange(base, base + unmatched, dtype=torch.int64)
     if match is None:
         return tree.insert(phys, bh, n, -1, ready)
     return tree.insert(phys, bh, n, -1, ready,
@@ -424,14 +425,13 @@ def _evict_swa(tree, k):
 def test_py_full_eviction_smaller_than_leaf(swa_enabled):
     tree = RadixTreeIndex(tokens_per_block=TPB)
     seq = _seq([1, 2, 3, 4, 5, 6, 7, 8])
-    seq.block_hashes = np.arange(10, 14, dtype=np.int64)
     node = tree.insert(seq, _phys(0, 1, 2, 3), is_ready=True)
     if swa_enabled:
         tree.set_swa(node, 17)
     blocks, hashes = tree.evict(1)
     start = 0 if swa_enabled else 3
     assert blocks.tolist() == list(range(start, 4))
-    assert hashes.tolist() == seq.block_hashes[start:].astype(np.int64).tolist()
+    assert hashes.view(np.uint64).tolist() == seq.block_hashes[start:].tolist()
     assert tree.match_prefix(seq).num_matched_blocks == start
     assert tree.is_empty() == swa_enabled
     assert tree.drain_freed_swa_slots() == ([17] if swa_enabled else [])
@@ -811,8 +811,7 @@ class _SWAWorkloadDriver:
             if phys_new.size < num_new:
                 self.engine.recycle(phys_new)
                 return
-            node = self.engine.insert(sm, phys_new, num_insert_blocks=num_new,
-                                      is_ready=True, match_result=mr)
+            node = self.engine.insert(sm, phys_new, is_ready=True, match_result=mr)
         else:
             node = mr.last_node
         if node is None:
@@ -821,7 +820,7 @@ class _SWAWorkloadDriver:
         self._reconcile()
         if slot == -1:
             return
-        tail_hash = int(sm.block_hashes[nblocks - 1])
+        tail_hash = sm.get_hash(nblocks - 1)
         self._slot_expect[int(slot)] = tail_hash
         self.engine.index.set_swa(node, int(slot))
         self._reconcile()
