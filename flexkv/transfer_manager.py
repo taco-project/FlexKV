@@ -1,5 +1,7 @@
 import os
 from contextlib import suppress
+from math import ceil
+from uuid import uuid4
 
 try:
     from flexkv.c_ext import poll_two_fds_idle as _poll_two_fds_idle
@@ -46,7 +48,31 @@ from flexkv.server.utils import get_zmq_socket
 from flexkv.server.request import RegistrationKey, RegisterTPClientRequest, Response
 
 
+class _TransferManagerShutdownTimeout(TimeoutError):
+    """A live thread still owns resources needed for shutdown."""
+
+
+def _send_until_stopped(socket, message, stop_event, timeout_ms, timeout_message) -> bool:
+    deadline = None
+    while not stop_event.is_set():
+        try:
+            socket.send_pyobj(message, flags=zmq.DONTWAIT)
+            return True
+        except zmq.Again as exc:
+            now = time.monotonic()
+            if deadline is None:
+                deadline = now + timeout_ms / 1000
+            remaining = deadline - now
+            if remaining <= 0:
+                raise TimeoutError(timeout_message) from exc
+            stop_event.wait(min(0.01, remaining))
+    return False
+
+
 class TransferManager:
+    GPU_CONTROL_SHUTDOWN_TIMEOUT_S = 1.0
+    _gpu_control_thread_lock = threading.Lock()
+
     def __init__(self,
                  model_config: ModelConfig,
                  cache_config: CacheConfig,
@@ -86,12 +112,16 @@ class TransferManager:
         self.swa_layer_groups: Optional[List[LayerGroupSpec]] = None
 
         self.context = zmq.Context(2)
-        self.recv_from_client = get_zmq_socket(
-            self.context, zmq.SocketType.PULL, gpu_register_port, True)
         self.gpu_control_port = f"{gpu_register_port}_control"
-        self.gpu_control_socket = get_zmq_socket(
-            self.context, zmq.SocketType.REP, self.gpu_control_port, True
-        )
+        try:
+            self.recv_from_client = get_zmq_socket(
+                self.context, zmq.SocketType.PULL, gpu_register_port, True)
+            self.gpu_control_socket = get_zmq_socket(
+                self.context, zmq.SocketType.REP, self.gpu_control_port, True
+            )
+        except BaseException:
+            self.context.destroy(linger=0)
+            raise
         self._gpu_suspended = False
         self._pending_resume_registrations: Dict[
             RegistrationKey, RegisterTPClientRequest
@@ -99,8 +129,8 @@ class TransferManager:
         # The REP socket above is bound unconditionally, so *every* deployment
         # mode has to service it -- an unserved REP endpoint turns a
         # suspend/resume call into a silent 120s RCVTIMEO stall on the client.
-        # The subprocess mode drives it from its selector loop; the other two
-        # modes use the listener thread below.
+        # The subprocess and remote modes drive the socket from their I/O
+        # loops. The thread mode uses a dedicated socket listener.
         self._gpu_control_shutdown = threading.Event()
         self._gpu_control_thread: Optional[threading.Thread] = None
 
@@ -268,42 +298,53 @@ class TransferManager:
             "imported_mappings": imported,
         }
 
+    def _gpu_control_response(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        try:
+            return self.handle_gpu_control(request)
+        except Exception as exc:
+            flexkv_logger.exception("GPU mapping lifecycle request failed")
+            return {"ok": False, "error": str(exc)}
+
     def drain_gpu_control_requests(self) -> int:
         """Drain all requests after a ZeroMQ FD edge notification."""
         processed = 0
-        while True:
+        while not self._gpu_control_shutdown.is_set():
             try:
                 request = self.gpu_control_socket.recv_pyobj(zmq.NOBLOCK)
             except zmq.Again:
                 break
-            try:
-                response = self.handle_gpu_control(request)
-            except Exception as e:
-                flexkv_logger.exception("GPU mapping lifecycle request failed")
-                response = {"ok": False, "error": str(e)}
-            self.gpu_control_socket.send_pyobj(response)
+            stopping = self._gpu_control_shutdown.is_set()
+            if not stopping:
+                response = self._gpu_control_response(request)
+            if stopping or self._gpu_control_shutdown.is_set():
+                with suppress(zmq.ZMQError):
+                    self.gpu_control_socket.send_pyobj(
+                        {"ok": False, "error": "GPU control listener is shutting down"}, flags=zmq.DONTWAIT,
+                    )
+                break
+            if not _send_until_stopped(
+                self.gpu_control_socket, response, self._gpu_control_shutdown, 1000,
+                f"GPU control reply timed out at {self.gpu_control_port}",
+            ):
+                break
             processed += 1
         return processed
 
     def start_gpu_control_listener(self) -> None:
         """Serve the GPU control REP socket from a dedicated thread.
 
-        For the subprocess mode the selector loop in
-        ``TransferManagerInterProcessHandle._process_worker`` already drains
-        this socket, so it must not call this.  Thread mode and remote mode
-        have no such loop: without this thread the bound REP endpoint accepts
-        connections and then never answers, so a vLLM sleep/wake call blocks
-        for the client's full 120s RCVTIMEO and then fails.
+        Process and remote modes drain this socket in their existing loops.
         """
-        if self._gpu_control_thread is not None:
-            return
-        self._gpu_control_shutdown.clear()
-        self._gpu_control_thread = threading.Thread(
-            target=self._gpu_control_listener,
-            name="flexkv-gpu-control",
-            daemon=True,
-        )
-        self._gpu_control_thread.start()
+        with self._gpu_control_thread_lock:
+            if self._gpu_control_shutdown.is_set() or self._gpu_control_thread is not None:
+                return
+            thread = threading.Thread(
+                target=self._gpu_control_listener,
+                name="flexkv-gpu-control",
+                daemon=True,
+            )
+            thread.start()
+            self._gpu_control_thread = thread
 
     def _gpu_control_listener(self) -> None:
         poller = zmq.Poller()
@@ -316,27 +357,35 @@ class TransferManager:
                     if not poller.poll(timeout=100):
                         continue
                     self.drain_gpu_control_requests()
-                except zmq.ZMQError:
-                    # Context terminated during shutdown.
+                except (zmq.ZMQError, TimeoutError):
+                    if not self._gpu_control_shutdown.is_set():
+                        flexkv_logger.exception("GPU control listener stopped")
                     break
                 except Exception:
                     if not self._gpu_control_shutdown.is_set():
                         flexkv_logger.exception(
                             "GPU control listener failed; retrying"
                         )
-                        time.sleep(0.01)
+                        self._gpu_control_shutdown.wait(0.01)
         finally:
-            try:
-                poller.unregister(self.gpu_control_socket)
-            except Exception:
-                pass
+            poller.unregister(self.gpu_control_socket)
 
     def stop_gpu_control_listener(self) -> None:
-        self._gpu_control_shutdown.set()
-        thread = self._gpu_control_thread
+        with self._gpu_control_thread_lock:
+            self._gpu_control_shutdown.set()
+            thread = self._gpu_control_thread
+        if thread is None:
+            return
+        # An active engine control call may still be using its worker pipes.
+        thread.join(timeout=self.GPU_CONTROL_SHUTDOWN_TIMEOUT_S)
+        if thread.is_alive():
+            message = (
+                f"GPU control listener at {self.gpu_control_port} did not stop within "
+                f"{self.GPU_CONTROL_SHUTDOWN_TIMEOUT_S:g}s; engine and sockets are retained"
+            )
+            flexkv_logger.error(message)
+            raise _TransferManagerShutdownTimeout(message)
         self._gpu_control_thread = None
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=1.0)
 
     def _register_gpu_blocks_via_socket(self) -> None:
         try:
@@ -344,23 +393,36 @@ class TransferManager:
                                f"expected {self.expected_gpus} GPUs to register "
                                f"(instance_num={self.instance_num}, gpus_per_node={self.model_config.gpus_per_node}, "
                                f"total_gpus={self.model_config.total_gpus}, nnodes={self.model_config.nnodes})")
-            last_log_time = time.time()
+            timeout_s = float(os.getenv("FLEXKV_GPU_REGISTER_TIMEOUT_S", "120.0"))
+            deadline = time.monotonic() + timeout_s
+            next_log_time = time.monotonic() + 5.0
+            poller = zmq.Poller()
+            poller.register(self.recv_from_client, zmq.POLLIN)
             while len(self.all_gpu_blocks) < self.expected_gpus:
-                try:
-                    # Recv from: flexkv.server.client.KVTPClient.register_to_server
-                    req = self.recv_from_client.recv_pyobj(zmq.NOBLOCK)
-                except zmq.Again:
-                    # Periodically log waiting status for debugging
-                    now = time.time()
-                    if now - last_log_time >= 5.0:
+                now = time.monotonic()
+                if now >= deadline:
+                    raise TimeoutError(
+                        f"GPU registration timed out after {timeout_s:g}s at {self.gpu_register_port}: "
+                        f"{len(self.all_gpu_blocks)}/{self.expected_gpus} registered "
+                        f"(registered_keys={sorted(self.all_gpu_blocks)})"
+                    )
+                wait_ms = max(1, ceil(1000 * (min(deadline, next_log_time) - now)))
+                if not poller.poll(wait_ms):
+                    now = time.monotonic()
+                    if now >= next_log_time:
                         registered_keys = sorted(self.all_gpu_blocks.keys())
                         flexkv_logger.info(
                             f"Still waiting for GPU registrations: "
                             f"{len(self.all_gpu_blocks)}/{self.expected_gpus} registered "
                             f"(registered_keys={registered_keys}, "
                             f"port={self.gpu_register_port})")
-                        last_log_time = now
-                    time.sleep(0.001)
+                        next_log_time = now + 5.0
+                    continue
+
+                try:
+                    # Recv from: flexkv.server.client.KVTPClient.register_to_server
+                    req = self.recv_from_client.recv_pyobj(zmq.NOBLOCK)
+                except zmq.Again:
                     continue
 
                 if isinstance(req, RegisterTPClientRequest):
@@ -379,11 +441,6 @@ class TransferManager:
         except Exception as e:
             flexkv_logger.error(f"Error in GPU registration server: {e}")
             raise
-        finally:
-            pass
-            # TODO: fix the socket close issue
-            # self.recv_from_client.close()
-            # self.context.term()
 
     def initialize_transfer_engine(self) -> None:
         flexkv_logger.info("Initializing TransferEngine...")
@@ -547,13 +604,24 @@ class TransferManager:
         self.transfer_engine.start()
 
     def shutdown(self) -> None:
-        if hasattr(self, 'transfer_engine'):
-            self.transfer_engine.shutdown()
+        if self.context.closed:
+            return
+        self.stop_gpu_control_listener()
+        try:
+            if self.transfer_engine is not None:
+                self.transfer_engine.shutdown()
+        finally:
+            self.recv_from_client.close(linger=0)
+            self.gpu_control_socket.close(linger=0)
+            self.context.term()
 
 class TransferManagerOnRemote(TransferManager):
     """
     TransferManager for remote mode, used for multi-node tensor parallelism.
     """
+    RESULT_SEND_TIMEOUT_MS = 2000
+    HEARTBEAT_INTERVAL_S = 1.0
+
     def __init__(
         self,
         master_host: str,
@@ -566,15 +634,18 @@ class TransferManagerOnRemote(TransferManager):
             f"host={master_host!r}, ports={master_ports}"
         )
 
-        self.context = zmq.Context()
-        self.command_socket = self.context.socket(zmq.PULL)
+        self._stop_requested = threading.Event()
+        self._remote_closed = True
+        self._remote_context = zmq.Context()
+        self.command_socket = self._remote_context.socket(zmq.PULL)
         self.command_socket.setsockopt(zmq.LINGER, 0)
-        self.result_socket = self.context.socket(zmq.PUSH)
+        self.result_socket = self._remote_context.socket(zmq.PUSH)
         self.result_socket.setsockopt(zmq.LINGER, 0)
-        self.query_socket = self.context.socket(zmq.REP)
+        self.result_socket.setsockopt(zmq.SNDTIMEO, self.RESULT_SEND_TIMEOUT_MS)
+        self.query_socket = self._remote_context.socket(zmq.REP)
         self.query_socket.setsockopt(zmq.LINGER, 0)
+        self.query_socket.setsockopt(zmq.SNDTIMEO, self.RESULT_SEND_TIMEOUT_MS)
 
-        self._shutdown_flag = False
         self._is_ready = False
 
         # key: graph_id, value: task_end_op_id
@@ -586,10 +657,16 @@ class TransferManagerOnRemote(TransferManager):
         self._pending_lock = threading.Lock()
 
         self._worker_thread: threading.Thread | None = None
+        self._gpu_control_requests: Queue[Dict[str, Any]] = Queue(maxsize=1)
+        self._gpu_control_replies: Queue[Dict[str, Any]] = Queue(maxsize=1)
 
-        self._connect_to_master_transfer_manager()
-
-        self._initialize_with_config()
+        try:
+            self._connect_to_master_transfer_manager()
+            self._initialize_with_config()
+        except BaseException:
+            self._remote_context.destroy(linger=0)
+            raise
+        self._remote_closed = False
         flexkv_logger.info("Initialized TransferManagerOnRemote with config successfully")
 
     def _connect_to_master_transfer_manager(self) -> None:
@@ -613,9 +690,20 @@ class TransferManagerOnRemote(TransferManager):
             raise
 
     def _initialize_with_config(self) -> None:
-        flexkv_logger.info(f"Waiting for config from master at {self.master_host}:{self.master_ports[0]}")
-        config_msg = self.command_socket.recv_pyobj()
+        master = f"{self.master_host}:{self.master_ports[0]}"
+        timeout_s = float(os.getenv("FLEXKV_REMOTE_INIT_TIMEOUT_S", "120.0"))
+        flexkv_logger.info(f"Waiting for config from master at {master}")
+        self.command_socket.setsockopt(zmq.RCVTIMEO, max(1, ceil(timeout_s * 1000)))
+        try:
+            config_msg = self.command_socket.recv_pyobj()
+        except zmq.Again as exc:
+            raise TimeoutError(
+                f"Remote transfer manager timed out after {timeout_s:g}s waiting for config from {master}"
+            ) from exc
+        finally:
+            self.command_socket.setsockopt(zmq.RCVTIMEO, -1)
         if isinstance(config_msg, dict) and config_msg.get('type') == 'config':
+            self._generation = config_msg['generation']
             self.model_config = config_msg.get('model_config')
             self.cache_config = config_msg.get('cache_config')
             self.gpu_register_port = config_msg.get('gpu_register_port')
@@ -626,26 +714,56 @@ class TransferManagerOnRemote(TransferManager):
         flexkv_logger.info("Received config from master successfully")
         super().__init__(self.model_config, self.cache_config, self.gpu_register_port)
 
+    def _send_result(self, result) -> bool:
+        return _send_until_stopped(
+            self.result_socket, (self._generation, result), self._stop_requested,
+            self.RESULT_SEND_TIMEOUT_MS, "Remote transfer result send timed out",
+        )
+
+    def _gpu_control_worker(self) -> None:
+        while not self._gpu_control_shutdown.is_set():
+            try:
+                request = self._gpu_control_requests.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if self._gpu_control_shutdown.is_set():
+                return
+            self._gpu_control_replies.put_nowait(self._gpu_control_response(request))
+
     def _polling_worker(self) -> None:
         flexkv_logger.info("Polling worker thread started")
+        exit_reason = "Remote transfer polling loop exited"
+        control_pending = False
+        control_reply = None
+        reply_deadline = 0.0
+        try:
+            poller = zmq.Poller()
+            poller.register(self.command_socket, zmq.POLLIN)
+            poller.register(self.query_socket, zmq.POLLIN)
+            poller.register(self.gpu_control_socket, zmq.POLLIN)
+            next_heartbeat = 0.0
 
-        poller = zmq.Poller()
-        poller.register(self.command_socket, zmq.POLLIN)
-        poller.register(self.query_socket, zmq.POLLIN)
-        # Inherited from TransferManager.__init__, which binds it
-        # unconditionally. Nothing else in this process serves it.
-        poller.register(self.gpu_control_socket, zmq.POLLIN)
+            while not self._stop_requested.is_set():
+                # The engine wait below already supplies the idle wait.
+                socks = dict(poller.poll(timeout=0))
+                now = time.monotonic()
+                if now >= next_heartbeat:
+                    # Send from this loop so a stalled completion path cannot
+                    # keep the generation alive. Congestion can drop a heartbeat.
+                    with suppress(zmq.Again):
+                        self.result_socket.send_pyobj((self._generation, None), flags=zmq.DONTWAIT)
+                    next_heartbeat = now + self.HEARTBEAT_INTERVAL_S
 
-        while not self._shutdown_flag:
-            try:
-                socks = dict(poller.poll(timeout=0.001))
-
-                if self.command_socket in socks:
+                # Preserve command ordering across suspend/resume while the
+                # control worker is changing GPU mappings.
+                if not control_pending and self.command_socket in socks:
                     try:
                         message = self.command_socket.recv_pyobj(zmq.NOBLOCK)
 
                         if isinstance(message, dict):
                             msg_type = message.get('type')
+                            if msg_type in ('submit', 'submit_batch') and message.get('generation') != self._generation:
+                                continue
                             if msg_type == 'submit':
                                 graph = message.get('graph')
                                 task_end_op_id = message.get('task_end_op_id', -1)
@@ -672,15 +790,36 @@ class TransferManagerOnRemote(TransferManager):
                     except zmq.Again:
                         pass
 
-                if self.gpu_control_socket in socks:
-                    self.drain_gpu_control_requests()
+                # REP allows one outstanding request. The polling thread
+                # owns both socket operations, including any reply retries.
+                if control_pending:
+                    if control_reply is None:
+                        with suppress(queue.Empty):
+                            control_reply = self._gpu_control_replies.get_nowait()
+                            reply_deadline = now + 1.0
+                    if control_reply is not None:
+                        try:
+                            self.gpu_control_socket.send_pyobj(control_reply, flags=zmq.DONTWAIT)
+                        except zmq.Again as exc:
+                            if now >= reply_deadline:
+                                raise TimeoutError(
+                                    f"GPU control reply timed out at {self.gpu_control_port}"
+                                ) from exc
+                        else:
+                            control_pending = False
+                            control_reply = None
+                elif self.gpu_control_socket in socks:
+                    with suppress(zmq.Again):
+                        request = self.gpu_control_socket.recv_pyobj(zmq.NOBLOCK)
+                        self._gpu_control_requests.put_nowait(request)
+                        control_pending = True
 
                 if self.query_socket in socks:
                     try:
                         query_msg = self.query_socket.recv_pyobj(zmq.NOBLOCK)
 
                         if isinstance(query_msg, dict) and query_msg.get('type') == 'query_ready':
-                            response = {'ready': self._is_ready}
+                            response = {'ready': self._is_ready, 'generation': self._generation}
                             self.query_socket.send_pyobj(response)
                         else:
                             response = {'error': 'unknown query type'}
@@ -695,36 +834,41 @@ class TransferManagerOnRemote(TransferManager):
                     if completed:
                         with self._active_graphs_lock:
                             for completed_op in completed:
-                                if completed_op.graph_id in self._active_graphs:
-                                    task_end_op_id = self._active_graphs[completed_op.graph_id]
-
-                                    if (completed_op.block_results is not None
-                                            or (task_end_op_id != -1
-                                                and completed_op.op_id == task_end_op_id)):
-                                        # Preserve backend-specific completion details
-                                        # (notably Mooncake per-block results).
-                                        self.result_socket.send_pyobj(completed_op)
-                                    if (completed_op.is_graph_completed()
-                                            or completed_op.is_graph_failed()):
-                                        self.result_socket.send_pyobj(completed_op)
-                                        del self._active_graphs[completed_op.graph_id]
+                                graph_id = completed_op.graph_id
+                                if graph_id not in self._active_graphs:
+                                    continue
+                                task_end_op_id = self._active_graphs[graph_id]
+                                terminal = completed_op.is_graph_completed() or completed_op.is_graph_failed()
+                                # Preserve backend-specific details, including Mooncake per-block results.
+                                report = (
+                                    terminal or completed_op.block_results is not None
+                                    or (task_end_op_id != -1 and completed_op.op_id == task_end_op_id)
+                                )
+                                if report and not self._send_result(completed_op):
+                                    return
+                                if terminal:
+                                    del self._active_graphs[graph_id]
 
                 except queue.Empty:
                     pass
 
-            except TransferWorkerError as exc:
-                self._is_ready = False
-                self.result_socket.send_pyobj(exc)
-                flexkv_logger.error(f"Stopping remote transfer manager: {exc}")
-                break
-            except Exception as e:
-                if not self._shutdown_flag:
-                    flexkv_logger.error(f"Error in polling worker: {e}")
-                    time.sleep(0.01)
-
-        poller.unregister(self.command_socket)
-        poller.unregister(self.query_socket)
-        poller.unregister(self.gpu_control_socket)
+        except Exception as exc:
+            exit_reason = f"{exit_reason}: {exc}"
+            flexkv_logger.exception(exit_reason)
+        finally:
+            self._is_ready = False
+            self._gpu_control_shutdown.set()
+            if control_pending and self._stop_requested.is_set():
+                with suppress(zmq.ZMQError):
+                    self.gpu_control_socket.send_pyobj(
+                        {"ok": False, "error": "GPU control listener is shutting down"}, flags=zmq.DONTWAIT,
+                    )
+            # A congested or disconnected result socket may drop this message.
+            # In that case the master detects the loss of heartbeats.
+            with suppress(zmq.ZMQError):
+                self.result_socket.send_pyobj(
+                    (self._generation, TransferWorkerError(exit_reason)), flags=zmq.DONTWAIT,
+                )
 
     def _handle_set_slot_mapping(self, task_id: int, slot_mapping: np.ndarray) -> None:
         """Handle set_slot_mapping message from FlexKVConnector.
@@ -792,8 +936,13 @@ class TransferManagerOnRemote(TransferManager):
         self.initialize_transfer_engine()
         super().start()
 
-        self._is_ready = True
+        control_thread = threading.Thread(
+            target=self._gpu_control_worker, name="flexkv-remote-gpu-control", daemon=True,
+        )
+        control_thread.start()
+        self._gpu_control_thread = control_thread
 
+        self._is_ready = True
         self._worker_thread = threading.Thread(
             target=self._polling_worker, daemon=True
         )
@@ -802,28 +951,34 @@ class TransferManagerOnRemote(TransferManager):
         flexkv_logger.info("TransferManagerOnRemote started successfully")
 
     def shutdown(self) -> None:
+        if self._remote_closed:
+            return
         flexkv_logger.info("Shutting down TransferManagerOnRemote")
 
-        self._shutdown_flag = True
+        self._stop_requested.set()
+        self._gpu_control_shutdown.set()
         self._is_ready = False
-
-        if self._worker_thread is not None and self._worker_thread.is_alive():
+        if self._worker_thread is not None:
             self._worker_thread.join(timeout=5.0)
+            if self._worker_thread.is_alive():
+                message = "Remote transfer manager worker is still using its sockets"
+                flexkv_logger.error(message)
+                raise _TransferManagerShutdownTimeout(message)
 
-        super().shutdown()
-
+        # An active control RPC still owns engine resources. If its join
+        # times out, keep both contexts available for a later shutdown retry.
+        self.stop_gpu_control_listener()
         try:
-            self.command_socket.close()
-            self.result_socket.close()
-            self.query_socket.close()
-            self.context.term()
-        except Exception as e:
-            flexkv_logger.error(f"Error closing sockets: {e}")
-
-        flexkv_logger.info("TransferManagerOnRemote shutdown complete")
+            super().shutdown()
+        finally:
+            self.command_socket.close(linger=0)
+            self.result_socket.close(linger=0)
+            self.query_socket.close(linger=0)
+            self._remote_context.term()
+            self._remote_closed = True
 
     def __del__(self) -> None:
-        if not self._shutdown_flag:
+        if not getattr(self, "_remote_closed", True):
             self.shutdown()
 
     @classmethod
@@ -879,6 +1034,7 @@ class TransferManagerOnRemote(TransferManager):
                 # Keep running until worker thread exits
                 if hasattr(instance, '_worker_thread') and instance._worker_thread is not None:
                     instance._worker_thread.join()
+                instance.shutdown()
 
             except Exception as e:
                 print(f"Error in TransferManager subprocess: {{e}}", file=sys.stderr)
@@ -994,7 +1150,6 @@ class TransferManagerIntraProcessHandle(TransferManagerHandleBase):
         return self.transfer_manager.wait(timeout)
 
     def shutdown(self) -> None:
-        self.transfer_manager.stop_gpu_control_listener()
         self.transfer_manager.shutdown()
 
 
@@ -1203,7 +1358,8 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
 
         except Exception as e:
             import traceback
-            detail = traceback.format_exc()[-8192:]
+            detail = traceback.format_exc()
+            detail = detail[max(0, len(detail) - 8192):]
             with suppress(OSError, EOFError):
                 error_conn.send(detail)
             flexkv_logger.error(f"Transfer manager process failed: {e}")
@@ -1381,11 +1537,25 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
 
 
 class TransferManagerMultiNodeHandle(TransferManagerHandleBase):
-    _worker_error: Optional[TransferWorkerError] = None
+    REMOTE_START_TIMEOUT_S = 240.0
+    REMOTE_LIVENESS_TIMEOUT_S = 10.0
 
-    def _check_worker_health(self) -> None:
+    def _fail_remote_locked(self, reason: str) -> None:
+        if self._worker_error is None:
+            self._worker_error = TransferWorkerError(
+                f"Remote transfer generation {self._generation}: {reason}; in-flight DMA is unconfirmed"
+            )
+            self._result_buffer.clear()
+
+    def _check_worker_health_locked(self, now: float) -> None:
+        if now >= self._remote_deadline:
+            self._fail_remote_locked("heartbeat deadline expired")
         if self._worker_error is not None:
             raise TransferWorkerError(str(self._worker_error))
+
+    def _check_worker_health(self) -> None:
+        with self._result_buffer_lock:
+            self._check_worker_health_locked(time.monotonic())
 
     def __init__(self,
                  model_config: ModelConfig,
@@ -1410,10 +1580,16 @@ class TransferManagerMultiNodeHandle(TransferManagerHandleBase):
         self.query_socket.setsockopt(zmq.REQ_RELAXED, 1)
         self.query_socket.setsockopt(zmq.REQ_CORRELATE, 1)
         self.query_socket.setsockopt(zmq.RCVTIMEO, 1000)
+        self.query_socket.setsockopt(zmq.SNDTIMEO, 1000)
+        self.command_socket.setsockopt(zmq.SNDTIMEO, TransferManagerOnRemote.RESULT_SEND_TIMEOUT_MS)
 
         self._shutdown_flag = False
         self._connected = False
 
+        self._generation = uuid4().hex
+        self._remote_deadline = time.monotonic() + self.REMOTE_START_TIMEOUT_S
+        self._remote_ready = False
+        self._worker_error: Optional[TransferWorkerError] = None
         self._result_buffer: List[CompletedOp] = []
         self._result_buffer_lock = threading.Lock()
 
@@ -1453,37 +1629,56 @@ class TransferManagerMultiNodeHandle(TransferManagerHandleBase):
 
     def send_config_to_remotes(self) -> None:
         flexkv_logger.info(f"Sending config to remote at {self.master_host}:{self.master_ports[0]}")
+        timeout_s = float(os.getenv("FLEXKV_REMOTE_INIT_TIMEOUT_S", "120.0"))
+        config_msg = {
+            'type': 'config',
+            'generation': self._generation,
+            'model_config': self.model_config,
+            'cache_config': self.cache_config,
+            'gpu_register_port': self.gpu_register_port,
+        }
         try:
-            config_msg = {
-                'type': 'config',
-                'model_config': self.model_config,
-                'cache_config': self.cache_config,
-                'gpu_register_port': self.gpu_register_port
-            }
-            self.command_socket.send_pyobj(config_msg)
-            flexkv_logger.info(f"Config sent to remote at {self.master_host}:{self.master_ports[0]}")
-        except Exception as e:
-            flexkv_logger.error(f"Failed to send config to remote: {e}")
+            if not self.command_socket.poll(max(1, ceil(timeout_s * 1000)), zmq.POLLOUT):
+                raise zmq.Again()
+            self.command_socket.send_pyobj(config_msg, flags=zmq.DONTWAIT)
+        except zmq.Again as exc:
+            raise TimeoutError(
+                f"Timed out after {timeout_s:g}s sending config to remote transfer manager "
+                f"at {self.master_host}:{self.master_ports[0]}"
+            ) from exc
+        flexkv_logger.info(f"Config sent to remote at {self.master_host}:{self.master_ports[0]}")
 
     def _polling_worker(self) -> None:
         while not self._shutdown_flag:
             try:
-                result = self.result_socket.recv_pyobj(zmq.NOBLOCK)
-                if isinstance(result, TransferWorkerError):
-                    self._worker_error = result
-                    return
-                if isinstance(result, CompletedOp):
-                    with self._result_buffer_lock:
+                generation, result = self.result_socket.recv_pyobj(zmq.NOBLOCK)
+                if generation != self._generation:
+                    continue
+                with self._result_buffer_lock:
+                    if self._worker_error is not None:
+                        return
+                    if isinstance(result, CompletedOp):
                         self._result_buffer.append(result)
-                else:
-                    flexkv_logger.warning(f"Unexpected result format from remote: {result}")
+                    elif result is None:
+                        now = time.monotonic()
+                        self._check_worker_health_locked(now)
+                        self._remote_ready = True
+                        self._remote_deadline = now + self.REMOTE_LIVENESS_TIMEOUT_S
+                    elif isinstance(result, TransferWorkerError):
+                        self._fail_remote_locked(str(result))
+                        return
+                    else:
+                        flexkv_logger.warning(f"Unexpected result format from remote: {result}")
 
             except zmq.Again:
                 time.sleep(0.001)
-            except Exception as e:
+            except TransferWorkerError:
+                return
+            except Exception as exc:
                 if not self._shutdown_flag:
-                    flexkv_logger.error(f"Error in polling thread: {e}")
-                    time.sleep(0.01)
+                    with self._result_buffer_lock:
+                        self._fail_remote_locked(f"result receive failed: {exc}")
+                return
 
     def start(self) -> None:
         self._polling_thread = threading.Thread(target=self._polling_worker, daemon=True)
@@ -1498,80 +1693,71 @@ class TransferManagerMultiNodeHandle(TransferManagerHandleBase):
         try:
             query_msg = {'type': 'query_ready'}
             self.query_socket.send_pyobj(query_msg)
-
             response = self.query_socket.recv_pyobj()
-            if response.get('ready'):
-                return True
-            else:
-                flexkv_logger.warning(f"Remote not ready, response: {response}")
-                return False
-
         except zmq.Again:
             flexkv_logger.warning("Timeout waiting for ready response from remote")
             return False
         except Exception as e:
             flexkv_logger.error(f"Error checking remote ready status: {e}")
-
             return False
 
-    def submit(self, transfer_graph: TransferOpGraph, task_end_op_id: int = -1) -> None:
+        if isinstance(response, dict) and response.get('ready') and response.get('generation') == self._generation:
+            with self._result_buffer_lock:
+                now = time.monotonic()
+                self._check_worker_health_locked(now)
+                if not self._remote_ready:
+                    # Readiness can arrive before the first result-channel
+                    # heartbeat. Require that channel to come up promptly.
+                    self._remote_ready = True
+                    self._remote_deadline = now + self.REMOTE_LIVENESS_TIMEOUT_S
+            return True
+        flexkv_logger.warning(f"Remote not ready, response: {response}")
+        return False
+
+    def _submit(self, message: Dict[str, Any]) -> None:
         self._check_worker_health()
-        if not self._connected:
-            flexkv_logger.warning("Not connected to remote transfer manager")
-            return
-
+        message['generation'] = self._generation
         try:
-            message = {
-                'type': 'submit',
-                'graph': transfer_graph,
-                'task_end_op_id': task_end_op_id
-            }
             self.command_socket.send_pyobj(message)
+        except zmq.ZMQError as exc:
+            with self._result_buffer_lock:
+                self._fail_remote_locked(f"command send failed: {exc}")
+                error = str(self._worker_error)
+            raise TransferWorkerError(error) from exc
 
-        except Exception as e:
-            flexkv_logger.error(f"Failed to submit graph to remote: {e}")
+    def submit(self, transfer_graph: TransferOpGraph, task_end_op_id: int = -1) -> None:
+        self._submit({'type': 'submit', 'graph': transfer_graph, 'task_end_op_id': task_end_op_id})
 
     def submit_batch(self, transfer_graphs: List[TransferOpGraph]) -> None:
-        self._check_worker_health()
-        if not self._connected:
-            flexkv_logger.warning("Not connected to remote transfer manager")
-            return
-
-        try:
-            message = {
-                'type': 'submit_batch',
-                'graphs': transfer_graphs
-            }
-            self.command_socket.send_pyobj(message)
-
-        except Exception as e:
-            flexkv_logger.error(f"Failed to submit batch graphs to remote: {e}")
+        self._submit({'type': 'submit_batch', 'graphs': transfer_graphs})
 
     def wait(self, timeout: Optional[Union[int, float]] = None) -> List[CompletedOp]:
-        start_time = time.time()
-        results = []
-
+        deadline = None if timeout is None else time.monotonic() + timeout
         while True:
-            self._check_worker_health()
             with self._result_buffer_lock:
+                now = time.monotonic()
+                self._check_worker_health_locked(now)
                 if self._result_buffer:
-                    results.extend(self._result_buffer)
-                    self._result_buffer.clear()
-                    break
-                elif timeout is not None and (time.time() - start_time) >= timeout:
-                    break
-
+                    results = self._result_buffer
+                    self._result_buffer = []
+                    return results
+                if deadline is not None and now >= deadline:
+                    return []
             time.sleep(0.001)
-
-        return results
 
     def shutdown(self) -> None:
         flexkv_logger.info("Shutting down TransferManagerMultiNodeHandle")
 
         self._shutdown_flag = True
+        with self._result_buffer_lock:
+            self._fail_remote_locked("master transfer manager stopped")
 
-        if self._polling_thread is not None and self._polling_thread.is_alive():
+        if self._polling_thread is not None:
             self._polling_thread.join(timeout=5.0)
+            if self._polling_thread.is_alive():
+                message = "Master transfer manager polling thread is still using its result socket"
+                flexkv_logger.error(message)
+                raise _TransferManagerShutdownTimeout(message)
 
         try:
             self.command_socket.close()
@@ -1601,24 +1787,39 @@ class TransferManagerHandle:
             f"tp_size={model_config.tp_size}, dp_size={model_config.dp_size}, "
             f"pp_size={model_config.pp_size}, nnodes={model_config.nnodes}, "
             f"gpu_register_port={gpu_register_port}")
+        self._owned_ipc_path: Optional[str] = None
         if gpu_register_port is None:
-            gpu_register_port = f"ipc://{tempfile.NamedTemporaryFile(delete=False).name}"
-        if mode == "process":
-            self._handle: TransferManagerHandleBase = TransferManagerInterProcessHandle(
-                model_config, cache_config, gpu_register_port
-            )
-        elif mode == "thread":
-            self._handle: TransferManagerHandleBase = TransferManagerIntraProcessHandle(
-                model_config, cache_config, gpu_register_port
-            )
-        elif mode == "remote":
-            master_host = kwargs["master_host"]
-            master_ports = kwargs["master_ports"]
-            self._handle: TransferManagerHandleBase = TransferManagerMultiNodeHandle(
-                model_config, cache_config, gpu_register_port, master_host, master_ports
-            )
-        else:
-            raise ValueError(f"Invalid mode: {mode}, must be process, thread or remote")
+            with tempfile.NamedTemporaryFile(delete=False) as endpoint:
+                self._owned_ipc_path = endpoint.name
+            gpu_register_port = f"ipc://{self._owned_ipc_path}"
+        try:
+            if mode == "process":
+                self._handle: TransferManagerHandleBase = TransferManagerInterProcessHandle(
+                    model_config, cache_config, gpu_register_port
+                )
+            elif mode == "thread":
+                self._handle = TransferManagerIntraProcessHandle(
+                    model_config, cache_config, gpu_register_port
+                )
+            elif mode == "remote":
+                master_host = kwargs["master_host"]
+                master_ports = kwargs["master_ports"]
+                self._handle = TransferManagerMultiNodeHandle(
+                    model_config, cache_config, gpu_register_port, master_host, master_ports
+                )
+            else:
+                raise ValueError(f"Invalid mode: {mode}, must be process, thread or remote")
+        except BaseException:
+            self._unlink_owned_ipc_files()
+            raise
+
+    def _unlink_owned_ipc_files(self) -> None:
+        if self._owned_ipc_path is not None:
+            path = self._owned_ipc_path
+            for endpoint in (path, f"{path}_control"):
+                with suppress(FileNotFoundError):
+                    os.unlink(endpoint)
+            self._owned_ipc_path = None
 
     def start(self) -> None:
         self._handle.start()
@@ -1640,4 +1841,11 @@ class TransferManagerHandle:
         return self._handle.wait(timeout)
 
     def shutdown(self) -> None:
-        self._handle.shutdown()
+        try:
+            self._handle.shutdown()
+        except _TransferManagerShutdownTimeout:
+            raise
+        except BaseException:
+            self._unlink_owned_ipc_files()
+            raise
+        self._unlink_owned_ipc_files()
