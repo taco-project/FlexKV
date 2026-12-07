@@ -856,7 +856,7 @@ def test_early_unquarantine_on_clean_cache_miss_vs_transport_error(
 
     # Trigger attribution & quarantine of peer A via a concurrent healthy call on peer B.
     assert client.batch_get(["B_ok"], [3], [64]) == [True]
-    assert "10.0.0.1" in client._quarantined_peers
+    assert "10.0.0.1:15000" in client._quarantined_peers
 
     # Release slow call and check whether peer A was un-quarantined.
     release.set()
@@ -864,11 +864,11 @@ def test_early_unquarantine_on_clean_cache_miss_vs_transport_error(
     if sdk_return == "raise":
         assert len(err_box) == 1
     if should_unquarantine:
-        assert "10.0.0.1" not in client._quarantined_peers
-        assert "10.0.0.1" not in client._suspect_peers
+        assert "10.0.0.1:15000" not in client._quarantined_peers
+        assert "10.0.0.1:15000" not in client._suspect_peers
         assert client.batch_get(["A_after"], [4], [64]) == [True]
     else:
-        assert "10.0.0.1" in client._quarantined_peers
+        assert "10.0.0.1:15000" in client._quarantined_peers
     client.shutdown_get_workers()
 
 
@@ -890,13 +890,13 @@ def test_suspect_probe_classifies_miss_and_short_read(monkeypatch, second_result
 
     client = MooncakeStoreClient(MooncakeStoreConfig())
     client._store = _Store()
-    client._suspect_peers["10.0.0.2"] = time.perf_counter_ns() + 5_000_000_000
+    client._suspect_peers["10.0.0.2:15000"] = time.perf_counter_ns() + 5_000_000_000
 
     res, transport_error = client.batch_get_with_errors(["k0", "k1"], [1, 2], [4096, 4096])
     assert res == [True, False]
     assert transport_error is not clean
-    assert "10.0.0.2" not in client._suspect_peers
-    assert ("10.0.0.2" not in client._quarantined_peers) is clean
+    assert "10.0.0.2:15000" not in client._suspect_peers
+    assert ("10.0.0.2:15000" not in client._quarantined_peers) is clean
     client.shutdown_get_workers()
 
 
@@ -927,6 +927,66 @@ def test_get_admission_uses_raw_bytes_per_outer_and_sdk_batch(monkeypatch, concu
         assert sorted(counts[1:]) == [1024, 4096, 8192]
     finally:
         client.shutdown_get_workers()
+
+
+
+@pytest.mark.parametrize("failed_reply", ["raise", []])
+def test_peer_fault_preserves_good_groups_and_distinguishes_unattributed_reply(monkeypatch, failed_reply):
+    monkeypatch.setattr(MooncakeStoreClient, "setup", lambda self: setattr(self, "_is_setup", True))
+    client = MooncakeStoreClient(MooncakeStoreConfig(max_get_batch_bytes=3 * 4096))
+    now = time.perf_counter_ns()
+    client._quarantined_peers["10.0.0.1:15000"] = now + 5_000_000_000
+    calls = []
+
+    class Store:
+        def batch_get_replica_desc(self, keys):
+            return {
+                "quarantined": [_FakeReplica("10.0.0.1:15000")],
+                "first": [_FakeReplica("10.0.0.1:15001")],
+                "failed": [_FakeReplica("10.0.0.1:15002")],
+                "failed_next": [_FakeReplica("10.0.0.1:15002")],
+                "miss": [_FakeReplica("10.0.0.1:15003")],
+                "last": [_FakeReplica("10.0.0.1:15003")],
+                "unknown": [_FakeReplica("10.0.0.1:15003"), object()],
+            }
+
+        def batch_get_into(self, keys, ptrs, sizes):
+            calls.extend(keys)
+            if keys == ["failed"]:
+                if failed_reply == "raise":
+                    raise RuntimeError("SDK failure")
+                return failed_reply
+            return [-704 if key == "miss" else size for key, size in zip(keys, sizes, strict=True)]
+
+    client._store = Store()
+    keys = ["first", "failed", "failed_next", "quarantined", "miss", "last", "unknown"]
+    try:
+        assert client.batch_get_with_status(keys, [1] * len(keys), [4096] * len(keys)) == [
+            4096, None, None, None, -704, 4096, None,
+        ]
+        assert calls == ["first", "failed", "miss", "last"]
+        assert "10.0.0.1:15002" in client._quarantined_peers
+    finally:
+        client.shutdown_get_workers()
+
+
+def test_partial_descriptor_reply_does_not_blame_sole_known_provider(monkeypatch):
+    monkeypatch.setattr(MooncakeStoreClient, "setup", lambda self: setattr(self, "_is_setup", True))
+    client = MooncakeStoreClient(MooncakeStoreConfig())
+    now = time.perf_counter_ns()
+    client._active_get_calls[3] = [
+        now - 1_000_000_000, ("healthy", "unattributed"), 0, False, 0, 12288, 1,
+    ]
+    monkeypatch.setattr(
+        client, "_lookup_key_peers",
+        lambda keys: {"healthy": ("10.0.0.1:15000",), "unattributed": ()},
+    )
+
+    client._refresh_peer_fault_state(now)
+
+    assert not client._quarantined_peers
+    assert not client._suspect_peers
+    assert not client._call_attributed_peers
 
 
 # ---------------------------------------------------------------------------
@@ -999,6 +1059,9 @@ def test_wedged_metadata_lane_recycles_and_respects_max_wedged_cap(monkeypatch):
         assert ok_cap is False
         assert lane.recycles == 2
         assert call_idx == 3
+        assert lane.exhausted_bypasses == 1
+        assert lane.busy_bypasses == 1
+        assert lane.timeouts == 3
 
         # Unblock detached worker 0 -> thread exits -> slot reclaimed -> next recycle succeeds and recovers!
         gates[0].set()
@@ -1011,6 +1074,7 @@ def test_wedged_metadata_lane_recycles_and_respects_max_wedged_cap(monkeypatch):
         )
         assert (ok_rec, val_rec) == (True, "recovered")
         assert lane.recycles == 3
+        assert not lane.exhaustion_reported
     finally:
         for g in gates:
             g.set()

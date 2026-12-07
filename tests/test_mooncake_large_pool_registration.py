@@ -133,11 +133,13 @@ def test_partial_registration_failure_rolls_back_completed_regions():
     regions = [(BASE_PTR, MAPPING_ALIGNMENT), (BASE_PTR + MAPPING_ALIGNMENT, MAPPING_ALIGNMENT)]
     client = _RecordingClient(fail_on_register=2)
 
+    registered = []
     with pytest.raises(RuntimeError, match="injected registration failure"):
-        _register_mooncake_regions(client, regions)
+        _register_mooncake_regions(client, regions, registered)
 
     assert client.register_calls == regions
     assert client.unregister_calls == [BASE_PTR]
+    assert registered == []
 
 
 def test_unregister_runs_in_reverse_order():
@@ -147,3 +149,24 @@ def test_unregister_runs_in_reverse_order():
     _unregister_mooncake_regions(client, regions)
 
     assert client.unregister_calls == [BASE_PTR + MAPPING_ALIGNMENT, BASE_PTR]
+
+
+
+def test_partial_rollback_retains_only_regions_that_fail_to_unregister():
+    base = (BASE_PTR, MAPPING_ALIGNMENT)
+    next_region = (BASE_PTR + MAPPING_ALIGNMENT, MAPPING_ALIGNMENT)
+    last = (BASE_PTR + 2 * MAPPING_ALIGNMENT, MAPPING_ALIGNMENT)
+
+    class FailingClient(_RecordingClient):
+        def unregister_buffer(self, ptr):
+            super().unregister_buffer(ptr)
+            if ptr == base[0]:
+                raise RuntimeError("injected unregister failure")
+
+    client = FailingClient(fail_on_register=3)
+    registered = []
+    with pytest.raises(RuntimeError, match="injected registration failure"):
+        _register_mooncake_regions(client, [base, next_region, last], registered)
+
+    assert registered == [base]
+    assert client.unregister_calls == [next_region[0], base[0]]

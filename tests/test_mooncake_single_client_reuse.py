@@ -96,6 +96,25 @@ def test_concurrent_clients_initialize_one_store(sdk, config, query_only):
     sdk.setup.assert_called_once()
 
 
+
+def test_read_only_store_setup_does_not_gate_on_http_or_write_warmup(sdk, config):
+    mc.MooncakeStoreClient.check_server.side_effect = RuntimeError("metrics unavailable")
+    mc.MooncakeStoreClient.warm_up.side_effect = RuntimeError("PUT unavailable")
+    reader = mc.MooncakeStoreClient(config, read_only=True)
+
+    assert reader.batch_exists_impl(["existing"]) == [1]
+    assert sdk.setup.call_args.args[4] == "rdma"
+    mc.MooncakeStoreClient.check_server.assert_not_called()
+    mc.MooncakeStoreClient.warm_up.assert_not_called()
+
+    mc.MooncakeStoreClient.check_server.side_effect = None
+    with pytest.raises(RuntimeError, match="PUT unavailable"):
+        mc.MooncakeStoreClient(config)
+    mc.MooncakeStoreClient.check_server.assert_called_once()
+    mc.MooncakeStoreClient.warm_up.assert_called_once()
+    assert reader.batch_exists_impl(["existing"]) == [1]
+
+
 @pytest.mark.parametrize("mismatch", [
     None, {"protocol": "tcp"}, {"device_name": "mlx5_2"},
     {"local_hostname": "host2"}, {"global_segment_size": 0}, {"metadata_server": "other"},

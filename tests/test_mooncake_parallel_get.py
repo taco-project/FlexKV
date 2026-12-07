@@ -42,7 +42,8 @@ def test_parallel_window_keeps_result_order_and_padded_byte_bound(client):
 
 
 @pytest.mark.parametrize("failure", ["sdk", "result_count", "submit"])
-def test_every_accepted_call_drains_before_error_escapes(client, failure):
+@pytest.mark.parametrize("preserve_partial", [False, True])
+def test_every_accepted_call_drains_before_error_escapes(client, failure, preserve_partial):
     entered, release, failed = Event(), Event(), Event()
     executor = client._get_executor
 
@@ -60,13 +61,13 @@ def test_every_accepted_call_drains_before_error_escapes(client, failure):
     class RejectSecondSubmission:
         count = 0
 
-        def submit(self, *args):
+        def submit(self, *args, **kwargs):
             self.count += 1
             if self.count == 2:
                 assert entered.wait(5)
                 failed.set()
                 raise RuntimeError("injected submission failure")
-            return executor.submit(*args)
+            return executor.submit(*args, **kwargs)
 
         def shutdown(self, **kwargs):
             executor.shutdown(**kwargs)
@@ -75,14 +76,45 @@ def test_every_accepted_call_drains_before_error_escapes(client, failure):
         client._get_executor = RejectSecondSubmission()
     client.zero_copy_get_impl = get
     with ThreadPoolExecutor(max_workers=1) as caller:
-        result = caller.submit(client.batch_get, list("ab"), [1, 2], [1, 1])
+        batch_get = client.batch_get_with_status if preserve_partial else client.batch_get
+        result = caller.submit(batch_get, list("ab"), [1, 2], [1, 1])
         try:
             assert failed.wait(5)
             assert not result.done(), "caller released buffers before the accepted SDK call drained"
         finally:
             release.set()
-        with pytest.raises(RuntimeError):
-            result.result(timeout=5)
+        if preserve_partial:
+            assert result.result(timeout=5) == ([1, None] if failure == "submit" else [None, 1])
+        else:
+            with pytest.raises(RuntimeError):
+                result.result(timeout=5)
+
+
+
+def test_failed_after_enqueue_does_not_start_an_unowned_sdk_write(client, monkeypatch):
+    executor = client._get_executor
+    first_started = Event()
+    attempted_write = []
+    adjust = executor._adjust_thread_count
+
+    def adjust_thread_count():
+        if executor._threads:
+            assert first_started.wait(5)
+            raise RuntimeError("second executor thread could not start after enqueue")
+        adjust()
+
+    def get(keys, ptrs, sizes):
+        attempted_write.extend(keys)
+        first_started.set()
+        return sizes
+
+    monkeypatch.setattr(executor, "_adjust_thread_count", adjust_thread_count)
+    client.zero_copy_get_impl = get
+    assert client.batch_get_with_status(["a", "b"], [1, 2], [4096, 4096]) == [4096, None]
+    # The accepted thread consumes both queue entries before shutdown returns.
+    # The second entry must never enter the SDK, even though it was enqueued.
+    client.shutdown_get_workers()
+    assert attempted_write == ["a"]
 
 
 def test_closed_client_never_performs_lazy_setup(client, monkeypatch):
