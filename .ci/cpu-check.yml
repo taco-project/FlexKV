@@ -118,6 +118,9 @@ jobs:
           fi
 
           # 4. Run unified Tier 0 + Tier 1 verification lever & emit evidence
+          # Stream DevCloud containers share limited vCPUs; default to sequential Tier 1
+          # workers so spawn init deadlines and microbenchmark gates never hit CPU contention.
+          FLEXKV_CI_WORKERS="${FLEXKV_CI_WORKERS:-1}" \
           "$ci_python" scripts/ci/verify.py \
             --tier 0 --tier 1 \
             --base "$base" \

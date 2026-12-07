@@ -37,8 +37,9 @@ if [[ "$MODE" != "tests-only" ]] && command -v cmake >/dev/null 2>&1 && [[ "$has
     cmake --build "$BUILD_DIR" \
         --target xxhash flexkv_logging test_layerwise_hsa_state \
         --parallel 2
-    printf '[cpp-cpu] Running ctest...\n'
-    ctest --test-dir "$BUILD_DIR" --output-on-failure
+    printf '[cpp-cpu] Running ctest + test_layerwise_hsa_state...\n'
+    (cd "$BUILD_DIR" && ctest --output-on-failure)
+    "$BUILD_DIR/bin/test_layerwise_hsa_state"
     printf '[cpp-cpu] OK (CMake + ctest passed)\n'
     exit 0
 fi

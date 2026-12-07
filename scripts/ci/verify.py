@@ -78,6 +78,29 @@ def _parse_pytest_counts(output: str) -> Dict[str, int]:
     return counts
 
 
+def _effective_cpu_count() -> int:
+    """Return container cgroup-aware CPU count (avoids oversubscribing shared CI containers)."""
+    host_cpus = os.cpu_count() or 2
+    # cgroup v2: /sys/fs/cgroup/cpu.max -> "<quota> <period>" or "max <period>"
+    try:
+        raw = pathlib.Path("/sys/fs/cgroup/cpu.max").read_text(encoding="utf-8").strip().split()
+        if len(raw) == 2 and raw[0] != "max":
+            quota, period = int(raw[0]), int(raw[1])
+            if quota > 0 and period > 0:
+                return max(1, min(host_cpus, quota // period or 1))
+    except OSError:
+        pass
+    # cgroup v1: cpu.cfs_quota_us / cpu.cfs_period_us
+    try:
+        quota = int(pathlib.Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us").read_text(encoding="utf-8").strip())
+        period = int(pathlib.Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us").read_text(encoding="utf-8").strip())
+        if quota > 0 and period > 0:
+            return max(1, min(host_cpus, quota // period or 1))
+    except OSError:
+        pass
+    return host_cpus
+
+
 def _run_step(
     name: str,
     tier: int,
@@ -310,7 +333,8 @@ def run_tier1(python_bin: str, *, include_linux_only: Optional[bool] = None) -> 
             ),
         ))
 
-    default_workers = min(4, max(2, (os.cpu_count() or 2) // 2))
+    eff_cpus = _effective_cpu_count()
+    default_workers = 1 if eff_cpus <= 4 else (2 if eff_cpus <= 8 else 4)
     max_workers = max(1, min(len(tasks), int(os.environ.get("FLEXKV_CI_WORKERS", str(default_workers)))))
     if max_workers > 1:
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
