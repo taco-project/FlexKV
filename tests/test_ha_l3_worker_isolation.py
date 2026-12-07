@@ -201,9 +201,11 @@ def test_put_failure_bitmap_preserves_completed_cpu_radix_insert(tmp_path, monke
     (False, True, "exit-init-once"),
 ])
 def test_initial_remote_init_failure_keeps_local_scheduler_available(tmp_path, monkeypatch, swa, shared, fault):
+    init_timeout = os.environ.get("FLEXKV_TEST_REMOTE_INIT_TIMEOUT_S", "5")
+    wait_budget = max(12.0, float(init_timeout) * 3.0)
     monkeypatch.setenv("FLEXKV_ISOLATE_REMOTE_WORKER_FAULTS", "1")
     monkeypatch.setenv("FLEXKV_MOONCAKE_ISOLATE_RW_WORKERS", "0" if shared else "1")
-    monkeypatch.setenv("FLEXKV_REMOTE_WORKER_INIT_TIMEOUT_S", "5")
+    monkeypatch.setenv("FLEXKV_REMOTE_WORKER_INIT_TIMEOUT_S", init_timeout)
     monkeypatch.setenv("FLEXKV_REMOTE_WORKER_RESPAWN_BASE_S", "0.02")
     monkeypatch.setattr(transfer_engine_mod.GLOBAL_CONFIG_FROM_ENV, "enable_layerwise_transfer", False)
     layout = KVCacheLayout(KVCacheLayoutType.BLOCKFIRST, 1, 16, 1, 1, 1)
@@ -273,9 +275,9 @@ def test_initial_remote_init_failure_keeps_local_scheduler_available(tmp_path, m
             healthy_direction = TransferType.REMOTE2H if swa else TransferType.H2REMOTE
             assert _success(engine, healthy_direction, swa=swa) == (True,)
 
-        _wait(lambda: len(list(path.glob("register-*"))) >= 2)
+        _wait(lambda: len(list(path.glob("register-*"))) >= 2, timeout=wait_budget)
         (path / "hold-init").unlink()
-        _wait(lambda: not engine._degraded_remote_workers)
+        _wait(lambda: not engine._degraded_remote_workers, timeout=wait_budget)
         assert mapping[direction] is not dead
         if shared:
             assert mapping[TransferType.REMOTE2H] is mapping[direction]

@@ -239,18 +239,21 @@ def run_tier1(python_bin: str, *, include_linux_only: Optional[bool] = None) -> 
     # 1. Main CPU batch (98 files in one pytest process -> fast!)
     batch_files = list(tiers.get("tier1_cpu", []))
     if batch_files:
+        batch_cmd = [
+            python_bin, "-m", "pytest", "-q", "--tb=short",
+            "-p", "flexkv_cpu_test_support",
+        ]
+        if os.environ.get("FLEXKV_CI_SKIP_MICROBENCH") == "1":
+            batch_cmd.extend(["-m", "not benchmark"])
+        batch_cmd.extend(batch_files)
         tasks.append((
             "tier1.cpu_unit_and_state_machine_batch",
-            lambda bf=batch_files: _run_step(
+            lambda bc=batch_cmd: _run_step(
                 "tier1.cpu_unit_and_state_machine_batch",
                 1,
-                [
-                    python_bin, "-m", "pytest", "-q", "--tb=short",
-                    "-p", "flexkv_cpu_test_support",
-                    *bf,
-                ],
+                bc,
                 env=test_env,
-                timeout=300,
+                timeout=360,
                 parse_pytest=True,
             ),
         ))
