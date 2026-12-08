@@ -335,6 +335,10 @@ def _default_metadata_max_wedged_threads() -> int:
     return max_wedged
 
 
+class _MetadataRPCLaneIdentity:
+    __slots__ = ("__weakref__",)
+
+
 @dataclass(slots=True, eq=False)
 class _ClientMetadataRPCLane:
     """Single-flight metadata RPC guard on a daemon worker thread."""
@@ -357,6 +361,7 @@ class _ClientMetadataRPCLane:
     exhaustion_reported: bool = False
     wedged: bool = False
     wedged_seq: int = 0
+    identity: _MetadataRPCLaneIdentity = field(default_factory=_MetadataRPCLaneIdentity)
 
     def _worker_loop(self, worker_gen: int) -> None:
         while True:
@@ -386,7 +391,7 @@ class _ClientMetadataRPCLane:
                     self.cond.notify_all()
                 if cleared_seq:
                     get_l3_fault_observer().update_metadata_rpc_wedged_lane(
-                        id(self), False, cleared_seq
+                        self.identity, False, cleared_seq
                     )
 
 
@@ -547,7 +552,7 @@ def run_client_bounded_metadata_rpc(
                     lane.inflight_started_at = 0.0
 
     if cleared_seq:
-        get_l3_fault_observer().update_metadata_rpc_wedged_lane(id(lane), False, cleared_seq)
+        get_l3_fault_observer().update_metadata_rpc_wedged_lane(lane.identity, False, cleared_seq)
     if bypass_reason == "busy":
         get_l3_fault_observer().record_metadata_rpc_bypass("busy")
         return False, None
@@ -568,7 +573,7 @@ def run_client_bounded_metadata_rpc(
         )
         obs = get_l3_fault_observer()
         if wedged_seq:
-            obs.update_metadata_rpc_wedged_lane(id(lane), True, wedged_seq)
+            obs.update_metadata_rpc_wedged_lane(lane.identity, True, wedged_seq)
         obs.record_metadata_rpc_bypass("timeout")
         return False, None
     ok_call, outcome = box[0]
@@ -602,8 +607,9 @@ def close_client_bounded_metadata_rpc(lane_owner: Any) -> None:
         lane.inflight_started_at = 0.0
         lane.wedged = False
         lane.wedged_seq += 1
+        closed_seq = lane.wedged_seq
         lane.cond.notify_all()
-    get_l3_fault_observer().remove_metadata_rpc_lane(id(lane))
+    get_l3_fault_observer().update_metadata_rpc_wedged_lane(lane.identity, False, closed_seq)
     if thread is not None and (inflight_done is None or inflight_done.is_set()):
         thread.join(timeout=0.5)
 

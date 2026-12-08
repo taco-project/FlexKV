@@ -27,6 +27,7 @@ import os
 import threading
 import time
 from typing import Callable, Dict, FrozenSet, List, Optional, Tuple
+from weakref import WeakKeyDictionary
 
 from flexkv.common.config import GLOBAL_CONFIG_FROM_ENV
 from flexkv.common.debug import flexkv_logger
@@ -281,7 +282,9 @@ class L3FaultObserver:
         }
 
         # Per-source live gauges (prevents healthy sibling instances from clobbering)
-        self._wedged_lanes: Dict[int, Tuple[int, bool]] = {}
+        # A delayed publication keeps its identity alive, so the observer can
+        # reject it even after the lane closed without retaining dead lanes.
+        self._wedged_lanes: WeakKeyDictionary[object, Tuple[int, bool]] = WeakKeyDictionary()
         self._circuit_open_by_coord: Dict[int, bool] = {}
         self._put_inflight_by_engine: Dict[int, Tuple[int, int]] = {}
         # client_id -> (seq, quarantined, suspect, escaped_calls, escaped_bytes)
@@ -296,6 +299,7 @@ class L3FaultObserver:
         self._window_start_ts: float = now
         self._in_fault_episode: bool = False
         self._had_active_fault: bool = False
+        self._log_timer: Optional[threading.Timer] = None
 
     def _log_interval_s(self) -> float:
         if self._log_interval_override is not None:
@@ -324,36 +328,15 @@ class L3FaultObserver:
         self._emit_log(log_record)
 
     def update_metadata_rpc_wedged_lane(
-        self, lane_id: int, wedged: bool, seq: int
+        self, lane: object, wedged: bool, seq: int
     ) -> None:
         prom = self._prom()
         log_record = None
         with self._lock:
-            prev = self._wedged_lanes.get(lane_id)
+            prev = self._wedged_lanes.get(lane)
             if prev is not None and seq <= prev[0]:
                 return
-            if wedged:
-                self._wedged_lanes[lane_id] = (seq, True)
-            else:
-                self._wedged_lanes[lane_id] = (seq, False)
-            wedged_count = sum(1 for _, is_w in self._wedged_lanes.values() if is_w)
-            # Prune non-wedged entries if the table grows large (e.g. short-lived clients)
-            if len(self._wedged_lanes) > 256 and not wedged:
-                self._wedged_lanes = {
-                    lid: item for lid, item in self._wedged_lanes.items() if item[1]
-                }
-            log_record = self._maybe_prepare_log_locked()
-            if prom.enabled:
-                prom.metadata_rpc_wedged_lanes.set(wedged_count)
-        self._emit_log(log_record)
-
-    def remove_metadata_rpc_lane(self, lane_id: int) -> None:
-        prom = self._prom()
-        log_record = None
-        with self._lock:
-            prev = self._wedged_lanes.pop(lane_id, None)
-            if prev is None:
-                return
+            self._wedged_lanes[lane] = (seq, wedged)
             wedged_count = sum(1 for _, is_w in self._wedged_lanes.values() if is_w)
             log_record = self._maybe_prepare_log_locked()
             if prom.enabled:
@@ -586,9 +569,44 @@ class L3FaultObserver:
     def _maybe_prepare_log_locked(self) -> Optional[Tuple[str, str]]:
         interval_s = self._log_interval_s()
         if interval_s <= 0.0:
+            self._cancel_periodic_log_locked()
             return None
 
         now = float(self._clock())
+        record = self._prepare_log_window_locked(interval_s, now)
+        if not self._had_active_fault:
+            self._cancel_periodic_log_locked()
+        elif self._log_timer is None:
+            last_emit = now if self._last_emit_ts is None else self._last_emit_ts
+            delay = max(0.001, last_emit + interval_s - now)
+            timer = threading.Timer(delay, self._emit_periodic_log)
+            timer.name = "flexkv-l3-fault-log"
+            timer.daemon = True
+            try:
+                timer.start()
+            except RuntimeError:
+                # Event-driven logging remains available if a thread cannot start.
+                pass
+            else:
+                self._log_timer = timer
+        return record
+
+    def _cancel_periodic_log_locked(self) -> None:
+        if self._log_timer is not None:
+            self._log_timer.cancel()
+            self._log_timer = None
+
+    def _emit_periodic_log(self) -> None:
+        with self._lock:
+            if self._log_timer is not threading.current_thread():
+                return
+            self._log_timer = None
+            record = self._maybe_prepare_log_locked()
+        self._emit_log(record)
+
+    def _prepare_log_window_locked(
+        self, interval_s: float, now: float
+    ) -> Optional[Tuple[str, str]]:
         wedged_lanes = sum(1 for _, is_w in self._wedged_lanes.values() if is_w)
         circuit_open = any(self._circuit_open_by_coord.values())
         q_union, s_union, escaped_calls, escaped_bytes = (
@@ -807,4 +825,7 @@ def reset_l3_fault_observer(
     with _OBSERVER_LOCK:
         previous = _GLOBAL_OBSERVER
         _GLOBAL_OBSERVER = observer
-        return previous
+    if previous is not None and previous is not observer and previous._pid == os.getpid():
+        with previous._lock:
+            previous._cancel_periodic_log_locked()
+    return previous

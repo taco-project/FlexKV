@@ -11,7 +11,7 @@ import subprocess
 import sys
 import threading
 import time
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
@@ -96,6 +96,10 @@ class _FakeClock:
     def advance(self, delta: float) -> float:
         self.now += delta
         return self.now
+
+
+class _TestLane:
+    pass
 
 
 class _LogCapture(logging.Handler):
@@ -192,6 +196,32 @@ def test_log_interval_zero_disables_logs_but_keeps_prometheus(fault_obs_env):
     assert _metric_value(registry, "flexkv_py_mooncake_put_shed_ops_total") == 1.0
 
 
+def test_active_fault_logs_periodically_without_further_events(fault_obs_env, monkeypatch):
+    _, _, prom, _, handler = fault_obs_env
+    observer = L3FaultObserver(log_interval_s=0.05, prom_metrics=prom)
+    periodic_summary = threading.Event()
+    emit_log = observer._emit_log
+
+    def capture(record):
+        emit_log(record)
+        if record and record[0] == "warning" and len(_fault_logs(handler)) >= 2:
+            periodic_summary.set()
+
+    monkeypatch.setattr(observer, "_emit_log", capture)
+    reset_l3_fault_observer(observer)
+    try:
+        observer.update_circuit_breaker_state(1, True)
+        assert periodic_summary.wait(timeout=2.0)
+        assert all("circuit_open=1" in msg for _, msg in _fault_logs(handler))
+
+        observer.update_circuit_breaker_state(1, False)
+        assert observer._log_timer is None
+        assert _fault_logs(handler)[-1][0] == logging.INFO
+        assert "status=recovered" in _fault_logs(handler)[-1][1]
+    finally:
+        reset_l3_fault_observer(None)
+
+
 def test_rapid_peer_flapping_is_rate_limited(fault_obs_env):
     clock, _, _, observer, handler = fault_obs_env
 
@@ -275,6 +305,7 @@ def test_multi_client_peer_gauge_union_and_seq_ordering(fault_obs_env):
 
 def test_late_gauge_write_cannot_overwrite_recovery(fault_obs_env, monkeypatch):
     _, registry, prom, observer, _ = fault_obs_env
+    lane = _TestLane()
     entered = threading.Event()
     resume = threading.Event()
     recovery_started = threading.Event()
@@ -289,11 +320,11 @@ def test_late_gauge_write_cannot_overwrite_recovery(fault_obs_env, monkeypatch):
 
     def recover():
         recovery_started.set()
-        observer.update_metadata_rpc_wedged_lane(1, False, 2)
+        observer.update_metadata_rpc_wedged_lane(lane, False, 2)
         recovery_done.set()
 
     monkeypatch.setattr(prom.metadata_rpc_wedged_lanes, "set", delayed_set)
-    threading.Thread(target=observer.update_metadata_rpc_wedged_lane, args=(1, True, 1), daemon=True).start()
+    threading.Thread(target=observer.update_metadata_rpc_wedged_lane, args=(lane, True, 1), daemon=True).start()
     try:
         assert entered.wait(2)
         threading.Thread(target=recover, daemon=True).start()
@@ -302,6 +333,44 @@ def test_late_gauge_write_cannot_overwrite_recovery(fault_obs_env, monkeypatch):
     finally:
         resume.set()
     assert recovery_done.wait(2)
+    assert _metric_value(registry, "flexkv_py_mooncake_metadata_rpc_wedged_lanes") == 0
+
+
+def test_close_fences_delayed_timeout_publication(fault_obs_env, monkeypatch):
+    _, registry, _, observer, _ = fault_obs_env
+    client = SimpleNamespace()
+    rpc_started = threading.Event()
+    release_rpc = threading.Event()
+    publishing_timeout = threading.Event()
+    allow_publish = threading.Event()
+    update = observer.update_metadata_rpc_wedged_lane
+
+    def hung_rpc():
+        rpc_started.set()
+        assert release_rpc.wait(timeout=5.0)
+
+    def delay_timeout(lane, wedged, seq):
+        if wedged:
+            publishing_timeout.set()
+            assert allow_publish.wait(timeout=5.0)
+        update(lane, wedged, seq)
+
+    monkeypatch.setattr(observer, "update_metadata_rpc_wedged_lane", delay_timeout)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(run_client_bounded_metadata_rpc, client, hung_rpc, timeout_s=0.05)
+        try:
+            assert rpc_started.wait(timeout=2.0)
+            assert publishing_timeout.wait(timeout=2.0)
+            close_client_bounded_metadata_rpc(client)
+        finally:
+            allow_publish.set()
+            release_rpc.set()
+        assert result.result(timeout=2.0) == (False, None)
+
+    worker = client._bounded_rpc_lane.thread
+    worker.join(timeout=2.0)
+    assert not worker.is_alive()
+    assert observer.snapshot()["metadata_rpc_wedged_lanes"] == 0
     assert _metric_value(registry, "flexkv_py_mooncake_metadata_rpc_wedged_lanes") == 0
 
 
@@ -728,9 +797,13 @@ def test_multiproc_prometheus_export_across_subprocesses(tmp_path, monkeypatch):
 import os
 from flexkv.metrics.l3_fault_observability import get_l3_fault_observer
 
+class Lane:
+    pass
+
 obs = get_l3_fault_observer()
 obs.record_metadata_rpc_bypass("busy")
-obs.update_metadata_rpc_wedged_lane(1, True, 1)
+lane = Lane()
+obs.update_metadata_rpc_wedged_lane(lane, True, 1)
 obs.record_circuit_breaker_session(1, shadow=False, circuit_open=True)
 obs.record_mooncake_put_shed(1, inflight_ops=8, inflight_cpu_blocks=32)
 obs.update_peer_fault_state(
