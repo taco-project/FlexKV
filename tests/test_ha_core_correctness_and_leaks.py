@@ -54,9 +54,9 @@ if "flexkv.c_ext" not in sys.modules and find_spec("flexkv.c_ext") is None:
         "LayerwiseTransferGroup",
     ):
         setattr(_shim, _name, NativeOnly)
-    sys.modules["flexkv.c_ext"] = _shim
-    ctypes.CDLL = _patched_cdll
     try:
+        sys.modules["flexkv.c_ext"] = _shim
+        ctypes.CDLL = _patched_cdll
         import flexkv as _flexkv_pkg
 
         _flexkv_pkg.c_ext = _shim
@@ -84,7 +84,7 @@ from flexkv.cache.mempool import Mempool
 from flexkv.cache.radixtree import RadixTreeIndex
 from flexkv.common.block import SequenceMeta
 from flexkv.common.config import CacheConfig, GLOBAL_CONFIG_FROM_ENV, ModelConfig, SWAPoolConfig
-from flexkv.common.request import KVResponse, KVResponseStatus
+from flexkv.common.request import KVLaunchPreDispatchError, KVResponse, KVResponseStatus
 from flexkv.common.transfer import CompletedOp, DeviceType, TransferOpGraph, TransferType
 from flexkv.kvmanager import KVManager
 from flexkv.kvtask import KVTask, KVTaskEngine, KVTaskManager, TaskStatus, TaskType
@@ -643,6 +643,61 @@ def test_kvserver_handler_exception_wakes_dp_client_without_deadlock(monkeypatch
         client.close()
         if os.path.exists(server_path):
             os.unlink(server_path)
+
+
+def test_layerwise_launch_rpc_reports_server_dispatch_outcome(monkeypatch):
+    monkeypatch.setenv("FLEXKV_SERVER_RPC_TIMEOUT_MS", "3000")
+    engine = MagicMock()
+    engine._runtime = None
+    outcomes = iter((
+        KVLaunchPreDispatchError("slot mapping rejected"),
+        RuntimeError("transfer submit failed"),
+        [0],  # An acknowledged launch must identify the requested batch.
+        ValueError("legacy one-way launch failed"),
+        None,
+    ))
+
+    def launch(**kwargs):
+        outcome = next(outcomes)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return [kwargs["batch_id"]] if outcome is None else outcome
+
+    engine.launch_tasks.side_effect = launch
+
+    server, port, server_path, model_cfg, thread = _start_test_kvserver(engine)
+    client = KVDPClient(port, model_cfg, dp_client_id=0)
+    try:
+        client.start_server_and_register()
+        params = {
+            "task_ids": [client._get_task_id()],
+            "slot_mappings": [np.arange(4, dtype=np.int64)],
+            "as_batch": True,
+            "layerwise_transfer": True,
+            "counter_id": 1,
+        }
+
+        with pytest.raises(KVLaunchPreDispatchError, match="slot mapping rejected"):
+            client.launch_tasks(**params, wait_for_dispatch=True)
+        with pytest.raises(RuntimeError, match="transfer submit failed"):
+            client.launch_tasks(**params, wait_for_dispatch=True)
+        with pytest.raises(RuntimeError, match="unexpected task IDs"):
+            client.launch_tasks(**params, wait_for_dispatch=True)
+
+        # Existing asynchronous callers still get the allocated batch ID.
+        queued = client.launch_tasks(**params)
+        assert len(queued) == 1
+
+        launched = client.launch_tasks(**params, wait_for_dispatch=True)
+        assert launched == [engine.launch_tasks.call_args.kwargs["batch_id"]]
+        assert launched != queued
+    finally:
+        client.shutdown()
+        thread.join(timeout=5)
+        client.close()
+        if os.path.exists(server_path):
+            os.unlink(server_path)
+    assert not thread.is_alive()
 
 
 def test_kvdpclient_rcvtimeo_timeout_and_infinite_env(monkeypatch):

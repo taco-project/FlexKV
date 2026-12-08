@@ -28,6 +28,7 @@
       "tests/test_batch_graph_id_isolation.py",
       "tests/test_cache_put_prefetch_regressions.py",
       "tests/test_cancel_task_rollback.py",
+      "tests/test_ci_integration_contracts.py",
       "tests/test_config_hugepage.py",
       "tests/test_config_swa_multi_group.py",
       "tests/test_cpu_affinity.py",

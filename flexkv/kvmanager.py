@@ -415,7 +415,9 @@ class KVManager:
                ] = None,
                as_batch: bool = False,
                layerwise_transfer: bool = False,
-               counter_id: int = 0) -> List[int]:
+               counter_id: int = 0,
+               *,
+               wait_for_dispatch: bool = False) -> List[int]:
         if isinstance(task_ids, int):
             task_ids = [task_ids]
         if not isinstance(slot_mappings, List):
@@ -439,6 +441,7 @@ class KVManager:
                 as_batch=as_batch,
                 layerwise_transfer=layerwise_transfer,
                 counter_id=counter_id,
+                wait_for_dispatch=wait_for_dispatch,
             )
         else:
             return self.kv_task_engine.launch_tasks(
