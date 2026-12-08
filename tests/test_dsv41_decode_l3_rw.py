@@ -677,7 +677,7 @@ def test_writer_prompt_probe_overlaps_put_and_close(mooncake_sdk, cpu_writer, mo
             monkeypatch.setattr(store, "batch_is_exist", wedged_probe)
             assert writer._submit_prompt_probe(req, prefix, 1)
             assert probe_started.wait(3)
-            meta_thread = writer.client._bounded_rpc_lane.thread
+            meta_thread = writer.client._prompt_probe_rpc_owner._bounded_rpc_lane.thread
             assert meta_thread is not None and meta_thread.daemon
             release_put.set()
             assert put.result(timeout=3) == [True]
@@ -702,6 +702,44 @@ def test_writer_prompt_probe_overlaps_put_and_close(mooncake_sdk, cpu_writer, mo
     assert not meta_thread.is_alive()
 
 
+def test_writer_put_succeeds_while_prompt_probe_is_in_flight(
+    mooncake_sdk, cpu_writer, monkeypatch,
+):
+    writer = cpu_writer()
+    store, = mooncake_sdk.instances
+    writer.client._metadata_timeout_s = 3.0
+    started, release = threading.Event(), threading.Event()
+    prompt = np.arange(PAGE, dtype=np.int64)
+    prefix = Prefix(["model"])
+    prompt_hash, = SequenceMeta(prompt, PAGE, prefix.namespace).block_hashes
+    prompt_key = build_key(prompt_hash, PoolKind.KV)
+    store.data[prompt_key] = b"cached prompt"
+    lookup = store.batch_is_exist
+
+    def check_exists(keys):
+        if keys == [prompt_key]:
+            started.set()
+            assert release.wait(5)
+        return lookup(keys)
+
+    monkeypatch.setattr(store, "batch_is_exist", check_exists)
+    try:
+        assert writer._submit_prompt_probe(SimpleNamespace(origin_input_ids=prompt), prefix, 1)
+        assert started.wait(3)
+        writer.host_storage.flatten()[0] = 37
+        assert writer._put([("new", writer.host_storage.data_ptr(), 1)]) == {"new"}
+        assert store.data["new"] == b"\x25"
+        assert not prefix.probe.done()
+        assert writer.stats["breaker_trips"] == writer.stats["dropped_objects"] == 0
+
+        release.set()
+        status, hit, _ = prefix.probe.result(timeout=3)
+        assert (status, hit) == ("hit", 1)
+    finally:
+        release.set()
+        writer.close()
+
+
 def test_wedged_probe_releases_writer_and_staging_on_close(mooncake_sdk, cpu_writer, monkeypatch):
     writer = cpu_writer()
     entered, release = threading.Event(), threading.Event()
@@ -719,7 +757,7 @@ def test_wedged_probe_releases_writer_and_staging_on_close(mooncake_sdk, cpu_wri
     try:
         assert writer._submit_prompt_probe(SimpleNamespace(origin_input_ids=range(PAGE)), prefix, 1)
         assert entered.wait(3)
-        meta_thread = writer.client._bounded_rpc_lane.thread
+        meta_thread = writer.client._prompt_probe_rpc_owner._bounded_rpc_lane.thread
         assert meta_thread is not None and meta_thread.daemon
         writer.close()
         del writer

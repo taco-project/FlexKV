@@ -740,6 +740,7 @@ class MooncakeStoreClient:
         self._metadata_timeout_s = _default_metadata_timeout_s()
         self._metadata_lane_recycle_s = _default_metadata_lane_recycle_s()
         self._metadata_max_wedged_threads = _default_metadata_max_wedged_threads()
+        self._prompt_probe_rpc_owner = SimpleNamespace()
         self._get_executor = (
             ThreadPoolExecutor(max_workers=self._get_concurrency, thread_name_prefix="flexkv-store-get")
             if self._get_concurrency > 1 else None
@@ -1141,8 +1142,9 @@ class MooncakeStoreClient:
         return run_client_bounded_metadata_rpc(self, fn, *args, timeout_s=timeout_s)
 
     def close_metadata_rpc_guard(self) -> None:
-        self._ensure_setup()
+        self._ensure_current_process()
         close_client_bounded_metadata_rpc(self)
+        close_client_bounded_metadata_rpc(self._prompt_probe_rpc_owner)
 
     def put(self, key: str, buffer_ptr: int, buffer_size: int) -> bool:
         """Write a KV block to the store."""
@@ -1411,7 +1413,7 @@ class MooncakeStoreClient:
             self._get_executor = None
         if executor is not None:
             executor.shutdown(wait=True)
-        close_client_bounded_metadata_rpc(self)
+        self.close_metadata_rpc_guard()
 
     def _lookup_key_peers(self, keys: List[str]) -> Optional[dict[str, Tuple[str, ...]]]:
         store = getattr(self, "_store", None)
@@ -2040,7 +2042,7 @@ class MooncakeStoreClient:
         *,
         timeout_s: Optional[float] = None,
     ) -> Optional[List[int]]:
-        """Check per-key existence through the bounded metadata RPC lane.
+        """Check prompt keys through a bounded lane independent of PUT metadata.
 
         Returns:
             Optional[List[int]]: per-key raw status codes (1=exists, 0=missing,
@@ -2051,8 +2053,9 @@ class MooncakeStoreClient:
         self._ensure_setup()
         if not keys_strs:
             return []
-        ok, exist_results = self.run_bounded_metadata_rpc(
-            self.batch_exists_impl, keys_strs, timeout_s=timeout_s
+        ok, exist_results = run_client_bounded_metadata_rpc(
+            self, self.batch_exists_impl, keys_strs,
+            timeout_s=timeout_s, lane_owner=self._prompt_probe_rpc_owner,
         )
         if not ok or exist_results is None or len(exist_results) != len(keys_strs):
             flexkv_logger.warning(
