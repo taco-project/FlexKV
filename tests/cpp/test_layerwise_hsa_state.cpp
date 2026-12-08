@@ -67,17 +67,23 @@ int main() {
   // A pending signal past the deadline stays owned. Do not return until the
   // simulated DMA actually completes, then allow an unrelated operation.
   { Operation op(1, 1, 1, 1); op.ranks[0] = {0}; op.layers[0] = {0};
-    std::atomic<bool> release{false}, entered{false}, returned{false};
+    op.deadline = std::chrono::steady_clock::time_point::max();
+    std::atomic<bool> release{false}, pending_past_deadline{false}, returned{false};
     auto f = std::async(std::launch::async, [&] {
       execute(op, [](size_t, auto fn) { return std::async(std::launch::async, fn); },
         [](size_t) noexcept { return 0; },
-        [&](size_t) noexcept -> int64_t { entered = true; std::this_thread::sleep_for(1ms);
-                                        return release ? 0 : 1; },
+        [&](size_t) noexcept -> int64_t {
+          // The only submitter published its one copy before wait was entered.
+          // Expire the deadline here, after the simulated DMA has been accepted.
+          if (op.error == Deadline) pending_past_deadline = true;
+          else op.deadline = std::chrono::steady_clock::time_point::min();
+          std::this_thread::sleep_for(1ms);
+          return release ? 0 : 1;
+        },
         [](size_t) noexcept { return true; }); returned = true;
     });
-    while (!entered) std::this_thread::yield();
-    std::this_thread::sleep_for(10ms);
-    assert(!returned && op.error == Deadline);
+    while (!pending_past_deadline && !returned) std::this_thread::yield();
+    assert(pending_past_deadline && !returned && op.error == Deadline);
     release = true; f.get(); assert(returned && op.ready_ns[0] == 0); }
   std::cout << "9 HSA state-machine scenarios passed\n";
 }
