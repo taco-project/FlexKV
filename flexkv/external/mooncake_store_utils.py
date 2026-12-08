@@ -1242,7 +1242,9 @@ class MooncakeStoreClient:
     def close_metadata_rpc_guard(self) -> None:
         self._ensure_current_process()
         close_client_bounded_metadata_rpc(self)
-        close_client_bounded_metadata_rpc(self._prompt_probe_rpc_owner)
+        prompt_owner = getattr(self, "_prompt_probe_rpc_owner", None)
+        if prompt_owner is not None:
+            close_client_bounded_metadata_rpc(prompt_owner)
 
     def put(self, key: str, buffer_ptr: int, buffer_size: int) -> bool:
         """Write a KV block to the store."""
