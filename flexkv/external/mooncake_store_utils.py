@@ -22,7 +22,7 @@ import math
 import re
 import threading
 import weakref
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
 from types import SimpleNamespace
@@ -50,6 +50,10 @@ if TYPE_CHECKING:
 
 DEFAULT_LOCAL_BUFFER_SIZE = 16 * 1024 * 1024  # 16 MB
 SETUP_TIMEOUT = 600
+# Blocking requests can outlive the readiness deadline. Bound how many probes
+# may still hold a thread when DNS or a slow HTTP peer does not return.
+_READINESS_PROBE_SLOTS = 4
+_readiness_probe_slots = threading.BoundedSemaphore(_READINESS_PROBE_SLOTS)
 
 
 def _resolve_setup_timeout() -> float:
@@ -669,11 +673,12 @@ def _reset_shared_mooncake_stores_for_test() -> None:
 
 
 def _reset_mooncake_locks_after_fork() -> None:
-    # A vanished parent thread may own either lock. PID-keyed entries
+    # A vanished parent thread may own a lock or a probe slot. PID-keyed entries
     # ensure the child never touches a parent SDK object or its setup lock.
-    global _shared_stores_lock, _METADATA_LANE_INIT_LOCK
+    global _shared_stores_lock, _METADATA_LANE_INIT_LOCK, _readiness_probe_slots
     _shared_stores_lock = threading.Lock()
     _METADATA_LANE_INIT_LOCK = threading.Lock()
+    _readiness_probe_slots = threading.BoundedSemaphore(_READINESS_PROBE_SLOTS)
 
 
 if hasattr(os, "register_at_fork"):
@@ -984,12 +989,44 @@ class MooncakeStoreClient:
         return None
 
     def check_server(self) -> None:
+        start_time = time.perf_counter()
+        deadline = start_time + _resolve_setup_timeout()
+        slots = _readiness_probe_slots
+        if slots.acquire(timeout=max(0.0, deadline - time.perf_counter())):
+            ready: Future[bool] = Future()
+
+            def probe() -> None:
+                try:
+                    ready.set_result(self._check_server_until(start_time, deadline))
+                except BaseException as exc:
+                    ready.set_exception(exc)
+                finally:
+                    slots.release()
+
+            # requests timeouts limit socket inactivity, so the caller also
+            # waits on an absolute deadline covering DNS, headers and body.
+            worker = threading.Thread(target=probe, name="flexkv-mooncake-readiness", daemon=True)
+            try:
+                worker.start()
+            except BaseException:
+                slots.release()
+                raise
+            completed = wait((ready,), timeout=max(0.0, deadline - time.perf_counter())).done
+            if completed and ready.result() and time.perf_counter() < deadline:
+                flexkv_logger.info(
+                    "[MooncakeStoreClient] Mooncake store server started successfully."
+                )
+                return
+
+        message = "[MooncakeStoreClient] Launch mooncake store server timeout"
+        flexkv_logger.error(message)
+        raise ValueError(message)
+
+    def _check_server_until(self, start_time: float, deadline: float) -> bool:
         # Segment providers mount their own pool; only pure clients must wait for
         # an existing segment to show up in the master metrics endpoint.
         require_existing_segments = self._config.global_segment_size == 0
 
-        start_time = time.perf_counter()
-        deadline = start_time + _resolve_setup_timeout()
         while time.perf_counter() < deadline:
             # Re-resolve the leader every round, within the same readiness budget.
             master_server_ip = self._resolve_master_host(deadline)
@@ -1020,10 +1057,7 @@ class MooncakeStoreClient:
                     elif require_existing_segments and not (response.text or "").strip():
                         detail = f"no segment mounted yet at {segments_url}"
                     else:
-                        flexkv_logger.info(
-                            "[MooncakeStoreClient] Mooncake store server started successfully."
-                        )
-                        return
+                        return True
 
             now = time.perf_counter()
             flexkv_logger.info(
@@ -1036,9 +1070,7 @@ class MooncakeStoreClient:
                 break
             time.sleep(min(3.0, remaining))
 
-        message = "[MooncakeStoreClient] Launch mooncake store server timeout"
-        flexkv_logger.error(message)
-        raise ValueError(message)
+        return False
 
     def warm_up(self):
         self._ensure_current_process()

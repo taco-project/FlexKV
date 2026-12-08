@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -101,6 +104,69 @@ def test_etcd_discovery_stops_at_deadline(monkeypatch):
     monkeypatch.setattr(msu, "_query_etcd_master_view", query)
     assert client._resolve_master_host(deadline=0.5) is None
     query.assert_called_once()
+
+
+@pytest.mark.parametrize("probe", ["etcd", "segments"])
+def test_readiness_deadline_bounds_slow_http_body(monkeypatch, probe):
+    budget_s = 0.35
+    release_response = threading.Event()
+    started_response = threading.Event()
+    finished_response = threading.Event()
+    ready_document = b'{"kvs":[]}' if probe == "etcd" else b"ready"
+
+    class SlowProbeHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            # Keep the socket active while withholding the end of the body.
+            self.send_response(200)
+            padding_size = 80
+            self.send_header("Content-Length", str(padding_size + len(ready_document)))
+            self.end_headers()
+            try:
+                for sent in range(padding_size):
+                    self.wfile.write(b" ")
+                    self.wfile.flush()
+                    started_response.set()
+                    if release_response.wait(0.02):
+                        self.wfile.write(b" " * (padding_size - sent - 1))
+                        break
+                self.wfile.write(ready_document)
+            finally:
+                finished_response.set()
+
+        do_POST = do_GET
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), SlowProbeHandler) as server:
+        serving = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        serving.start()
+        try:
+            address = f"127.0.0.1:{server.server_port}"
+            client = object.__new__(msu.MooncakeStoreClient)
+            client._config = msu.MooncakeStoreConfig(
+                master_addr=f"etcd://{address}" if probe == "etcd" else address,
+                master_metrics_port=server.server_port,
+                global_segment_size=0,
+            )
+            monkeypatch.setattr(client, "_cluster_id", lambda: "test")
+            monkeypatch.setenv("FLEXKV_MOONCAKE_SETUP_TIMEOUT_S", str(budget_s))
+            monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+
+            started = time.monotonic()
+            with pytest.raises(ValueError, match="Launch mooncake store server timeout"):
+                client.check_server()
+            elapsed = time.monotonic() - started
+
+            assert started_response.is_set()
+            assert not finished_response.is_set()
+            assert elapsed < 1.0
+        finally:
+            release_response.set()
+            if started_response.is_set():
+                assert finished_response.wait(timeout=2.0)
+            server.shutdown()
+            serving.join()
 
 
 @pytest.mark.parametrize("isolate", ["1", "0"])
