@@ -43,6 +43,7 @@ from flexkv.integration.sglang.draft_cache import (
     _normalize_pool_dtype,
 )
 
+_MOONCAKE_STORE_CLIENT_TYPE = MooncakeStoreClient
 logger = logging.getLogger(__name__)
 
 DEFAULT_PAGE_SIZE = 256
@@ -407,7 +408,9 @@ class _DaemonProbeWorker:
                 self.drained.set_result(None)
 
 
-def _batch_exists(client, keys: list[str]) -> list[int]:
+def _batch_exists(client, keys: list[str]) -> list[int] | None:
+    if isinstance(client, _MOONCAKE_STORE_CLIENT_TYPE):
+        return client.batch_exists_bounded(keys)
     runner = getattr(client, "run_bounded_metadata_rpc", None)
     fn = getattr(client, "batch_exists_impl", None)
     if fn is not None:
@@ -440,7 +443,11 @@ def _probe_prompt(
     hashes = gen_hashes(ids, page_size, hasher)
     keys = build_mooncake_keys_batch(hashes, PoolKind.KV)
     statuses = _batch_exists(client, keys)
-    if len(statuses) != len(keys) or any(status not in (0, 1) for status in statuses):
+    if (
+        statuses is None
+        or len(statuses) != len(keys)
+        or any(status not in (0, 1) for status in statuses)
+    ):
         return "error", 0, None
     existing = next(
         (i for i, status in enumerate(statuses) if status != 1), len(keys)
@@ -535,6 +542,7 @@ class DirectL3Publisher:
         self._borrowed_slots: set[int] = set()
         self._close_streams: dict[Any, Any] = {}
         self._close_events: list[Any] = []
+        self._slots_awaiting_close_fence: set[int] = set()
         self._resync_close_streams = False
         self._syncing_closes = 0
         self._failed_close_streams: list[Any] = []
@@ -840,7 +848,8 @@ class DirectL3Publisher:
                 if borrowed and event is not None:
                     # The producer recorded this event before handing us the slot.
                     self._close_events.append(event)
-                if self.free is not None:
+                    self._slots_awaiting_close_fence.add(slot)
+                elif self.free is not None:
                     self.free.put(slot)
                 retry_close = self._closed and not self._borrowed_slots
             elif self.is_breaker_open():
@@ -1340,12 +1349,12 @@ class DirectL3Publisher:
                             except Exception:
                                 with self.lock:
                                     self._failed_close_streams.append(ev)
+                                    self._slots_awaiting_close_fence.add(job.slot)
+                                continue
+                        if self.free is not None:
+                            self.free.put(job.slot)
                 with self.lock:
                     self.stats["pending"] = max(0, self.stats["pending"] - len(aborted))
-                if self.free is not None:
-                    for job in aborted:
-                        if isinstance(job.slot, int) and not isinstance(job.slot, bool) and 0 <= job.slot < self.slots:
-                            self.free.put(job.slot)
 
         finally:
             with self.lock:
@@ -1427,6 +1436,10 @@ class DirectL3Publisher:
                             self._syncing_closes += 1
                     unregister = ready and not fences
                     if unregister:
+                        if self.free is not None:
+                            for slot in self._slots_awaiting_close_fence:
+                                self.free.put(slot)
+                        self._slots_awaiting_close_fence.clear()
                         self._unregister_started = True
                 if fences:
                     self._sync_close_streams(fences)

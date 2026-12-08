@@ -823,6 +823,7 @@ class MooncakeStoreClient:
         self._metadata_timeout_s = _default_metadata_timeout_s()
         self._metadata_lane_recycle_s = _default_metadata_lane_recycle_s()
         self._metadata_max_wedged_threads = _default_metadata_max_wedged_threads()
+        self._prompt_probe_rpc_owner = SimpleNamespace()
         self._get_executor = (
             ThreadPoolExecutor(max_workers=self._get_concurrency, thread_name_prefix="flexkv-store-get")
             if self._get_concurrency > 1 else None
@@ -1155,12 +1156,16 @@ class MooncakeStoreClient:
                 "Transfer Engine might not be ready"
             )
 
-        assert (
-            self._store.is_exist(warmup_key) == 1
-        ), "[MooncakeStoreClient] Warmup put failed"
-        assert (
-            self._store.get(warmup_key) == warmup_value
-        ), "[MooncakeStoreClient] Warmup get failed"
+        try:
+            if self._store.is_exist(warmup_key) != 1:
+                raise RuntimeError("[MooncakeStoreClient] Warmup put verification failed")
+            if self._store.get(warmup_key) != warmup_value:
+                raise RuntimeError("[MooncakeStoreClient] Warmup get verification failed")
+        finally:
+            remove_fn = getattr(self._store, "remove", None)
+            if callable(remove_fn):
+                with suppress(Exception):
+                    remove_fn(warmup_key)
 
     def register_buffer(
         self,
@@ -1235,8 +1240,11 @@ class MooncakeStoreClient:
         return run_client_bounded_metadata_rpc(self, fn, *args, timeout_s=timeout_s)
 
     def close_metadata_rpc_guard(self) -> None:
-        self._ensure_setup()
+        self._ensure_current_process()
         close_client_bounded_metadata_rpc(self)
+        prompt_owner = getattr(self, "_prompt_probe_rpc_owner", None)
+        if prompt_owner is not None:
+            close_client_bounded_metadata_rpc(prompt_owner)
 
     def put(self, key: str, buffer_ptr: int, buffer_size: int) -> bool:
         """Write a KV block to the store."""
@@ -1260,6 +1268,8 @@ class MooncakeStoreClient:
             return False
         ret_code = self._store.batch_put_from([key], [buffer_ptr], [buffer_size])
 
+        if isinstance(ret_code, (list, tuple)):
+            return len(ret_code) == 1 and ret_code[0] == 0
         return ret_code == 0
 
     def batch_put(
@@ -1352,6 +1362,12 @@ class MooncakeStoreClient:
             self._peer_suspect_ns = 50_000_000
             self._peer_suspect_min_bw_bps = 2.0e9
             self._peer_quarantine_ns = 10_000_000_000
+            if not hasattr(self, "_get_closed"):
+                self._get_closed = False
+            if not hasattr(self, "_get_executor"):
+                self._get_executor = None
+            if not hasattr(self, "_get_concurrency"):
+                self._get_concurrency = 1
         return cond
 
     def _effective_suspect_ns(self, nbytes: int) -> int:
@@ -1564,7 +1580,7 @@ class MooncakeStoreClient:
         if executor is not None:
             executor.shutdown(wait=True)
         get_l3_fault_observer().remove_peer_client(id(self))
-        close_client_bounded_metadata_rpc(self)
+        self.close_metadata_rpc_guard()
 
     def _lookup_key_peers(self, keys: List[str]) -> Optional[dict[str, Tuple[str, ...]]]:
         store = getattr(self, "_store", None)
@@ -1577,7 +1593,9 @@ class MooncakeStoreClient:
 
         def _fetch(ks: List[str]) -> dict[str, Tuple[str, ...]]:
             if callable(batch_fn):
-                raw_map = batch_fn(ks) or {}
+                raw_map = batch_fn(ks)
+                if not isinstance(raw_map, dict):
+                    return {}
                 return {k: _extract_replica_peers(raw_map.get(k)) for k in ks}
             return {k: _extract_replica_peers(single_fn(k)) for k in ks}
 
@@ -1908,31 +1926,26 @@ class MooncakeStoreClient:
         # callers wake up, attribute/quarantine the dead peer, and proceed.
         suspect_ns = self._peer_suspect_ns
         max_outer = max(1, int(getattr(self, "_max_outer_get_lanes", 4) or 4))
+        # Decode can admit one extra call for an independently attributed
+        # healthy peer. The SDK lane budget still limits peer-isolated reads.
+        if getattr(self._config, "get_recovery_lane", False):
+            max_outer += 1
         outer_fail_open = False
-        outer_closed = False
-        peer_snap = None
         with cond:
-            while not self._get_closed:
-                healthy_outer = self._active_outer_gets - self._escaped_outer_gets
-                if healthy_outer == 0:
-                    break
-                if self._active_outer_gets >= max_outer and self._escaped_outer_gets >= max_outer:
-                    outer_fail_open = True
-                    break
+            while self._active_outer_gets and not self._get_closed:
                 now_ns = time.perf_counter_ns() if suspect_ns > 0 else 0
                 earliest_due = self._promote_stuck_calls_locked(now_ns) if now_ns else None
-                if (self._active_outer_gets - self._escaped_outer_gets) == 0:
+                if self._escaped_outer_gets >= max_outer:
+                    outer_fail_open = True
+                    break
+                if self._active_outer_gets == self._escaped_outer_gets:
                     break
                 if earliest_due is not None and now_ns:
                     cond.wait(timeout=max(0.0005, (earliest_due - now_ns) / 1e9))
                 else:
                     cond.wait()
-            if outer_fail_open:
-                peer_snap = self._take_peer_obs_snapshot_locked()
-            elif self._get_closed:
-                outer_closed = True
-                peer_snap = self._take_peer_obs_snapshot_locked()
-            else:
+            outer_closed = self._get_closed
+            if not outer_fail_open and not outer_closed:
                 outer_id = self._next_outer_get_id + 1
                 self._next_outer_get_id = outer_id
                 self._active_outer_gets += 1
@@ -1945,7 +1958,7 @@ class MooncakeStoreClient:
                     or self._escaped_get_calls > 0
                     or self._escaped_outer_gets > 0
                 )
-                peer_snap = self._take_peer_obs_snapshot_locked()
+            peer_snap = self._take_peer_obs_snapshot_locked()
         self._publish_peer_obs(peer_snap)
         if outer_fail_open:
             return [None] * len(key_strs)
@@ -1977,7 +1990,8 @@ class MooncakeStoreClient:
                     outer_id,
                     preserve_partial=preserve_partial,
                 )
-            enforce_budget = self._escaped_get_calls > 0
+            with cond:
+                enforce_budget = self._escaped_get_calls > 0
             eff_limit = (
                 (min(limit, max_bytes) if limit else max_bytes)
                 if (enforce_budget and max_bytes > 0)
@@ -2254,6 +2268,36 @@ class MooncakeStoreClient:
             raise
         return results
 
+    def batch_exists_bounded(
+        self,
+        keys_strs: list[str],
+        *,
+        timeout_s: Optional[float] = None,
+    ) -> Optional[List[int]]:
+        """Check prompt keys through a bounded lane independent of PUT metadata.
+
+        Returns:
+            Optional[List[int]]: per-key raw status codes (1=exists, 0=missing,
+            -1=store error), or ``None`` if the metadata RPC timed out, bypassed
+            because the lane is wedged/closing, raised an exception, or returned
+            a mismatched length.
+        """
+        self._ensure_setup()
+        if not keys_strs:
+            return []
+        ok, exist_results = run_client_bounded_metadata_rpc(
+            self, self.batch_exists_impl, keys_strs,
+            timeout_s=timeout_s, lane_owner=self._prompt_probe_rpc_owner,
+        )
+        if not ok or exist_results is None or len(exist_results) != len(keys_strs):
+            flexkv_logger.warning(
+                "[MooncakeStoreClient] batch_exists_bounded unavailable (ok=%s, keys=%d)",
+                ok,
+                len(keys_strs),
+            )
+            return None
+        return [int(x) for x in exist_results]
+
     def batch_exists(self, keys_strs: list[str]) -> int:
         """
         Check existence of multiple keys in the store.
@@ -2261,7 +2305,18 @@ class MooncakeStoreClient:
             int: longest prefix of keys that exist in the store.
         """
         self._ensure_setup()
-        exit_results = self.batch_exists_impl(keys_strs)
+        if not keys_strs:
+            return 0
+        ok, exit_results = self.run_bounded_metadata_rpc(
+            self.batch_exists_impl, keys_strs
+        )
+        if not ok or exit_results is None or len(exit_results) != len(keys_strs):
+            flexkv_logger.warning(
+                "[MooncakeStoreClient] batch_exists unavailable (ok=%s, keys=%d)",
+                ok,
+                len(keys_strs),
+            )
+            return 0
         flexkv_logger.info(f"[MooncakeStoreClient] batch_exists, exit_results: {exit_results}")
         for i in range(len(keys_strs)):
             if exit_results[i] != 1:
@@ -2272,8 +2327,8 @@ class MooncakeStoreClient:
     def exists(self, key: str) -> bool:
         """Check existence of a key in the store."""
         self._ensure_setup()
-        result = self._store._batch_exist([key])
-        return result[0] == 1
+        ok, result = self.run_bounded_metadata_rpc(self.batch_exists_impl, [key])
+        return bool(ok and result and len(result) == 1 and result[0] == 1)
 
     def zero_copy_put_impl(
         self, keys_strs: list[str], buffer_ptrs: list[int], buffer_sizes: list[int]
@@ -2346,9 +2401,21 @@ class MooncakeStoreClient:
                 "MooncakeStoreClient cannot be reused across os.fork(); create a new client in the child process"
             )
 
-    def clear(self) -> None:
-        """Clear the store."""
+    def clear(self, *, allow_remove_all: bool = False) -> None:
+        """Clear the store (disabled by default to protect shared Mooncake clusters)."""
         self._ensure_setup()
+        env_allow = os.getenv("FLEXKV_MOONCAKE_ALLOW_REMOVE_ALL", "0").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+        if not (allow_remove_all or env_allow):
+            raise RuntimeError(
+                "[MooncakeStoreClient] Refusing global remove_all() on shared Mooncake "
+                "cluster; pass allow_remove_all=True or set FLEXKV_MOONCAKE_ALLOW_REMOVE_ALL=1 "
+                "only in isolated test environments."
+            )
         self._store.remove_all()
 
 

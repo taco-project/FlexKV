@@ -1580,6 +1580,8 @@ class TransferEngine:
                                 if self._op_buffer_registered_here(op):
                                     register_op_to_buffer(op, self.pin_buffer)
                                 self._assign_op_to_worker(op)
+                            except TransferWorkerError:
+                                raise
                             except Exception:
                                 flexkv_logger.exception("Failed to dispatch transfer op %s", op.op_id)
                                 # pending_count counts accepted sends only. Account

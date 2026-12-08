@@ -17,7 +17,9 @@ from flexkv.cache.cache_engine import (
     GlobalCacheEngine,
 )
 from flexkv.cache.radixtree import MatchResult
+from flexkv.cache.swa_cache_engine import SWAOpConstructor
 from flexkv.common.block import SequenceMeta
+from flexkv.common.config import SWAPoolConfig
 from flexkv.common.transfer import DeviceType, TransferType
 from flexkv.common.type import MatchResultAccel
 
@@ -56,7 +58,7 @@ def _sequence(tokens):
     )
 
 
-def _manager(remote_hit: int = 0, enable_ssd: bool = False):
+def _manager(remote_hit: int = 0, enable_ssd: bool = False, swa_slots: int = 0):
     manager = object.__new__(GlobalCacheEngine)
     manager._cache_tree_lock = threading.RLock()
     manager._metrics_collector = None
@@ -71,12 +73,14 @@ def _manager(remote_hit: int = 0, enable_ssd: bool = False):
         enable_remote=True,
         enable_p2p_cpu=False,
         enable_p2p_ssd=False,
+        enable_swa_transfer=bool(swa_slots),
     )
     manager.cpu_cache_engine = CacheEngine(
         device_type=DeviceType.CPU,
         num_total_blocks=32,
         tokens_per_block=1,
         evict_ratio=0.1,
+        swa_config=SWAPoolConfig(enabled=True, num_slots=swa_slots) if swa_slots else None,
     )
     manager.ssd_cache_engine = (
         CacheEngine(
@@ -94,7 +98,7 @@ def _manager(remote_hit: int = 0, enable_ssd: bool = False):
     }
     if manager.ssd_cache_engine is not None:
         manager.cache_engines[DeviceType.SSD] = manager.ssd_cache_engine
-    manager.swa_op_constructor = SimpleNamespace(enabled=False)
+    manager.swa_op_constructor = SWAOpConstructor(manager)
     manager.match_all = lambda sequence_meta, temp_cache_strategy: (
         manager.cpu_cache_engine.match(sequence_meta),
         (manager.ssd_cache_engine.match(sequence_meta)
@@ -120,11 +124,11 @@ def _plan(manager, request_id, sequence, gpu_blocks=None):
     )
 
 
-def _find_op(plan_or_graph, transfer_type):
+def _find_op(plan_or_graph, transfer_type, *, is_swa=False):
     graph = getattr(plan_or_graph, "transfer_graph", plan_or_graph)
     return next(
         op for op in graph._op_map.values()
-        if op.transfer_type == transfer_type and not op.is_swa
+        if op.transfer_type == transfer_type and op.is_swa == is_swa
     )
 
 
@@ -453,3 +457,227 @@ def test_mooncake_put_repairs_missing_remote_swa_when_full_kv_already_exists():
     manager2.swa_op_constructor = SimpleNamespace(enabled=True, build_put_chain=swa_chain)
     _plan(manager2, 2, sequence)
     assert recorded_tail_hashes[-1] is None
+
+
+@pytest.mark.parametrize("abort_tail", [False, True])
+def test_d2h_publishes_full_and_keeps_each_storage_source_until_drain(abort_tail):
+    manager = _manager()
+    engine = manager.cpu_cache_engine
+    prefix = _sequence([1, 2])
+    branch = _sequence([1, 3])
+
+    def start(task, seq):
+        graph, _, handle, callbacks, _ = manager.put(
+            task, seq.token_ids.copy(), None, np.array([11, 12]), 0)
+        d2h = _find_op(graph, TransferType.D2H)
+        remote = _find_op(graph, TransferType.H2REMOTE)
+        assert np.array_equal(d2h.dst_block_ids, remote.src_block_ids)
+        return handle, callbacks[d2h.op_id], d2h.dst_block_ids.copy()
+
+    one, publish_one, first = start(1, prefix)
+    two, publish_two, second = start(2, branch)
+    assert engine.match(branch).num_ready_matched_blocks == 0
+    publish_one()
+    publish_two()
+    publish_two()  # Duplicate completion cannot republish or move a pin.
+    match = engine.match(branch)
+    assert match.num_ready_matched_blocks == 2
+    np.testing.assert_array_equal(match.physical_blocks, [first[0], second[1]])
+    assert match.last_ready_node.lock_cnt > 0
+    # H2REMOTE for the second PUT reads its original first page even though
+    # the tree exposes the winner's first page. Both remain allocated.
+    assert not engine.mempool._free_mask[np.concatenate((first, second))].any()
+    one()
+    (two.abort if abort_tail else two)()
+    publish_two()
+    assert engine.mempool._free_mask[second[0]]
+    assert engine.mempool.num_used_blocks == 3
+    assert engine.match(branch).last_ready_node.lock_cnt == 0
+    assert engine.match(branch).num_ready_matched_blocks == 2
+    assert manager._inflight_mooncake_put_ops == 0
+
+
+def test_d2h_after_unlaunched_abort_does_not_publish_recycled_blocks():
+    manager = _manager()
+    seq = _sequence([1, 2])
+    graph, _, handle, callbacks, _ = manager.put(
+        1, seq.token_ids, None, np.array([11, 12]), 0)
+    d2h = _find_op(graph, TransferType.D2H)
+    handle.abort()
+    callbacks[d2h.op_id]()
+    assert manager.cpu_cache_engine.match(seq).num_matched_blocks == 0
+    assert manager.cpu_cache_engine.mempool.num_used_blocks == 0
+
+
+def test_full_ready_before_swa_tail_and_no_duplicate_peer_publication():
+    manager = _manager()
+    engine = manager.cpu_cache_engine
+    engine.local_index = SimpleNamespace(insert_and_publish=Mock())
+    seq = _sequence([1, 2])
+    pending = replace(_plan(manager, 1, seq).deferred_inserts[0],
+                      swa_slot=7, publish_to_peer=True)
+    freed = []
+    engine.swa_pool = SimpleNamespace(free=freed.append)
+    inserts, locks, detached = [pending], {}, {}
+    manager._publish_local_put(pending, inserts, locks, detached, 0)
+    node = engine.match(seq).last_ready_node
+    assert node.lock_cnt > 0 and not node.has_swa()
+    assert freed == []
+    assert inserts[0].physical_blocks.size == 0
+    manager._transfer_callback(locks, detached, inserts, is_put=True)
+    assert node.has_swa() and node.swa_host_slot == 7
+    assert node.lock_cnt == 0 and freed == []
+    engine.local_index.insert_and_publish.assert_called_once_with(node)
+
+
+@pytest.mark.parametrize("swa_first", [False, True])
+@pytest.mark.parametrize("abort_tail", [False, True])
+def test_local_put_is_joint_readable_before_storage_tail_drains(swa_first, abort_tail):
+    manager = _manager(swa_slots=1)
+    engine = manager.cpu_cache_engine
+    sequence = _sequence([1, 2, 3])
+    graph, _, handle, callbacks, _ = manager.put(
+        1, sequence.token_ids, None, np.array([11, 12, 13]), 0,
+    )
+    full = callbacks[_find_op(graph, TransferType.D2H).op_id]
+    swa = callbacks[_find_op(graph, TransferType.D2H, is_swa=True).op_id]
+    storage = _find_op(graph, TransferType.H2REMOTE, is_swa=True)
+    first, second = (swa, full) if swa_first else (full, swa)
+
+    first()
+    match = engine.match(sequence)
+    assert match.swa_hit_blocks == 0
+    assert match.num_ready_matched_blocks == (0 if swa_first else 3)
+
+    second()
+    match = engine.match(sequence)
+    assert match.num_ready_matched_blocks == match.swa_hit_blocks == 3
+    node = match.last_ready_node
+    assert node.swa_host_slot == storage.src_block_ids[0]
+    assert node.lock_cnt > 0 and node.swa_lock_ref == 1
+    assert engine._evict_swa_slots(1) == 0
+    assert engine.swa_pool.num_free == 0
+
+    (handle.abort if abort_tail else handle)()
+    match = engine.match(sequence)
+    assert match.num_ready_matched_blocks == match.swa_hit_blocks == 3
+    assert node.lock_cnt == node.swa_lock_ref == 0
+    assert engine._evict_swa_slots(1) == 1
+    assert engine.swa_pool.num_free == 1
+
+
+def test_duplicate_local_swa_put_keeps_losing_storage_source_until_abort():
+    manager = _manager(swa_slots=2)
+    engine = manager.cpu_cache_engine
+    sequence = _sequence([1, 2, 3])
+    first = manager.put(1, sequence.token_ids, None, np.array([11, 12, 13]), 0)
+    second = manager.put(2, sequence.token_ids, None, np.array([21, 22, 23]), 0)
+
+    for graph, _, _, callbacks, _ in (first, second):
+        callbacks[_find_op(graph, TransferType.D2H).op_id]()
+        callbacks[_find_op(graph, TransferType.D2H, is_swa=True).op_id]()
+
+    slot = _find_op(first[0], TransferType.H2REMOTE, is_swa=True).src_block_ids[0]
+    node = engine.match(sequence).last_ready_node
+    assert node.swa_host_slot == slot
+    assert node.swa_lock_ref == 1
+    assert engine.swa_pool.num_free == 0
+
+    second[2].abort()
+    assert engine.swa_pool.num_free == 1
+    assert engine.match(sequence).swa_hit_blocks == 3
+    first[2]()
+    assert node.swa_lock_ref == 0
+
+
+@pytest.mark.parametrize("fault_target", ["lock_node", "set_ready"])
+def test_early_local_put_failure_protects_h2remote_source_and_reclaims_capacity(
+    monkeypatch,
+    fault_target,
+):
+    manager = _manager()
+    manager._mooncake_max_inflight_put_cpu_ratio = 1.0
+    manager.cpu_cache_engine = CacheEngine(
+        device_type=DeviceType.CPU,
+        num_total_blocks=2,
+        tokens_per_block=1,
+        evict_ratio=1.0,
+    )
+    manager.cache_engines[DeviceType.CPU] = manager.cpu_cache_engine
+    engine = manager.cpu_cache_engine
+
+    seq = _sequence([1, 2])
+    graph, _, handle, callbacks, _ = manager.put(
+        1, seq.token_ids.copy(), None, np.array([11, 12]), 0
+    )
+    d2h = _find_op(graph, TransferType.D2H)
+    remote = _find_op(graph, TransferType.H2REMOTE)
+    source_pages = remote.src_block_ids.copy()
+    np.testing.assert_array_equal(d2h.dst_block_ids, source_pages)
+
+    def fail_op(*_args, **_kwargs):
+        raise RuntimeError(f"injected {fault_target} failure")
+
+    monkeypatch.setattr(engine, fault_target, fail_op)
+    callbacks[d2h.op_id]()
+
+    # While H2REMOTE is still active, source pages [0, 1] must stay allocated
+    # and cannot be handed out by an ordinary cache allocation, while the failed
+    # unready leaf has already been rolled back off the tree.
+    assert engine.index.total_unready_blocks() == 0
+    assert engine.match(seq).num_matched_blocks == 0
+    reallocated = engine.take(2, strict=False)
+    assert set(reallocated.tolist()).isdisjoint(set(source_pages.tolist()))
+    assert not engine.mempool._free_mask[source_pages].any()
+
+    # Once the transfer graph drains, the deferred source pages return to L2.
+    handle()
+    assert engine.index.total_unready_blocks() == 0
+    assert engine.mempool._free_mask[source_pages].all()
+    assert len(engine.take(2)) == 2
+
+
+@pytest.mark.parametrize(
+    ("fault_target", "early_publish"),
+    [
+        ("lock_node", True),
+        ("set_ready", True),
+        ("set_ready", False),
+    ],
+)
+def test_repeated_publish_failures_reclaim_full_l2_pool_capacity(
+    monkeypatch,
+    fault_target,
+    early_publish,
+):
+    manager = _manager()
+    engine = manager.cpu_cache_engine
+    assert engine.mempool.num_total_blocks == 32
+
+    def fail_op(*_args, **_kwargs):
+        raise RuntimeError(f"injected {fault_target} failure")
+
+    monkeypatch.setattr(engine, fault_target, fail_op)
+
+    for idx in range(8):
+        seq = _sequence([100 + idx * 2, 101 + idx * 2])
+        graph, _, handle, callbacks, _ = manager.put(
+            idx + 1,
+            seq.token_ids.copy(),
+            None,
+            np.array([10 + idx * 2, 11 + idx * 2]),
+            0,
+        )
+        d2h = _find_op(graph, TransferType.D2H)
+        if early_publish:
+            callbacks[d2h.op_id]()
+        else:
+            # Skip early D2H publish to exercise graph-end _commit_deferred_insert.
+            pass
+        handle()
+
+    assert engine.index.total_unready_blocks() == 0
+    assert engine.index.total_cached_blocks() == 0
+    assert engine.mempool.num_free_blocks == 32
+    allocated = engine.take(32)
+    assert len(allocated) == 32

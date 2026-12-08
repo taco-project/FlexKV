@@ -584,17 +584,17 @@ class RedisNodeInfo:
             return
 
         try:
-            # Delete meta:<node_id> (and meta:<node_id>:pp* for pipeline parallel)
+            # Delete exact meta:<node_id> and meta:<node_id>:pp* (avoid matching meta:10* for node 1)
+            meta_keys = [f"meta:{node_id}"]
             cursor = 0
-            meta_keys = []
             while True:
-                cursor, keys = self._client.scan(cursor=cursor, match=f"meta:{node_id}*", count=100)
+                cursor, keys = self._client.scan(cursor=cursor, match=f"meta:{node_id}:*", count=100)
                 meta_keys.extend(keys)
                 if cursor == 0:
                     break
-            if meta_keys:
-                self._client.delete(*meta_keys)
-                print(f"[RedisNodeInfo] Deleted {len(meta_keys)} meta key(s) for node {node_id}")
+            deleted = self._client.delete(*meta_keys)
+            if deleted:
+                print(f"[RedisNodeInfo] Deleted {deleted} meta key(s) for node {node_id}")
 
             # Delete CPUB:block:<node_id>:* / SSDB:block:<node_id>:* / PCFSB:block:<node_id>:* keys
             for prefix in ("CPUB", "SSDB", "PCFSB"):

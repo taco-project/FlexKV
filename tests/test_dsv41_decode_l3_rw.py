@@ -57,6 +57,8 @@ from flexkv.integration.sglang.dsv41_decode_l3_common import (
 
 from tests.decode_l3_test_support import pool, until
 
+pytestmark = pytest.mark.unit
+
 
 class MemoryStore(MooncakeStoreClient):
     """Exercise the SDK wrapper's real result-length and short-read validation."""
@@ -637,7 +639,6 @@ def test_decode_l3_clients_close_independently(mooncake_sdk, cpu_writer, reader_
     until(lambda: not store.buffers)
 
 
-@pytest.mark.unit
 def test_writer_prompt_probe_overlaps_put_and_close(mooncake_sdk, cpu_writer, monkeypatch):
     from flexkv.integration.sglang import decode_l3_writer as writer_module
 
@@ -695,6 +696,76 @@ def test_writer_prompt_probe_overlaps_put_and_close(mooncake_sdk, cpu_writer, mo
             writer.close()
     writer.probes._thread.join(timeout=3)
     assert not writer.probes._thread.is_alive()
+
+
+def test_writer_put_succeeds_while_prompt_probe_is_in_flight(
+    mooncake_sdk, cpu_writer, monkeypatch,
+):
+    writer = cpu_writer()
+    store, = mooncake_sdk.instances
+    writer.probe_timeout_s = 3.0
+    started, release = threading.Event(), threading.Event()
+    prompt = np.arange(PAGE, dtype=np.int64)
+    prefix = Prefix(["model"])
+    prompt_hash, = SequenceMeta(prompt, PAGE, prefix.namespace).block_hashes
+    prompt_key = build_key(prompt_hash, PoolKind.KV)
+    store.data[prompt_key] = b"cached prompt"
+    lookup = store.batch_is_exist
+
+    def check_exists(keys):
+        if keys == [prompt_key]:
+            started.set()
+            assert release.wait(5)
+        return lookup(keys)
+
+    monkeypatch.setattr(store, "batch_is_exist", check_exists)
+    try:
+        assert writer._submit_prompt_probe(SimpleNamespace(origin_input_ids=prompt), prefix, 1)
+        assert started.wait(3)
+        writer.host_storage.flatten()[0] = 37
+        assert writer._put([("new", writer.host_storage.data_ptr(), 1)]) == {"new"}
+        assert store.data["new"] == b"\x25"
+        assert not prefix.probe.done()
+        assert writer.stats["breaker_trips"] == writer.stats["dropped_objects"] == 0
+
+        release.set()
+        status, hit, _ = prefix.probe.result(timeout=3)
+        assert (status, hit) == ("hit", 1)
+    finally:
+        release.set()
+        writer.close()
+
+
+def test_direct_l3_prompt_probe_does_not_block_put(mooncake_sdk, cpu_writer, monkeypatch):
+    from flexkv.integration.sglang.direct_l3_publisher import _batch_exists
+
+    writer = cpu_writer()
+    store, = mooncake_sdk.instances
+    writer.client._metadata_timeout_s = 3.0
+    started, release = threading.Event(), threading.Event()
+    store.data["prompt"] = b"cached prompt"
+    lookup = store.batch_is_exist
+
+    def check_exists(keys):
+        if keys == ["prompt"]:
+            started.set()
+            assert release.wait(5)
+        return lookup(keys)
+
+    monkeypatch.setattr(store, "batch_is_exist", check_exists)
+    with ThreadPoolExecutor(1) as probe_worker:
+        try:
+            probe = probe_worker.submit(_batch_exists, writer.client, ["prompt"])
+            assert started.wait(3)
+            writer.host_storage.flatten()[0] = 37
+            assert writer.client.batch_put(["new"], [writer.host_storage.data_ptr()], [1]) == [True]
+            assert store.data["new"] == b"\x25"
+            assert not probe.done()
+            release.set()
+            assert probe.result(timeout=3) == [1]
+        finally:
+            release.set()
+            writer.close()
 
 
 def test_wedged_probe_releases_writer_and_staging_on_close(mooncake_sdk, cpu_writer, monkeypatch):

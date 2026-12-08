@@ -74,6 +74,7 @@ from flexkv.metrics import (
 )
 
 DEVICE_TYPE: List[str] = ['CPU', 'GPU', 'SSD', 'REMOTE']
+_RETRY_AT_GRAPH_END = object()
 _VALID_EVICTION_POLICIES = {'lru', 'lfu', 'slru', 'fifo', 'mru', 'filo'}
 
 
@@ -140,9 +141,9 @@ class DeferredCacheInsert:
     """Detached tier blocks published by the graph-completion callback.
 
     ``load_result`` is present for Mooncake reads, where only the longest
-    successful remote prefix is valid.  PUT staging has already completed all
-    of its graph consumers when this record is committed, so ``None`` means the
-    complete staged range is valid.
+    successful remote prefix is valid. For PUT, ``None`` means the complete
+    staged range is valid after its producer finishes. Storage-reader leases
+    may outlive CPU radix publication.
 
     ``swa_anchor_block`` / ``swa_load_result`` support joint Full+SWA prefetch:
     the SWA snapshot is a single-block window keyed at position
@@ -644,20 +645,30 @@ class CacheEngineAccel:
         self.mempool.recycle_blocks(physical_blocks)
         self._drain_unmounted_swa_slots()
 
+    def detach_unready_insert(self, node: Optional[CRadixNode]) -> np.ndarray:
+        """Detach an ``is_ready=False`` unlocked leaf and return its freed blocks
+        without recycling them yet so callers can defer recycle until active
+        readers drain."""
+        if node is None:
+            return np.array([], dtype=np.int64)
+        freed = torch.empty(0, dtype=torch.int64)
+        num_freed = self.index.remove_unready_leaf(node, freed)
+        if freed.numel() != num_freed:
+            freed.resize_(num_freed)
+        self._drain_unmounted_swa_slots()
+        if num_freed > 0:
+            return freed.numpy().copy()
+        return np.array([], dtype=np.int64)
+
     def rollback_unready_insert(self, node: Optional[CRadixNode]) -> int:
         """Undo an ``is_ready=False`` insert whose completion callback will
         never run (plan aborted before launch). No-op for ready nodes, so it is
         safe to call on every entry of a plan's node_to_unlock: only nodes this
         plan inserted are unready. Recycles the freed blocks."""
-        if node is None:
-            return 0
-        freed = torch.empty(0, dtype=torch.int64)
-        num_freed = self.index.remove_unready_leaf(node, freed)
-        if freed.numel() != num_freed:
-            freed.resize_(num_freed)
-        if num_freed > 0:
-            self.recycle(freed.numpy())
-        return num_freed
+        freed = self.detach_unready_insert(node)
+        if freed.size > 0:
+            self.recycle(freed)
+        return int(freed.size)
 
 class CacheEngine:
     def __init__(self,
@@ -930,14 +941,22 @@ class CacheEngine:
         self.mempool.recycle_blocks(physical_blocks)
         self._drain_unmounted_swa_slots()
 
+    def detach_unready_insert(self, node: Optional[RadixNode]) -> np.ndarray:
+        """Detach an ``is_ready=False`` unlocked leaf and return its freed blocks
+        without recycling them yet so callers can defer recycle until active
+        readers drain."""
+        if node is None:
+            return np.array([], dtype=np.int64)
+        freed = self.index.remove_unready_leaf(node)
+        self._drain_unmounted_swa_slots()
+        return freed
+
     def rollback_unready_insert(self, node: Optional[RadixNode]) -> int:
         """Undo an ``is_ready=False`` insert whose completion callback will
         never run (plan aborted before launch). No-op for ready nodes, so it is
         safe to call on every entry of a plan's node_to_unlock: only nodes this
         plan inserted are unready. Recycles the freed blocks."""
-        if node is None:
-            return 0
-        freed = self.index.remove_unready_leaf(node)
+        freed = self.detach_unready_insert(node)
         if freed.size > 0:
             self.recycle(freed)
         return int(freed.size)
@@ -2826,12 +2845,47 @@ class GlobalCacheEngine:
                 if (put_to_remote or (cpu_swa_slot >= 0 and swa_ops.h2remote_id is not None))
                 else 0
             )
+            buffer_to_free = {}
+            has_storage_tail = (
+                op_h2remote is not None or op_h2disk is not None
+                or (cpu_swa_slot >= 0 and
+                    (swa_ops.h2remote_id is not None or swa_ops.h2disk_id is not None))
+            )
+            if op_d2h is not None and has_storage_tail:
+                # Register on the real FULL D2H op so batch merging and the
+                # multi-rank completion reducer preserve the publication fence.
+                pending = deferred_inserts[0]
+                epoch = getattr(self, "_cache_reset_epoch", 0)
+                full_d2h_id = op_d2h.op_id
+                publish_full = partial(
+                    self._publish_local_put, pending, deferred_inserts,
+                    node_to_unlock, buffer_to_free, epoch,
+                )
+                op_callback_dict[full_d2h_id] = publish_full
+                if cpu_swa_slot >= 0:
+                    remaining_d2h = {full_d2h_id, swa_ops.d2h_id}
+
+                    def on_local_d2h_done(op_id):
+                        with self._cache_tree_lock:
+                            if op_id not in remaining_d2h:
+                                return
+                            if op_id == full_d2h_id:
+                                publish_full()
+                            remaining_d2h.remove(op_id)
+                            if not remaining_d2h:
+                                self._publish_local_swa_put(
+                                    pending, deferred_inserts, node_to_unlock,
+                                    swa_slots_to_free, swa_nodes_to_unpin, epoch,
+                                )
+
+                    op_callback_dict[full_d2h_id] = partial(on_local_d2h_done, full_d2h_id)
+                    op_callback_dict[swa_ops.d2h_id] = partial(on_local_d2h_done, swa_ops.d2h_id)
             return PutTransferPlan(
                 transfer_graph=transfer_graph,
                 finished_ops_ids=finished_ops_ids,
                 node_to_unlock=node_to_unlock,
                 op_callback_dict=op_callback_dict,
-                buffer_to_free={},
+                buffer_to_free=buffer_to_free,
                 num_gpu_blocks_to_transfer=len(fragment12_gpu_blocks),
                 skipped_gpu_blocks=skipped_gpu_blocks,
                 deferred_inserts=deferred_inserts,
@@ -3224,7 +3278,112 @@ class GlobalCacheEngine:
         publish_result.record(
             published_remote, reason=reason, failed=failed)
 
-    def _commit_deferred_insert(self, pending: DeferredCacheInsert):
+    @_synchronized_cache_tree
+    def _publish_local_put(self, pending, deferred_inserts, node_to_unlock,
+                           buffer_to_free, epoch):
+        """Publish completed FULL D2H data without releasing storage-reader leases."""
+        if (epoch != getattr(self, "_cache_reset_epoch", 0) or
+                not deferred_inserts or deferred_inserts[0] is not pending):
+            return
+        original = deferred_inserts.pop(0)
+        if pending.swa_slot >= 0:
+            # SWA has its own D2H op, and storage may still be reading its slot.
+            # Keep it detached until both local copies complete or the graph drains.
+            deferred_inserts.insert(0, replace(
+                pending, staged_start_block=pending.requested_end_block,
+                remote_start_block=pending.requested_end_block,
+                physical_blocks=pending.physical_blocks[:0], publish_to_peer=False,
+            ))
+            pending = replace(pending, swa_slot=-1)
+
+        def hold_unused(blocks):
+            # The graph still holds the original physical addresses, even when
+            # a concurrent PUT won the radix rematch or early publish rolls back.
+            # Recycle them at graph end after all storage readers drain.
+            blocks = np.asarray(blocks, dtype=np.int64)
+            if blocks.size == 0:
+                return
+            existing = buffer_to_free.get(DeviceType.CPU)
+            if existing is not None and len(existing) > 0:
+                buffer_to_free[DeviceType.CPU] = np.concatenate((existing, blocks))
+            else:
+                buffer_to_free[DeviceType.CPU] = blocks
+
+        def pin_inserted(node):
+            engine = self.cpu_cache_engine
+            engine.lock_node(node)
+
+            def commit_pin():
+                previous = node_to_unlock.get(DeviceType.CPU)
+                node_to_unlock[DeviceType.CPU] = (node, 0)
+                if previous is not None:
+                    engine.unlock(previous[0])
+
+            return commit_pin
+
+        try:
+            result = self._commit_deferred_insert(pending, recycle_blocks=hold_unused,
+                                                  pin_inserted=pin_inserted)
+        except Exception:
+            flexkv_logger.error(
+                "Early local PUT publication failed: "
+                f"device={pending.device_type.name}",
+                exc_info=True,
+            )
+            return
+        if result is _RETRY_AT_GRAPH_END:
+            # A conflicting writer may finish before our storage tail does.
+            # No staging ownership changed during the early attempt.
+            if original.swa_slot >= 0:
+                deferred_inserts.pop(0)
+            deferred_inserts.insert(0, original)
+
+    def _publish_local_swa_put(self, pending, deferred_inserts, node_to_unlock,
+                               swa_slots_to_free, swa_nodes_to_unpin, epoch):
+        """Mount SWA after both local copies, keeping its storage source pinned."""
+        if epoch != getattr(self, "_cache_reset_epoch", 0) or not deferred_inserts:
+            return
+        swa_insert = deferred_inserts[0]
+        if swa_insert is pending or swa_insert.swa_slot != pending.swa_slot:
+            # An unsuccessful Full publication may still be retried at graph end.
+            return
+        engine = self.cpu_cache_engine
+        match = self._match_deferred_prefix(engine, swa_insert)
+        node = self._matched_boundary_node(
+            match, swa_insert.requested_end_block, split_engine=engine,
+        )
+        if node is None:
+            return
+        if not node.has_swa():
+            previous = node_to_unlock.get(DeviceType.CPU)
+            if previous is None or previous[0] is not node:
+                # A concurrent winner may have supplied the ready Full prefix.
+                engine.lock_node(node)
+                node_to_unlock[DeviceType.CPU] = (node, 0)
+                if previous is not None:
+                    engine.unlock(previous[0])
+
+        # A duplicate may leave the slot detached, but storage still owns a
+        # lease on that address. Graph completion/abort will reclaim it.
+        slot = swa_insert.swa_slot
+        swa_slots_to_free.append((DeviceType.CPU, slot))
+        deferred_inserts.pop(0)
+        self._publish_swa_put_slot(
+            DeviceType.CPU, node, slot, swa_slots_to_free, swa_nodes_to_unpin,
+        )
+
+    @staticmethod
+    def _match_deferred_prefix(engine, pending: DeferredCacheInsert):
+        sequence = pending.sequence_meta
+        if pending.requested_end_block < sequence.num_blocks:
+            sequence = copy(sequence)
+            sequence.token_ids = sequence.token_ids[:pending.requested_end_block * sequence.tokens_per_block]
+            sequence.block_hashes = sequence.block_hashes[:pending.requested_end_block]
+        match_local = getattr(engine, "match_local", None)
+        return match_local(sequence) if callable(match_local) else engine.match(sequence)
+
+    def _commit_deferred_insert(self, pending: DeferredCacheInsert, *,
+                                recycle_blocks=None, pin_inserted=None):
         """Fresh-rematch and atomically publish one valid staging prefix.
 
         When ``pending.publish_result`` is set (CPU Mooncake loads), every
@@ -3234,12 +3393,19 @@ class GlobalCacheEngine:
         """
         engine = self.cache_engines[pending.device_type]
         physical_blocks = np.asarray(pending.physical_blocks, dtype=np.int64)
+        if recycle_blocks is None:
+            recycle_blocks = engine.recycle
+
+        def discard_staging():
+            recycle_blocks(physical_blocks)
+            self._release_pending_swa_slot(engine, pending)
+
         staged_blocks = pending.requested_end_block - pending.staged_start_block
         remote_blocks = pending.requested_end_block - pending.remote_start_block
         if (staged_blocks != len(physical_blocks)
                 or pending.staged_start_block > pending.remote_start_block
                 or remote_blocks < 0):
-            self._discard_deferred_insert(engine, pending, physical_blocks)
+            discard_staging()
             flexkv_logger.error(
                 "Invalid deferred cache insert range: "
                 f"staged=[{pending.staged_start_block}, "
@@ -3276,18 +3442,11 @@ class GlobalCacheEngine:
 
         # Hierarchical engines must rematch their local tree. Bound the match
         # to the published window so a later resident node cannot hide its anchor.
-        sequence = pending.sequence_meta
-        if pending.requested_end_block < sequence.num_blocks:
-            sequence = copy(sequence)
-            sequence.token_ids = sequence.token_ids[:pending.requested_end_block * sequence.tokens_per_block]
-            sequence.block_hashes = sequence.block_hashes[:pending.requested_end_block]
-        match_local = getattr(engine, "match_local", None)
         try:
-            current_match = (match_local(sequence) if callable(match_local)
-                             else engine.match(sequence))
+            current_match = self._match_deferred_prefix(engine, pending)
         except Exception:
             # No radix mutation has started, so all staging is still ours.
-            self._discard_deferred_insert(engine, pending, physical_blocks)
+            discard_staging()
             self._record_deferred_publish(
                 pending, pending.remote_start_block, "rematch_error", failed=True)
             raise
@@ -3298,13 +3457,15 @@ class GlobalCacheEngine:
         # unready node. The staged allocation remains ours and is safe to recycle.
         if (current_blocks != ready_blocks
                 or current_blocks < pending.staged_start_block):
-            self._discard_deferred_insert(engine, pending, physical_blocks)
+            if pin_inserted is not None:
+                return _RETRY_AT_GRAPH_END
+            discard_staging()
             self._record_deferred_publish(
                 pending, pending.remote_start_block, "rematch_stale")
             return None
 
         if current_blocks >= publish_end:
-            engine.recycle(physical_blocks)
+            recycle_blocks(physical_blocks)
             boundary_node = self._matched_boundary_node(
                 current_match, pending.requested_end_block,
                 split_engine=engine if pending.swa_slot >= 0 and publish_end == pending.requested_end_block else None,
@@ -3322,7 +3483,7 @@ class GlobalCacheEngine:
 
         successful_staged_blocks = publish_end - pending.staged_start_block
         if successful_staged_blocks <= 0:
-            self._discard_deferred_insert(engine, pending, physical_blocks)
+            discard_staging()
             self._record_deferred_publish(
                 pending, pending.remote_start_block, "zero_prefix")
             return None
@@ -3348,7 +3509,7 @@ class GlobalCacheEngine:
                 self._record_deferred_publish(
                     pending, pending.remote_start_block, "insert_error", failed=True)
                 raise
-            self._discard_deferred_insert(engine, pending, physical_blocks)
+            discard_staging()
             self._record_deferred_publish(
                 pending, pending.remote_start_block, "insert_conflict")
             return None
@@ -3358,7 +3519,7 @@ class GlobalCacheEngine:
                 pending, pending.remote_start_block, "insert_error", failed=True)
             raise
         if node is None:
-            self._discard_deferred_insert(engine, pending, physical_blocks)
+            discard_staging()
             self._record_deferred_publish(
                 pending, pending.remote_start_block, "insert_none")
             return None
@@ -3368,19 +3529,54 @@ class GlobalCacheEngine:
             physical_blocks[successful_staged_blocks:],
         ))
         if len(unused_blocks) > 0:
-            engine.recycle(unused_blocks)
+            recycle_blocks(unused_blocks)
 
         # Keep the inserted length explicit. set_ready supports split fragments,
-        # while this transaction keeps rematch, insert, and readiness atomic.
+        # while this transaction keeps rematch, insert, pin, and readiness atomic.
+        # Pin BEFORE marking ready: while is_ready is False the node is
+        # non-evictable (in_use() == True), so a lock_node failure in pin_inserted
+        # cannot expose an unlocked ready node whose pages are still being read by
+        # H2REMOTE. On any failure, detach the unready leaf and hand its blocks to
+        # recycle_blocks (immediate recycle at graph end; deferred in
+        # buffer_to_free until H2REMOTE finishes during early D2H publish) so L2
+        # capacity is never leaked while active readers remain protected.
+        commit_pin = None
+        locked_new_node = False
         try:
+            if pin_inserted is not None:
+                commit_pin = pin_inserted(node)
+                locked_new_node = True
             engine.set_ready(node, True, len(blocks_to_insert))
         except Exception:
-            # Inserted blocks now belong to the unready tree node and must not
-            # be recycled, but the detached SWA slot is still ours.
+            if locked_new_node:
+                try:
+                    engine.unlock(node)
+                except Exception:
+                    flexkv_logger.error(
+                        "Failed to unlock inserted node during rollback: "
+                        f"device={pending.device_type.name}",
+                        exc_info=True,
+                    )
+            detached = self._rollback_unready_node(engine, node, recycle_blocks)
+            if locked_new_node and detached == 0:
+                # set_ready mutated readiness before raising so the leaf was not
+                # removed; re-pin it until graph end to protect active readers.
+                try:
+                    engine.lock_node(node)
+                    if callable(commit_pin):
+                        commit_pin()
+                except Exception:
+                    flexkv_logger.error(
+                        "Failed to re-pin inserted node after set_ready error: "
+                        f"device={pending.device_type.name}",
+                        exc_info=True,
+                    )
             self._release_pending_swa_slot(engine, pending)
             self._record_deferred_publish(
                 pending, pending.remote_start_block, "set_ready_error", failed=True)
             raise
+        if callable(commit_pin):
+            commit_pin()
 
         if pending.swa_slot >= 0:
             if publish_end == pending.requested_end_block:
@@ -3392,6 +3588,20 @@ class GlobalCacheEngine:
             engine.local_index.insert_and_publish(node)
         self._record_deferred_publish(pending, publish_end, "ok")
         return node
+
+    @staticmethod
+    def _rollback_unready_node(engine, node, recycle_blocks) -> int:
+        detach_fn = getattr(engine, "detach_unready_insert", None)
+        if callable(detach_fn):
+            freed = detach_fn(node)
+            if freed is not None and len(freed) > 0:
+                recycle_blocks(freed)
+                return int(len(freed))
+            return 0
+        rollback_fn = getattr(engine, "rollback_unready_insert", None)
+        if callable(rollback_fn) and recycle_blocks == getattr(engine, "recycle", None):
+            return int(rollback_fn(node))
+        return 0
 
     def _can_admit_mooncake_remote_put(self, required_cpu_blocks: int) -> bool:
         inflight_ops = int(getattr(self, "_inflight_mooncake_put_ops", 0))
@@ -3497,6 +3707,8 @@ class GlobalCacheEngine:
                         exc_info=True,
                     )
         finally:
+            if is_put and deferred_inserts is not None:
+                deferred_inserts.clear()
             self._release_remote_put_credit(remote_put_credit)
             self._release_put_plan_credit(put_plan_credit)
             for node in swa_nodes_to_unpin or ():
@@ -3586,6 +3798,8 @@ class GlobalCacheEngine:
             physical_blocks = np.asarray(
                 pending.physical_blocks, dtype=np.int64)
             self._discard_deferred_insert(engine, pending, physical_blocks)
+        if put_plan_credit is not None and deferred_inserts is not None:
+            deferred_inserts.clear()
         if swa_reservation is not None:
             self._release_swa_read_reservation(swa_reservation)
         # Publication removes slots from this list. The tree can keep those
