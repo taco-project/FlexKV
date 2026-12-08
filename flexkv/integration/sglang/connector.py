@@ -327,6 +327,7 @@ class FlexKVConnector:
     supports_draft_cache = True
     supports_deferred_prefetch_release = True
     supports_recs_prefill_chunk_tokens = True
+    supports_queued_prefetch_error_fail_open = True
     PREFETCH_SESSION_CAPACITY_EXHAUSTED = -2
     _chunked_namespace_supported = True
 
@@ -1294,15 +1295,39 @@ class FlexKVConnector:
 
     def release_pending(self, rid: str) -> None:
         """Cancel the task held by an earlier ``lookup_kv(rid=...)`` that
-        won't be followed by a ``retrieve_kv`` (e.g. allocation failed)."""
+        won't be followed by a ``retrieve_kv`` (e.g. allocation failed).
+
+        Remote cancellation is best-effort so abort/cleanup paths never fail
+        with a secondary IPC exception; unlaunched tasks expire via server TTL.
+        """
         prepared = getattr(self, "_prepared_layerwise_loads", {}).get(rid)
         if prepared is not None:
             if getattr(self, "_layerwise_batch_launch_error", None):
                 raise RuntimeError("Cannot cancel a layerwise batch with unknown launch status")
-            if self._sync_ctx.is_sync_leader and prepared.task_id >= 0:
-                self.kv_manager.cancel([prepared.task_id])
+            if (
+                self._sync_ctx.is_sync_leader
+                and prepared.task_id >= 0
+                and self.kv_manager is not None
+            ):
+                try:
+                    self.kv_manager.cancel([prepared.task_id])
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "[FlexKV] best-effort cancel failed for prepared task %s (rid=%s): %s",
+                        prepared.task_id,
+                        rid,
+                        exc,
+                    )
             if self._sync_ctx.should_send_slot_mapping_to_remote:
-                self._clear_remote_slot_mapping(prepared.task_id)
+                try:
+                    self._clear_remote_slot_mapping(prepared.task_id)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "[FlexKV] best-effort remote slot mapping clear failed for task %s (rid=%s): %s",
+                        prepared.task_id,
+                        rid,
+                        exc,
+                    )
             if prepared.producer_id >= 0:
                 self.layer_done_counter.rollback_prepared_transfer(
                     prepared.task_id, prepared.producer_id, transfer_added=True
@@ -1313,9 +1338,16 @@ class FlexKVConnector:
                                reason="prepared_layerwise_cancel")
         fkv_task_id = self._pending_lookups.pop(rid, -1)
         context = getattr(self, "_pending_lookup_contexts", {}).pop(rid, None)
-        if fkv_task_id >= 0 and self._sync_ctx.is_sync_leader:
-            assert self.kv_manager is not None
-            self.kv_manager.cancel([fkv_task_id])
+        if fkv_task_id >= 0 and self._sync_ctx.is_sync_leader and self.kv_manager is not None:
+            try:
+                self.kv_manager.cancel([fkv_task_id])
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "[FlexKV] best-effort cancel failed for pending lookup task %s (rid=%s): %s",
+                    fkv_task_id,
+                    rid,
+                    exc,
+                )
         if context is not None:
             context.operation = "load"
             self._log_cache_op(
@@ -1964,17 +1996,23 @@ class FlexKVConnector:
     ) -> None:
         """Submit only after all-rank preflight, retaining ambiguous ownership."""
         self.layer_done_counter.coalesce_prepared_batch(task_ids, producer_id)
-        result = {"error": None, "task_ids": []}
+        result = {"error": None, "pre_dispatch": False, "task_ids": []}
         # From this point, failure may mean the server accepted the launch.
-        # Retain mappings and refuse reset unless launch was acknowledged.
+        # Retain mappings and refuse reset unless launch was acknowledged or
+        # confirmed pre-dispatch with clean all-rank counter rollback.
         self._layerwise_batch_launch_error = "Layerwise batch launch is unresolved"
         if self._sync_ctx.is_sync_leader:
             try:
+                if self.kv_manager is None:
+                    raise KVLaunchPreDispatchError("FlexKV task owner is unavailable")
                 result["task_ids"] = self.kv_manager.launch(
                     task_ids=task_ids,
                     slot_mappings=[m.slot_mapping for m in members],
                     swa_slot_mappings=[m.swa_slot_mapping for m in members],
-                    as_batch=True, layerwise_transfer=True, counter_id=producer_id,
+                    as_batch=True,
+                    layerwise_transfer=True,
+                    counter_id=producer_id,
+                    wait_for_dispatch=True,
                 )
                 if len(result["task_ids"]) != 1:
                     raise RuntimeError("Layerwise merge did not return one batch task")
@@ -1985,12 +2023,50 @@ class FlexKVConnector:
                         start_ns=min(m.start_ns for m in members),
                     )
             except Exception as exc:
-                result["error"] = str(exc)
+                result["error"] = str(exc) or repr(exc)
+                if isinstance(exc, KVLaunchPreDispatchError):
+                    result["pre_dispatch"] = True
+                    if self.kv_manager is not None:
+                        with suppress(Exception):
+                            self.kv_manager.cancel(task_ids)
         if self._sync_ctx.needs_sync:
             result = self._sync_ctx.scatter(
                 result, channel=FlexKVScatterChannel.LAYERWISE_BATCH, blocking=True
             )
         if result["error"]:
+            if result.get("pre_dispatch"):
+                if self._sync_ctx.should_send_slot_mapping_to_remote:
+                    for tid in task_ids:
+                        with suppress(Exception):
+                            self._clear_remote_slot_mapping(tid)
+                cleanup_ok = 1
+                cleanup_error = None
+                try:
+                    self.layer_done_counter.rollback_coalesced_batch(
+                        task_ids, producer_id
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    cleanup_ok = 0
+                    cleanup_error = str(exc) or repr(exc)
+                all_cleanup_ok = (
+                    self._sync_ctx.all_reduce_min(cleanup_ok)
+                    if self._sync_ctx.needs_sync
+                    else cleanup_ok
+                )
+                if all_cleanup_ok == 0:
+                    self._layerwise_batch_launch_error = (
+                        "Layerwise counter rollback failed after pre-dispatch batch launch error: "
+                        f"{cleanup_error or 'remote rank failure'}"
+                    )
+                    raise RuntimeError(self._layerwise_batch_launch_error)
+                prepared = getattr(self, "_prepared_layerwise_loads", None)
+                for m in members:
+                    if prepared is not None and m.rid is not None:
+                        prepared.pop(m.rid, None)
+                    if m.rid is not None:
+                        self._release_prefetch_result(m.rid)
+                self._layerwise_batch_launch_error = None
+                raise RuntimeError(f"Layerwise batch launch failed: {result['error']}")
             self._layerwise_batch_launch_error = result["error"]
             raise RuntimeError(f"Layerwise batch launch failed: {result['error']}")
         self._layerwise_batch_launch_error = None
@@ -2014,6 +2090,28 @@ class FlexKVConnector:
         # or stores remain. Otherwise the final graph can keep CPU blocks pinned
         # until the next request happens to poll the engine.
         if not self._launched_load_tids:
+            def _idle_try_wait() -> None:
+                try:
+                    self.kv_manager.try_wait(task_ids=[])
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "[FlexKV] drain_launched_loads idle try_wait failed: %s",
+                        exc,
+                    )
+                    log_op = getattr(self, "_log_cache_op", None)
+                    new_ctx = getattr(self, "_new_op_context", None)
+                    if callable(log_op) and callable(new_ctx):
+                        log_op(
+                            new_ctx("load", "-"),
+                            "poll",
+                            "failed",
+                            task_id=-1,
+                            direction="H2D",
+                            flexkv_batch_task_ids=[],
+                            transfer_mode="layerwise",
+                            error=str(exc),
+                        )
+
             runtime = getattr(
                 getattr(self.kv_manager, "kv_task_engine", None), "_runtime", None
             )
@@ -2031,7 +2129,7 @@ class FlexKVConnector:
                         if last is not None and now - last < 1:
                             return
                         self._l2_last_idle_owner_poll = now
-                    self.kv_manager.try_wait(task_ids=[])
+                    _idle_try_wait()
 
                 runtime.try_call(progress)
                 return
@@ -2054,7 +2152,7 @@ class FlexKVConnector:
                     if previous is not None and now - previous < 1:
                         return
                     self._l2_last_idle_graph_poll = now
-            self.kv_manager.try_wait(task_ids=[])
+            _idle_try_wait()
             return
         if len(self._launched_load_tids) < threshold:
             return
@@ -3376,10 +3474,21 @@ class FlexKVConnector:
         *,
         submitted=(),
         error=None,
+        allow_fail_open: bool = False,
     ):
-        # SGLang calls this from its exception handler. Any explicit error
-        # must reach every rank before the caller exits that handler.
-        payload = {"error": error}
+        # SGLang calls this from its exception handler. Unless the caller
+        # explicitly opts into symmetric degradation via allow_fail_open=True,
+        # any explicit error must reach every rank before the caller exits.
+        if (
+            error is not None
+            and allow_fail_open
+            and self._sync_ctx.is_sync_leader
+            and _fail_open_on_cache_error()
+        ):
+            self._log_fail_open_warning("sync_queued_prefetch", error)
+            payload = {"error": None, **self._queued_prefetch_bypass_delta()}
+        else:
+            payload = {"error": error}
         if state is not None and self._sync_ctx.is_sync_leader and error is None:
             try:
                 payload.update(self.queued_prefetch_delta(state, visible_jobs, submitted))

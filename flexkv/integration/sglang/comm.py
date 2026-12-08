@@ -1167,6 +1167,32 @@ class FlexKVLayerDoneCounter:
         self.validate_prepared_batch(task_ids, producer_id)
         self.events[producer_id].wait_remaining = [1] * self.num_layers
 
+    def rollback_coalesced_batch(self, task_ids: List[int], producer_id: int) -> None:
+        """Undo a coalesced pre-launch batch after a confirmed pre-dispatch failure."""
+        if not 0 <= producer_id < self.num_counters:
+            raise ValueError(
+                f"Invalid producer_id={producer_id}, must be in "
+                f"[0, {self.num_counters})"
+            )
+        if not task_ids or len(set(task_ids)) != len(task_ids):
+            raise RuntimeError("A layerwise batch needs distinct prepared tasks")
+        if self.consumer_index != producer_id:
+            raise RuntimeError("Layerwise batch is not the active consumer")
+        if self._consumer_task_ids != task_ids:
+            raise RuntimeError("Layerwise batch does not cover all prepared transfers")
+        event = self.events[producer_id]
+        if event._wait_started:
+            raise RuntimeError("Cannot roll back a layerwise batch after waits started")
+        if event.pending_transfers() != 1:
+            raise RuntimeError(
+                "Coalesced layerwise batch must have pending_transfers == 1"
+            )
+        for task_id in task_ids:
+            self._task_to_producer.pop(task_id, None)
+        self._consumer_task_ids.clear()
+        self.consumer_index = -1
+        event.mark_reusable()
+
     def abort_unregistered_selection(self, producer_id: int) -> None:
         """Release a freshly selected leader counter before registration."""
         if not 0 <= producer_id < self.num_counters:
