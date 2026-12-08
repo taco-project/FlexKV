@@ -35,6 +35,7 @@ except ImportError:
 
 from flexkv.common import numa
 from flexkv.common.debug import flexkv_logger
+from flexkv.metrics.l3_fault_observability import remove_exited_worker_metrics
 from flexkv.transfer.cuda_sync import synchronize_cuda_devices
 from flexkv.transfer.worker_sender import OrderedPipeSender, SenderClosed, SenderFull
 from flexkv.common.memory_handle import TensorSharedHandle, release_vmm_tensor
@@ -1028,6 +1029,7 @@ class WorkerHandle:
         self.finished_ops_queue = finished_ops_queue
         self._unsent_ops_queue = finished_ops_queue
         self._closed = False
+        self._metrics_retired = False
         self.respawn = None
         self._remote_sender = None
         self._put_overdue = None
@@ -1152,10 +1154,16 @@ class WorkerHandle:
 
         self.close_exited_worker()
 
+    def retire_exited_worker_metrics(self) -> None:
+        if not self._metrics_retired:
+            remove_exited_worker_metrics(self.process.pid)
+            self._metrics_retired = True
+
     def close_exited_worker(self) -> None:
         """Called by the owner after the child has exited."""
         if self._closed:
             return
+        self.retire_exited_worker_metrics()
         if self._remote_sender is not None:
             with contextlib.suppress(SenderClosed):
                 self._remote_sender.close()
