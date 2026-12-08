@@ -1,5 +1,5 @@
 version: v2.0
-name: FlexKV CPU checks
+name: FlexKV Tier 0+1 CPU Verification Gate
 
 on:
   mr:
@@ -9,7 +9,7 @@ on:
     block-mr: true
 
 jobs:
-  cpu-check:
+  cpu-verify:
     runs-on: docker
     timeout-minutes: 15
     steps:
@@ -21,7 +21,7 @@ jobs:
           enableSubmodule: false
           enableVirtualMergeBranch: true
 
-      - name: Compare Python diagnostics and compile CPU targets
+      - name: Run FlexKV Tier 0 (static/contracts/C++) and Tier 1 (CPU unit/Gloo/state-machine)
         run: |
           set -euo pipefail
 
@@ -39,6 +39,7 @@ jobs:
           printf 'Target baseline: %s\n' "$base"
           printf 'MR merge result: %s\n' "$candidate"
 
+          # 1. Install pinned ty binary
           ty_version=0.0.107
           arch=$(uname -m)
           case "$arch" in
@@ -57,14 +58,77 @@ jobs:
           tar -xzf "$archive" -C "$ty_dir"
           export PATH="$ty_dir/$ty_package:$PATH"
 
-          bash scripts/ci/check-python.sh "$base" "$candidate"
+          # 2. Ensure Python >= 3.10 (tlinux3_ci defaults to system Python 3.6) and CPU deps
+          ci_python="python3"
+          if ! python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' >/dev/null 2>&1; then
+            uv_pkg="uv-${arch}-unknown-linux-gnu"
+            uv_archive="$ty_dir/$uv_pkg.tar.gz"
+            curl --fail --silent --show-error --location --retry 2 --max-time 90 \
+              "https://github.com/astral-sh/uv/releases/latest/download/$uv_pkg.tar.gz" \
+              --output "$uv_archive"
+            tar -xzf "$uv_archive" -C "$ty_dir"
+            export PATH="$ty_dir/$uv_pkg:$PATH"
 
+            ci_venv="$ty_dir/venv"
+            uv venv --python 3.11 --seed "$ci_venv"
+            export PATH="$ci_venv/bin:$PATH"
+            ci_python="$ci_venv/bin/python"
+          fi
+
+          if ! "$ci_python" -c "import torch, numpy, pytest, hypothesis, zmq, prometheus_client, yaml, xxhash, psutil, requests, redis, expiring_dict" >/dev/null 2>&1; then
+            printf 'Installing CPU verification dependencies (%s)...\n' "$("$ci_python" --version)"
+            if command -v uv >/dev/null 2>&1; then
+              if [[ "$arch" == "x86_64" ]]; then
+                uv pip install --python "$ci_python" \
+                  --index-url https://download.pytorch.org/whl/cpu \
+                  --extra-index-url https://mirrors.tencent.com/pypi/simple \
+                  torch
+              else
+                uv pip install --python "$ci_python" \
+                  --index-url https://mirrors.tencent.com/pypi/simple \
+                  torch
+              fi
+              uv pip install --python "$ci_python" \
+                --index-url https://mirrors.tencent.com/pypi/simple \
+                numpy pytest hypothesis ruff pyzmq prometheus_client pyyaml xxhash psutil requests redis expiring-dict==1.1.2
+            else
+              if [[ "$arch" == "x86_64" ]]; then
+                "$ci_python" -m pip install --quiet \
+                  --index-url https://download.pytorch.org/whl/cpu \
+                  --extra-index-url https://mirrors.tencent.com/pypi/simple \
+                  torch
+              else
+                "$ci_python" -m pip install --quiet \
+                  --index-url https://mirrors.tencent.com/pypi/simple \
+                  torch
+              fi
+              "$ci_python" -m pip install --quiet \
+                --index-url https://mirrors.tencent.com/pypi/simple \
+                numpy pytest hypothesis ruff pyzmq prometheus_client pyyaml xxhash psutil requests redis expiring-dict==1.1.2
+            fi
+          fi
+
+          # 3. Fetch CPU C++ submodules when native/build files changed
           native_changes=$(git diff --name-only --no-renames "$base" HEAD -- \
             .ci/cpu-check.yml .gitmodules CMakeLists.txt build.sh setup.py \
-            csrc/ third_party/xxHash third_party/spdlog)
+            csrc/ tests/cpp/ third_party/xxHash third_party/spdlog)
           if [[ -n "$native_changes" ]]; then
-            printf 'CPU compile triggered by:\n%s\n' "$native_changes"
+            printf 'CPU CMake targets triggered by:\n%s\n' "$native_changes"
             git submodule update --init --depth 1 -- third_party/xxHash third_party/spdlog
-            cmake -S . -B build-cpu-ci -DFLEXKV_ENABLE_MONITORING=OFF
-            cmake --build build-cpu-ci --target xxhash flexkv_logging --parallel 2
           fi
+
+          # 4. Run unified Tier 0 + Tier 1 verification lever & emit evidence
+          # Stream DevCloud containers run on virtualized shared CPUs where a fresh
+          # `spawn` + `import torch` takes ~5.5s and nanosecond microbenchmarks jitter.
+          # Give spawned remote-worker init tests realistic container headroom (12s),
+          # skip wall-clock microbenchmarks (still enforced on bare-metal/local runs),
+          # and run 3 concurrent Tier 1 workers for ~4m total wall-clock time.
+          FLEXKV_CI_WORKERS="${FLEXKV_CI_WORKERS:-3}" \
+          FLEXKV_TEST_REMOTE_INIT_TIMEOUT_S="${FLEXKV_TEST_REMOTE_INIT_TIMEOUT_S:-12}" \
+          FLEXKV_CI_SKIP_MICROBENCH="${FLEXKV_CI_SKIP_MICROBENCH:-1}" \
+          "$ci_python" scripts/ci/verify.py \
+            --tier 0 --tier 1 \
+            --base "$base" \
+            --require-ruff \
+            --evidence-out ci-evidence.json \
+            --summary-out ci-summary.md

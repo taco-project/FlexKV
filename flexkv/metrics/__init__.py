@@ -26,6 +26,12 @@ from flexkv.metrics.collector import (
     get_global_collector,
     init_global_collector,
 )
+from flexkv.metrics.l3_fault_observability import (
+    L3FaultObserver,
+    L3FaultPrometheusMetrics,
+    get_l3_fault_observer,
+    get_shared_l3_fault_prometheus_metrics,
+)
 from flexkv.metrics.server import (
     start_metrics_server,
     stop_metrics_server,
@@ -38,6 +44,11 @@ __all__ = [
     "FlexKVMetricsCollector",
     "get_global_collector",
     "init_global_collector",
+    # L3 fault observability
+    "L3FaultObserver",
+    "L3FaultPrometheusMetrics",
+    "get_l3_fault_observer",
+    "get_shared_l3_fault_prometheus_metrics",
     # Server
     "start_metrics_server",
     "stop_metrics_server",

@@ -1,0 +1,75 @@
+groups:
+  - name: flexkv_l3_mooncake_ha
+    interval: 15s
+    rules:
+      - alert: FlexKVL3PrefetchCircuitBreakerOpen
+        expr: max by (instance) (flexkv_py_prefetch_circuit_breaker_open) > 0
+        for: 60s
+        labels:
+          severity: critical
+          component: flexkv-l3
+        annotations:
+          summary: "FlexKV L3 prefetch circuit breaker stuck open on {{ $labels.instance }}"
+          description: >-
+            The L3 prefetch circuit breaker has remained open for over 60s.
+            Check Mooncake Master / Provider health and RDMA connectivity.
+
+      - alert: FlexKVL3MetadataRPCLaneWedged
+        expr: sum by (instance) (flexkv_py_mooncake_metadata_rpc_wedged_lanes) > 0
+        for: 30s
+        labels:
+          severity: warning
+          component: flexkv-l3
+        annotations:
+          summary: "Mooncake metadata RPC lane wedged on {{ $labels.instance }}"
+          description: >-
+            One or more Mooncake metadata RPC lanes have been wedged for over 30s.
+            Inspect etcd / Mooncake Master latency and client logs.
+
+      - alert: FlexKVL3MetadataRPCBypassSpike
+        expr: sum by (instance, reason) (rate(flexkv_py_mooncake_metadata_rpc_bypasses_total[1m])) > 0.5
+        for: 60s
+        labels:
+          severity: warning
+          component: flexkv-l3
+        annotations:
+          summary: "High Mooncake metadata RPC bypass rate ({{ $labels.reason }}) on {{ $labels.instance }}"
+          description: >-
+            Mooncake metadata RPCs are bypassing at {{ $value | printf "%.2f" }}/s
+            (reason={{ $labels.reason }}).
+
+      - alert: FlexKVL3MooncakePeerQuarantined
+        expr: max by (instance) (flexkv_py_mooncake_quarantined_peers) > 0
+        for: 60s
+        labels:
+          severity: warning
+          component: flexkv-l3
+        annotations:
+          summary: "Mooncake storage peer quarantined on {{ $labels.instance }}"
+          description: >-
+            {{ $value }} Mooncake storage peer(s) have remained quarantined for over 60s.
+            Check remote Mooncake segment provider status and RoCE/RDMA links.
+
+      - alert: FlexKVL3MooncakeEscapedGetCalls
+        expr: sum by (instance) (flexkv_py_mooncake_escaped_get_calls) > 0
+        for: 60s
+        labels:
+          severity: critical
+          component: flexkv-l3
+        annotations:
+          summary: "Wedged Mooncake GET calls persisting on {{ $labels.instance }}"
+          description: >-
+            {{ $value }} Mooncake GET call(s) have remained wedged beyond the suspect
+            threshold for over 60s.
+
+      - alert: FlexKVL3MooncakePutShedding
+        expr: sum by (instance) (rate(flexkv_py_mooncake_put_shed_ops_total[2m])) > 1
+        for: 2m
+        labels:
+          severity: warning
+          component: flexkv-l3
+        annotations:
+          summary: "Sustained Mooncake remote PUT backpressure shedding on {{ $labels.instance }}"
+          description: >-
+            FlexKV is shedding remote L3 PUT operations at {{ $value | printf "%.2f" }}/s
+            due to inflight backpressure. Check Mooncake write throughput and L2 CPU block pressure.

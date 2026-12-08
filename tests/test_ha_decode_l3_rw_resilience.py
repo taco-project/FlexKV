@@ -42,6 +42,8 @@ from flexkv.integration.sglang.dsv41_decode_l3_common import (
 
 from tests.decode_l3_test_support import pool, until
 
+pytestmark = pytest.mark.unit
+
 
 class MultiBufferMemoryStore(MooncakeStoreClient):
     """In-memory Store client supporting multiple registered buffers (primary + overflow)."""

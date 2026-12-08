@@ -1366,6 +1366,7 @@ class TransferEngine:
         if handle.process.exitcode is None:
             return
         handle.process.join()
+        handle.retire_exited_worker_metrics()
         self._degraded_remote_workers.add(handle)
         sel.unregister(handle.process.sentinel)
         with contextlib.suppress(KeyError):
