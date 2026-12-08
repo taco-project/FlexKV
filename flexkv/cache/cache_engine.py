@@ -2847,10 +2847,32 @@ class GlobalCacheEngine:
             if op_d2h is not None and has_storage_tail:
                 # Register on the real FULL D2H op so batch merging and the
                 # multi-rank completion reducer preserve the publication fence.
-                op_callback_dict[op_d2h.op_id] = partial(
-                    self._publish_local_put, deferred_inserts[0], deferred_inserts,
-                    node_to_unlock, buffer_to_free, getattr(self, "_cache_reset_epoch", 0),
+                pending = deferred_inserts[0]
+                epoch = getattr(self, "_cache_reset_epoch", 0)
+                full_d2h_id = op_d2h.op_id
+                publish_full = partial(
+                    self._publish_local_put, pending, deferred_inserts,
+                    node_to_unlock, buffer_to_free, epoch,
                 )
+                op_callback_dict[full_d2h_id] = publish_full
+                if cpu_swa_slot >= 0:
+                    remaining_d2h = {full_d2h_id, swa_ops.d2h_id}
+
+                    def on_local_d2h_done(op_id):
+                        with self._cache_tree_lock:
+                            if op_id not in remaining_d2h:
+                                return
+                            if op_id == full_d2h_id:
+                                publish_full()
+                            remaining_d2h.remove(op_id)
+                            if not remaining_d2h:
+                                self._publish_local_swa_put(
+                                    pending, deferred_inserts, node_to_unlock,
+                                    swa_slots_to_free, swa_nodes_to_unpin, epoch,
+                                )
+
+                    op_callback_dict[full_d2h_id] = partial(on_local_d2h_done, full_d2h_id)
+                    op_callback_dict[swa_ops.d2h_id] = partial(on_local_d2h_done, swa_ops.d2h_id)
             return PutTransferPlan(
                 transfer_graph=transfer_graph,
                 finished_ops_ids=finished_ops_ids,
@@ -3259,7 +3281,7 @@ class GlobalCacheEngine:
         original = deferred_inserts.pop(0)
         if pending.swa_slot >= 0:
             # SWA has its own D2H op, and storage may still be reading its slot.
-            # Rematch just the SWA boundary after all consumers have drained.
+            # Keep it detached until both local copies complete or the graph drains.
             deferred_inserts.insert(0, replace(
                 pending, staged_start_block=pending.requested_end_block,
                 remote_start_block=pending.requested_end_block,
@@ -3308,6 +3330,50 @@ class GlobalCacheEngine:
             if original.swa_slot >= 0:
                 deferred_inserts.pop(0)
             deferred_inserts.insert(0, original)
+
+    def _publish_local_swa_put(self, pending, deferred_inserts, node_to_unlock,
+                               swa_slots_to_free, swa_nodes_to_unpin, epoch):
+        """Mount SWA after both local copies, keeping its storage source pinned."""
+        if epoch != getattr(self, "_cache_reset_epoch", 0) or not deferred_inserts:
+            return
+        swa_insert = deferred_inserts[0]
+        if swa_insert is pending or swa_insert.swa_slot != pending.swa_slot:
+            # An unsuccessful Full publication may still be retried at graph end.
+            return
+        engine = self.cpu_cache_engine
+        match = self._match_deferred_prefix(engine, swa_insert)
+        node = self._matched_boundary_node(
+            match, swa_insert.requested_end_block, split_engine=engine,
+        )
+        if node is None:
+            return
+        if not node.has_swa():
+            previous = node_to_unlock.get(DeviceType.CPU)
+            if previous is None or previous[0] is not node:
+                # A concurrent winner may have supplied the ready Full prefix.
+                engine.lock_node(node)
+                node_to_unlock[DeviceType.CPU] = (node, 0)
+                if previous is not None:
+                    engine.unlock(previous[0])
+
+        # A duplicate may leave the slot detached, but storage still owns a
+        # lease on that address. Graph completion/abort will reclaim it.
+        slot = swa_insert.swa_slot
+        swa_slots_to_free.append((DeviceType.CPU, slot))
+        deferred_inserts.pop(0)
+        self._publish_swa_put_slot(
+            DeviceType.CPU, node, slot, swa_slots_to_free, swa_nodes_to_unpin,
+        )
+
+    @staticmethod
+    def _match_deferred_prefix(engine, pending: DeferredCacheInsert):
+        sequence = pending.sequence_meta
+        if pending.requested_end_block < sequence.num_blocks:
+            sequence = copy(sequence)
+            sequence.token_ids = sequence.token_ids[:pending.requested_end_block * sequence.tokens_per_block]
+            sequence.block_hashes = sequence.block_hashes[:pending.requested_end_block]
+        match_local = getattr(engine, "match_local", None)
+        return match_local(sequence) if callable(match_local) else engine.match(sequence)
 
     def _commit_deferred_insert(self, pending: DeferredCacheInsert, *,
                                 recycle_blocks=None, pin_inserted=None):
@@ -3369,15 +3435,8 @@ class GlobalCacheEngine:
 
         # Hierarchical engines must rematch their local tree. Bound the match
         # to the published window so a later resident node cannot hide its anchor.
-        sequence = pending.sequence_meta
-        if pending.requested_end_block < sequence.num_blocks:
-            sequence = copy(sequence)
-            sequence.token_ids = sequence.token_ids[:pending.requested_end_block * sequence.tokens_per_block]
-            sequence.block_hashes = sequence.block_hashes[:pending.requested_end_block]
-        match_local = getattr(engine, "match_local", None)
         try:
-            current_match = (match_local(sequence) if callable(match_local)
-                             else engine.match(sequence))
+            current_match = self._match_deferred_prefix(engine, pending)
         except Exception:
             # No radix mutation has started, so all staging is still ours.
             discard_staging()
