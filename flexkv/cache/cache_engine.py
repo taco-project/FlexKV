@@ -66,7 +66,12 @@ from flexkv.common.debug import (
 )
 from flexkv.common.type import MatchResultAccel, PutTokenRange, PreparedStoreMatch, StoreMatch
 from flexkv.integration.dynamo.collector import KVEventCollector
-from flexkv.metrics import FlexKVMetricsCollector, init_global_collector, get_global_collector
+from flexkv.metrics import (
+    FlexKVMetricsCollector,
+    get_global_collector,
+    get_l3_fault_observer,
+    init_global_collector,
+)
 
 DEVICE_TYPE: List[str] = ['CPU', 'GPU', 'SSD', 'REMOTE']
 _RETRY_AT_GRAPH_END = object()
@@ -1262,6 +1267,7 @@ class GlobalCacheEngine:
         self._inflight_put_plans = 0
         self._inflight_mooncake_put_ops = 0
         self._inflight_mooncake_put_cpu_blocks = 0
+        self._sync_mooncake_inflight_put_observability()
         if self.cpu_cache_engine:
             self.cpu_cache_engine.reset()
         if self.ssd_cache_engine:
@@ -2340,6 +2346,7 @@ class GlobalCacheEngine:
             self._inflight_mooncake_put_cpu_blocks = (
                 getattr(self, "_inflight_mooncake_put_cpu_blocks", 0) + held
             )
+            self._sync_mooncake_inflight_put_observability()
             remote_put_credit = [put_epoch, held]
 
         plan_epoch = int(getattr(self, "_cache_reset_epoch", 0))
@@ -2417,7 +2424,7 @@ class GlobalCacheEngine:
         match_strategy = temp_cache_strategy
         if defer_put_commit and not self._can_admit_mooncake_remote_put(block_mask_end):
             suppress_mooncake_remote = True
-            self.shed_mooncake_put_ops = getattr(self, "shed_mooncake_put_ops", 0) + 1
+            self._record_mooncake_put_shed()
             match_strategy = replace(temp_cache_strategy, ignore_remote=True)
 
         if self.index_accel:
@@ -2568,7 +2575,7 @@ class GlobalCacheEngine:
             suppress_mooncake_remote = True
             fragment3_num_blocks = 0
             repair_remote_swa = False
-            self.shed_mooncake_put_ops = getattr(self, "shed_mooncake_put_ops", 0) + 1
+            self._record_mooncake_put_shed()
             if not (fragment12_num_blocks or fragment2_num_blocks or repair_cpu_swa):
                 return self._empty_put_return(request_id)
         fragment12_cpu_blocks = (
@@ -3615,6 +3622,21 @@ class GlobalCacheEngine:
                     return False
         return True
 
+    def _record_mooncake_put_shed(self) -> None:
+        self.shed_mooncake_put_ops = getattr(self, "shed_mooncake_put_ops", 0) + 1
+        get_l3_fault_observer().record_mooncake_put_shed(
+            id(self),
+            inflight_ops=int(getattr(self, "_inflight_mooncake_put_ops", 0)),
+            inflight_cpu_blocks=int(getattr(self, "_inflight_mooncake_put_cpu_blocks", 0)),
+        )
+
+    def _sync_mooncake_inflight_put_observability(self) -> None:
+        get_l3_fault_observer().update_mooncake_inflight_put(
+            id(self),
+            inflight_ops=int(getattr(self, "_inflight_mooncake_put_ops", 0)),
+            inflight_cpu_blocks=int(getattr(self, "_inflight_mooncake_put_cpu_blocks", 0)),
+        )
+
     def _release_remote_put_credit(self, remote_put_credit: Optional[List[int]]) -> None:
         if not remote_put_credit:
             return
@@ -3633,6 +3655,7 @@ class GlobalCacheEngine:
         self._inflight_mooncake_put_cpu_blocks = max(
             0, int(getattr(self, "_inflight_mooncake_put_cpu_blocks", 0)) - held
         )
+        self._sync_mooncake_inflight_put_observability()
 
     def _release_put_plan_credit(self, put_plan_credit: Optional[List[int]]) -> None:
         if not put_plan_credit:

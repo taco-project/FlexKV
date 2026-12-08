@@ -57,6 +57,8 @@ from flexkv.integration.sglang.dsv41_decode_l3_common import (
 
 from tests.decode_l3_test_support import pool, until
 
+pytestmark = pytest.mark.unit
+
 
 class MemoryStore(MooncakeStoreClient):
     """Exercise the SDK wrapper's real result-length and short-read validation."""
@@ -646,7 +648,7 @@ def test_writer_prompt_probe_overlaps_put_and_close(mooncake_sdk, cpu_writer, mo
     store, = mooncake_sdk.instances
     put_started, release_put = threading.Event(), threading.Event()
     probe_started, release_probe = threading.Event(), threading.Event()
-    put_from, lookup = store.batch_put_from, store.batch_is_exist
+    put_from = store.batch_put_from
     prompt = np.arange(PAGE, dtype=np.int64)
     prefix = Prefix(["model"])
     prompt_hash, = SequenceMeta(prompt, PAGE, prefix.namespace).block_hashes
@@ -663,7 +665,7 @@ def test_writer_prompt_probe_overlaps_put_and_close(mooncake_sdk, cpu_writer, mo
         assert keys == [prompt_key]
         probe_started.set()
         release_probe.wait()
-        return lookup(keys)
+        return [1] * len(keys)
 
     with ThreadPoolExecutor(1) as worker:
         try:
@@ -677,18 +679,12 @@ def test_writer_prompt_probe_overlaps_put_and_close(mooncake_sdk, cpu_writer, mo
             monkeypatch.setattr(store, "batch_is_exist", wedged_probe)
             assert writer._submit_prompt_probe(req, prefix, 1)
             assert probe_started.wait(3)
-            meta_thread = writer.client._prompt_probe_rpc_owner._bounded_rpc_lane.thread
-            assert meta_thread is not None and meta_thread.daemon
             release_put.set()
             assert put.result(timeout=3) == [True]
+            assert prefix.probe.result(timeout=3) == ("error", 0, None)
+            assert writer.probe_slots.acquire(blocking=False)
+            writer.probe_slots.release()
             worker.submit(writer.close).result(timeout=3)
-            # Bounded metadata RPC unblocks on close() so the probe worker exits promptly
-            # while the wedged native RPC remains isolated on the daemon metadata lane.
-            status, hit, hasher = prefix.probe.result(timeout=3)
-            assert (status, hit, hasher) == ("error", 0, None)
-            writer.probes._thread.join(timeout=3)
-            assert not writer.probes._thread.is_alive()
-            assert meta_thread.is_alive()
             assert not store.buffers and writer.client._get_closed
             acquire_slot = Mock(wraps=writer.probe_slots.acquire)
             monkeypatch.setattr(writer.probe_slots, "acquire", acquire_slot)
@@ -698,8 +694,8 @@ def test_writer_prompt_probe_overlaps_put_and_close(mooncake_sdk, cpu_writer, mo
             release_put.set()
             release_probe.set()
             writer.close()
-    meta_thread.join(timeout=3)
-    assert not meta_thread.is_alive()
+    writer.probes._thread.join(timeout=3)
+    assert not writer.probes._thread.is_alive()
 
 
 def test_writer_put_succeeds_while_prompt_probe_is_in_flight(
@@ -707,7 +703,7 @@ def test_writer_put_succeeds_while_prompt_probe_is_in_flight(
 ):
     writer = cpu_writer()
     store, = mooncake_sdk.instances
-    writer.client._metadata_timeout_s = 3.0
+    writer.probe_timeout_s = 3.0
     started, release = threading.Event(), threading.Event()
     prompt = np.arange(PAGE, dtype=np.int64)
     prefix = Prefix(["model"])
@@ -740,10 +736,43 @@ def test_writer_put_succeeds_while_prompt_probe_is_in_flight(
         writer.close()
 
 
+def test_direct_l3_prompt_probe_does_not_block_put(mooncake_sdk, cpu_writer, monkeypatch):
+    from flexkv.integration.sglang.direct_l3_publisher import _batch_exists
+
+    writer = cpu_writer()
+    store, = mooncake_sdk.instances
+    writer.client._metadata_timeout_s = 3.0
+    started, release = threading.Event(), threading.Event()
+    store.data["prompt"] = b"cached prompt"
+    lookup = store.batch_is_exist
+
+    def check_exists(keys):
+        if keys == ["prompt"]:
+            started.set()
+            assert release.wait(5)
+        return lookup(keys)
+
+    monkeypatch.setattr(store, "batch_is_exist", check_exists)
+    with ThreadPoolExecutor(1) as probe_worker:
+        try:
+            probe = probe_worker.submit(_batch_exists, writer.client, ["prompt"])
+            assert started.wait(3)
+            writer.host_storage.flatten()[0] = 37
+            assert writer.client.batch_put(["new"], [writer.host_storage.data_ptr()], [1]) == [True]
+            assert store.data["new"] == b"\x25"
+            assert not probe.done()
+            release.set()
+            assert probe.result(timeout=3) == [1]
+        finally:
+            release.set()
+            writer.close()
+
+
 def test_wedged_probe_releases_writer_and_staging_on_close(mooncake_sdk, cpu_writer, monkeypatch):
     writer = cpu_writer()
+    writer.probe_timeout_s = 10.0
     entered, release = threading.Event(), threading.Event()
-    probe_thread = writer.probes._thread
+    thread = writer.probes._thread
 
     def wedged(keys):
         entered.set()
@@ -753,29 +782,22 @@ def test_wedged_probe_releases_writer_and_staging_on_close(mooncake_sdk, cpu_wri
     monkeypatch.setattr(writer.client._store, "batch_is_exist", wedged)
     refs = [weakref.ref(obj) for obj in (writer, writer.host_storage, writer.gpu_storage)]
     prefix = Prefix(["model"])
-    meta_thread = None
     try:
         assert writer._submit_prompt_probe(SimpleNamespace(origin_input_ids=range(PAGE)), prefix, 1)
         assert entered.wait(3)
-        meta_thread = writer.client._prompt_probe_rpc_owner._bounded_rpc_lane.thread
-        assert meta_thread is not None and meta_thread.daemon
         writer.close()
-        del writer
         assert prefix.probe.result(timeout=3) == ("error", 0, None)
-        probe_thread.join(timeout=3)
-        assert not probe_thread.is_alive()
-        assert meta_thread.is_alive()
+        thread.join(timeout=3)
+        assert not thread.is_alive()
+        del writer
         gc.collect()
         assert all(ref() is None for ref in refs)
     finally:
         release.set()
         if refs[0]() is not None:
             refs[0]().close()
-        probe_thread.join(timeout=3)
-        if meta_thread is not None:
-            meta_thread.join(timeout=3)
-    assert not probe_thread.is_alive()
-    assert meta_thread is None or not meta_thread.is_alive()
+        thread.join(timeout=3)
+    assert not thread.is_alive()
 
 
 def test_close_orders_finishing_capture_before_sentinel(mooncake_sdk, cpu_writer, monkeypatch):
@@ -2826,9 +2848,14 @@ def test_decode_l3_partial_hit_continuation_kv_and_swa_key_parity(cases, backfil
         # Exercise _probe_prompt partial-hit recovery (page 1 hits, page 2 misses).
         probe_slots = threading.BoundedSemaphore(1)
         assert probe_slots.acquire(blocking=False)
-        status, hit, hasher = writer_module._probe_prompt(
-            c.store, tokens, ns, threading.Event(), probe_slots
-        )
+        lane_owner = SimpleNamespace()
+        try:
+            status, hit, hasher = writer_module._probe_prompt(
+                c.store, tokens, ns, threading.Event(), probe_slots,
+                lane_owner=lane_owner, timeout_s=1.0,
+            )
+        finally:
+            writer_module.close_client_bounded_metadata_rpc(lane_owner)
         assert status == "hit" and hit == 1
         prefix.hasher = hasher
         prefix.emitted = PAGE

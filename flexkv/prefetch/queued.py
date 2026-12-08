@@ -386,6 +386,9 @@ class QueuedPrefetch:
                 fallback_sessions=coordinator.fallback_sessions,
                 deadline_sessions=coordinator.deadline_sessions,
                 max_reserved_bytes=coordinator.max_reserved_bytes,
+                circuit_open=circuit_open,
+                circuit_open_sessions=getattr(coordinator, "circuit_open_sessions", 0),
+                circuit_shadow_sessions=getattr(coordinator, "circuit_shadow_sessions", 0),
             ),
             circuit_open,
         )

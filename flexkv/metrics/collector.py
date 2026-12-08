@@ -250,6 +250,29 @@ class FlexKVMetricsCollector:
             ),
         )
 
+        # Shared L3 Mooncake fault-tolerance metrics (metadata RPC bypasses,
+        # prefetch circuit breaker, remote PUT shedding, and peer quarantine).
+        from flexkv.metrics.l3_fault_observability import (
+            get_shared_l3_fault_prometheus_metrics,
+        )
+
+        l3_fault = get_shared_l3_fault_prometheus_metrics()
+        self.mooncake_metadata_rpc_bypasses_total = l3_fault.metadata_rpc_bypasses_total
+        self.mooncake_metadata_rpc_wedged_lanes = l3_fault.metadata_rpc_wedged_lanes
+        self.prefetch_circuit_breaker_sessions_total = (
+            l3_fault.prefetch_circuit_breaker_sessions_total
+        )
+        self.prefetch_circuit_breaker_open = l3_fault.prefetch_circuit_breaker_open
+        self.mooncake_put_shed_ops_total = l3_fault.mooncake_put_shed_ops_total
+        self.mooncake_inflight_put_ops = l3_fault.mooncake_inflight_put_ops
+        self.mooncake_inflight_put_cpu_blocks = l3_fault.mooncake_inflight_put_cpu_blocks
+        self.mooncake_quarantined_peers = l3_fault.mooncake_quarantined_peers
+        self.mooncake_suspect_peers = l3_fault.mooncake_suspect_peers
+        self.mooncake_escaped_get_calls = l3_fault.mooncake_escaped_get_calls
+        self.mooncake_peer_quarantine_events_total = (
+            l3_fault.mooncake_peer_quarantine_events_total
+        )
+
         logger.info("[FlexKV PyMetrics] Prometheus metrics collector initialized")
     
     def _init_dummy_metrics(self):
@@ -277,6 +300,17 @@ class FlexKVMetricsCollector:
         self.allocated_blocks_total = dummy
         self.joint_prefetch_outcomes_total = dummy
         self.joint_prefetch_swa_slot_alloc_failed_total = dummy
+        self.mooncake_metadata_rpc_bypasses_total = dummy
+        self.mooncake_metadata_rpc_wedged_lanes = dummy
+        self.prefetch_circuit_breaker_sessions_total = dummy
+        self.prefetch_circuit_breaker_open = dummy
+        self.mooncake_put_shed_ops_total = dummy
+        self.mooncake_inflight_put_ops = dummy
+        self.mooncake_inflight_put_cpu_blocks = dummy
+        self.mooncake_quarantined_peers = dummy
+        self.mooncake_suspect_peers = dummy
+        self.mooncake_escaped_get_calls = dummy
+        self.mooncake_peer_quarantine_events_total = dummy
     
 
     

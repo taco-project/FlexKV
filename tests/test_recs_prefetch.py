@@ -22,6 +22,8 @@ from flexkv.prefetch.recs import (
 )
 from flexkv.prefetch.types import PrefetchCapabilities, PrefetchOptions
 
+pytestmark = pytest.mark.unit
+
 
 def test_storage_outliers_do_not_change_either_bandwidth_and_faults_decay():
     tracker = RobustStorageBandwidthTracker()
@@ -481,6 +483,7 @@ def test_hazard_requires_expected_chunk_plus_knee_when_above_one_second():
     assert result.should_seal_fallback and not result.should_wait
 
 
+@pytest.mark.benchmark
 def test_cpu_hotpath_microbenchmark_gate():
     _, _, coordinator, queued = setup_queue()
     queued.submit([request(1)], ()).result()
@@ -1080,6 +1083,7 @@ def test_query_settlement_republishes_checkpoint_state_without_target_growth():
     assert queued.state.jobs_progress[1].checkpoints == (50, 100)
 
 
+@pytest.mark.benchmark
 @pytest.mark.parametrize("checkpoints", [(), (10, 20, 50, 75), tuple(range(1, 101))])
 def test_active_partial_fetch_batch_cpu_budget(checkpoints):
     advisor = RECSPrefetchAdvisor(gpu_queue_wait_s=1, prefill_throughput_tps=100,

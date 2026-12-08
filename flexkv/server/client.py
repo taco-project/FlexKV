@@ -21,7 +21,7 @@ from flexkv.common.config import ModelConfig, CacheConfig, LayerGroupSpec
 from flexkv.common.debug import flexkv_logger
 from flexkv.common.memory_handle import TensorSharedHandle
 from flexkv.common.storage import KVCacheLayout
-from flexkv.common.request import KVResponseStatus, KVResponse
+from flexkv.common.request import KVLaunchPreDispatchError, KVResponseStatus, KVResponse
 from flexkv.server.utils import get_zmq_socket
 from flexkv.server.request import (
     DP_TASK_SEQUENCE_BITS,
@@ -34,6 +34,7 @@ from flexkv.server.request import (
     PutMatchRequest,
     GetMatchRequest,
     LaunchTaskRequest,
+    LaunchTaskResponse,
     CancelTaskRequest,
     WaitRequest,
     TryWaitRequest,
@@ -467,6 +468,8 @@ class KVDPClient:
         layerwise_transfer: bool = False,
         counter_id: int = 0,
         swa_slot_mappings: Optional[List[Optional[np.ndarray]]] = None,
+        *,
+        wait_for_dispatch: bool = False,
     ) -> List[int]:
         batch_id = -1
         if as_batch:
@@ -481,8 +484,21 @@ class KVDPClient:
             layerwise_transfer=layerwise_transfer,
             counter_id=counter_id,
         )
-        self._send_rpc(req, "launch_tasks")
-        return [batch_id] if as_batch else task_ids
+        expected_ids = [batch_id] if as_batch else task_ids
+        if not wait_for_dispatch:
+            self._send_rpc(req, "launch_tasks")
+            return expected_ids
+
+        response = self._call_rpc(req, "launch_tasks")
+        if not isinstance(response, LaunchTaskResponse):
+            raise RuntimeError("Invalid FlexKV launch response")
+        if response.error_msg is not None:
+            if response.pre_dispatch:
+                raise KVLaunchPreDispatchError(response.error_msg)
+            raise RuntimeError(response.error_msg)
+        if response.task_ids != expected_ids:
+            raise RuntimeError("FlexKV launch response contained unexpected task IDs")
+        return expected_ids
 
     def cancel_tasks(
         self,

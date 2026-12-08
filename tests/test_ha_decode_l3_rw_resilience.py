@@ -42,6 +42,8 @@ from flexkv.integration.sglang.dsv41_decode_l3_common import (
 
 from tests.decode_l3_test_support import pool, until
 
+pytestmark = pytest.mark.unit
+
 
 class MultiBufferMemoryStore(MooncakeStoreClient):
     """In-memory Store client supporting multiple registered buffers (primary + overflow)."""
@@ -1411,12 +1413,13 @@ def test_writer_probe_and_batch_exists_use_bounded_metadata_rpc_on_wedged_sdk(
     monkeypatch.setattr(writer.client._store, "batch_is_exist", wedged)
     try:
         t0 = time.monotonic()
-        assert writer._batch_exists(["k1", "k2"]) is None
+        with pytest.raises(TimeoutError, match="metadata RPC"):
+            writer._batch_exists(["k1", "k2"])
         assert entered.wait(timeout=1.0)
         assert time.monotonic() - t0 < 1.0
 
-        # Subsequent probe must fail fast via the busy bounded metadata lane,
-        # release probe_slots, and trip probe cooldown on repeated failures.
+        # The independent prompt lane also times out, releases its probe slot,
+        # and enters cooldown after repeated failures.
         for _ in range(2):
             prefix = Prefix(["ns"])
             req = SimpleNamespace(origin_input_ids=list(range(PAGE)), session=None)
@@ -1512,4 +1515,3 @@ def test_writer_translate_pages_error_drops_request_without_permanent_disable(
         assert writer._is_breaker_open()
     finally:
         writer.close()
-

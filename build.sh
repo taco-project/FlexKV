@@ -81,9 +81,15 @@ if [ "$ROCM_BUILD" = "1" ]; then
   echo "=== ROCm CE-only build: PTX, GDS, nvCOMP, and NVTX are disabled ==="
 fi
 
-# Install submodules
-if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-  git submodule update --init --recursive
+# Install submodules (skip prometheus-cpp recursion when metrics are disabled)
+if [ "${FLEXKV_SKIP_SUBMODULE_UPDATE:-0}" = "1" ]; then
+  echo "FLEXKV_SKIP_SUBMODULE_UPDATE=1: skipping git submodule update"
+elif git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  if [ "${FLEXKV_ENABLE_METRICS:-}" = "0" ]; then
+    git submodule update --init --depth 1 -- third_party/xxHash third_party/spdlog
+  else
+    git submodule update --init --recursive
+  fi
 else
   echo "WARNING: Not a git repository, skipping submodule update. If submodules are missing, please clone the repo instead of copying."
 fi
@@ -131,10 +137,15 @@ fi
 echo "=== Build and installation completed successfully in ${BUILD_TYPE} mode ==="
 echo "You can now run tests directly without setting LD_LIBRARY_PATH manually"
 
+PIP_EXTRA_ARGS=""
+if [ "${FLEXKV_PIP_NO_DEPS:-0}" = "1" ]; then
+  PIP_EXTRA_ARGS="--no-deps"
+fi
+
 if [ "$BUILD_TYPE" = "debug" ]; then
-  FLEXKV_DEBUG=1 pip install -v --no-build-isolation -e .
+  FLEXKV_DEBUG=1 pip install -v --no-build-isolation $PIP_EXTRA_ARGS -e .
 elif [ "$BUILD_TYPE" = "release" ]; then
   SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(date -u +%s)}" FLEXKV_DEBUG=0 python3 setup.py bdist_wheel -v
 else
-  FLEXKV_DEBUG=0 pip install -v --no-build-isolation -e .
+  FLEXKV_DEBUG=0 pip install -v --no-build-isolation $PIP_EXTRA_ARGS -e .
 fi
