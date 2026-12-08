@@ -16,6 +16,7 @@ from contextlib import nullcontext
 from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Optional
 
 import numpy as np
@@ -24,6 +25,8 @@ from flexkv.common.hash_utils import Hasher, gen_hashes
 from flexkv.external.mooncake_store_keys import PoolKind, build_key, build_keys_batch
 from flexkv.external.mooncake_store_utils import (
     MooncakeStoreClient,
+    close_client_bounded_metadata_rpc,
+    run_client_bounded_metadata_rpc,
 )
 from .direct_l3_publisher import _DaemonProbeWorker
 from .dsv41_decode_l3_common import (
@@ -147,7 +150,19 @@ class _CaptureDrainError(RuntimeError):
     """GPU source pages may still be read by a failed snapshot."""
 
 
-def _probe_prompt(client, ids, namespace, stop_event, probe_slots):
+def _bounded_batch_exists(client, keys: list[str]) -> list[int]:
+    runner = getattr(client, "run_bounded_metadata_rpc", None)
+    if callable(runner):
+        ok, statuses = runner(client.batch_exists_impl, keys)
+        if not ok or statuses is None:
+            raise TimeoutError("Mooncake batch_exists metadata RPC timed out or failed")
+        return statuses
+    return client.batch_exists_impl(keys)
+
+
+def _probe_prompt(
+    client, ids, namespace, stop_event, probe_slots, lane_owner, timeout_s,
+):
     # This thread reads a stable prompt and never touches request/GPU state.
     try:
         if stop_event.is_set():
@@ -156,7 +171,12 @@ def _probe_prompt(client, ids, namespace, stop_event, probe_slots):
         hasher = namespace_hasher(namespace)
         hashes = gen_hashes(ids, PAGE, hasher)
         keys = build_keys_batch(hashes, PoolKind.KV)
-        statuses = client.batch_exists_impl(keys)
+        ok, statuses = run_client_bounded_metadata_rpc(
+            client, client.batch_exists_impl, keys,
+            lane_owner=lane_owner, timeout_s=timeout_s,
+        )
+        if not ok or statuses is None:
+            return "error", 0, None
         if len(statuses) != len(keys) or any(status not in (0, 1) for status in statuses):
             return "error", 0, None
         hit = next((i for i, status in enumerate(statuses) if status != 1), len(keys))
@@ -322,12 +342,15 @@ class DecodeL3Writer:
         self._prewarm_kernels()
 
         self.probe_client = None
+        self._probe_rpc_lane = None
         self.probes = None
         self.probe_slots = None
         self.client = MooncakeStoreClient(store_cfg)
         try:
             self.client.register_buffer(self.host_storage)
             if self.backfill_prompt:
+                # Use the same native store with a separate metadata lane from PUT.
+                self._probe_rpc_lane = SimpleNamespace()
                 self.probe_slots = threading.BoundedSemaphore(self.slots)
                 self.probes = _DaemonProbeWorker(name="decode-l3-prefix", auto_start=False)
                 self.probes.start()
@@ -425,6 +448,9 @@ class DecodeL3Writer:
         finally:
             if self.probes is not None:
                 self.probes.shutdown(wait=False, cancel_futures=True)
+                lane_owner = getattr(self, "_probe_rpc_lane", None)
+                if lane_owner is not None:
+                    close_client_bounded_metadata_rpc(lane_owner)
             self.thread.join(timeout=10.0)
             timed_out = self.thread.is_alive()
             if not timed_out:
@@ -665,7 +691,7 @@ class DecodeL3Writer:
     def _batch_exists(self, keys: list[str]) -> list[int]:
         # Metadata RPCs use no registered buffers and may overlap PUT and teardown.
         query_client = getattr(self, "probe_client", None) or self.client
-        return query_client.batch_exists_impl(keys)
+        return _bounded_batch_exists(query_client, keys)
 
     def _batch_put(self, keys: list[str], ptrs: list[int], sizes: list[int]) -> list[bool]:
         client_lock = getattr(self, "_client_lock", None)
@@ -729,11 +755,13 @@ class DecodeL3Writer:
             prefix.probe_deadline = time.monotonic() + timeout_s
             prefix.probe = self.probes.submit(
                 _probe_prompt,
-                self.client,
+                getattr(self, "probe_client", None) or self.client,
                 array("q", req.origin_input_ids[: prompt_pages * PAGE]),
                 prefix.namespace,
                 self._stop_event,
                 self.probe_slots,
+                getattr(self, "_probe_rpc_lane", None),
+                timeout_s if timeout_s > 0 else DEFAULT_PROBE_TIMEOUT_S,
             )
             return True
         except Exception:

@@ -22,7 +22,7 @@ import math
 import re
 import threading
 import weakref
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
 from types import SimpleNamespace
@@ -50,6 +50,28 @@ if TYPE_CHECKING:
 
 DEFAULT_LOCAL_BUFFER_SIZE = 16 * 1024 * 1024  # 16 MB
 SETUP_TIMEOUT = 600
+# Blocking requests can outlive the readiness deadline. Bound how many probes
+# may still hold a thread when DNS or a slow HTTP peer does not return.
+_READINESS_PROBE_SLOTS = 4
+_readiness_probe_slots = threading.BoundedSemaphore(_READINESS_PROBE_SLOTS)
+
+
+def _resolve_setup_timeout() -> float:
+    raw = os.getenv("FLEXKV_MOONCAKE_SETUP_TIMEOUT_S")
+    if raw is not None and raw.strip() != "":
+        try:
+            value = float(raw.strip())
+            if math.isfinite(value) and value > 0:
+                return value
+        except ValueError:
+            pass
+        flexkv_logger.warning(
+            "[MooncakeStoreClient] Invalid FLEXKV_MOONCAKE_SETUP_TIMEOUT_S=%r; "
+            "falling back to SETUP_TIMEOUT=%s",
+            raw,
+            SETUP_TIMEOUT,
+        )
+    return float(SETUP_TIMEOUT)
 
 # --- etcd-based master discovery (HA deployments) --------------------------
 ETCD_DEFAULT_PORT = 2379
@@ -130,7 +152,9 @@ def _parse_master_view_value(raw: str) -> Optional[str]:
     return endpoint.group(1) if endpoint else None
 
 
-def _query_etcd_master_view(endpoint: str, key: str) -> Optional[str]:
+def _query_etcd_master_view(
+    endpoint: str, key: str, timeout_s: float = ETCD_REQUEST_TIMEOUT,
+) -> Optional[str]:
     """Read ``key`` through the etcd v3 gRPC-gateway and return the master host.
 
     Uses the HTTP gateway instead of an etcd client library so the adapter
@@ -167,7 +191,7 @@ def _query_etcd_master_view(endpoint: str, key: str) -> Optional[str]:
     response = requests.post(
         f"{endpoint}/v3/kv/range",
         json={"key": base64.b64encode(key.encode()).decode()},
-        timeout=ETCD_REQUEST_TIMEOUT,
+        timeout=timeout_s,
     )
     response.raise_for_status()
     kvs = response.json().get("kvs") or []
@@ -649,11 +673,12 @@ def _reset_shared_mooncake_stores_for_test() -> None:
 
 
 def _reset_mooncake_locks_after_fork() -> None:
-    # A vanished parent thread may own either lock. PID-keyed entries
+    # A vanished parent thread may own a lock or a probe slot. PID-keyed entries
     # ensure the child never touches a parent SDK object or its setup lock.
-    global _shared_stores_lock, _METADATA_LANE_INIT_LOCK
+    global _shared_stores_lock, _METADATA_LANE_INIT_LOCK, _readiness_probe_slots
     _shared_stores_lock = threading.Lock()
     _METADATA_LANE_INIT_LOCK = threading.Lock()
+    _readiness_probe_slots = threading.BoundedSemaphore(_READINESS_PROBE_SLOTS)
 
 
 if hasattr(os, "register_at_fork"):
@@ -923,7 +948,7 @@ class MooncakeStoreClient:
 
         return sorted(set(endpoints)) if is_etcd else []
 
-    def _resolve_master_host(self) -> Optional[str]:
+    def _resolve_master_host(self, deadline: Optional[float] = None) -> Optional[str]:
         """Resolve the host exposing the master metrics endpoint.
 
         With direct addressing ``master_addr`` already is the master. In etcd
@@ -938,8 +963,13 @@ class MooncakeStoreClient:
 
         key = MASTER_VIEW_KEY_TEMPLATE.format(cluster_id=self._cluster_id())
         for endpoint in endpoints:
+            timeout_s = ETCD_REQUEST_TIMEOUT
+            if deadline is not None:
+                timeout_s = min(timeout_s, deadline - time.perf_counter())
+                if timeout_s <= 0:
+                    break
             try:
-                master_host = _query_etcd_master_view(endpoint, key)
+                master_host = _query_etcd_master_view(endpoint, key, timeout_s)
             except Exception as exc:  # unreachable endpoint, try the next one
                 # WARNING (not debug): a failing etcd query (endpoint down, HTTP
                 # 401 once auth is enabled, TLS error) otherwise gets swallowed
@@ -959,78 +989,88 @@ class MooncakeStoreClient:
         return None
 
     def check_server(self) -> None:
+        start_time = time.perf_counter()
+        deadline = start_time + _resolve_setup_timeout()
+        slots = _readiness_probe_slots
+        if slots.acquire(timeout=max(0.0, deadline - time.perf_counter())):
+            ready: Future[bool] = Future()
+
+            def probe() -> None:
+                try:
+                    ready.set_result(self._check_server_until(start_time, deadline))
+                except BaseException as exc:
+                    ready.set_exception(exc)
+                finally:
+                    slots.release()
+
+            # requests timeouts limit socket inactivity, so the caller also
+            # waits on an absolute deadline covering DNS, headers and body.
+            worker = threading.Thread(target=probe, name="flexkv-mooncake-readiness", daemon=True)
+            try:
+                worker.start()
+            except BaseException:
+                slots.release()
+                raise
+            completed = wait((ready,), timeout=max(0.0, deadline - time.perf_counter())).done
+            if completed and ready.result() and time.perf_counter() < deadline:
+                flexkv_logger.info(
+                    "[MooncakeStoreClient] Mooncake store server started successfully."
+                )
+                return
+
+        message = "[MooncakeStoreClient] Launch mooncake store server timeout"
+        flexkv_logger.error(message)
+        raise ValueError(message)
+
+    def _check_server_until(self, start_time: float, deadline: float) -> bool:
         # Segment providers mount their own pool; only pure clients must wait for
         # an existing segment to show up in the master metrics endpoint.
         require_existing_segments = self._config.global_segment_size == 0
 
-        start_time = time.perf_counter()
-        check_result = False
-        while time.perf_counter() - start_time < SETUP_TIMEOUT:
-            # Re-resolved every round: in HA setups the master may not have won
-            # the election yet, and the leader can change while we wait.
-            master_server_ip = self._resolve_master_host()
+        while time.perf_counter() < deadline:
+            # Re-resolve the leader every round, within the same readiness budget.
+            master_server_ip = self._resolve_master_host(deadline)
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
+                break
             if master_server_ip is None:
-                flexkv_logger.info(
-                    "[MooncakeStoreClient] waiting for mooncake master election "
-                    "(no %s in etcd at %s), cost_time: %.2f seconds.",
-                    MASTER_VIEW_KEY_TEMPLATE.format(cluster_id=self._cluster_id()),
-                    self._config.master_addr,
-                    time.perf_counter() - start_time,
+                master_view = MASTER_VIEW_KEY_TEMPLATE.format(cluster_id=self._cluster_id())
+                detail = (
+                    f"waiting for mooncake master election (no {master_view} in etcd "
+                    f"at {self._config.master_addr})"
                 )
-                time.sleep(3)
-                continue
-
-            segments_url = (
-                f"http://{master_server_ip}:"
-                f"{self._config.master_metrics_port}/get_all_segments"
-            )
-            try:
-                check_segments_resp = requests.get(segments_url, timeout=3)
-            except Exception:
-                flexkv_logger.info(
-                    "[MooncakeStoreClient] waiting mooncake store server started "
-                    "(%s unreachable), cost_time: %.2f seconds.",
-                    segments_url,
-                    time.perf_counter() - start_time,
+            else:
+                segments_url = (
+                    f"http://{master_server_ip}:"
+                    f"{self._config.master_metrics_port}/get_all_segments"
                 )
-                time.sleep(3)
-                continue
+                try:
+                    response = requests.get(segments_url, timeout=min(3.0, remaining))
+                except Exception:
+                    detail = f"{segments_url} unreachable"
+                else:
+                    if time.perf_counter() >= deadline:
+                        break
+                    status_code = getattr(response, "status_code", 200)
+                    if status_code != 200:
+                        detail = f"{segments_url} returned HTTP {status_code}"
+                    elif require_existing_segments and not (response.text or "").strip():
+                        detail = f"no segment mounted yet at {segments_url}"
+                    else:
+                        return True
 
-            status_code = getattr(check_segments_resp, "status_code", 200)
-            if status_code != 200:
-                flexkv_logger.info(
-                    "[MooncakeStoreClient] waiting mooncake store server started "
-                    "(%s returned HTTP %s), cost_time: %.2f seconds.",
-                    segments_url,
-                    status_code,
-                    time.perf_counter() - start_time,
-                )
-                time.sleep(3)
-                continue
-
-            if require_existing_segments and not (check_segments_resp.text or "").strip():
-                flexkv_logger.info(
-                    "[MooncakeStoreClient] waiting mooncake store server started "
-                    "(no segment mounted yet, %s), cost_time: %.2f seconds.",
-                    segments_url,
-                    time.perf_counter() - start_time,
-                )
-                time.sleep(3)
-                continue
-
+            now = time.perf_counter()
             flexkv_logger.info(
-                "[MooncakeStoreClient] Mooncake store server started successfully."
+                "[MooncakeStoreClient] Waiting for readiness (%s), elapsed %.2f seconds.",
+                detail,
+                now - start_time,
             )
-            check_result = True
-            break
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
+                break
+            time.sleep(min(3.0, remaining))
 
-        if not check_result:
-            flexkv_logger.error(
-                "[MooncakeStoreClient] Launch mooncake store server timeout"
-            )
-            raise ValueError(
-                "[MooncakeStoreClient] Launch mooncake store server timeout"
-            )
+        return False
 
     def warm_up(self):
         self._ensure_current_process()

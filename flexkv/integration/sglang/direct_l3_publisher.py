@@ -408,10 +408,21 @@ class _DaemonProbeWorker:
 
 
 def _batch_exists(client, keys: list[str]) -> list[int]:
+    runner = getattr(client, "run_bounded_metadata_rpc", None)
     fn = getattr(client, "batch_exists_impl", None)
     if fn is not None:
+        if callable(runner):
+            ok, statuses = runner(fn, keys)
+            if not ok or statuses is None:
+                raise TimeoutError("Mooncake batch_exists metadata RPC timed out or failed")
+            return statuses
         return fn(keys)
-    prefix = client.batch_exists(keys)
+    if callable(runner):
+        ok, prefix = runner(client.batch_exists, keys)
+        if not ok or prefix is None:
+            raise TimeoutError("Mooncake batch_exists metadata RPC timed out or failed")
+    else:
+        prefix = client.batch_exists(keys)
     if isinstance(prefix, int):
         if not 0 <= prefix <= len(keys):
             raise ValueError("Mooncake batch_exists returned an invalid prefix length")

@@ -112,6 +112,7 @@
     "tier1_cpu_isolated": [
       "tests/test_ha_core_correctness_and_leaks.py",
       "tests/test_ha_decode_l3_rw_resilience.py",
+      "tests/test_ha_mooncake_client_and_probe_hardening.py",
       "tests/test_swa_peer_op.py"
     ],
     "tier1_cpu_linux": [
