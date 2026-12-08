@@ -321,15 +321,13 @@ def test_exit_fences_leases_and_respawn_restores_only_dead_slot(tmp_path, monkey
         assert op.op_id not in engine.op_id_to_op
         assert engine.pin_buffer.status()["used_slots"] == 0
 
-        registration_timeout = 12.0
-        if shared:
-            # The first replacement fails registration on purpose. The test
-            # waits for two child startups plus retry and scheduling overhead.
-            init_timeout = float(os.environ.get("FLEXKV_TEST_REMOTE_INIT_TIMEOUT_S", "4"))
-            registration_timeout = max(registration_timeout, 2 * init_timeout + 1.0)
+        # The shared case deliberately fails the first replacement. Budget
+        # for both process startups before checking the next registration.
+        replacement_attempts = 2 if shared else 1
+        startup_budget = float(os.environ.get("FLEXKV_TEST_REMOTE_INIT_TIMEOUT_S", "12"))
         _wait(
-            lambda: len(list(tmp_path.glob("register-*"))) == (3 if shared else 2),
-            timeout=registration_timeout,
+            lambda: len(list(tmp_path.glob("register-*"))) == 1 + replacement_attempts,
+            timeout=max(12.0, replacement_attempts * startup_budget),
         )
         # The replacement is still inside MR registration. No request may go
         # into either generation's pipe during this potentially long handshake.

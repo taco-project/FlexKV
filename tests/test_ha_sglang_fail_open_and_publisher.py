@@ -27,6 +27,8 @@ from flexkv.integration.sglang.comm import FlexKVComm, FlexKVScatterChannel
 from flexkv.integration.sglang.connector import FlexKVConnector, StoreKVRequest
 from flexkv.prefetch.queued import QueuedPrefetchResult, QueuedPrefetchState
 
+pytestmark = pytest.mark.unit
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -1110,3 +1112,355 @@ def test_cross_node_pp_clears_sent_mapping_when_launch_rejected(monkeypatch):
     assert not packets
     assert remote._send_slot_mapping_to_remote.call_args.args[0] == 17
     remote.tp_client.clear_slot_mapping.assert_called_once_with(17)
+
+
+# ---------------------------------------------------------------------------
+# P0: Non-deferred start_load_kv_layerwise all-rank launch consensus
+# ---------------------------------------------------------------------------
+
+
+class _FakeLayerEvent:
+    def __init__(self) -> None:
+        self._pending = 0
+        self._wait_started = False
+        self.reusable = True
+
+    def pending_transfers(self) -> int:
+        return self._pending
+
+    def add_transfer(self) -> None:
+        self._pending += 1
+        self.reusable = False
+
+    def remove_transfer(self) -> None:
+        if self._pending <= 0:
+            raise RuntimeError("no pending transfer to remove")
+        self._pending -= 1
+
+    def mark_reusable(self) -> None:
+        self.reusable = True
+
+
+class _FakeLayerDoneCounter:
+    """In-memory mirror of FlexKVLayerDoneCounter for OS-independent tests."""
+
+    def __init__(self, num_counters: int = 4) -> None:
+        self.num_counters = num_counters
+        self.consumer_index = -1
+        self._producer_cursor = 0
+        self._task_to_producer: dict[int, int] = {}
+        self._consumer_task_ids: list[int] = []
+        self.events = [_FakeLayerEvent() for _ in range(num_counters)]
+        self.fail_rollback = False
+
+    def update_producer(self) -> int:
+        if self.consumer_index >= 0:
+            return self.consumer_index
+        pid = self._producer_cursor % self.num_counters
+        self._producer_cursor += 1
+        self.events[pid].reusable = False
+        return pid
+
+    def expected_transfer_count(
+        self, producer_id: int, *, allow_unclaimed_active: bool = False
+    ) -> int:
+        return self.events[producer_id].pending_transfers() + 1
+
+    def register_task(self, task_id: int, producer_id: int) -> None:
+        self._task_to_producer[task_id] = producer_id
+
+    def register_task_with_explicit_counter_id(
+        self, task_id: int, producer_id: int
+    ) -> None:
+        self._task_to_producer[task_id] = producer_id
+
+    def set_consumer(self, task_id: int) -> None:
+        pid = self._task_to_producer[task_id]
+        if self.consumer_index < 0:
+            self.consumer_index = pid
+        elif self.consumer_index != pid:
+            raise RuntimeError("counter mismatch")
+        self.events[pid].add_transfer()
+        self._consumer_task_ids.append(task_id)
+
+    def rollback_prepared_transfer(
+        self, task_id: int, producer_id: int, *, transfer_added: bool
+    ) -> None:
+        if self.fail_rollback:
+            raise RuntimeError("counter rollback failed")
+        self._task_to_producer.pop(task_id, None)
+        event = self.events[producer_id]
+        if transfer_added:
+            event.remove_transfer()
+            self._consumer_task_ids.remove(task_id)
+        if not event._wait_started and event.pending_transfers() == 0:
+            if self.consumer_index == producer_id:
+                self.consumer_index = -1
+            event.mark_reusable()
+
+    def abort_unregistered_selection(self, producer_id: int) -> None:
+        self.events[producer_id].mark_reusable()
+
+
+def _wire_layerwise_ranks(n_ranks: int = 3):
+    ranks = [_make_connector(is_leader=i == 0, needs_sync=True) for i in range(n_ranks)]
+    barrier = Barrier(n_ranks, timeout=3)
+    shared_payload = [None]
+    shared_channel = [None]
+    shared_blocking = [None]
+    votes = [None] * n_ranks
+    scatter_log = []
+
+    def make_scatter(rank: int):
+        def scatter(value, *, channel, blocking=False):
+            if rank == 0:
+                shared_payload[0] = value
+                shared_channel[0] = channel
+                shared_blocking[0] = blocking
+                scatter_log.append((channel, blocking, dict(value)))
+            barrier.wait()
+            assert shared_channel[0] is channel
+            res = dict(shared_payload[0])
+            barrier.wait()
+            return res
+
+        return scatter
+
+    def make_reduce_min(rank: int):
+        def reduce_min(value: int) -> int:
+            votes[rank] = value
+            barrier.wait()
+            res = min(votes)
+            barrier.wait()
+            return res
+
+        return reduce_min
+
+    for i, conn in enumerate(ranks):
+        conn.enable_layerwise = True
+        conn.layer_done_counter = _FakeLayerDoneCounter(4)
+        conn._prepared_layerwise_loads = {}
+        conn._layerwise_batch_launch_error = None
+        conn._sync_ctx.scatter = MagicMock(side_effect=make_scatter(i))
+        conn._sync_ctx.all_reduce_min = MagicMock(side_effect=make_reduce_min(i))
+    return ranks, scatter_log
+
+
+@pytest.mark.parametrize("fail_open", [True, False])
+def test_layerwise_immediate_pre_dispatch_launch_error_syncs_and_rolls_back_all_ranks(
+    monkeypatch, fail_open
+):
+    monkeypatch.setenv("FLEXKV_FAIL_OPEN_ON_CACHE_ERROR", str(int(fail_open)))
+    ranks, scatter_log = _wire_layerwise_ranks(3)
+    ranks[1]._sync_ctx.should_send_slot_mapping_to_remote = True
+    ranks[1]._send_slot_mapping_to_remote = Mock()
+    ranks[1].tp_client = Mock()
+    for conn in ranks:
+        conn._pending_lookups["req-1"] = 41
+        conn._prefetch_result_sessions["req-1"] = "lease-1"
+    ranks[0].kv_manager.launch.side_effect = KVLaunchPreDispatchError("rejected before dma")
+
+    slots = torch.arange(8, dtype=torch.int64)
+    with ThreadPoolExecutor(max_workers=len(ranks)) as pool:
+        futures = [
+            pool.submit(conn.start_load_kv_layerwise, "req-1", slots, defer_launch=False)
+            for conn in ranks
+        ]
+        for fut in futures:
+            if fail_open:
+                assert fut.result(timeout=5) == (0, -1)
+            else:
+                with pytest.raises(RuntimeError, match="rejected before dma"):
+                    fut.result(timeout=5)
+
+    # Launch outcome was scattered synchronously across all ranks.
+    assert scatter_log[-1][0] is FlexKVScatterChannel.LOAD_COMPLETION
+    assert scatter_log[-1][1] is True
+    assert scatter_log[-1][2]["pre_dispatch"] is True
+    ranks[0].kv_manager.launch.assert_called_once()
+    assert ranks[0].kv_manager.launch.call_args.kwargs["wait_for_dispatch"] is True
+    ranks[0].kv_manager.cancel.assert_called_once_with([41])
+    ranks[1].tp_client.clear_slot_mapping.assert_called_once_with(41)
+    for conn in ranks:
+        assert conn._layerwise_batch_launch_error is None
+        assert conn.layer_done_counter.consumer_index == -1
+        assert conn.layer_done_counter.events[0].pending_transfers() == 0
+        assert conn.layer_done_counter.events[0].reusable is True
+        assert "req-1" not in conn._prefetch_result_sessions
+
+    # Subsequent loads and reset remain usable (no permanent latch).
+    ranks[0].kv_manager.launch.side_effect = None
+    ranks[0].kv_manager.launch.return_value = [501]
+    for conn in ranks:
+        conn._pending_lookups["req-2"] = 42
+    with ThreadPoolExecutor(max_workers=len(ranks)) as pool:
+        results = list(
+            pool.map(
+                lambda c: c.start_load_kv_layerwise("req-2", slots, defer_launch=False),
+                ranks,
+            )
+        )
+    assert all(res == (8, 1) for res in results)
+
+
+def test_layerwise_immediate_pre_dispatch_preserves_prior_transfer_on_same_counter(
+    monkeypatch,
+):
+    monkeypatch.setenv("FLEXKV_FAIL_OPEN_ON_CACHE_ERROR", "1")
+    ranks, _ = _wire_layerwise_ranks(2)
+    ranks[0].kv_manager.launch.return_value = [600]
+    slots = torch.arange(4, dtype=torch.int64)
+
+    for conn in ranks:
+        conn._pending_lookups["first"] = 10
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first_res = list(
+            pool.map(
+                lambda c: c.start_load_kv_layerwise("first", slots, defer_launch=False),
+                ranks,
+            )
+        )
+    assert first_res == [(4, 0), (4, 0)]
+
+    ranks[0].kv_manager.launch.side_effect = KVLaunchPreDispatchError("second rejected")
+    for conn in ranks:
+        conn._pending_lookups["second"] = 11
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        second_res = list(
+            pool.map(
+                lambda c: c.start_load_kv_layerwise("second", slots, defer_launch=False),
+                ranks,
+            )
+        )
+    assert second_res == [(0, -1), (0, -1)]
+    ranks[0].kv_manager.cancel.assert_called_once_with([11])
+    for conn in ranks:
+        assert conn.layer_done_counter.consumer_index == 0
+        assert conn.layer_done_counter.events[0].pending_transfers() == 1
+        assert conn.layer_done_counter._consumer_task_ids == [10]
+
+
+@pytest.mark.parametrize("failure", [TimeoutError("owner hung"), "empty_return"])
+def test_layerwise_immediate_unknown_dma_fails_closed_on_all_ranks(monkeypatch, failure):
+    monkeypatch.setenv("FLEXKV_FAIL_OPEN_ON_CACHE_ERROR", "1")
+    ranks, scatter_log = _wire_layerwise_ranks(3)
+    ranks[1]._sync_ctx.should_send_slot_mapping_to_remote = True
+    ranks[1]._send_slot_mapping_to_remote = Mock()
+    ranks[1].tp_client = Mock()
+    for conn in ranks:
+        conn._pending_lookups["req-dma"] = 55
+        conn._prefetch_result_sessions["req-dma"] = "lease-dma"
+    if failure == "empty_return":
+        ranks[0].kv_manager.launch.return_value = []
+        expected_msg = "Layerwise launch did not return one batch task"
+    else:
+        ranks[0].kv_manager.launch.side_effect = failure
+        expected_msg = "owner hung"
+
+    slots = torch.arange(4, dtype=torch.int64)
+    with ThreadPoolExecutor(max_workers=len(ranks)) as pool:
+        futures = [
+            pool.submit(conn.start_load_kv_layerwise, "req-dma", slots, defer_launch=False)
+            for conn in ranks
+        ]
+        for fut in futures:
+            with pytest.raises(RuntimeError, match=expected_msg):
+                fut.result(timeout=5)
+
+    assert scatter_log[-1][0] is FlexKVScatterChannel.LOAD_COMPLETION
+    assert scatter_log[-1][1] is True
+    assert scatter_log[-1][2]["pre_dispatch"] is False
+    ranks[0].kv_manager.cancel.assert_not_called()
+    ranks[1].tp_client.clear_slot_mapping.assert_not_called()
+    for conn in ranks:
+        assert conn._layerwise_batch_launch_error is not None
+        # Counter & prefetch ownership retained; reset and future loads refuse reuse.
+        assert conn.layer_done_counter.events[0].pending_transfers() == 1
+        assert "req-dma" in conn._prefetch_result_sessions
+        with pytest.raises(RuntimeError, match="unacknowledged layerwise batch launch"):
+            conn.reset()
+        conn._pending_lookups["req-next"] = 56
+        with pytest.raises(RuntimeError, match="Previous layerwise batch has unknown launch status"):
+            conn.start_load_kv_layerwise("req-next", slots, defer_launch=False)
+
+
+def test_layerwise_immediate_pre_dispatch_rollback_failure_latches_all_ranks(monkeypatch):
+    monkeypatch.setenv("FLEXKV_FAIL_OPEN_ON_CACHE_ERROR", "1")
+    ranks, _ = _wire_layerwise_ranks(2)
+    ranks[1].layer_done_counter.fail_rollback = True
+    for conn in ranks:
+        conn._pending_lookups["req-rb"] = 77
+    ranks[0].kv_manager.launch.side_effect = KVLaunchPreDispatchError("rejected")
+
+    slots = torch.arange(4, dtype=torch.int64)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [
+            pool.submit(conn.start_load_kv_layerwise, "req-rb", slots, defer_launch=False)
+            for conn in ranks
+        ]
+        for fut in futures:
+            with pytest.raises(RuntimeError, match="Layerwise counter rollback failed"):
+                fut.result(timeout=5)
+
+    for conn in ranks:
+        assert conn._layerwise_batch_launch_error is not None
+        with pytest.raises(RuntimeError, match="unacknowledged layerwise batch launch"):
+            conn.reset()
+
+
+def test_layerwise_immediate_missing_kv_manager_fails_open_without_follower_deadlock(
+    monkeypatch,
+):
+    monkeypatch.setenv("FLEXKV_FAIL_OPEN_ON_CACHE_ERROR", "1")
+    ranks, _ = _wire_layerwise_ranks(2)
+    ranks[0].kv_manager = None
+    for conn in ranks:
+        conn._pending_lookups["req-nomgr"] = 88
+
+    slots = torch.arange(4, dtype=torch.int64)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(
+            pool.map(
+                lambda c: c.start_load_kv_layerwise("req-nomgr", slots, defer_launch=False),
+                ranks,
+            )
+        )
+    assert results == [(0, -1), (0, -1)]
+    for conn in ranks:
+        assert conn._layerwise_batch_launch_error is None
+        assert conn.layer_done_counter.consumer_index == -1
+
+
+@pytest.mark.parametrize("launch_error", [None, KVLaunchPreDispatchError("rejected")])
+def test_layerwise_immediate_partial_outcome_delivery_retains_all_ranks(monkeypatch, launch_error):
+    monkeypatch.setenv("FLEXKV_FAIL_OPEN_ON_CACHE_ERROR", "1")
+    ranks, _ = _wire_layerwise_ranks(3)
+    for conn in ranks:
+        conn._pending_lookups["req-comm"] = 99
+        conn._prefetch_result_sessions["req-comm"] = "lease-comm"
+    ranks[0].kv_manager.launch.return_value = [909]
+    ranks[0].kv_manager.launch.side_effect = launch_error
+    scatter = ranks[2]._sync_ctx.scatter.side_effect
+
+    def fail_on_one_rank(payload, *, channel, blocking=False):
+        result = scatter(payload, channel=channel, blocking=blocking)
+        if channel is FlexKVScatterChannel.LOAD_COMPLETION:
+            raise ConnectionError("gloo transport closed")
+        return result
+
+    ranks[2]._sync_ctx.scatter.side_effect = fail_on_one_rank
+    slots = torch.arange(4)
+    with ThreadPoolExecutor(max_workers=len(ranks)) as pool:
+        futures = [
+            pool.submit(conn.start_load_kv_layerwise, "req-comm", slots)
+            for conn in ranks
+        ]
+        for fut in futures:
+            with pytest.raises(RuntimeError, match="launch outcome could not be confirmed"):
+                fut.result(timeout=5)
+
+    for conn in ranks:
+        assert conn.layer_done_counter.events[0].pending_transfers() == 1
+        assert "req-comm" in conn._prefetch_result_sessions
+        with pytest.raises(RuntimeError, match="unacknowledged layerwise batch launch"):
+            conn.reset()

@@ -157,6 +157,14 @@ class LaunchTaskRequest(DPRequest):
 
 
 @dataclass
+class LaunchTaskResponse:
+    task_ids: Optional[List[int]] = None
+    error_msg: Optional[str] = None
+    pre_dispatch: bool = False
+    rpc_id: int = 0
+
+
+@dataclass
 class CancelTaskRequest(DPRequest):
     dp_client_id: int
     task_ids: List[int]

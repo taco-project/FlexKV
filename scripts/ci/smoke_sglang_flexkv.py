@@ -3,8 +3,8 @@
 
 Designed as the "Build the Lever" tool for both GPU CI and coding agents:
   - Auto-runs preflight (free GPU selection + conflict-free ports + clean teardown)
-  - Mode `dataplane`: verifies real native `flexkv.c_ext` + GPU/CPU tensor checksum
-    roundtrip (no LLM weights required, < 60s)
+  - Mode `dataplane`: verifies FlexKV's native D2H and H2D copy-engine transfers
+    with bit-exact GQA/MLA checksums and non-identity block mappings.
   - Mode `sglang-e2e`: launches `sglang.launch_server --load-format dummy` with a
     minimal 2-layer config + FlexKV enabled, sends 2 deterministic identical-prefix
     requests, and hard-asserts:
@@ -62,6 +62,71 @@ def _tensor_sha256(tensor) -> str:
     return hashlib.sha256(tensor.detach().cpu().contiguous().numpy().tobytes()).hexdigest()
 
 
+def _native_kv_roundtrip(transfer_kv_blocks, device, kv_dim: int, heads: int, head_size: int):
+    import torch
+
+    from flexkv.common.storage import KVCacheLayout, KVCacheLayoutType
+
+    layout_args = dict(
+        num_layer=2, num_block=4, tokens_per_block=16,
+        num_head=heads, head_size=head_size, kv_dim=kv_dim, num_kv_heads=heads,
+    )
+    gpu_layout = KVCacheLayout(KVCacheLayoutType.LAYERFIRST, **layout_args)
+    cpu_layout = KVCacheLayout(KVCacheLayoutType.BLOCKFIRST, **layout_args)
+    with torch.cuda.device(device):
+        values = torch.arange(gpu_layout.kv_shape.numel(), dtype=torch.int32, device=device)
+        gpu_kv = (values.remainder_(2047).add_(1)).to(torch.float16).view(gpu_layout.kv_shape)
+        cpu_kv = torch.zeros(cpu_layout.kv_shape, dtype=gpu_kv.dtype, pin_memory=True)
+        gpu_ids = torch.tensor([0, 2, 3], dtype=torch.int64, pin_memory=True)
+        cpu_ids = torch.tensor([3, 0, 2], dtype=torch.int64, pin_memory=True)
+
+        # SGLang GQA passes all K layer pointers followed by all V layer pointers.
+        # MLA has one packed buffer per layer, which uses native backend tag 0.
+        gpu_ptrs = torch.tensor(
+            [gpu_kv[layer, kv].data_ptr() for kv in range(kv_dim) for layer in range(gpu_layout.num_layer)],
+            dtype=torch.int64, pin_memory=True,
+        )
+        itemsize = gpu_kv.element_size()
+        transfer_args = dict(
+            gpu_block_id_tensor=gpu_ids,
+            gpu_tensor_ptrs_tensor=gpu_ptrs,
+            gpu_kv_stride_in_bytes=gpu_layout.get_kv_stride() * itemsize,
+            gpu_block_stride_in_bytes=gpu_layout.get_block_stride() * itemsize,
+            gpu_layer_stride_in_bytes=gpu_layout.get_layer_stride() * itemsize,
+            cpu_block_id_tensor=cpu_ids,
+            cpu_tensor=cpu_kv,
+            cpu_kv_stride_in_bytes=cpu_layout.get_kv_stride() * itemsize,
+            cpu_layer_stride_in_bytes=cpu_layout.get_layer_stride() * itemsize,
+            cpu_block_stride_in_bytes=cpu_layout.get_block_stride() * itemsize,
+            chunk_size_in_bytes=gpu_layout.get_chunk_size() * itemsize,
+            start_layer_id=0,
+            num_layers=gpu_layout.num_layer,
+            use_ce_transfer=True,
+            kv_dim=kv_dim,
+            num_kv_heads=heads,
+            gpu_block_type=2 if kv_dim == 2 else 0,
+            sync=True,
+            is_blockfirst=True,
+        )
+
+        expected_blocks = gpu_kv.cpu().index_select(2, gpu_ids)
+        expected_cpu = torch.zeros_like(cpu_kv)
+        expected_cpu.index_copy_(0, cpu_ids, expected_blocks.movedim(2, 0))
+        expected_gpu = torch.zeros(gpu_layout.kv_shape, dtype=gpu_kv.dtype)
+        expected_gpu.index_copy_(2, gpu_ids, expected_blocks)
+
+        transfer_kv_blocks(is_host_to_device=False, **transfer_args)
+        cpu_sha = _tensor_sha256(cpu_kv)
+        gpu_kv.zero_()
+        transfer_kv_blocks(is_host_to_device=True, **transfer_args)
+        gpu_sha = _tensor_sha256(gpu_kv)
+
+    return {
+        "d2h": (cpu_sha, _tensor_sha256(expected_cpu)),
+        "h2d": (gpu_sha, _tensor_sha256(expected_gpu)),
+    }
+
+
 def run_dataplane_smoke(gpu_index: int) -> Dict[str, Any]:
     """Run synthetic GPU <-> CPU KV checksum roundtrip + native c_ext sanity check."""
     t0 = time.monotonic()
@@ -99,25 +164,19 @@ def run_dataplane_smoke(gpu_index: int) -> Dict[str, Any]:
     hash_ok = bool(torch.equal(out1, out2) and unique_rows == 4)
     assertions.append({"name": "native_hasher_determinism", "passed": hash_ok})
 
-    # 2. Synthetic MLA & GQA GPU <-> Pinned CPU <-> GPU bit-exact checksum roundtrip
-    for name, shape in [
-        ("gqa_kv_roundtrip_bit_exact", (2, 4, 2, 16, 4, 64)),
-        ("mla_kv_roundtrip_bit_exact", (2, 4, 1, 16, 1, 576)),
+    # 2. Check each direction through FlexKV's native transfer implementation.
+    for layout, kv_dim, heads, head_size in [
+        ("gqa", 2, 4, 64),
+        ("mla", 1, 1, 576),
     ]:
-        src_gpu = torch.randn(shape, dtype=torch.float16, device=device)
-        expected_sha = _tensor_sha256(src_gpu)
-        cpu_buf = torch.empty(shape, dtype=torch.float16, pin_memory=True)
-        cpu_buf.copy_(src_gpu, non_blocking=False)
-        dst_gpu = torch.empty_like(src_gpu)
-        dst_gpu.copy_(cpu_buf, non_blocking=False)
-        torch.cuda.synchronize(device)
-        got_sha = _tensor_sha256(dst_gpu)
-        assertions.append({
-            "name": name,
-            "passed": expected_sha == got_sha,
-            "expected_sha": expected_sha[:16],
-            "got_sha": got_sha[:16],
-        })
+        hashes = _native_kv_roundtrip(c_ext.transfer_kv_blocks, device, kv_dim, heads, head_size)
+        for direction, (got_sha, expected_sha) in hashes.items():
+            assertions.append({
+                "name": f"{layout}_kv_{direction}_bit_exact",
+                "passed": expected_sha == got_sha,
+                "expected_sha": expected_sha[:16],
+                "got_sha": got_sha[:16],
+            })
 
     # 3. Run lightweight native unit smoke tests if present
     smoke_cmd = [
