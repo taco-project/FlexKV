@@ -1094,7 +1094,8 @@ class TestDirectL3Publisher(unittest.TestCase):
         client.batch_exists_bounded = Mock(return_value=[1, 0])
         client.batch_exists_impl = Mock(side_effect=AssertionError("must not bypass bounded RPC"))
 
-        self.assertEqual(mod._batch_exists(client, ["k1", "k2"]), [1, 0])
+        with patch.object(mod, "MooncakeStoreClient", Mock(wraps=mod.MooncakeStoreClient)):
+            self.assertEqual(mod._batch_exists(client, ["k1", "k2"]), [1, 0])
         client.batch_exists_bounded.assert_called_once_with(["k1", "k2"])
 
         client.batch_exists_bounded = Mock(return_value=None)

@@ -723,11 +723,11 @@ def test_wedged_probe_releases_writer_and_staging_on_close(mooncake_sdk, cpu_wri
         assert meta_thread is not None and meta_thread.daemon
         writer.close()
         del writer
-        gc.collect()
         assert prefix.probe.result(timeout=3) == ("error", 0, None)
         probe_thread.join(timeout=3)
         assert not probe_thread.is_alive()
         assert meta_thread.is_alive()
+        gc.collect()
         assert all(ref() is None for ref in refs)
     finally:
         release.set()

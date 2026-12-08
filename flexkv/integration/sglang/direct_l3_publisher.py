@@ -37,6 +37,7 @@ from flexkv.external.mooncake_store_utils import (
     MooncakeStoreClient,
     MooncakeStoreConfig,
 )
+_MOONCAKE_STORE_CLIENT_TYPE = MooncakeStoreClient
 from flexkv.integration.sglang.draft_cache import (
     _extract_logical_pool_dtype,
     _group,
@@ -408,7 +409,7 @@ class _DaemonProbeWorker:
 
 
 def _batch_exists(client, keys: list[str]) -> list[int] | None:
-    if isinstance(client, MooncakeStoreClient):
+    if isinstance(client, _MOONCAKE_STORE_CLIENT_TYPE):
         return client.batch_exists_bounded(keys)
     fn = getattr(client, "batch_exists_impl", None)
     if fn is not None:

@@ -25,6 +25,7 @@ from flexkv.external.mooncake_store_keys import PoolKind, build_key, build_keys_
 from flexkv.external.mooncake_store_utils import (
     MooncakeStoreClient,
 )
+_MOONCAKE_STORE_CLIENT_TYPE = MooncakeStoreClient
 from .direct_l3_publisher import _DaemonProbeWorker
 from .dsv41_decode_l3_common import (
     PAGE,
@@ -148,7 +149,7 @@ class _CaptureDrainError(RuntimeError):
 
 
 def _bounded_batch_exists(client, keys: list[str]) -> Optional[list[int]]:
-    if isinstance(client, MooncakeStoreClient):
+    if isinstance(client, _MOONCAKE_STORE_CLIENT_TYPE):
         return client.batch_exists_bounded(keys)
     return client.batch_exists_impl(keys)
 
