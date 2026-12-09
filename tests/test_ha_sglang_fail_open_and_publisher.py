@@ -1466,7 +1466,9 @@ def test_layerwise_immediate_partial_outcome_delivery_retains_all_ranks(monkeypa
             conn.reset()
 
 
-def test_drain_launched_loads_swallows_idle_try_wait_transient_error():
+def test_drain_launched_loads_swallows_idle_try_wait_transient_error(monkeypatch):
+    now = 100.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
     manager = SimpleNamespace(
         kv_task_engine=SimpleNamespace(_runtime=None),
         try_wait=MagicMock(side_effect=OSError("zmq timeout")),
@@ -1478,6 +1480,19 @@ def test_drain_launched_loads_swallows_idle_try_wait_transient_error():
     )
     FlexKVConnector.drain_launched_loads(connector)
     manager.try_wait.assert_called_once_with(task_ids=[])
+
+    FlexKVConnector.drain_launched_loads(connector)
+    assert manager.try_wait.call_count == 1
+    now += 1.0
+    FlexKVConnector.drain_launched_loads(connector)
+    assert manager.try_wait.call_count == 2
+    now += 4.0
+    FlexKVConnector.drain_launched_loads(connector)
+    assert manager.try_wait.call_count == 2
+    now += 1.0
+    manager.try_wait.side_effect = None
+    FlexKVConnector.drain_launched_loads(connector)
+    assert connector._idle_poll_backoff_s == 0
 
     # Owner-delegated idle poll also swallows transient try_wait failures.
     runtime = SimpleNamespace(try_call=MagicMock(side_effect=lambda fn: (True, fn())))
@@ -1545,8 +1560,11 @@ def test_release_pending_swallows_cancel_errors_and_cleans_local_state():
     conn._pending_lookups["req-pending"] = 51
     conn._pending_lookup_contexts["req-pending"] = conn._new_op_context("load", "req-pending")
 
+    conn._server_client_mode = True
     # Best-effort pending lookup cancel must not raise into abort/cleanup callers.
     conn.release_pending("req-pending")
+    conn.kv_manager.cancel.assert_called_once_with([51], best_effort=True)
+    conn._server_client_mode = False
     assert "req-pending" not in conn._pending_lookups
     assert "req-pending" not in conn._pending_lookup_contexts
 
@@ -1568,7 +1586,7 @@ def test_release_pending_swallows_cancel_errors_and_cleans_local_state():
 @pytest.mark.parametrize(
     "failure",
     ["success", "success_receipt_lost", "recover", "legacy", "strict", "unknown",
-     "rollback", "receipt", "missing_rid"],
+     "rollback", "release", "receipt", "missing_rid"],
 )
 def test_flush_layerwise_loads_dispatch_and_rollback_agreement(
     monkeypatch, snapshots, failure
@@ -1625,6 +1643,8 @@ def test_flush_layerwise_loads_dispatch_and_rollback_agreement(
                 ranks,
             )
         )
+        if failure == "release":
+            ranks[1]._release_prefetch_result = Mock(side_effect=RuntimeError("lease release failed"))
         if failure == "missing_rid":
             ranks[1]._prepared_layerwise_loads["req-b"].rid = None
         scatters.clear()
@@ -1645,7 +1665,7 @@ def test_flush_layerwise_loads_dispatch_and_rollback_agreement(
             else:
                 expected = {
                     "legacy": "rejected before dispatch", "strict": "rejected before dispatch",
-                    "unknown": "lost dispatch", "rollback": "rollback failed", "receipt": "could not be confirmed",
+                    "unknown": "lost dispatch", "rollback": "rollback failed", "release": "rollback failed", "receipt": "could not be confirmed",
                     "success_receipt_lost": "could not be confirmed", "missing_rid": "Missing request identity",
                 }
                 with pytest.raises(RuntimeError, match=expected[failure]):
@@ -1673,7 +1693,7 @@ def test_flush_layerwise_loads_dispatch_and_rollback_agreement(
                 assert not conn._prepared_layerwise_loads
                 assert conn._layerwise_batch_launch_error is None
         return
-    if failure in {"unknown", "rollback", "receipt", "missing_rid"}:
+    if failure in {"unknown", "rollback", "release", "receipt", "missing_rid"}:
         for conn in ranks:
             assert conn._layerwise_batch_launch_error
             assert set(conn._prepared_layerwise_loads) == {"req-a", "req-b"}
@@ -1683,6 +1703,12 @@ def test_flush_layerwise_loads_dispatch_and_rollback_agreement(
                 assert conn.layer_done_counter.events[0].pending_transfers() == 1
                 assert set(conn._prefetch_result_sessions) == {"req-a", "req-b"}
         return
+
+    if failure == "recover":
+        assert ranks[0]._restore_retry_at > time.monotonic()
+        assert ranks[1]._restore_retry_at == 0
+        for conn in ranks:
+            assert conn._sync_ctx.all_reduce_min.call_count == 3
 
     ranks[0].kv_manager.cancel.assert_called_once_with([61, 62])
     for conn in ranks:
@@ -1725,3 +1751,37 @@ def test_sync_queued_prefetch_explicit_error_degrades_symmetrically_with_allow_f
     with pytest.raises(RuntimeError, match="OSError: strict failure"):
         follower.sync_queued_prefetch()
     assert not packets
+
+def test_restore_cooldown_shares_leader_miss_and_resumes_lookup(monkeypatch):
+    lead, follower, packets = _wire_leader_follower()
+    now = 100.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    lead._restore_retry_at = now + 5
+    lead.kv_manager.get_match.return_value = (17, 4)
+    for expected in [(-1, 0), (17, 4)]:
+        for rank in (lead, follower):
+            assert rank.lookup_kv(range(4), torch.ones(4, dtype=torch.bool), rid="r") == expected
+        assert not packets
+        if expected[0] < 0:
+            lead.kv_manager.get_match.assert_not_called()
+        now += 5.0
+    lead.kv_manager.get_match.assert_called_once()
+
+
+@pytest.mark.parametrize("configured,expected", [(-1, 100), (30000, 100), (20, 20)])
+def test_scheduler_rpc_budget_only_for_idle_and_best_effort(configured, expected):
+    from flexkv.server.client import KVDPClient
+
+    client = KVDPClient.__new__(KVDPClient)
+    client.dp_client_id = 0
+    client._rpc_timeout_ms = configured
+    client._call_rpc = MagicMock(return_value=SimpleNamespace(status={}))
+    client._send_rpc = MagicMock()
+    client.try_wait([])
+    assert client._call_rpc.call_args.kwargs["timeout_ms"] == expected
+    client.try_wait([1])
+    assert client._call_rpc.call_args.kwargs["timeout_ms"] is None
+    client.cancel_tasks([1], best_effort=True)
+    assert client._send_rpc.call_args.kwargs["timeout_ms"] == expected
+    client.cancel_tasks([1])
+    assert client._send_rpc.call_args.kwargs["timeout_ms"] is None

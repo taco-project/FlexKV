@@ -456,11 +456,14 @@ class KVManager:
                 counter_id=counter_id,
             )
 
-    def cancel(self, task_ids: Union[int, List[int]]) -> None:
+    def cancel(self, task_ids: Union[int, List[int]], *, best_effort: bool = False) -> None:
         if isinstance(task_ids, int):
             task_ids = [task_ids]
         if self.server_client_mode:
-            self.dp_client.cancel_tasks(task_ids)
+            if best_effort:
+                self.dp_client.cancel_tasks(task_ids, best_effort=True)
+            else:
+                self.dp_client.cancel_tasks(task_ids)
         else:
             self.kv_task_engine.cancel_tasks(task_ids)
 

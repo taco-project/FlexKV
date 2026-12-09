@@ -339,6 +339,7 @@ class FlexKVConnector:
     supports_queued_prefetch_error_fail_open = True
     PREFETCH_SESSION_CAPACITY_EXHAUSTED = -2
     _chunked_namespace_supported = True
+    _restore_retry_at = 0.0
     _server_client_mode = False
     _deferred_restore_mode_error = (
         "Deferred layerwise restore requires an in-process FlexKV engine. "
@@ -1111,7 +1112,16 @@ class FlexKVConnector:
         hit_length = 0
         lookup_error: Optional[Exception] = None
 
-        if self._sync_ctx.is_sync_leader and self.kv_manager is not None:
+        # Only the leader evaluates its clock. Its ordinary miss is shared by
+        # the same lookup exchange as a successful GET.
+        if self._sync_ctx.is_sync_leader and self._restore_retry_at:
+            if time.monotonic() >= self._restore_retry_at:
+                self._restore_retry_at = 0.0
+        if (
+            self._sync_ctx.is_sync_leader
+            and self.kv_manager is not None
+            and not self._restore_retry_at
+        ):
             tids_np = np.asarray(token_ids, dtype=np.int64)
             mask_np = self._as_numpy_mask(token_mask)
             try:
@@ -1312,6 +1322,12 @@ class FlexKVConnector:
             return bool(self._sync_ctx.all_reduce_min(int(local_ready)))
         return bool(local_ready)
 
+    def _cancel_unlaunched_task(self, task_id: int) -> None:
+        if self._server_client_mode:
+            self.kv_manager.cancel([task_id], best_effort=True)
+        else:
+            self.kv_manager.cancel([task_id])
+
     def release_pending(self, rid: str) -> None:
         """Cancel the task held by an earlier ``lookup_kv(rid=...)`` that
         won't be followed by a ``retrieve_kv`` (e.g. allocation failed).
@@ -1329,7 +1345,7 @@ class FlexKVConnector:
                 and self.kv_manager is not None
             ):
                 try:
-                    self.kv_manager.cancel([prepared.task_id])
+                    self._cancel_unlaunched_task(prepared.task_id)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
                         "[FlexKV] best-effort cancel failed for prepared task %s (rid=%s): %s",
@@ -1359,7 +1375,7 @@ class FlexKVConnector:
         context = getattr(self, "_pending_lookup_contexts", {}).pop(rid, None)
         if fkv_task_id >= 0 and self._sync_ctx.is_sync_leader and self.kv_manager is not None:
             try:
-                self.kv_manager.cancel([fkv_task_id])
+                self._cancel_unlaunched_task(fkv_task_id)
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "[FlexKV] best-effort cancel failed for pending lookup task %s (rid=%s): %s",
@@ -2096,41 +2112,26 @@ class FlexKVConnector:
                     for tid in task_ids:
                         with suppress(Exception):
                             self._clear_remote_slot_mapping(tid)
-                cleanup_ok = 1
                 cleanup_error = None
                 try:
-                    self.layer_done_counter.rollback_coalesced_batch(
-                        task_ids, producer_id
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    cleanup_ok = 0
-                    cleanup_error = str(exc) or repr(exc)
-                all_cleanup_ok = (
-                    self._sync_ctx.all_reduce_min(cleanup_ok)
-                    if self._sync_ctx.needs_sync
-                    else cleanup_ok
-                )
-                if all_cleanup_ok == 0:
-                    self._layerwise_batch_launch_error = (
-                        "Layerwise counter rollback failed after pre-dispatch batch launch error: "
-                        f"{cleanup_error or 'remote rank failure'}"
-                    )
-                    raise RuntimeError(self._layerwise_batch_launch_error)
-                cleanup_error = None
-                try:
+                    self.layer_done_counter.rollback_coalesced_batch(task_ids, producer_id)
                     for member in members:
                         if member.rid is not None:
                             self._release_prefetch_result(member.rid)
                 except Exception as exc:
                     cleanup_error = exc
                 if not self.sync_load_ready(cleanup_error is None):
-                    raise RuntimeError(
-                        "Could not release rolled-back prefetch state"
-                    ) from cleanup_error
+                    self._layerwise_batch_launch_error = (
+                        "Layerwise batch rollback failed after pre-dispatch launch error: "
+                        f"{cleanup_error or 'remote rank failure'}"
+                    )
+                    raise RuntimeError(self._layerwise_batch_launch_error) from cleanup_error
                 self._prepared_layerwise_loads.clear()
                 self._layerwise_batch_launch_error = None
                 message = f"Layerwise batch launch failed: {result['error']}"
                 if result["fail_open"]:
+                    if self._sync_ctx.is_sync_leader:
+                        self._restore_retry_at = time.monotonic() + 5.0
                     self._log_fail_open_warning("flush_layerwise_loads", message)
                     raise LayerwiseLoadRolledBack(message, rolled_back)
                 raise RuntimeError(message)
@@ -2158,9 +2159,17 @@ class FlexKVConnector:
         # until the next request happens to poll the engine.
         if not self._launched_load_tids:
             def _idle_try_wait() -> None:
+                retry_at = getattr(self, "_idle_poll_retry_at", 0.0)
+                if retry_at and time.monotonic() < retry_at:
+                    return
                 try:
                     self.kv_manager.try_wait(task_ids=[])
+                    if retry_at:
+                        self._idle_poll_retry_at = self._idle_poll_backoff_s = 0.0
                 except Exception as exc:  # noqa: BLE001
+                    delay = getattr(self, "_idle_poll_backoff_s", 0.0)
+                    self._idle_poll_backoff_s = min(30.0, max(1.0, delay * 5))
+                    self._idle_poll_retry_at = time.monotonic() + self._idle_poll_backoff_s
                     logger.warning(
                         "[FlexKV] drain_launched_loads idle try_wait failed: %s",
                         exc,
@@ -4074,6 +4083,7 @@ class FlexKVConnector:
                 "Cannot reset after an unacknowledged layerwise batch launch: "
                 + self._layerwise_batch_launch_error
             )
+        self._restore_retry_at = self._idle_poll_retry_at = self._idle_poll_backoff_s = 0.0
         for rid in list(getattr(self, "_prepared_layerwise_loads", {})):
             self.release_pending(rid)
         if getattr(self, "_chunked_prefetch", False):
