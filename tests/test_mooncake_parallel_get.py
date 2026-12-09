@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Event, Lock
+from time import monotonic, sleep
 
 import pytest
 
@@ -245,3 +246,50 @@ def test_oversized_object_is_rejected_before_any_submission(client, batch_limit,
     client.zero_copy_get_impl = lambda *args: pytest.fail("unexpected SDK call")
     with pytest.raises(ValueError):
         client.batch_get(["small", "large"], [1, 2], [1, size])
+
+
+@pytest.mark.parametrize("recovery_lane", [False, True])
+def test_saturated_outer_admission_respects_decode_recovery_lane(client, monkeypatch, recovery_lane):
+    client._max_outer_get_lanes = client._get_concurrency = 1
+    client._peer_suspect_ns = 1_000_000
+    client._config.get_recovery_lane = recovery_lane
+    monkeypatch.setattr(client, "_lookup_key_peers", lambda keys: {k: (k,) for k in keys})
+    entered, release = Event(), Event()
+    recovery_entered = Event()
+    sdk_keys = []
+
+    def get(keys, pointers, sizes):
+        sdk_keys.extend(keys)
+        if keys == ["offline"]:
+            entered.set()
+            assert release.wait(5)
+        if keys == ["healthy"]:
+            recovery_entered.set()
+            assert release.wait(5)
+        return sizes
+
+    def await_wedged_lanes(count):
+        deadline = monotonic() + 2
+        while not client.all_read_lanes_wedged(count):
+            assert monotonic() < deadline
+            sleep(0.001)
+
+    client.zero_copy_get_impl = get
+    with ThreadPoolExecutor(max_workers=2) as caller:
+        blocked = caller.submit(client.batch_get, ["offline"], [1], [1])
+        try:
+            assert entered.wait(2)
+            await_wedged_lanes(1)
+            recovery = caller.submit(client.batch_get_with_status, ["healthy"], [2], [1])
+            if recovery_lane:
+                assert recovery_entered.wait(2)
+                await_wedged_lanes(2)
+                assert client.batch_get_with_status(["third"], [3], [1]) == [None]
+            else:
+                assert recovery.result(timeout=2) == [None]
+            assert not blocked.done()
+            assert sdk_keys == (["offline", "healthy"] if recovery_lane else ["offline"])
+        finally:
+            release.set()
+        assert blocked.result(timeout=2) == [True]
+        assert recovery.result(timeout=2) == [1 if recovery_lane else None]

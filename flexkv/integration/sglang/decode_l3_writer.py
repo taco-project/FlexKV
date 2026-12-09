@@ -389,6 +389,9 @@ class DecodeL3Writer:
         slot_bytes = ((self.header_bytes + self.capacity + 255) // 256) * 256
         self.host_storage = torch.empty((self.slots, slot_bytes), dtype=torch.uint8, pin_memory=True)
         self.gpu_storage = torch.empty((self.gpu_slots, slot_bytes), dtype=torch.uint8, device=self.device)
+        # Prewarm can fail after enqueue, before the normal close path exists.
+        self.gpu_storage.record_stream(self.gather_stream)
+        self.gpu_storage.record_stream(self.stream)
         payload = slice(self.header_bytes, self.header_bytes + self.capacity)
         self.host = self.host_storage[:, payload]
         self.gpu = self.gpu_storage[:, payload]
@@ -406,9 +409,9 @@ class DecodeL3Writer:
         self.valid = torch.empty((self.slots, 1), dtype=torch.bool, pin_memory=True)
 
     def _prewarm_kernels(self):
-        dummy_row = torch.zeros(1, dtype=torch.int64, device=self.device)
         dummy_valid = self.gpu_valid[0, :1]
         with torch.cuda.stream(self.gather_stream):
+            dummy_row = torch.zeros(1, dtype=torch.int64, device=self.device)
             self.full.gather(dummy_row, self.gpu[0, : self.full.size], dummy_valid)
             if self.swa is not None:
                 self.swa.gather(dummy_row, self.gpu[0, : self.swa.size], dummy_valid)
@@ -434,10 +437,18 @@ class DecodeL3Writer:
 
     def close(self):
         with self.lock:
-            if self._closed:
-                return
+            already_closed = self._closed
             self._closed = True
             self.enabled = False
+        if already_closed:
+            # A previous close may have retained staging after a failed stream drain.
+            if (
+                self._stop_event.is_set()
+                and (self.thread is None or not self.thread.is_alive())
+                and not self._teardown_claimed
+            ):
+                self._finish_close()
+            return
         try:
             with self._capture_lock:
                 try:
@@ -903,6 +914,8 @@ class DecodeL3Writer:
                         or self._step_flags + item_flags > self.max_valid_flags
                     ):
                         self._flush_pending_step_captures()
+                        if self.error is not None:
+                            return
                 # The first item owns the slot until its entire chunk is published.
                 if not step_active or not self._step_captures:
                     rem_wait = (
@@ -927,7 +940,17 @@ class DecodeL3Writer:
                 except Exception as exc:
                     if slot is not None:
                         self.free.put(slot)
-                    self._disable_on_error(str(exc), exc)
+                    prefix.broken = True
+                    logger.exception(
+                        "Decode L3 page translation failed for req_pool_idx=%s; dropping request",
+                        req.kv.req_pool_idx,
+                    )
+                    with self.lock:
+                        self.stats["errors"] += 1
+                        self.stats["translate_errors"] += 1
+                    self._record_breaker_failure(reason=f"translate_pages: {exc}")
+                    if getattr(self, "strict", False):
+                        raise RuntimeError(f"Decode L3 write failed: {exc}") from exc
                     return
                 staged = _StagedCapture(
                     prefix=prefix,
@@ -952,6 +975,8 @@ class DecodeL3Writer:
             else:
                 self._capture(prefix, req.kv.req_pool_idx, start, end, swa, tokens)
 
+            if self.error is not None:
+                return
             if budgeted:
                 self._remaining_pages -= end - start
             prefix.pages = end

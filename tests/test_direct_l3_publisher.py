@@ -882,8 +882,8 @@ class TestDirectL3Publisher(unittest.TestCase):
         self.assertFalse(accepted)
         self.assertTrue(late_prefix.broken)
         self.assertEqual(race_pub.stats["pending"], 0)
-        self.assertEqual(race_pub.free.qsize(), 2)
         race_pub.close()
+        self.assertEqual(race_pub.free.qsize(), 2)
         self.assertEqual(len(race_pub.client.unregistered), 1)
 
     def test_slow_unregister_keeps_close_bounded_without_a_writer(self):
@@ -911,15 +911,18 @@ class TestDirectL3Publisher(unittest.TestCase):
         self.assertEqual(len(pub.client.unregistered), 1)
         self.assertTrue(pub.client.shutdown_called)
 
-    def test_failed_event_sync_returns_slot_and_breaks_prefix(self):
+    def test_failed_event_sync_holds_slot_and_registration_until_retry(self):
         ev_pub = self._publisher(slots=2, start_worker=True)
+
+        ready = threading.Event()
 
         class _BoomEvent:
             def query(self):
                 return False
 
             def synchronize(self):
-                raise RuntimeError("simulated hipEventSynchronize failure")
+                if not ready.is_set():
+                    raise RuntimeError("simulated hipEventSynchronize failure")
 
         ev_slot = ev_pub.try_borrow_slot()
         ev_pub.events[ev_slot] = _BoomEvent()
@@ -936,8 +939,15 @@ class TestDirectL3Publisher(unittest.TestCase):
         self.assertIn("simulated hipEventSynchronize failure", ev_pub.error)
         self.assertTrue(ev_prefix.broken)
         self.assertEqual(ev_pub.stats["pending"], 0)
-        self.assertEqual(ev_pub.free.qsize(), 2)
+        self.assertEqual(ev_pub.free.qsize(), 1)
         ev_pub.close()
+        self.assertEqual(ev_pub.free.qsize(), 1)
+        self.assertEqual(ev_pub.client.unregistered, [])
+        ready.set()
+        ev_pub.close()
+        ev_pub.close()
+        self.assertEqual(ev_pub.free.qsize(), 2)
+        self.assertEqual(len(ev_pub.client.unregistered), 1)
 
     def test_daemon_probe_does_not_delay_process_exit(self):
         import subprocess
@@ -1097,6 +1107,22 @@ class TestDirectL3Publisher(unittest.TestCase):
             self.assertFalse(p2.broken)
         finally:
             pub.close()
+
+    def test_batch_exists_routes_mooncake_store_client_through_bounded_metadata_rpc(self):
+        client = object.__new__(mod.MooncakeStoreClient)
+        client.batch_exists_bounded = Mock(return_value=[1, 0])
+        client.batch_exists_impl = Mock(side_effect=AssertionError("must not bypass bounded RPC"))
+
+        with patch.object(mod, "MooncakeStoreClient", Mock(wraps=mod.MooncakeStoreClient)):
+            self.assertEqual(mod._batch_exists(client, ["k1", "k2"]), [1, 0])
+        client.batch_exists_bounded.assert_called_once_with(["k1", "k2"])
+
+        client.batch_exists_bounded = Mock(return_value=None)
+        status, hit, hasher = mod._probe_prompt(
+            client, ["ns"], array("q", range(256)), 256, threading.Event()
+        )
+        self.assertEqual((status, hit, hasher), ("error", 0, None))
+        client.batch_exists_bounded.assert_called_once()
 
 
 if __name__ == "__main__":

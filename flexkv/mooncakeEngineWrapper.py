@@ -1,11 +1,12 @@
 import os
+import threading
 import time
 
 from flexkv.common.debug import flexkv_logger
 from flexkv.common.config import MooncakeTransferEngineConfig
 from flexkv.transfer.utils import RDMATaskInfo
 from flexkv.transfer.zmqHelper import NotifyMsg, NotifyStatus
-from typing import List
+from typing import Dict, List, Tuple
 
 # Lazy import: engine module is only imported when MoonCakeTransferEngineWrapper is actually instantiated
 # This allows FlexKV to work without mooncake engine installed if distributed shared memory is not needed
@@ -61,13 +62,19 @@ class MoonCakeTransferEngineWrapper:
             os.environ["MC_REDIS_PASSWORD"] = self.config.metadata_server_auth
             flexkv_logger.info("Set MC_REDIS_PASSWORD environment variable for mooncake Redis authentication")
 
-        self.engine.initialize_ext(
+        ret = self.engine.initialize_ext(
             self.mooncake_addr,
             self.config.metadata_server,
             self.config.protocol,
             self.config.device_name,
             self.metadata_backend,
         )
+        if ret != 0:
+            raise RuntimeError(
+                f"[MoonCakeTransferEngineWrapper] initialize_ext failed with error code: {ret}"
+            )
+        self._notify_lock = threading.Lock()
+        self._pending_notifies: Dict[Tuple[str, int], Tuple[NotifyStatus, float]] = {}
 
     # mooncake operations
     def regist_buffer(self, buffer_ptr: int, buffer_size: int) -> int:
@@ -134,31 +141,49 @@ class MoonCakeTransferEngineWrapper:
         """
         # TODO: modify the implementation to support parallel tasks.
         timeout = 5.0 # timeout after 5 seconds
-        start_time = time.time()
-        transfer_status = False
+        pending_ttl = 60.0
+        start_time = time.monotonic()
+        target_key = (peer_addr, task_id)
         while True:
-            found = False
-            notifies = self.engine.get_notifies()
-            if notifies:
-                for notify in notifies:
-                    msg = NotifyMsg.from_string(notify.msg)
-                    if notify.name == peer_addr and msg.task_id == task_id:
-                        flexkv_logger.info(f"Received notify: {notify.name}, {notify.msg}")
-                        if msg.status == NotifyStatus.SUCCESS:
-                            transfer_status = True
-                        found= True
-                        break
-            if found:
-                break
-                    
-            if time.time() - start_time > timeout:
+            now = time.monotonic()
+            with self._notify_lock:
+                if self._pending_notifies:
+                    expired_keys = [
+                        k for k, (_, ts) in self._pending_notifies.items()
+                        if now - ts > pending_ttl
+                    ]
+                    for k in expired_keys:
+                        self._pending_notifies.pop(k, None)
+                if target_key in self._pending_notifies:
+                    status, _ = self._pending_notifies.pop(target_key)
+                    return status == NotifyStatus.SUCCESS
+                notifies = self.engine.get_notifies()
+                if notifies:
+                    matched_status = None
+                    for notify in notifies:
+                        try:
+                            msg = NotifyMsg.from_string(notify.msg)
+                        except Exception as exc:
+                            flexkv_logger.warning(
+                                f"Ignoring malformed notify from {getattr(notify, 'name', '?')}: {exc}"
+                            )
+                            continue
+                        key = (notify.name, msg.task_id)
+                        if key == target_key:
+                            flexkv_logger.info(f"Received notify: {notify.name}, {notify.msg}")
+                            matched_status = msg.status
+                        else:
+                            # Buffer unmatched notifies so concurrent tasks don't lose theirs
+                            self._pending_notifies[key] = (msg.status, now)
+                    if matched_status is not None:
+                        return matched_status == NotifyStatus.SUCCESS
+
+            if time.monotonic() - start_time > timeout:
                 #TODO: how to cancle the transfer task
                 flexkv_logger.warning(f"Timeout waiting for notify: {peer_addr}, task={task_id}")
                 return False
-        
+
             time.sleep(0.01) # sleep for 10 ms to avoid busy waiting
-            
-        return transfer_status
     
     # helper function
     def get_engine_addr(self):
