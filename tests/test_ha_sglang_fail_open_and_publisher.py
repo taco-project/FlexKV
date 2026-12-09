@@ -339,8 +339,8 @@ def test_observe_and_sync_queued_prefetch_fail_open_without_latching(monkeypatch
 
     # Runtime exception in queued_prefetch_delta scatters empty bypass delta across all ranks.
     lead.queued_prefetch_delta = Mock(side_effect=RuntimeError("delta boom"))
-    lead.sync_queued_prefetch(state_obj, ((1, "r1"),))
-    follow.sync_queued_prefetch()
+    assert lead.sync_queued_prefetch(state_obj, ((1, "r1"),)) is True
+    assert follow.sync_queued_prefetch() is True
     assert not packets
 
     # Rate-limiting suppresses rapid repeat warning spam.
@@ -1049,13 +1049,41 @@ def test_queued_prefetch_recovers_before_scheduler_exchange(monkeypatch):
     state, _, can_submit, limit = lead.observe_queued_prefetch()
     assert (state.available_sessions, can_submit, limit) == (0, False, 0)
     assert lead.recs_refresh_due(state, (), ())
-    lead.sync_queued_prefetch(state, ((1, "wait"),))
-    follower.sync_queued_prefetch()
+    assert lead.sync_queued_prefetch(state, ((1, "wait"),)) is True
+    assert follower.sync_queued_prefetch() is True
     assert not packets
     for rank in (lead, follower):
         assert not rank._queued_prefetch_pending
         assert not rank._queued_prefetch_ready
         assert not rank._queued_prefetch_waiting
+
+
+def test_queued_delta_internal_bypass_reports_one_group_receipt(monkeypatch):
+    monkeypatch.setenv("FLEXKV_FAIL_OPEN_ON_CACHE_ERROR", "1")
+    lead, follower, packets = _wire_leader_follower()
+    for rank in (lead, follower):
+        rank._queued_prefetch_pending = {}
+        rank._queued_prefetch_ready = {}
+        rank._queued_prefetch_epoch = ("ep", 0)
+    # Fail inside queued_prefetch_delta, before the outer sync can see an exception.
+    class BrokenState:
+        @property
+        def pending(self):
+            raise OSError("prefetch state unavailable")
+
+    lead._queued_prefetch_seals = {1}
+    lead.submit_queued_prefetch = Mock()
+    assert lead.sync_queued_prefetch(BrokenState(), ((1, "r"),)) is True
+    lead.submit_queued_prefetch.assert_not_called()
+    assert len(packets) == 1
+    assert follower.sync_queued_prefetch() is True
+    assert not packets
+
+    state = QueuedPrefetchState(("ep", 0), 4, frozenset(), {})
+    assert lead.sync_queued_prefetch(state, ()) is False
+    assert len(packets) == 1
+    assert follower.sync_queued_prefetch() is False
+    assert not packets
 
 
 @pytest.mark.parametrize("bad_response", [[0, -1], [0, -7], [0]])

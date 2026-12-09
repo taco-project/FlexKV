@@ -1114,9 +1114,12 @@ class FlexKVConnector:
 
         # Only the leader evaluates its clock. Its ordinary miss is shared by
         # the same lookup exchange as a successful GET.
-        if self._sync_ctx.is_sync_leader and self._restore_retry_at:
-            if time.monotonic() >= self._restore_retry_at:
-                self._restore_retry_at = 0.0
+        if (
+            self._sync_ctx.is_sync_leader
+            and self._restore_retry_at
+            and time.monotonic() >= self._restore_retry_at
+        ):
+            self._restore_retry_at = 0.0
         if (
             self._sync_ctx.is_sync_leader
             and self.kv_manager is not None
@@ -3426,7 +3429,8 @@ class FlexKVConnector:
     def recs_refresh_due(self, state, visible_jobs, submitted, now=None):
         """Read-only bootstrap vote; defer seals/caps until current link pressure is known."""
         if state is _UNAVAILABLE_QUEUED_PREFETCH:
-            return bool(self._queued_prefetch_bypass_delta())
+            # Even with no pending jobs, the scheduler needs the bypass receipt.
+            return True
         try:
             return not (
                 state is getattr(self, "_recs_last_state_obj", None)
@@ -3442,7 +3446,7 @@ class FlexKVConnector:
             raise
 
     def _queued_prefetch_bypass_delta(self):
-        delta = {}
+        delta: dict[str, Any] = {"bypassed": True}
         if self._queued_prefetch_pending:
             delta["pending"] = {}
         if self._queued_prefetch_ready:
@@ -3551,7 +3555,8 @@ class FlexKVConnector:
         submitted=(),
         error=None,
         allow_fail_open: bool = False,
-    ):
+    ) -> bool:
+        """Apply one group update and report whether it bypassed a prefetch failure."""
         # SGLang calls this from its exception handler. Unless the caller
         # explicitly opts into symmetric degradation via allow_fail_open=True,
         # any explicit error must reach every rank before the caller exits.
@@ -3568,8 +3573,10 @@ class FlexKVConnector:
         if state is not None and self._sync_ctx.is_sync_leader and error is None:
             try:
                 payload.update(self.queued_prefetch_delta(state, visible_jobs, submitted))
-                if (getattr(self, "_queued_prefetch_seals", None)
-                        or getattr(self, "_queued_prefetch_caps", None)):
+                if not payload.get("bypassed") and (
+                    getattr(self, "_queued_prefetch_seals", None)
+                    or getattr(self, "_queued_prefetch_caps", None)
+                ):
                     self.submit_queued_prefetch((), ())
             except Exception as exc:
                 if _fail_open_on_cache_error():
@@ -3621,6 +3628,7 @@ class FlexKVConnector:
                     job_updates.append((rid, job_id, False))
             if job_updates:
                 self._remember_queued_prefetch_jobs(job_updates)
+        return payload.get("bypassed", False)
 
     def _remember_queued_prefetch_job(self, rid: str, job_id: int, *, retained: bool) -> None:
         self._remember_queued_prefetch_jobs(((rid, job_id, retained),))
