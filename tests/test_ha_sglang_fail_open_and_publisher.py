@@ -1511,6 +1511,33 @@ def test_drain_launched_loads_swallows_idle_try_wait_transient_error():
         FlexKVConnector.drain_launched_loads(connector3)
 
 
+@pytest.mark.parametrize("dp_size,instances,explicit", [(1, 1, True), (2, 1, False), (1, 2, False)])
+def test_deferred_restore_rejects_sc_before_connector_start(monkeypatch, dp_size, instances, explicit):
+    config = MagicMock()
+    config.model_config = SimpleNamespace(dp_size=dp_size, instance_num=instances)
+    monkeypatch.setattr(conn_mod.FlexKVConfig, "from_env", lambda: config)
+    monkeypatch.setattr(conn_mod.GLOBAL_CONFIG_FROM_ENV, "server_client_mode", explicit)
+    monkeypatch.setenv("FLEXKV_ENABLE_LAYERWISE_TRANSFER", "1")
+    monkeypatch.delenv("FLEXKV_BATCH_LAYERWISE_RESTORE", raising=False)
+    with pytest.raises(ValueError, match="FLEXKV_BATCH_LAYERWISE_RESTORE=0"):
+        FlexKVConnector(sgl_model_config=None, server_args=None, page_size=4, kvcache=None,
+                        tp_rank=0, dp_rank=0, pp_rank=0, attn_cp_rank=0)
+
+
+def test_explicit_deferred_call_rejects_sc_before_preparation():
+    ranks, _ = _wire_layerwise_ranks(2)
+    for conn in ranks:
+        conn._server_client_mode = True
+        conn._pending_lookups["req"] = 42
+        with pytest.raises(ValueError, match="in-process"):
+            conn.start_load_kv_layerwise("req", torch.arange(4), defer_launch=True)
+        assert conn._pending_lookups["req"] == 42
+        assert not conn._prepared_layerwise_loads
+        conn._sync_ctx.scatter.assert_not_called()
+        conn._sync_ctx.all_reduce_min.assert_not_called()
+    ranks[0].kv_manager.launch.assert_not_called()
+
+
 def test_release_pending_swallows_cancel_errors_and_cleans_local_state():
     ranks, _ = _wire_layerwise_ranks(1)
     conn = ranks[0]
@@ -1633,6 +1660,7 @@ def test_flush_layerwise_loads_dispatch_and_rollback_agreement(
         for conn in ranks:
             conn._sync_ctx.all_reduce_min.assert_called_once_with(1)
     if failure in {"success", "success_receipt_lost"}:
+        assert not ranks[0].kv_manager.launch.call_args.kwargs.get("wait_for_dispatch", False)
         ranks[0].kv_manager.cancel.assert_not_called()
         assert ranks[0]._launched_load_tids == [900]
         for i, conn in enumerate(ranks):

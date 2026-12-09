@@ -60,6 +60,7 @@ from flexkv.common.config import (
     GLOBAL_CONFIG_FROM_ENV,
     LayerGroupSpec,
     recompute_cache_block_counts,
+    uses_server_client_mode,
 )
 from flexkv.common.request import KVLaunchPreDispatchError, KVResponseStatus
 from flexkv.common.storage import KVCacheLayout, KVCacheLayoutType
@@ -338,6 +339,11 @@ class FlexKVConnector:
     supports_queued_prefetch_error_fail_open = True
     PREFETCH_SESSION_CAPACITY_EXHAUSTED = -2
     _chunked_namespace_supported = True
+    _server_client_mode = False
+    _deferred_restore_mode_error = (
+        "Deferred layerwise restore requires an in-process FlexKV engine. "
+        "Set FLEXKV_BATCH_LAYERWISE_RESTORE=0 for server-client mode."
+    )
 
     @property
     def supports_cache_namespace(self) -> bool:
@@ -381,6 +387,14 @@ class FlexKVConnector:
         )
         self.model_config = self.flexkv_config.model_config
         self.cache_config = self.flexkv_config.cache_config
+        self.enable_layerwise = bool(int(os.environ.get("FLEXKV_ENABLE_LAYERWISE_TRANSFER", "0")))
+        self._server_client_mode = uses_server_client_mode(self.model_config)
+        if (
+            self._server_client_mode
+            and self.enable_layerwise
+            and os.getenv("FLEXKV_BATCH_LAYERWISE_RESTORE", "1") == "1"
+        ):
+            raise ValueError(self._deferred_restore_mode_error)
         self._chunked_prefetch = bool(self.cache_config.enable_chunked_prefetch)
         if self._chunked_prefetch:
             from flexkv.prefetch.types import PrefetchOptions
@@ -598,9 +612,6 @@ class FlexKVConnector:
         self._register_with_retry(kv_caches, indexer_group)
 
         # 8. Layerwise transfer plumbing.
-        self.enable_layerwise = bool(
-            int(os.environ.get("FLEXKV_ENABLE_LAYERWISE_TRANSFER", "0"))
-        )
         self._profile_store_stages = os.getenv(
             "FLEXKV_PROFILE_STORE_STAGES", "0"
         ).strip().lower() in {"1", "true", "yes", "on"}
@@ -1517,6 +1528,8 @@ class FlexKVConnector:
         )
         if getattr(self, "_layerwise_batch_launch_error", None):
             raise RuntimeError("Previous layerwise batch has unknown launch status")
+        if defer_launch and self._server_client_mode:
+            raise ValueError(self._deferred_restore_mode_error)
         if rid in getattr(self, "_prepared_layerwise_loads", {}):
             raise RuntimeError(f"Duplicate prepared layerwise load: rid={rid}")
         receipt = getattr(slot_mapping, "_l2_cpu_slot_receipt", None)
@@ -2030,7 +2043,6 @@ class FlexKVConnector:
                     as_batch=True,
                     layerwise_transfer=True,
                     counter_id=producer_id,
-                    wait_for_dispatch=True,
                 )
                 launch_returned = True
                 if len(result["task_ids"]) != 1 or result["task_ids"][0] < 0:
