@@ -186,6 +186,14 @@ class _PreparedLayerwiseLoad:
     rid: Optional[str] = None
 
 
+class LayerwiseLoadRolledBack(RuntimeError):
+    """Every rank rolled back these requests before any DMA was dispatched."""
+
+    def __init__(self, reason: str, request_ids: Tuple[str, ...]) -> None:
+        super().__init__(reason)
+        self.request_ids = request_ids
+
+
 @dataclass(frozen=True)
 class _IndexerBufferGroup:
     """Physical indexer buffers plus their original layer ids."""
@@ -1936,13 +1944,22 @@ class FlexKVConnector:
 
         return n, producer_id
 
+    def flush_layerwise_loads_for_admission(
+        self, request_ids: List[str]
+    ) -> Tuple[str, ...]:
+        """Return the requests that must be readmitted without a host prefix."""
+        try:
+            self.flush_layerwise_loads(request_ids)
+        except LayerwiseLoadRolledBack as exc:
+            return exc.request_ids
+        return ()
+
     def flush_layerwise_loads(self, request_ids: List[str]) -> None:
         """Submit the admitted compute batch through the existing graph merger.
 
         Preparation retains each request's destinations but submits no DMA.
         With batched snapshots, counter negotiation and CPU readback also wait
-        for this call. The scheduler invokes it after admission and before
-        preparing/executing the forward batch.
+        for this call. The scheduler invokes it before forward submission.
         """
         if getattr(self, "_batch_mapping_snapshots", False):
             from flexkv.integration.sglang.batch_restore import flush_batched_mappings
@@ -2002,6 +2019,7 @@ class FlexKVConnector:
         # confirmed pre-dispatch with clean all-rank counter rollback.
         self._layerwise_batch_launch_error = "Layerwise batch launch is unresolved"
         if self._sync_ctx.is_sync_leader:
+            launch_returned = False
             try:
                 if self.kv_manager is None:
                     raise KVLaunchPreDispatchError("FlexKV task owner is unavailable")
@@ -2014,7 +2032,8 @@ class FlexKVConnector:
                     counter_id=producer_id,
                     wait_for_dispatch=True,
                 )
-                if len(result["task_ids"]) != 1:
+                launch_returned = True
+                if len(result["task_ids"]) != 1 or result["task_ids"][0] < 0:
                     raise RuntimeError("Layerwise merge did not return one batch task")
                 self._launched_load_tids.extend(result["task_ids"])
                 for tid in result["task_ids"]:
@@ -2024,17 +2043,43 @@ class FlexKVConnector:
                     )
             except Exception as exc:
                 result["error"] = str(exc) or repr(exc)
-                if isinstance(exc, KVLaunchPreDispatchError):
+                if not launch_returned and isinstance(exc, KVLaunchPreDispatchError):
                     result["pre_dispatch"] = True
+                    result["fail_open"] = _fail_open_on_cache_error()
                     if self.kv_manager is not None:
                         with suppress(Exception):
                             self.kv_manager.cancel(task_ids)
         if self._sync_ctx.needs_sync:
-            result = self._sync_ctx.scatter(
-                result, channel=FlexKVScatterChannel.LAYERWISE_BATCH, blocking=True
-            )
+            try:
+                result = self._sync_ctx.scatter(
+                    result, channel=FlexKVScatterChannel.LAYERWISE_BATCH, blocking=True
+                )
+            except Exception as exc:
+                # Peers may already have a successful dispatch receipt. A rank
+                # without an outcome cannot choose a collective on their behalf.
+                self._layerwise_batch_launch_error = (
+                    "Layerwise batch launch outcome could not be confirmed"
+                )
+                raise RuntimeError(self._layerwise_batch_launch_error) from exc
         if result["error"]:
             if result.get("pre_dispatch"):
+                # Only ranks with the leader's pre-dispatch receipt enter this
+                # rendezvous. If a peer lost the receipt, teardown or the group
+                # timeout fails the vote before anyone touches the counters.
+                rolled_back = tuple(m.rid for m in members if m.rid is not None)
+                local_ready = not result["fail_open"] or len(rolled_back) == len(members)
+                try:
+                    ready_to_rollback = self.sync_load_ready(local_ready)
+                except Exception as exc:
+                    self._layerwise_batch_launch_error = (
+                        "Layerwise batch rollback agreement could not be confirmed"
+                    )
+                    raise RuntimeError(self._layerwise_batch_launch_error) from exc
+                if not ready_to_rollback:
+                    self._layerwise_batch_launch_error = (
+                        "Missing request identity for rolled-back restore on at least one rank"
+                    )
+                    raise RuntimeError(self._layerwise_batch_launch_error)
                 if self._sync_ctx.should_send_slot_mapping_to_remote:
                     for tid in task_ids:
                         with suppress(Exception):
@@ -2059,14 +2104,24 @@ class FlexKVConnector:
                         f"{cleanup_error or 'remote rank failure'}"
                     )
                     raise RuntimeError(self._layerwise_batch_launch_error)
-                prepared = getattr(self, "_prepared_layerwise_loads", None)
-                for m in members:
-                    if prepared is not None and m.rid is not None:
-                        prepared.pop(m.rid, None)
-                    if m.rid is not None:
-                        self._release_prefetch_result(m.rid)
+                cleanup_error = None
+                try:
+                    for member in members:
+                        if member.rid is not None:
+                            self._release_prefetch_result(member.rid)
+                except Exception as exc:
+                    cleanup_error = exc
+                if not self.sync_load_ready(cleanup_error is None):
+                    raise RuntimeError(
+                        "Could not release rolled-back prefetch state"
+                    ) from cleanup_error
+                self._prepared_layerwise_loads.clear()
                 self._layerwise_batch_launch_error = None
-                raise RuntimeError(f"Layerwise batch launch failed: {result['error']}")
+                message = f"Layerwise batch launch failed: {result['error']}"
+                if result["fail_open"]:
+                    self._log_fail_open_warning("flush_layerwise_loads", message)
+                    raise LayerwiseLoadRolledBack(message, rolled_back)
+                raise RuntimeError(message)
             self._layerwise_batch_launch_error = result["error"]
             raise RuntimeError(f"Layerwise batch launch failed: {result['error']}")
         self._layerwise_batch_launch_error = None

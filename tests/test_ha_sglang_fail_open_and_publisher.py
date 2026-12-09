@@ -1537,9 +1537,45 @@ def test_release_pending_swallows_cancel_errors_and_cleans_local_state():
     assert conn.layer_done_counter.consumer_index == -1
 
 
-def test_flush_layerwise_loads_pre_dispatch_error_rolls_back_and_allows_reset():
-    ranks, _ = _wire_layerwise_ranks(2)
-    ranks[0].kv_manager.launch.side_effect = KVLaunchPreDispatchError("rejected before dispatch")
+@pytest.mark.parametrize("snapshots", [False, True])
+@pytest.mark.parametrize(
+    "failure",
+    ["success", "success_receipt_lost", "recover", "legacy", "strict", "unknown",
+     "rollback", "receipt", "missing_rid"],
+)
+def test_flush_layerwise_loads_dispatch_and_rollback_agreement(
+    monkeypatch, snapshots, failure
+):
+    monkeypatch.setenv("FLEXKV_FAIL_OPEN_ON_CACHE_ERROR", "0" if failure == "strict" else "1")
+    # Exercise the production counter state machine without Linux eventfds.
+    def init_without_fds(event, num_layers):
+        event._num_layers = num_layers
+        event.load_event_fds = []
+        event.mark_reusable()
+
+    monkeypatch.setattr(comm_mod.FlexKVLayerLoadingEvent, "__init__", init_without_fds)
+    ranks, scatters = _wire_layerwise_ranks(2)
+    for rank in ranks:
+        rank.layer_done_counter = comm_mod.FlexKVLayerDoneCounter(4)
+        rank._batch_mapping_snapshots = snapshots
+    if failure == "rollback":
+        ranks[1].layer_done_counter.rollback_coalesced_batch = Mock(side_effect=ValueError("broken receipt"))
+    if failure in {"receipt", "success_receipt_lost"}:
+        scatter = ranks[1]._sync_ctx.scatter
+
+        def lose_outcome(value, **kwargs):
+            result = scatter(value, **kwargs)
+            if "pre_dispatch" in result:
+                raise OSError("lost response")
+            return result
+
+        ranks[1]._sync_ctx.scatter = lose_outcome
+    if failure in {"success", "success_receipt_lost"}:
+        ranks[0].kv_manager.launch.return_value = [900]
+    elif failure == "unknown":
+        ranks[0].kv_manager.launch.side_effect = OSError("lost dispatch acknowledgement")
+    else:
+        ranks[0].kv_manager.launch.side_effect = KVLaunchPreDispatchError("rejected before dispatch")
 
     slots_a = torch.arange(4, dtype=torch.int64)
     slots_b = torch.arange(4, 8, dtype=torch.int64)
@@ -1562,10 +1598,63 @@ def test_flush_layerwise_loads_pre_dispatch_error_rolls_back_and_allows_reset():
                 ranks,
             )
         )
-        futures = [pool.submit(conn.flush_layerwise_loads, ["req-a", "req-b"]) for conn in ranks]
-        for fut in futures:
-            with pytest.raises(RuntimeError, match="rejected before dispatch"):
-                fut.result(timeout=5)
+        if failure == "missing_rid":
+            ranks[1]._prepared_layerwise_loads["req-b"].rid = None
+        scatters.clear()
+        for conn in ranks:
+            conn._sync_ctx.all_reduce_min.reset_mock()
+        futures = [
+            pool.submit(
+                conn.flush_layerwise_loads if failure == "legacy" else conn.flush_layerwise_loads_for_admission,
+                ["req-a", "gpu-only", "req-b"],
+            )
+            for conn in ranks
+        ]
+        for rank, future in enumerate(futures):
+            if failure == "success" or (failure == "success_receipt_lost" and rank == 0):
+                assert future.result(timeout=5) == ()
+            elif failure == "recover":
+                assert future.result(timeout=5) == ("req-a", "req-b")
+            else:
+                expected = {
+                    "legacy": "rejected before dispatch", "strict": "rejected before dispatch",
+                    "unknown": "lost dispatch", "rollback": "rollback failed", "receipt": "could not be confirmed",
+                    "success_receipt_lost": "could not be confirmed", "missing_rid": "Missing request identity",
+                }
+                with pytest.raises(RuntimeError, match=expected[failure]):
+                    future.result(timeout=5)
+    # From flush entry: original manifest scatter, preflight MIN, and blocking
+    # launch-outcome scatter. Successful dispatch needs no receipt MIN.
+    assert [(channel, blocking) for channel, blocking, _ in scatters] == [
+        (FlexKVScatterChannel.LAYERWISE_BATCH, False),
+        (FlexKVScatterChannel.LAYERWISE_BATCH, True),
+    ]
+    if failure in {"success", "success_receipt_lost", "unknown"}:
+        for conn in ranks:
+            conn._sync_ctx.all_reduce_min.assert_called_once_with(1)
+    if failure in {"success", "success_receipt_lost"}:
+        ranks[0].kv_manager.cancel.assert_not_called()
+        assert ranks[0]._launched_load_tids == [900]
+        for i, conn in enumerate(ranks):
+            assert conn.layer_done_counter.events[0].pending_transfers() == 1
+            if failure == "success_receipt_lost" and i == 1:
+                assert set(conn._prepared_layerwise_loads) == {"req-a", "req-b"}
+                with pytest.raises(RuntimeError, match="unacknowledged"):
+                    conn.reset()
+            else:
+                assert not conn._prepared_layerwise_loads
+                assert conn._layerwise_batch_launch_error is None
+        return
+    if failure in {"unknown", "rollback", "receipt", "missing_rid"}:
+        for conn in ranks:
+            assert conn._layerwise_batch_launch_error
+            assert set(conn._prepared_layerwise_loads) == {"req-a", "req-b"}
+            with pytest.raises(RuntimeError, match="unacknowledged"):
+                conn.reset()
+            if failure in {"receipt", "missing_rid"}:
+                assert conn.layer_done_counter.events[0].pending_transfers() == 1
+                assert set(conn._prefetch_result_sessions) == {"req-a", "req-b"}
+        return
 
     ranks[0].kv_manager.cancel.assert_called_once_with([61, 62])
     for conn in ranks:
