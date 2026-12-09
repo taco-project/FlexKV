@@ -11,6 +11,8 @@ import torch
 import flexkv.integration.sglang.connector as owning
 from flexkv.integration.sglang.comm import FlexKVLayerDoneCounter
 
+pytestmark = pytest.mark.linux_only
+
 
 def make_connector():
     class Candidate(owning.FlexKVConnector):
