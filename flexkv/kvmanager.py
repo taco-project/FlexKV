@@ -61,6 +61,7 @@ class KVManager:
         )
         self.model_config = model_config
         self.cache_config = cache_config
+        self.dp_client_id = dp_client_id
 
         if server_recv_port != "":
             self.server_recv_port = server_recv_port

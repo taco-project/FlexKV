@@ -5265,11 +5265,12 @@ class FlexKVConnector:
                         "ok": False,
                         "error": f"waiting for layerwise loads during reset failed: {exc}",
                     }
-        if self._sync_ctx.needs_sync:
+        if getattr(self._sync_ctx, "needs_sync_without_pp", self._sync_ctx.needs_sync):
             load_reset_status = self._sync_ctx.scatter(
                 load_reset_status,
                 channel=FlexKVScatterChannel.RESET,
                 blocking=True,
+                skip_pp=True,
             )
         if not load_reset_status["ok"]:
             raise RuntimeError(f"[FlexKV] {load_reset_status['error']}")
@@ -5361,11 +5362,12 @@ class FlexKVConnector:
                         f"task_ids={unsafe}, error={wait_error or 'missing response'}"
                     ),
                 }
-        if self._sync_ctx.needs_sync:
+        if getattr(self._sync_ctx, "needs_sync_without_pp", self._sync_ctx.needs_sync):
             store_reset_status = self._sync_ctx.scatter(
                 store_reset_status,
                 channel=FlexKVScatterChannel.STORE_RESET,
                 blocking=True,
+                skip_pp=True,
             )
         if not store_reset_status["ok"]:
             raise RuntimeError(f"[FlexKV] {store_reset_status['error']}")
