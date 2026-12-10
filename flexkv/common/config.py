@@ -457,6 +457,14 @@ class ModelConfig:
         )
 
 
+def uses_server_client_mode(model_config: ModelConfig) -> bool:
+    return (
+        model_config.dp_size > 1
+        or model_config.instance_num > 1
+        or GLOBAL_CONFIG_FROM_ENV.server_client_mode
+    )
+
+
 @dataclass(frozen=True)
 class RankInfo:
     model_config: ModelConfig

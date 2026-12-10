@@ -500,12 +500,20 @@ class KVDPClient:
             raise RuntimeError("FlexKV launch response contained unexpected task IDs")
         return expected_ids
 
+    def _scheduler_poll_timeout_ms(self) -> int:
+        # Used for idle progress and fire-and-forget cleanup on the scheduler.
+        timeout = self._rpc_timeout_ms
+        return min(timeout, 100) if timeout >= 0 else 100
+
     def cancel_tasks(
         self,
         task_ids: List[int],
+        *,
+        best_effort: bool = False,
     ) -> None:
         req = CancelTaskRequest(self.dp_client_id, task_ids)
-        self._send_rpc(req, "cancel_tasks")
+        timeout = self._scheduler_poll_timeout_ms() if best_effort else None
+        self._send_rpc(req, "cancel_tasks", timeout_ms=timeout)
 
     def wait(
         self,
@@ -541,7 +549,8 @@ class KVDPClient:
     ) -> Optional[Dict[int, KVResponse]]:
         req = TryWaitRequest(self.dp_client_id, try_wait_task_ids)
 
-        response: Response = self._call_rpc(req, "try_wait")
+        timeout = None if try_wait_task_ids else self._scheduler_poll_timeout_ms()
+        response: Response = self._call_rpc(req, "try_wait", timeout_ms=timeout)
         if response.status is not None:
             for k, v in response.status.items():
                 if v.status != KVResponseStatus.SUCCESS:

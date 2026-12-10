@@ -339,8 +339,8 @@ def test_observe_and_sync_queued_prefetch_fail_open_without_latching(monkeypatch
 
     # Runtime exception in queued_prefetch_delta scatters empty bypass delta across all ranks.
     lead.queued_prefetch_delta = Mock(side_effect=RuntimeError("delta boom"))
-    lead.sync_queued_prefetch(state_obj, ((1, "r1"),))
-    follow.sync_queued_prefetch()
+    assert lead.sync_queued_prefetch(state_obj, ((1, "r1"),)) is True
+    assert follow.sync_queued_prefetch() is True
     assert not packets
 
     # Rate-limiting suppresses rapid repeat warning spam.
@@ -1049,13 +1049,41 @@ def test_queued_prefetch_recovers_before_scheduler_exchange(monkeypatch):
     state, _, can_submit, limit = lead.observe_queued_prefetch()
     assert (state.available_sessions, can_submit, limit) == (0, False, 0)
     assert lead.recs_refresh_due(state, (), ())
-    lead.sync_queued_prefetch(state, ((1, "wait"),))
-    follower.sync_queued_prefetch()
+    assert lead.sync_queued_prefetch(state, ((1, "wait"),)) is True
+    assert follower.sync_queued_prefetch() is True
     assert not packets
     for rank in (lead, follower):
         assert not rank._queued_prefetch_pending
         assert not rank._queued_prefetch_ready
         assert not rank._queued_prefetch_waiting
+
+
+def test_queued_delta_internal_bypass_reports_one_group_receipt(monkeypatch):
+    monkeypatch.setenv("FLEXKV_FAIL_OPEN_ON_CACHE_ERROR", "1")
+    lead, follower, packets = _wire_leader_follower()
+    for rank in (lead, follower):
+        rank._queued_prefetch_pending = {}
+        rank._queued_prefetch_ready = {}
+        rank._queued_prefetch_epoch = ("ep", 0)
+    # Fail inside queued_prefetch_delta, before the outer sync can see an exception.
+    class BrokenState:
+        @property
+        def pending(self):
+            raise OSError("prefetch state unavailable")
+
+    lead._queued_prefetch_seals = {1}
+    lead.submit_queued_prefetch = Mock()
+    assert lead.sync_queued_prefetch(BrokenState(), ((1, "r"),)) is True
+    lead.submit_queued_prefetch.assert_not_called()
+    assert len(packets) == 1
+    assert follower.sync_queued_prefetch() is True
+    assert not packets
+
+    state = QueuedPrefetchState(("ep", 0), 4, frozenset(), {})
+    assert lead.sync_queued_prefetch(state, ()) is False
+    assert len(packets) == 1
+    assert follower.sync_queued_prefetch() is False
+    assert not packets
 
 
 @pytest.mark.parametrize("bad_response", [[0, -1], [0, -7], [0]])
@@ -1464,3 +1492,324 @@ def test_layerwise_immediate_partial_outcome_delivery_retains_all_ranks(monkeypa
         assert "req-comm" in conn._prefetch_result_sessions
         with pytest.raises(RuntimeError, match="unacknowledged layerwise batch launch"):
             conn.reset()
+
+
+def test_drain_launched_loads_swallows_idle_try_wait_transient_error(monkeypatch):
+    now = 100.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    manager = SimpleNamespace(
+        kv_task_engine=SimpleNamespace(_runtime=None),
+        try_wait=MagicMock(side_effect=OSError("zmq timeout")),
+    )
+    connector = SimpleNamespace(
+        _sync_ctx=SimpleNamespace(is_sync_leader=True),
+        kv_manager=manager,
+        _launched_load_tids=[],
+    )
+    FlexKVConnector.drain_launched_loads(connector)
+    manager.try_wait.assert_called_once_with(task_ids=[])
+
+    FlexKVConnector.drain_launched_loads(connector)
+    assert manager.try_wait.call_count == 1
+    now += 1.0
+    FlexKVConnector.drain_launched_loads(connector)
+    assert manager.try_wait.call_count == 2
+    now += 4.0
+    FlexKVConnector.drain_launched_loads(connector)
+    assert manager.try_wait.call_count == 2
+    now += 1.0
+    manager.try_wait.side_effect = None
+    FlexKVConnector.drain_launched_loads(connector)
+    assert connector._idle_poll_backoff_s == 0
+
+    # Owner-delegated idle poll also swallows transient try_wait failures.
+    runtime = SimpleNamespace(try_call=MagicMock(side_effect=lambda fn: (True, fn())))
+    engine = SimpleNamespace(_runtime=runtime, graph_to_task={}, _prefetch_queue=())
+    manager2 = SimpleNamespace(
+        kv_task_engine=engine,
+        try_wait=MagicMock(side_effect=RuntimeError("transient ipc error")),
+    )
+    connector2 = SimpleNamespace(
+        _sync_ctx=SimpleNamespace(is_sync_leader=True),
+        kv_manager=manager2,
+        _launched_load_tids=[],
+    )
+    FlexKVConnector.drain_launched_loads(connector2)
+    manager2.try_wait.assert_called_once_with(task_ids=[])
+
+    # Dead local runtime owner still fails closed.
+    dead_runtime = SimpleNamespace(
+        background_polling=True, error=RuntimeError("owner crashed"), stopping=True
+    )
+    manager3 = SimpleNamespace(
+        kv_task_engine=SimpleNamespace(_runtime=dead_runtime),
+        try_wait=MagicMock(),
+    )
+    connector3 = SimpleNamespace(
+        _sync_ctx=SimpleNamespace(is_sync_leader=True),
+        kv_manager=manager3,
+        _launched_load_tids=[],
+    )
+    with pytest.raises(RuntimeError, match="Task owner failed"):
+        FlexKVConnector.drain_launched_loads(connector3)
+
+
+@pytest.mark.parametrize("dp_size,instances,explicit", [(1, 1, True), (2, 1, False), (1, 2, False)])
+def test_deferred_restore_rejects_sc_before_connector_start(monkeypatch, dp_size, instances, explicit):
+    config = MagicMock()
+    config.model_config = SimpleNamespace(dp_size=dp_size, instance_num=instances)
+    monkeypatch.setattr(conn_mod.FlexKVConfig, "from_env", lambda: config)
+    monkeypatch.setattr(conn_mod.GLOBAL_CONFIG_FROM_ENV, "server_client_mode", explicit)
+    monkeypatch.setenv("FLEXKV_ENABLE_LAYERWISE_TRANSFER", "1")
+    monkeypatch.delenv("FLEXKV_BATCH_LAYERWISE_RESTORE", raising=False)
+    with pytest.raises(ValueError, match="FLEXKV_BATCH_LAYERWISE_RESTORE=0"):
+        FlexKVConnector(sgl_model_config=None, server_args=None, page_size=4, kvcache=None,
+                        tp_rank=0, dp_rank=0, pp_rank=0, attn_cp_rank=0)
+
+
+def test_explicit_deferred_call_rejects_sc_before_preparation():
+    ranks, _ = _wire_layerwise_ranks(2)
+    for conn in ranks:
+        conn._server_client_mode = True
+        conn._pending_lookups["req"] = 42
+        with pytest.raises(ValueError, match="in-process"):
+            conn.start_load_kv_layerwise("req", torch.arange(4), defer_launch=True)
+        assert conn._pending_lookups["req"] == 42
+        assert not conn._prepared_layerwise_loads
+        conn._sync_ctx.scatter.assert_not_called()
+        conn._sync_ctx.all_reduce_min.assert_not_called()
+    ranks[0].kv_manager.launch.assert_not_called()
+
+
+def test_release_pending_swallows_cancel_errors_and_cleans_local_state():
+    ranks, _ = _wire_layerwise_ranks(1)
+    conn = ranks[0]
+    conn.kv_manager.cancel.side_effect = OSError("zmq cancel timeout")
+    conn._pending_lookups["req-pending"] = 51
+    conn._pending_lookup_contexts["req-pending"] = conn._new_op_context("load", "req-pending")
+
+    conn._server_client_mode = True
+    # Best-effort pending lookup cancel must not raise into abort/cleanup callers.
+    conn.release_pending("req-pending")
+    conn.kv_manager.cancel.assert_called_once_with([51], best_effort=True)
+    conn._server_client_mode = False
+    assert "req-pending" not in conn._pending_lookups
+    assert "req-pending" not in conn._pending_lookup_contexts
+
+    # Best-effort prepared layerwise cancel still rolls back local counter & state.
+    conn._pending_lookups["req-prep"] = 52
+    conn._prefetch_result_sessions["req-prep"] = "lease-prep"
+    loaded, producer_id = conn.start_load_kv_layerwise(
+        "req-prep", torch.arange(4, dtype=torch.int64), defer_launch=True
+    )
+    assert loaded == 4
+    assert producer_id >= 0
+    conn.release_pending("req-prep")
+    assert "req-prep" not in conn._prepared_layerwise_loads
+    assert "req-prep" not in conn._prefetch_result_sessions
+    assert conn.layer_done_counter.consumer_index == -1
+
+
+@pytest.mark.parametrize("snapshots", [False, True])
+@pytest.mark.parametrize(
+    "failure",
+    ["success", "success_receipt_lost", "recover", "legacy", "strict", "unknown",
+     "rollback", "release", "receipt", "missing_rid"],
+)
+def test_flush_layerwise_loads_dispatch_and_rollback_agreement(
+    monkeypatch, snapshots, failure
+):
+    monkeypatch.setenv("FLEXKV_FAIL_OPEN_ON_CACHE_ERROR", "0" if failure == "strict" else "1")
+    # Exercise the production counter state machine without Linux eventfds.
+    def init_without_fds(event, num_layers):
+        event._num_layers = num_layers
+        event.load_event_fds = []
+        event.mark_reusable()
+
+    monkeypatch.setattr(comm_mod.FlexKVLayerLoadingEvent, "__init__", init_without_fds)
+    ranks, scatters = _wire_layerwise_ranks(2)
+    for rank in ranks:
+        rank.layer_done_counter = comm_mod.FlexKVLayerDoneCounter(4)
+        rank._batch_mapping_snapshots = snapshots
+    if failure == "rollback":
+        ranks[1].layer_done_counter.rollback_coalesced_batch = Mock(side_effect=ValueError("broken receipt"))
+    if failure in {"receipt", "success_receipt_lost"}:
+        scatter = ranks[1]._sync_ctx.scatter
+
+        def lose_outcome(value, **kwargs):
+            result = scatter(value, **kwargs)
+            if "pre_dispatch" in result:
+                raise OSError("lost response")
+            return result
+
+        ranks[1]._sync_ctx.scatter = lose_outcome
+    if failure in {"success", "success_receipt_lost"}:
+        ranks[0].kv_manager.launch.return_value = [900]
+    elif failure == "unknown":
+        ranks[0].kv_manager.launch.side_effect = OSError("lost dispatch acknowledgement")
+    else:
+        ranks[0].kv_manager.launch.side_effect = KVLaunchPreDispatchError("rejected before dispatch")
+
+    slots_a = torch.arange(4, dtype=torch.int64)
+    slots_b = torch.arange(4, 8, dtype=torch.int64)
+    for conn in ranks:
+        conn._pending_lookups["req-a"] = 61
+        conn._pending_lookups["req-b"] = 62
+        conn._prefetch_result_sessions["req-a"] = "lease-a"
+        conn._prefetch_result_sessions["req-b"] = "lease-b"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(
+            pool.map(
+                lambda c: c.start_load_kv_layerwise("req-a", slots_a, defer_launch=True),
+                ranks,
+            )
+        )
+        list(
+            pool.map(
+                lambda c: c.start_load_kv_layerwise("req-b", slots_b, defer_launch=True),
+                ranks,
+            )
+        )
+        if failure == "release":
+            ranks[1]._release_prefetch_result = Mock(side_effect=RuntimeError("lease release failed"))
+        if failure == "missing_rid":
+            ranks[1]._prepared_layerwise_loads["req-b"].rid = None
+        scatters.clear()
+        for conn in ranks:
+            conn._sync_ctx.all_reduce_min.reset_mock()
+        futures = [
+            pool.submit(
+                conn.flush_layerwise_loads if failure == "legacy" else conn.flush_layerwise_loads_for_admission,
+                ["req-a", "gpu-only", "req-b"],
+            )
+            for conn in ranks
+        ]
+        for rank, future in enumerate(futures):
+            if failure == "success" or (failure == "success_receipt_lost" and rank == 0):
+                assert future.result(timeout=5) == ()
+            elif failure == "recover":
+                assert future.result(timeout=5) == ("req-a", "req-b")
+            else:
+                expected = {
+                    "legacy": "rejected before dispatch", "strict": "rejected before dispatch",
+                    "unknown": "lost dispatch", "rollback": "rollback failed", "release": "rollback failed", "receipt": "could not be confirmed",
+                    "success_receipt_lost": "could not be confirmed", "missing_rid": "Missing request identity",
+                }
+                with pytest.raises(RuntimeError, match=expected[failure]):
+                    future.result(timeout=5)
+    # From flush entry: original manifest scatter, preflight MIN, and blocking
+    # launch-outcome scatter. Successful dispatch needs no receipt MIN.
+    assert [(channel, blocking) for channel, blocking, _ in scatters] == [
+        (FlexKVScatterChannel.LAYERWISE_BATCH, False),
+        (FlexKVScatterChannel.LAYERWISE_BATCH, True),
+    ]
+    if failure in {"success", "success_receipt_lost", "unknown"}:
+        for conn in ranks:
+            conn._sync_ctx.all_reduce_min.assert_called_once_with(1)
+    if failure in {"success", "success_receipt_lost"}:
+        assert not ranks[0].kv_manager.launch.call_args.kwargs.get("wait_for_dispatch", False)
+        ranks[0].kv_manager.cancel.assert_not_called()
+        assert ranks[0]._launched_load_tids == [900]
+        for i, conn in enumerate(ranks):
+            assert conn.layer_done_counter.events[0].pending_transfers() == 1
+            if failure == "success_receipt_lost" and i == 1:
+                assert set(conn._prepared_layerwise_loads) == {"req-a", "req-b"}
+                with pytest.raises(RuntimeError, match="unacknowledged"):
+                    conn.reset()
+            else:
+                assert not conn._prepared_layerwise_loads
+                assert conn._layerwise_batch_launch_error is None
+        return
+    if failure in {"unknown", "rollback", "release", "receipt", "missing_rid"}:
+        for conn in ranks:
+            assert conn._layerwise_batch_launch_error
+            assert set(conn._prepared_layerwise_loads) == {"req-a", "req-b"}
+            with pytest.raises(RuntimeError, match="unacknowledged"):
+                conn.reset()
+            if failure in {"receipt", "missing_rid"}:
+                assert conn.layer_done_counter.events[0].pending_transfers() == 1
+                assert set(conn._prefetch_result_sessions) == {"req-a", "req-b"}
+        return
+
+    if failure == "recover":
+        assert ranks[0]._restore_retry_at > time.monotonic()
+        assert ranks[1]._restore_retry_at == 0
+        for conn in ranks:
+            assert conn._sync_ctx.all_reduce_min.call_count == 3
+
+    ranks[0].kv_manager.cancel.assert_called_once_with([61, 62])
+    for conn in ranks:
+        assert conn._layerwise_batch_launch_error is None
+        assert not conn._prepared_layerwise_loads
+        assert "req-a" not in conn._prefetch_result_sessions
+        assert "req-b" not in conn._prefetch_result_sessions
+        assert conn.layer_done_counter.consumer_index == -1
+        assert conn.layer_done_counter.events[0].pending_transfers() == 0
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(lambda c: c.reset(), ranks))
+
+
+def test_sync_queued_prefetch_explicit_error_degrades_symmetrically_with_allow_fail_open(
+    monkeypatch,
+):
+    monkeypatch.setenv("FLEXKV_FAIL_OPEN_ON_CACHE_ERROR", "1")
+    lead, follower, packets = _wire_leader_follower()
+    for rank in (lead, follower):
+        rank._queued_prefetch_pending = {"wait": 1}
+        rank._queued_prefetch_ready = {
+            "ready": (2, QueuedPrefetchResult(4, 4, ((0, 4),))),
+        }
+        rank._queued_prefetch_waiting = frozenset({"wait"})
+    assert lead.supports_queued_prefetch_error_fail_open is True
+
+    lead.sync_queued_prefetch(error="OSError: caller failure", allow_fail_open=True)
+    follower.sync_queued_prefetch()
+    assert not packets
+    for rank in (lead, follower):
+        assert not rank._queued_prefetch_pending
+        assert not rank._queued_prefetch_ready
+        assert not rank._queued_prefetch_waiting
+
+    # With fail-open disabled, allow_fail_open=True still propagates the error to all ranks.
+    monkeypatch.setenv("FLEXKV_FAIL_OPEN_ON_CACHE_ERROR", "0")
+    with pytest.raises(RuntimeError, match="OSError: strict failure"):
+        lead.sync_queued_prefetch(error="OSError: strict failure", allow_fail_open=True)
+    with pytest.raises(RuntimeError, match="OSError: strict failure"):
+        follower.sync_queued_prefetch()
+    assert not packets
+
+def test_restore_cooldown_shares_leader_miss_and_resumes_lookup(monkeypatch):
+    lead, follower, packets = _wire_leader_follower()
+    now = 100.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    lead._restore_retry_at = now + 5
+    lead.kv_manager.get_match.return_value = (17, 4)
+    for expected in [(-1, 0), (17, 4)]:
+        for rank in (lead, follower):
+            assert rank.lookup_kv(range(4), torch.ones(4, dtype=torch.bool), rid="r") == expected
+        assert not packets
+        if expected[0] < 0:
+            lead.kv_manager.get_match.assert_not_called()
+        now += 5.0
+    lead.kv_manager.get_match.assert_called_once()
+
+
+@pytest.mark.parametrize("configured,expected", [(-1, 100), (30000, 100), (20, 20)])
+def test_scheduler_rpc_budget_only_for_idle_and_best_effort(configured, expected):
+    from flexkv.server.client import KVDPClient
+
+    client = KVDPClient.__new__(KVDPClient)
+    client.dp_client_id = 0
+    client._rpc_timeout_ms = configured
+    client._call_rpc = MagicMock(return_value=SimpleNamespace(status={}))
+    client._send_rpc = MagicMock()
+    client.try_wait([])
+    assert client._call_rpc.call_args.kwargs["timeout_ms"] == expected
+    client.try_wait([1])
+    assert client._call_rpc.call_args.kwargs["timeout_ms"] is None
+    client.cancel_tasks([1], best_effort=True)
+    assert client._send_rpc.call_args.kwargs["timeout_ms"] == expected
+    client.cancel_tasks([1])
+    assert client._send_rpc.call_args.kwargs["timeout_ms"] is None

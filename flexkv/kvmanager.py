@@ -27,7 +27,13 @@ from flexkv.server.server import KVServer, DPClient
 from flexkv.kvtask import KVTaskEngine, KVResponse
 from flexkv.common.amdgpu_version import log_amdgpu_driver_version_once
 from flexkv.prefetch.types import PrefetchCapabilities, PrefetchHandle, PrefetchOptions, PrefetchSnapshot
-from flexkv.common.config import ModelConfig, CacheConfig, GLOBAL_CONFIG_FROM_ENV, MooncakeTransferEngineConfig
+from flexkv.common.config import (
+    CacheConfig,
+    GLOBAL_CONFIG_FROM_ENV,
+    ModelConfig,
+    MooncakeTransferEngineConfig,
+    uses_server_client_mode,
+)
 from flexkv.integration.dynamo.collector import KVEventCollector
 from flexkv.common.debug import eviction_log_aggregator, flexkv_logger
 from flexkv.common.type import MatchResultAccel, PutTokenRange, StoreMatch
@@ -69,10 +75,7 @@ class KVManager:
             f"gpu_register_port={self.gpu_register_port}"
         )
 
-        # Multi-instance mode also requires server_client_mode
-        self.server_client_mode = (model_config.dp_size > 1 or
-                                   model_config.instance_num > 1 or
-                                   GLOBAL_CONFIG_FROM_ENV.server_client_mode)
+        self.server_client_mode = uses_server_client_mode(model_config)
         self.server_launch_mode = GLOBAL_CONFIG_FROM_ENV.server_launch_mode
         if self.server_launch_mode not in ("embedded", "external"):
             raise ValueError(
@@ -453,11 +456,14 @@ class KVManager:
                 counter_id=counter_id,
             )
 
-    def cancel(self, task_ids: Union[int, List[int]]) -> None:
+    def cancel(self, task_ids: Union[int, List[int]], *, best_effort: bool = False) -> None:
         if isinstance(task_ids, int):
             task_ids = [task_ids]
         if self.server_client_mode:
-            self.dp_client.cancel_tasks(task_ids)
+            if best_effort:
+                self.dp_client.cancel_tasks(task_ids, best_effort=True)
+            else:
+                self.dp_client.cancel_tasks(task_ids)
         else:
             self.kv_task_engine.cancel_tasks(task_ids)
 

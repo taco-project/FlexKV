@@ -11,6 +11,8 @@ import torch
 import flexkv.integration.sglang.connector as owning
 from flexkv.integration.sglang.comm import FlexKVLayerDoneCounter
 
+pytestmark = pytest.mark.linux_only
+
 
 def make_connector():
     class Candidate(owning.FlexKVConnector):
@@ -219,13 +221,24 @@ def test_unreconciled_partial_registration_blocks_reset_and_holds_lease(candidat
     c.kv_manager.launch.assert_not_called()
 
 
-def test_cancel_failure_preserves_the_unregistered_destination_lease(candidate):
+def test_remote_cancel_failure_releases_only_the_unregistered_destination(candidate, caplog):
     c, _ = candidate
     prepare(c, "a", 1)
+    prepare(c, "b", 2)
     c.kv_manager.cancel.side_effect = RuntimeError("injected cancel failure")
-    with pytest.raises(RuntimeError):
-        c.release_pending("a")
-    assert "a" in c._prepared_layerwise_loads
+
+    c.release_pending("a")
+    c.release_pending("a")
+
+    c.kv_manager.cancel.assert_called_once_with([1])
+    assert "injected cancel failure" in caplog.text
+    assert set(c._prepared_layerwise_loads) == {"b"}
+    assert c.layer_done_counter.consumer_index == -1
+    c.kv_manager.launch.assert_not_called()
+
+    c.flush_layerwise_loads(["a", "b"])
+    assert c.kv_manager.launch.call_args.kwargs["task_ids"] == [2]
+    consume(c)
 
 
 def test_policy_toggle_does_not_mix_registered_and_unregistered_modes(candidate):
