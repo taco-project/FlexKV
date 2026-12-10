@@ -22,7 +22,7 @@ from flexkv.storage.allocator import HugePageTensorHandle, materialize_worker_te
 
 from flexkv.transfer.worker_op import WorkerLayerwiseTransferOp
 from flexkv.transfer.host_buffer import host_register_align_bytes
-from flexkv.transfer.worker import TransferWorkerBase
+from flexkv.transfer.worker import TransferWorkerBase, validate_state_buffers
 
 
 def build_layerwise_eventfd_socket_path(
@@ -103,7 +103,14 @@ class LayerwiseTransferWorker(TransferWorkerBase):
                  swa_layer_groups: Optional[List[LayerGroupSpec]] = None,
                  swa_gpu_blocks_per_group: Optional[List[List[List[TensorSharedHandle]]]] = None,
                  swa_gpu_layouts_per_group: Optional[List[List[KVCacheLayout]]] = None,
+                 stage_num_layers: Optional[int] = None,
+                 stage_host_offset: int = 0,
+                 sidecar_host_offset: int = 0,
+                 rank_sharded_state: bool = False,
                  ) -> None:
+        self._stage_host_offset = stage_host_offset
+        self._sidecar_host_offset = sidecar_host_offset
+        self._rank_sharded_state = rank_sharded_state
         flexkv_logger.debug(
             f"[LayerwiseWorker] __init__ started: worker_id={worker_id}, "
             f"tp_group_size={tp_group_size}, "
@@ -147,7 +154,7 @@ class LayerwiseTransferWorker(TransferWorkerBase):
         # of full stage), so we must NOT use it as the original-layer index
         # space — that would make ``layer_indices`` go out of range.
         if layer_groups is not None:
-            self.num_layers = cpu_kv_layout.num_layer
+            self.num_layers = stage_num_layers if stage_num_layers is not None else cpu_kv_layout.num_layer
         else:
             self.num_layers = gpu_kv_layouts[0].num_layer
 
@@ -461,6 +468,8 @@ class LayerwiseTransferWorker(TransferWorkerBase):
         gpu_layouts_per_group: List[List[KVCacheLayout]],
         cpu_kv_layout: KVCacheLayout,
         tp_group_size: int,
+        host_offset: int = 0,
+        rank_sharded_state: bool = False,
     ) -> Dict[str, Any]:
         """Build stride/offset tables + imported GPU tensors for one multi-group pool."""
         if cpu_kv_layout.type != KVCacheLayoutType.BLOCKFIRST:
@@ -468,7 +477,7 @@ class LayerwiseTransferWorker(TransferWorkerBase):
                 "[LayerwiseWorker multi-group] only BLOCKFIRST CPU layout is "
                 f"supported, got {cpu_kv_layout.type}"
             )
-        kv_dim = self.kv_dim
+        kv_dim = 1 if rank_sharded_state else self.kv_dim
         tpb = cpu_kv_layout.tokens_per_block
         num_original_layers = self.num_layers
         layer_member_map = build_layer_member_map(layer_groups, num_original_layers)
@@ -495,7 +504,7 @@ class LayerwiseTransferWorker(TransferWorkerBase):
         group_gpu_chunk_sizes: List[int] = []
         gpu_blocks_per_group_tensors: List[List[List[torch.Tensor]]] = []
 
-        offset_bytes = 0
+        offset_bytes = host_offset
         for gi, g in enumerate(layer_groups):
             dtype_size_g = (g.dtype or self.dtype).itemsize
             tpb_g = tpb // g.compress_ratio
@@ -529,6 +538,9 @@ class LayerwiseTransferWorker(TransferWorkerBase):
             imported_group_blocks: List[List[torch.Tensor]] = []
             for handles_for_device in group_blocks_per_device:
                 imported_group_blocks.append(self._import_tensor_handles(handles_for_device))
+            if rank_sharded_state:
+                for buffers, layout in zip(imported_group_blocks, group_layouts_per_device, strict=True):
+                    validate_state_buffers(buffers, g, layout)
             gpu_blocks_per_group_tensors.append(imported_group_blocks)
 
             for layout in group_layouts_per_device:
@@ -580,6 +592,8 @@ class LayerwiseTransferWorker(TransferWorkerBase):
             gpu_layouts_per_group=self._swa_gpu_layouts_per_group,
             cpu_kv_layout=self._swa_cpu_kv_layout,
             tp_group_size=tp_group_size,
+            host_offset=getattr(self, "_sidecar_host_offset", 0),
+            rank_sharded_state=getattr(self, "_rank_sharded_state", False),
         )
         # Same IPC lifetime rule as main multi-group: C++ stores raw
         # data_ptr only, so Python must retain the imported tensors.
@@ -615,6 +629,7 @@ class LayerwiseTransferWorker(TransferWorkerBase):
             swa_group_gpu_chunk_sizes=tables["group_gpu_chunk_sizes"],
             iouring_entries=GLOBAL_CONFIG_FROM_ENV.iouring_entries,
             iouring_flags=GLOBAL_CONFIG_FROM_ENV.iouring_flags,
+            **({"rank_sharded_state": True} if getattr(self, "_rank_sharded_state", False) else {}),
         )
 
     # ------------------------------------------------------------------
@@ -724,6 +739,7 @@ class LayerwiseTransferWorker(TransferWorkerBase):
             gpu_layouts_per_group=gpu_layouts_per_group,
             cpu_kv_layout=cpu_kv_layout,
             tp_group_size=tp_group_size,
+            host_offset=getattr(self, "_stage_host_offset", 0),
         )
 
         self.layer_groups = layer_groups
@@ -786,7 +802,7 @@ class LayerwiseTransferWorker(TransferWorkerBase):
         self._hsa_backend = None
 
     def _init_hsa_backend(self, tp_group_size: int) -> None:
-        if GLOBAL_CONFIG_FROM_ENV.rocm_layerwise_hsa:
+        if GLOBAL_CONFIG_FROM_ENV.rocm_layerwise_hsa and not getattr(self, "_rank_sharded_state", False):
             from flexkv.transfer.hsa_layerwise import HsaLayerwiseBackend, UnsupportedLayout
             reason = None
             if not (torch.version.hip and not self.enable_ssd and not self._swa_enable_ssd

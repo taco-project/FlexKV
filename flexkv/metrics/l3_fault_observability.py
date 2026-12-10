@@ -105,10 +105,10 @@ class _DummyMetric:
         return self
 
     def inc(self, amount: float = 1) -> None:
-        del amount
+        pass
 
     def set(self, value: float) -> None:
-        del value
+        pass
 
 
 class L3FaultPrometheusMetrics:

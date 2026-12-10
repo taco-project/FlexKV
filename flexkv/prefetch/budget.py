@@ -15,6 +15,7 @@ class PrefetchBudget:
     block_bytes: int
     swa_slot_bytes: int
     byte_limit: int
+    mamba_slot_bytes: int = 0
 
 
 def resolve_prefetch_budget(model, cache, *, cpu_blocks: Optional[int] = None,
@@ -53,4 +54,6 @@ def resolve_prefetch_budget(model, cache, *, cpu_blocks: Optional[int] = None,
         raise ValueError("FLEXKV_PREFETCH_MAX_L2_RATIO must be in (0, 0.85]")
     capacity_blocks = max(0, (cpu_blocks // 2 if ratio == 0.5 else int(cpu_blocks * ratio)) - 1)
     limit = min(configured_limit, capacity_blocks * block_bytes)
-    return PrefetchBudget(cache.tokens_per_block, block_bytes, swa_bytes, limit)
+    mamba = getattr(cache, "mamba", None)
+    mamba_bytes = int(getattr(mamba, "snapshot_bytes", 0) or 0) if getattr(mamba, "enabled", False) else 0
+    return PrefetchBudget(cache.tokens_per_block, block_bytes, swa_bytes, limit, mamba_bytes)

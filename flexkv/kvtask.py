@@ -10,7 +10,7 @@ from typing import Dict, Optional, List, Union, Tuple, Sequence
 import threading
 from enum import Enum
 from dataclasses import dataclass, field, replace
-from typing import Callable
+from typing import Any, Callable
 import multiprocessing as mp
 import copy
 from flexkv.common.tracing import nvtx
@@ -41,7 +41,7 @@ from flexkv.cache.cache_engine import (
 )
 from flexkv.transfer_manager import TransferManagerHandle, TransferManagerOnRemote
 from flexkv.common.request import KVLaunchPreDispatchError, KVResponseStatus, KVResponse
-from flexkv.server.request import DP_TASK_SEQUENCE_BITS
+from flexkv.server.request import DP_TASK_SEQUENCE_BITS, PP_STAGE_SEQUENCE_START
 from flexkv.cache.redis_meta import RedisMeta
 from flexkv.integration.dynamo.collector import KVEventCollector
 from flexkv.integration.sglang.lookup_metadata import (
@@ -53,6 +53,165 @@ _EMPTY_SLOT_PLACEHOLDER = np.zeros(0, dtype=np.int64)
 from flexkv.integration.sglang.l2_config import Switch, uses_mooncake_prefetch
 from flexkv.metrics.collector import get_global_collector
 from flexkv.transfer_manager import TransferManagerMultiNodeHandle
+
+class PPStageMappingCoordinator:
+    """Async barrier-free collector for per-PP-stage FULL/Mamba GPU slot mappings.
+
+    Each PP stage reports its own ``slot_mapping`` (and optional
+    ``mamba_slot_mapping``) for a given ``task_id`` when its local scheduler
+    reaches the operation — without blocking earlier stages from issuing the
+    next microbatch. Once all ``pp_size`` stages report OK, ``on_ready`` fires
+    exactly once with ``{pp_rank: slot_mapping}`` and ``{pp_rank: mamba_slots}``.
+    If any stage reports ``failed=True``, ``on_abort`` fires exactly once and
+    every stage (whether already reported or arriving later) observes
+    ``"aborted"`` so all stages roll back consistently.
+    """
+
+    def __init__(
+        self,
+        pp_size: int,
+        on_ready: Callable[
+            [int, Dict[int, np.ndarray], Optional[Dict[int, np.ndarray]]], None
+        ],
+        on_abort: Callable[[int, str], None],
+    ) -> None:
+        if pp_size < 1:
+            raise ValueError(f"pp_size must be >= 1, got {pp_size}")
+        self._pp_size = int(pp_size)
+        self._on_ready = on_ready
+        self._on_abort = on_abort
+        self._lock = threading.Lock()
+        self._entries: Dict[int, Dict[str, Any]] = {}
+        self._max_completed_entries: int = 4096
+
+    def _prune_terminal_locked(self) -> None:
+        if len(self._entries) <= self._max_completed_entries:
+            return
+        now = time.monotonic()
+        stale = [
+            tid for tid, e in self._entries.items()
+            if e["status"] in ("launched", "aborted")
+            and (now - e.get("done_ts", 0.0) > 300.0)
+        ]
+        for tid in stale:
+            self._entries.pop(tid, None)
+        if len(self._entries) > self._max_completed_entries:
+            terminal = sorted(
+                (e.get("done_ts", 0.0), tid)
+                for tid, e in self._entries.items()
+                if e["status"] in ("launched", "aborted")
+            )
+            excess = len(self._entries) - self._max_completed_entries
+            for _, tid in terminal[:excess]:
+                self._entries.pop(tid, None)
+
+    def report(
+        self,
+        task_id: int,
+        pp_rank: int,
+        slot_mapping: Optional[np.ndarray] = None,
+        mamba_slot_mapping: Optional[np.ndarray] = None,
+        *,
+        failed: bool = False,
+        error: Optional[str] = None,
+    ) -> str:
+        if pp_rank < 0 or pp_rank >= self._pp_size:
+            raise ValueError(f"pp_rank={pp_rank} out of range for pp_size={self._pp_size}")
+        fire_ready = None
+        fire_abort = None
+        with self._lock:
+            entry = self._entries.setdefault(
+                task_id,
+                {
+                    "status": "pending",
+                    "error": None,
+                    "full": {},
+                    "mamba": {},
+                },
+            )
+            if entry["status"] == "aborted":
+                return "aborted"
+            if entry["status"] == "launched":
+                return "launched"
+            if not failed:
+                mapping = np.asarray(slot_mapping)
+                state = None if mamba_slot_mapping is None else np.asarray(mamba_slot_mapping)
+                if mapping.ndim != 1 or mapping.dtype != np.int64 or np.any(mapping < 0):
+                    failed, error = True, f"Invalid Full KV mapping on PP stage {pp_rank}"
+                elif state is not None and (state.ndim != 1 or state.dtype != np.int64 or np.any(state < 0)):
+                    failed, error = True, f"Invalid Mamba mapping on PP stage {pp_rank}"
+                elif pp_rank in entry["full"]:
+                    previous_state = entry["mamba"].get(pp_rank)
+                    if np.array_equal(entry["full"][pp_rank], mapping) and np.array_equal(previous_state, state):
+                        return "pending"
+                    failed, error = True, f"Conflicting mapping on PP stage {pp_rank}"
+            if failed:
+                reason = error or f"pp_rank={pp_rank} failed stage mapping allocation"
+                entry["status"] = "aborted"
+                entry["error"] = reason
+                entry["done_ts"] = time.monotonic()
+                entry["full"].clear()
+                entry["mamba"].clear()
+                fire_abort = (task_id, reason)
+                self._prune_terminal_locked()
+            else:
+                entry["full"][pp_rank] = mapping.copy()
+                if state is not None:
+                    entry["mamba"][pp_rank] = state.copy()
+                if len(entry["full"]) == self._pp_size:
+                    has_mamba = len(entry["mamba"]) > 0
+                    if has_mamba and len(entry["mamba"]) != self._pp_size:
+                        reason = (
+                            f"Inconsistent Mamba stage reports for task {task_id}: "
+                            f"got {sorted(entry['mamba'].keys())} for pp_size={self._pp_size}"
+                        )
+                        entry["status"] = "aborted"
+                        entry["error"] = reason
+                        entry["done_ts"] = time.monotonic()
+                        entry["full"].clear()
+                        entry["mamba"].clear()
+                        fire_abort = (task_id, reason)
+                        self._prune_terminal_locked()
+                    else:
+                        entry["status"] = "launched"
+                        entry["done_ts"] = time.monotonic()
+                        fire_ready = (
+                            task_id,
+                            dict(entry["full"]),
+                            dict(entry["mamba"]) if has_mamba else None,
+                        )
+                        entry["full"].clear()
+                        entry["mamba"].clear()
+                        self._prune_terminal_locked()
+            result = entry["status"]
+        if fire_abort is not None:
+            self._on_abort(*fire_abort)
+        elif fire_ready is not None:
+            try:
+                self._on_ready(*fire_ready)
+            except Exception as exc:
+                with self._lock:
+                    self._entries[task_id].update(status="aborted", error=str(exc))
+                self._on_abort(task_id, str(exc))
+                raise
+        return result
+
+    def status(self, task_id: int) -> Tuple[str, Optional[str]]:
+        with self._lock:
+            entry = self._entries.get(task_id)
+            if entry is None:
+                return ("unknown", None)
+            return (entry["status"], entry["error"])
+
+    def forget_generation(self, generation: int) -> None:
+        with self._lock:
+            for task_id in list(self._entries):
+                if task_id >> DP_TASK_SEQUENCE_BITS == generation:
+                    del self._entries[task_id]
+
+    def pop(self, task_id: int) -> None:
+        with self._lock:
+            self._entries.pop(task_id, None)
 
 
 class TaskStatus(Enum):
@@ -102,6 +261,7 @@ class KVTask:
     # SWA GPU slot_mapping (SWA-pool token index space), bound LATE at launch —
     # the SWA counterpart to slot_mapping. None when the request has no SWA ops.
     swa_slot_mapping: Optional[np.ndarray] = None
+    mamba_slot_mapping: Optional[np.ndarray] = None
     created_ns: int = field(default_factory=time.perf_counter_ns)
     created_at: float = field(default_factory=time.monotonic)
     dp_client_id: int = 0
@@ -121,6 +281,7 @@ class KVTask:
     prefetch_has_swa_remote: bool = False
     prefetch_namespace: Optional[List[str]] = None
     prefetch_swa_aware: bool = False
+    prefetch_mamba_aware: bool = False
     cancel_requested: bool = False
     prefetch_queued: bool = False
     prefetch_dp_client_id: int = 0
@@ -142,7 +303,7 @@ class KVTask:
         self.slot_mapping = None
         self.token_mask = None
         self.callback = None
-
+        self.mamba_slot_mapping = None
 
 TASK_STATUS_TO_RESPONSE_STATUS = {
     TaskStatus.COMPLETED: KVResponseStatus.SUCCESS,
@@ -411,6 +572,7 @@ class KVTaskManager:
                         *,
                         unbound_gpu_slots: bool = False,
                         count_only: bool = False,
+                        mamba_aware: bool = False,
                         ) -> None:
         if task_id in self.tasks:
             raise ValueError(f"Task ID {task_id} already exists")
@@ -423,6 +585,7 @@ class KVTaskManager:
             temp_cache_strategy=temp_cache_strategy,
             namespace=namespace,
             swa_aware=swa_aware,
+            **({"mamba_aware": True} if mamba_aware else {}),
             unbound_gpu_slots=unbound_gpu_slots,
             count_only=count_only,
             **({"prepared_sequence": prepared_sequence} if prepared_sequence is not None else {}),
@@ -469,6 +632,7 @@ class KVTaskManager:
                         namespace: Optional[List[str]] = None,
                         prepared_remote_match: Optional[StoreMatch] = None,
                         compact_result: bool = False,
+                        mamba_aware: bool = False,
                         ) -> None:
         if task_id in self.tasks:
             raise ValueError(f"Task ID {task_id} already exists")
@@ -489,6 +653,7 @@ class KVTaskManager:
             slot_mapping=slot_mapping,
             dp_client_id=dp_client_id,
             namespace=namespace,
+            **({"mamba_aware": True} if mamba_aware else {}),
             prepared_remote_match=prepared_remote_match,
             unbound_gpu_slots=compact_result and is_fake_slot_mapping and token_mask is None,
             compact_result=compact_result)
@@ -517,6 +682,7 @@ class KVTaskManager:
                             dp_client_id: int,
                             namespace: Optional[List[str]] = None,
                             swa_aware: bool = False,
+                            mamba_aware: bool = False,
                             ) -> None:
         if task_id in self.tasks:
             raise ValueError(f"Task ID {task_id} already exists")
@@ -533,7 +699,8 @@ class KVTaskManager:
             dp_client_id=dp_client_id,
             temp_cache_strategy=temp_cache_strategy,
             namespace=namespace,
-            swa_aware=swa_aware)
+            swa_aware=swa_aware,
+            **({"mamba_aware": True} if mamba_aware else {}))
         prefetch_has_swa_remote = any(
             op.transfer_type == TransferType.REMOTE2H and getattr(op, "is_swa", False)
             for op in graph._op_map.values()
@@ -557,7 +724,7 @@ class KVTaskManager:
             ),
             prefetch_has_swa_remote=prefetch_has_swa_remote,
             prefetch_namespace=namespace,
-            prefetch_swa_aware=swa_aware)
+            prefetch_swa_aware=swa_aware, prefetch_mamba_aware=mamba_aware)
 
         key = self._gen_prefetch_key(token_ids, namespace)
         self.tasks[task_id].prefetch_key = key
@@ -630,11 +797,22 @@ class KVTaskManager:
                 completed_op.block_results is not None
                 and not all(completed_op.block_results)
             )
+            if task.task_type in (TaskType.GET, TaskType.BATCH_GET) and (
+                completed_op.failed or failed_blocks
+            ):
+                # A compute load, including PP staging from SSD, requires every
+                # selected block. Only speculative prefetch may accept a prefix.
+                task.transfer_failed = True
             # REMOTE2H policy + mooncake bitmap snapshot (CompletionOp itself;
             # do not rely on TransferOp.block_results on task.graph — engines
             # may mutate a submitted deepcopy).
             if is_remote_load:
-                if is_swa_op:
+                if task.prefetch_mamba_aware:
+                    # Both the Full prefix and its endpoint state must arrive.
+                    # The planner finalizes the mask after publishing the pair.
+                    if missing_results or failed_blocks or completed_op.failed:
+                        task.transfer_failed = True
+                elif is_swa_op:
                     # Joint prefetch: SWA partial/missing MUST NOT fail the task.
                     # Commit-time joint guard uses the bitmap with Full's mask.
                     if task.task_type == TaskType.PREFETCH:
@@ -728,7 +906,8 @@ class KVTaskManager:
             self.create_prefetch_task(task_id, pending.token_ids,
                 dp_client_id=pending.prefetch_dp_client_id,
                 namespace=pending.prefetch_namespace,
-                swa_aware=pending.prefetch_swa_aware)
+                swa_aware=pending.prefetch_swa_aware,
+                **({"mamba_aware": True} if pending.prefetch_mamba_aware else {}))
             self.tasks[task_id].created_ns = pending.created_ns
             self._process_empty_graph(task_id)
             self._launch_task(task_id)
@@ -812,6 +991,12 @@ class KVTaskManager:
         Opaque backends without ``block_results`` leave the plan-time mask
         unchanged when there is no SWA remote op.
         """
+        if getattr(task, "prefetch_mamba_aware", False):
+            # The stateful planner confirms both the Full data and the exact
+            # state slot at publication. A state-only read has no Full bitmap.
+            if task.transfer_failed or task.cancel_requested:
+                self._narrow_return_mask_to_prefix_blocks(task, 0)
+            return
         full_results = task.prefetch_full_block_results
         if full_results is not None:
             mounted_full_len = _longest_success_prefix(full_results)
@@ -956,21 +1141,49 @@ class KVTaskManager:
     def set_slot_mappings(self,
                           task_ids: List[int],
                           slot_mappings: List[np.ndarray],
-                          swa_slot_mappings: Optional[List[Optional[np.ndarray]]] = None) -> None:
+                          swa_slot_mappings: Optional[List[Optional[np.ndarray]]] = None,
+                          mamba_slot_mappings: Optional[List[Optional[np.ndarray]]] = None,
+                          pp_slot_mappings: Optional[List[Optional[Dict[int, np.ndarray]]]] = None,
+                          pp_mamba_slot_mappings: Optional[List[Optional[Dict[int, np.ndarray]]]] = None) -> None:
         if swa_slot_mappings is None:
             swa_slot_mappings = [None] * len(task_ids)
-        for task_id, slot_mapping, swa_slot_mapping in zip(task_ids, slot_mappings, swa_slot_mappings):
-            self._set_slot_mapping_impl(task_id, slot_mapping, swa_slot_mapping)
+        if mamba_slot_mappings is None:
+            mamba_slot_mappings = [None] * len(task_ids)
+        if pp_slot_mappings is None:
+            pp_slot_mappings = [None] * len(task_ids)
+        if pp_mamba_slot_mappings is None:
+            pp_mamba_slot_mappings = [None] * len(task_ids)
+        if not (len(task_ids) == len(slot_mappings) == len(swa_slot_mappings)
+                == len(mamba_slot_mappings) == len(pp_slot_mappings) == len(pp_mamba_slot_mappings)):
+            raise ValueError("Task and pool slot mapping counts must match")
+        for task_id, slot_mapping, swa_slot_mapping, mamba_slot_mapping, pp_sm, pp_msm in zip(
+            task_ids, slot_mappings, swa_slot_mappings, mamba_slot_mappings,
+            pp_slot_mappings, pp_mamba_slot_mappings, strict=True,
+        ):
+            self._set_slot_mapping_impl(
+                task_id, slot_mapping, swa_slot_mapping, mamba_slot_mapping,
+                pp_slot_mapping=pp_sm, pp_mamba_slot_mapping=pp_msm)
 
     def _set_slot_mapping_impl(self,
                                task_id: int,
                                slot_mapping: np.ndarray,
-                               swa_slot_mapping: Optional[np.ndarray] = None) -> None:
+                               swa_slot_mapping: Optional[np.ndarray] = None,
+                               mamba_slot_mapping: Optional[np.ndarray] = None,
+                               pp_slot_mapping: Optional[Dict[int, np.ndarray]] = None,
+                               pp_mamba_slot_mapping: Optional[Dict[int, np.ndarray]] = None) -> None:
         task = self.tasks[task_id]
         if task.status != TaskStatus.UNREADY:
             return
         graph_ids = self.cache_engine.slot_mapping_to_block_ids(slot_mapping,
                                                                 self.cache_config.tokens_per_block)
+        pp_graph_ids = None
+        if pp_slot_mapping is not None:
+            pp_graph_ids = {
+                int(pp_rank): self.cache_engine.slot_mapping_to_block_ids(
+                    stage_sm, self.cache_config.tokens_per_block
+                )
+                for pp_rank, stage_sm in pp_slot_mapping.items()
+            }
         # Late-bind the GPU-side SWA slots via the unified set_gpu_blocks(gpu,
         # swa_gpu) path (PR#191). SWA is page-granular, so the mapping folds by
         # the SWA-specific stride: unified_kv_triton uses SWAPoolConfig.
@@ -985,12 +1198,40 @@ class KVTaskManager:
                 swa_stride = swa_cfg.tokens_per_block
             swa_graph_ids = self.cache_engine.slot_mapping_to_block_ids(
                 swa_sm, swa_stride)
-        task.graph.set_gpu_blocks(graph_ids, swa_graph_ids)
+        mamba_sm = (mamba_slot_mapping if mamba_slot_mapping is not None
+                    else getattr(task, "mamba_slot_mapping", None))
+        pp_mamba_slots = None
+        if pp_mamba_slot_mapping is not None:
+            pp_mamba_slots = {}
+            for pp_rank, stage_msm in pp_mamba_slot_mapping.items():
+                arr = np.asarray(stage_msm)
+                if (arr.ndim != 1 or not np.issubdtype(arr.dtype, np.integer)
+                        or np.any(arr < 0)):
+                    raise ValueError(f"Invalid Mamba slot mapping for pp_rank={pp_rank}")
+                pp_mamba_slots[int(pp_rank)] = arr.astype(np.int64, copy=False)
+        if mamba_sm is not None:
+            mamba_sm = np.asarray(mamba_sm)
+            if (mamba_sm.ndim != 1 or not np.issubdtype(mamba_sm.dtype, np.integer)
+                    or np.any(mamba_sm < 0)):
+                raise ValueError("Mamba slot mapping must contain non-negative integer slot ids")
+            task.graph.set_gpu_blocks(
+                graph_ids, swa_graph_ids,
+                mamba_gpu_slots=mamba_sm.astype(np.int64, copy=False),
+                pp_gpu_blocks=pp_graph_ids,
+                pp_mamba_gpu_slots=pp_mamba_slots,
+            )
+        else:
+            task.graph.set_gpu_blocks(
+                graph_ids, swa_graph_ids, **({"pp_gpu_blocks": pp_graph_ids} if pp_graph_ids is not None else {}),
+            )
+        task.mamba_slot_mapping = mamba_sm
         task.slot_mapping = slot_mapping
         task.status = TaskStatus.READY
 
     def _gen_task_id(self) -> int:
         with self.task_id_lock:
+            if self.task_id_counter >= PP_STAGE_SEQUENCE_START:
+                raise OverflowError("FlexKV task sequence exhausted")
             old_value = self.task_id_counter
             self.task_id_counter += 1
             return old_value
@@ -1396,7 +1637,10 @@ class KVTaskEngine(KVTaskManager):
                 ]
                 self._runtime = TaskRuntime(self)
             self._runtime.start()
-        if (async_mooncake or hasattr(self, "_prefetch")) and self._runtime is None:
+        # PP peers can report new slots while the scheduler prepares another batch.
+        # One runtime owns reservations and graph completion on both paths.
+        mamba = getattr(self.cache_config, "mamba", None)
+        if (async_mooncake or hasattr(self, "_prefetch") or (mamba and mamba.enabled)) and self._runtime is None:
             from flexkv.prefetch.runtime import QueuedTransferHandle
             self.transfer_handles = [QueuedTransferHandle(h) for h in self.transfer_handles]
             self._runtime = TaskRuntime(self)
@@ -1500,7 +1744,7 @@ class KVTaskEngine(KVTaskManager):
     def prefetch_capabilities(self) -> PrefetchCapabilities:
         if not hasattr(self, "_prefetch"):
             raise RuntimeError("chunked prefetch is not enabled")
-        return PrefetchCapabilities(partial_swa_checkpoints=True)
+        return PrefetchCapabilities(partial_swa_checkpoints=True, partial_mamba_checkpoints=True)
 
     @on_runtime
     def start_prefetch(
@@ -1721,8 +1965,9 @@ class KVTaskEngine(KVTaskManager):
                     break
                 elif self.check_completed(task_id, completely=completely):
                     task = self.tasks[task_id]
+                    resp_status = convert_to_response_status(task.status)
                     response = KVResponse(
-                        status=convert_to_response_status(task.status),
+                        status=resp_status,
                         task_id=task_id,
                         return_mask=task.response_mask()
                     )
@@ -1804,6 +2049,7 @@ class KVTaskEngine(KVTaskManager):
                   prepared_prefix=None,
                   *,
                   count_only: bool = False,
+                  mamba_aware: bool = False,
                   prepared_sequence: Optional[SequenceMeta] = None) -> Tuple[int, Union[np.ndarray, int]]:
         """Match a prefix and build the load graph; return (task_id, return_mask).
 
@@ -1844,7 +2090,8 @@ class KVTaskEngine(KVTaskManager):
                                                            swa_aware=swa_aware,
                                                            prepared_prefix=prepared_prefix,
                                                            count_only=count_only,
-                                                           prepared_sequence=prepared_sequence)
+                                                           prepared_sequence=prepared_sequence,
+                                                           **({"mamba_aware": True} if mamba_aware else {}))
         # trace get match request
         self.tracer.trace_request(
             request_type="GET_MATCH",
@@ -1870,6 +2117,7 @@ class KVTaskEngine(KVTaskManager):
                   prepared_prefix=None,
                   *,
                   count_only: bool = False,
+                  mamba_aware: bool = False,
                   prepared_sequence: Optional[SequenceMeta] = None) -> Tuple[int, Union[np.ndarray, int]]:
         if token_mask is None:
             token_mask = np.ones_like(token_ids)
@@ -1896,6 +2144,7 @@ class KVTaskEngine(KVTaskManager):
                              temp_cache_strategy=temp_cache_strategy,
                              namespace=namespace,
                              swa_aware=swa_aware,
+                             **({"mamba_aware": True} if mamba_aware else {}),
                              unbound_gpu_slots=count_only and is_fake_slot_mapping,
                              count_only=count_only,
                              **({"prepared_sequence": prepared_sequence} if prepared_sequence is not None else {}))
@@ -1921,9 +2170,13 @@ class KVTaskEngine(KVTaskManager):
                   *,
                   compact_result: bool = False,
                   skip_empty: bool = False,
+                  mamba_aware: bool = False,
                   prepared_remote_match: Optional[StoreMatch] = None) -> Tuple[int, Union[np.ndarray, PutTokenRange]]:
         self._update_tasks(timeout=0)
-        if compact_result and token_mask is None:
+        if mamba_aware and token_mask is not None:
+            selected = int(np.count_nonzero(token_mask))
+            fake_slot_mapping = np.broadcast_to(np.int64(0), (selected,))
+        elif compact_result and token_mask is None:
             # This broadcast placeholder is read-only. Real GPU slots are bound at launch.
             fake_slot_mapping = np.broadcast_to(np.zeros((), dtype=token_ids.dtype), token_ids.shape)
         else:
@@ -1936,7 +2189,8 @@ class KVTaskEngine(KVTaskManager):
                                                            task_id=task_id,
                                                            namespace=namespace,
                                                            compact_result=compact_result,
-                                                           prepared_remote_match=prepared_remote_match)
+                                                           prepared_remote_match=prepared_remote_match,
+                                                           **({"mamba_aware": True} if mamba_aware else {}))
         # trace put match request
         self.tracer.trace_request(
             request_type="PUT_MATCH",
@@ -1951,6 +2205,33 @@ class KVTaskEngine(KVTaskManager):
             return -1, return_mask
         return result_task_id, return_mask
 
+    @on_runtime
+    def put_match_batch(self, requests, dp_client_id=0):
+        """Reserve every member on the cache owner before any transfer starts."""
+        allocated = []
+        results = []
+        try:
+            for request in requests:
+                task_id = request.get("task_id", -1)
+                if task_id == -1:
+                    task_id = self._gen_task_id()
+                if task_id in self.tasks or task_id in allocated:
+                    raise ValueError(f"Task ID {task_id} already exists")
+                allocated.append(task_id)
+                _, mask = self.put_match(
+                    token_ids=request["token_ids"], token_mask=request.get("token_mask"),
+                    namespace=request.get("namespace"), task_id=task_id, dp_client_id=dp_client_id,
+                    compact_result=request.get("compact_result", False),
+                    mamba_aware=request.get("mamba_aware", False),
+                )
+                graph = self.tasks[task_id].graph
+                results.append((task_id, mask, graph is not None and graph.num_ops > 0))
+        except BaseException:
+            for task_id in allocated:
+                self._cancel_task(task_id)
+            raise
+        return results
+
     def _put_match_impl(self,
                         token_ids: np.ndarray,
                         slot_mapping: np.ndarray,
@@ -1961,6 +2242,7 @@ class KVTaskEngine(KVTaskManager):
                         namespace: Optional[List[str]] = None,
                         *,
                         compact_result: bool = False,
+                        mamba_aware: bool = False,
                         prepared_remote_match: Optional[StoreMatch] = None) -> Tuple[int, Union[np.ndarray, PutTokenRange]]:
         if task_id == -1:
             task_id = self._gen_task_id()
@@ -1973,6 +2255,7 @@ class KVTaskEngine(KVTaskManager):
                              is_fake_slot_mapping=is_fake_slot_mapping,
                              namespace=namespace,
                              compact_result=compact_result,
+                             **({"mamba_aware": True} if mamba_aware else {}),
                              prepared_remote_match=prepared_remote_match)
         self._process_empty_graph(task_id)
         nvtx.pop_range()
@@ -1984,7 +2267,8 @@ class KVTaskEngine(KVTaskManager):
                        dp_client_id: int = 0,
                        task_id: int = -1,
                        namespace: Optional[List[str]] = None,
-                       swa_aware: bool = False) -> int:
+                       swa_aware: bool = False,
+                       mamba_aware: bool = False) -> int:
         """Launch a prefetch task; return its task_id.
 
         The launch call is fire-and-forget: it publishes the plan and hands the
@@ -2011,14 +2295,15 @@ class KVTaskEngine(KVTaskManager):
                 callback=None, op_callback_dict={}, dp_client_id=dp_client_id,
                 prefetch_queued=True,
                 prefetch_namespace=copy.deepcopy(namespace),
-                prefetch_swa_aware=swa_aware,
+                prefetch_swa_aware=swa_aware, prefetch_mamba_aware=mamba_aware,
                 prefetch_dp_client_id=dp_client_id)
             self._prefetch_queue.append(task_id)
             self._pump_prefetch_queue()
             return task_id
         nvtx.push_range(f"prefetch match: task_id={task_id}", color=get_nvtx_default_color())
         self.create_prefetch_task(
-            task_id, token_ids, dp_client_id=dp_client_id, namespace=namespace, swa_aware=swa_aware
+            task_id, token_ids, dp_client_id=dp_client_id, namespace=namespace,
+            swa_aware=swa_aware, **({"mamba_aware": True} if mamba_aware else {}),
         )
         self._process_empty_graph(task_id)
         nvtx.pop_range()
@@ -2113,12 +2398,22 @@ class KVTaskEngine(KVTaskManager):
                     as_batch: bool = False,
                     batch_id: int = -1,
                     layerwise_transfer: bool = False,
-                    counter_id: int = 0) -> List[int]:
+                    counter_id: int = 0,
+                    mamba_slot_mappings: Optional[List[Optional[np.ndarray]]] = None,
+                    pp_slot_mappings: Optional[List[Optional[Dict[int, np.ndarray]]]] = None,
+                    pp_mamba_slot_mappings: Optional[List[Optional[Dict[int, np.ndarray]]]] = None) -> List[int]:
         assert isinstance(slot_mappings[0], np.ndarray)
         # trace launch tasks
         self.tracer.trace_launch_tasks(task_ids, slot_mappings, as_batch)
         try:
-            self.set_slot_mappings(task_ids, slot_mappings, swa_slot_mappings)
+            self.set_slot_mappings(
+                task_ids, slot_mappings, swa_slot_mappings,
+                **({"mamba_slot_mappings": mamba_slot_mappings}
+                   if mamba_slot_mappings is not None else {}),
+                **({"pp_slot_mappings": pp_slot_mappings}
+                   if pp_slot_mappings is not None else {}),
+                **({"pp_mamba_slot_mappings": pp_mamba_slot_mappings}
+                   if pp_mamba_slot_mappings is not None else {}))
         except ValueError as exc:
             # No graph has been dispatched. This also releases reservations
             # for RPC launches, which have no separate launch reply.
@@ -2186,6 +2481,408 @@ class KVTaskEngine(KVTaskManager):
         return task_ids
 
     @on_runtime
+    def launch_pp_stage_load(
+        self,
+        parent_task_id: int,
+        pp_rank: int,
+        slot_mapping: np.ndarray,
+        mamba_slot_mapping: Optional[np.ndarray] = None,
+        layerwise_transfer: bool = False,
+        counter_id: int = 0,
+    ) -> int:
+        """Launch a stage-local restore, optionally using the shared layerwise path.
+
+        Each PP stage calls this AFTER allocating its own GPU FULL pages and KDA state slot.
+        The parent GET task's CPU/Mamba read pins stay alive until all ``pp_size`` stages
+        have completed their stage-local H2D transfers.
+        """
+        from flexkv.cache.cache_engine import TransferPlanHandle
+        from flexkv.common.pool import PoolId
+        from flexkv.common.transfer import LayerwiseTransferOp, TransferOp
+
+        parent = self.tasks.get(parent_task_id)
+        if parent is None:
+            raise ValueError(f"Parent GET task {parent_task_id} not found")
+        if parent.task_type != TaskType.GET:
+            raise ValueError(f"launch_pp_stage_load requires a GET task, got {parent.task_type}")
+        pp_size = int(self.model_config.pp_size)
+        if pp_rank < 0 or pp_rank >= pp_size:
+            raise ValueError(f"pp_rank={pp_rank} out of range for pp_size={pp_size}")
+        if parent.graph is None:
+            if getattr(parent, "_pp_stage_aborted", False):
+                raise RuntimeError(f"Parent GET task {parent_task_id} aborted")
+            raise ValueError(f"Parent GET task {parent_task_id} has already drained")
+        if layerwise_transfer:
+            if not GLOBAL_CONFIG_FROM_ENV.enable_layerwise_transfer:
+                raise ValueError("Layerwise transfer is not enabled")
+            if int(getattr(self.model_config, "nnodes", 1)) != 1:
+                raise ValueError("Layerwise PP restore requires a single node")
+            if counter_id < 0:
+                raise ValueError("Layerwise counter_id must be non-negative")
+            if any(op.transfer_type == TransferType.REMOTE2H
+                   for op in parent.graph._op_map.values()):
+                raise ValueError("Mamba layerwise remote restore is not supported")
+
+        # Validate and bind this stage before starting staging DMA or claiming
+        # its place in the parent's drain barrier. Other stages need not exist yet.
+        stage_graph = TransferOpGraph.create_empty_graph()
+        last_op_id = -1
+        mamba_config = getattr(self.cache_config, "mamba", None)
+        has_stage_mamba = not (
+            mamba_config is not None and mamba_config.has_pp_stage_layout
+            and not mamba_config.pp_stage_layer_groups(pp_rank))
+        for orig_op_id in parent.graph._gpu_transfer_op_id:
+            orig_op = parent.graph._op_map[orig_op_id]
+            if orig_op.transfer_type != TransferType.H2D:
+                continue
+            if orig_op.pool_id == PoolId.MAMBA and not has_stage_mamba:
+                continue
+            cloned = TransferOp(
+                graph_id=stage_graph.graph_id,
+                transfer_type=orig_op.transfer_type,
+                src_block_ids=orig_op.src_block_ids.copy(),
+                dst_block_ids=orig_op.dst_block_ids.copy(),
+                dp_client_id=orig_op.dp_client_id,
+                pool_id=orig_op.pool_id,
+                gpu_bind_offset=orig_op.gpu_bind_offset,
+                target_pp_rank=int(pp_rank),
+            )
+            stage_graph.add_transfer_op(cloned)
+            last_op_id = cloned.op_id
+        graph_ids = self.cache_engine.slot_mapping_to_block_ids(
+            np.asarray(slot_mapping), self.cache_config.tokens_per_block)
+        mamba_slots = None
+        if mamba_slot_mapping is not None and has_stage_mamba:
+            mamba_slots = np.asarray(mamba_slot_mapping)
+            if (mamba_slots.dtype != np.int64 or mamba_slots.ndim != 1
+                    or np.any(mamba_slots < 0)):
+                raise ValueError(f"Invalid Mamba slot mapping for pp_rank={pp_rank}")
+        stage_graph.set_gpu_blocks(graph_ids, mamba_gpu_slots=mamba_slots)
+        if layerwise_transfer:
+            if stage_graph.num_ops:
+                stage_graph, last_op_id, _ = merge_to_batch_graph(
+                    parent_task_id, [stage_graph], [last_op_id], {},
+                    layerwise_transfer=True, counter_id=counter_id)
+            else:
+                empty = np.empty(0, dtype=np.int64)
+                ready = LayerwiseTransferOp(
+                    graph_id=stage_graph.graph_id,
+                    src_block_ids_h2d=empty, dst_block_ids_h2d=empty,
+                    dp_client_id=next((op.dp_client_id for op in
+                                       parent.graph._op_map.values()), 0),
+                    target_pp_rank=int(pp_rank), counter_id=counter_id)
+                stage_graph.add_transfer_op(ready)
+                last_op_id = ready.op_id
+
+        def _next_pp_internal_task_id() -> int:
+            seq = getattr(self, "_pp_internal_task_sequence", PP_STAGE_SEQUENCE_START)
+            if seq >= 1 << DP_TASK_SEQUENCE_BITS:
+                raise OverflowError("FlexKV PP child task sequence exhausted")
+            self._pp_internal_task_sequence = seq + 1
+            return ((parent_task_id >> DP_TASK_SEQUENCE_BITS) << DP_TASK_SEQUENCE_BITS) | seq
+
+        def submit_stage_graphs(graphs):
+            for index, handle in enumerate(self.transfer_handles):
+                try:
+                    handle.submit_batch(graphs)
+                except (KVLaunchPreDispatchError, Full) as exc:
+                    if index:
+                        raise RuntimeError("another transfer handle accepted this PP graph") from exc
+                    raise KVLaunchPreDispatchError(str(exc)) from exc
+
+        def _maybe_finalize_parent():
+            self._finish_pp_parent(parent)
+
+        remaining = getattr(parent, "_pp_stage_remaining", None)
+        if remaining is None:
+            remaining = set(range(pp_size))
+            parent._pp_stage_remaining = remaining
+            parent._pp_stage_launched = set()
+            self._forget_unlaunched_task(parent_task_id)
+            if parent.status != TaskStatus.CANCELLED:
+                parent.status = TaskStatus.RUNNING
+        if getattr(parent, "_pp_stage_aborted", False) or parent.status == TaskStatus.CANCELLED:
+            remaining.discard(pp_rank)
+            _maybe_finalize_parent()
+            reason = getattr(parent, "_pp_stage_abort_reason", "cancelled")
+            raise RuntimeError(f"Parent GET task {parent_task_id} aborted: {reason}")
+        if pp_rank in parent._pp_stage_launched:
+            raise ValueError(f"pp_rank={pp_rank} already launched for task {parent_task_id}")
+        parent._pp_stage_launched.add(pp_rank)
+
+        # If the parent GET plan pulls from L3 (REMOTE2H / DISK2H), execute those
+        # staging reads once on the shared host CPU pool before dispatching any
+        # per-stage H2D graph.
+        staging_ops = [
+            op for op in parent.graph._op_map.values()
+            if op.transfer_type in (TransferType.REMOTE2H, TransferType.DISK2H)
+        ]
+        if staging_ops and getattr(parent, "_pp_staging_state", None) is None:
+            parent._pp_staging_state = "running"
+            parent._pp_waiting_stage_loads = []
+            staging_graph = TransferOpGraph.create_empty_graph()
+            staging_op_callbacks: Dict[int, Callable] = {}
+            last_staging_op_id = -1
+            staging_ids = {}
+            for orig_op in staging_ops:
+                cloned_staging = TransferOp(
+                    graph_id=staging_graph.graph_id,
+                    transfer_type=orig_op.transfer_type,
+                    src_block_ids=orig_op.src_block_ids.copy(),
+                    dst_block_ids=orig_op.dst_block_ids.copy(),
+                    dp_client_id=orig_op.dp_client_id,
+                    pool_id=orig_op.pool_id,
+                    mooncake_store_block_hashes=(
+                        orig_op.mooncake_store_block_hashes.copy()
+                        if orig_op.mooncake_store_block_hashes is not None else None
+                    ),
+                    mooncake_store_swa_block_hashes=(
+                        list(orig_op.mooncake_store_swa_block_hashes)
+                        if orig_op.mooncake_store_swa_block_hashes is not None else None
+                    ),
+                )
+                staging_graph.add_transfer_op(cloned_staging)
+                if orig_op.op_id in parent.op_callback_dict:
+                    staging_op_callbacks[cloned_staging.op_id] = parent.op_callback_dict[orig_op.op_id]
+                last_staging_op_id = cloned_staging.op_id
+                staging_ids[orig_op.op_id] = cloned_staging.op_id
+            for op in staging_ops:
+                for predecessor in op.predecessors:
+                    if predecessor not in staging_ids:
+                        raise ValueError("PP staging read depends on an unsupported operation")
+                    staging_graph.add_dependency(staging_ids[op.op_id], staging_ids[predecessor])
+
+            staging_task_id = _next_pp_internal_task_id()
+
+            def _on_staging_abort() -> None:
+                if getattr(parent, "_pp_staging_state", None) != "running":
+                    return
+                parent._pp_staging_state = "failed"
+                parent._pp_stage_aborted = True
+                parent._pp_stage_failed = True
+                if not getattr(parent, "_pp_stage_abort_reason", None):
+                    parent._pp_stage_abort_reason = "L3 staging transfer failed"
+                staging_task.request_returned = True
+                waiting = list(getattr(parent, "_pp_waiting_stage_loads", []))
+                parent._pp_waiting_stage_loads = []
+                for pending_child, pending_graph, pending_done in waiting:
+                    self.graph_to_task.pop(pending_graph.graph_id, None)
+                    pending_child.status = TaskStatus.FAILED
+                    pending_child.transfer_failed = True
+                    pending_done()
+                _maybe_finalize_parent()
+
+            def _on_staging_done() -> None:
+                if getattr(parent, "_pp_staging_state", None) != "running":
+                    return
+                if (staging_task.transfer_failed
+                        or staging_task.cancel_requested
+                        or getattr(parent, "_pp_stage_aborted", False)):
+                    _on_staging_abort()
+                    return
+                parent._pp_staging_state = "done"
+                staging_task.request_returned = True
+                waiting = list(getattr(parent, "_pp_waiting_stage_loads", []))
+                parent._pp_waiting_stage_loads = []
+                graphs_to_submit = [g for _, g, _ in waiting]
+                if graphs_to_submit:
+                    try:
+                        submit_stage_graphs(graphs_to_submit)
+                    except Exception as exc:
+                        flexkv_logger.error(
+                            f"[FlexKV-PP-Load] parent_task={parent_task_id} H2D submit_batch failed: {exc}",
+                            exc_info=True,
+                        )
+                        parent._pp_staging_state = "failed"
+                        parent._pp_stage_aborted = True
+                        parent._pp_stage_failed = True
+                        if not getattr(parent, "_pp_stage_abort_reason", None):
+                            parent._pp_stage_abort_reason = f"H2D submit failed: {exc}"
+                        for pending_child, pending_graph, pending_done in waiting:
+                            if not isinstance(exc, KVLaunchPreDispatchError):
+                                # A failed submit ACK does not prove that DMA
+                                # was never issued. Keep the drain barrier.
+                                pending_child.cancel_requested = True
+                                pending_child.transfer_failed = True
+                                continue
+                            self.graph_to_task.pop(pending_graph.graph_id, None)
+                            pending_child.status = TaskStatus.FAILED
+                            pending_child.transfer_failed = True
+                            pending_done()
+                _maybe_finalize_parent()
+
+            staging_task = KVTask(
+                task_id=staging_task_id,
+                dp_client_id=parent.dp_client_id,
+                task_type=TaskType.GET,
+                task_end_op_id=last_staging_op_id,
+                task_end_op_finished=False,
+                status=TaskStatus.RUNNING,
+                token_ids=parent.token_ids,
+                slot_mapping=parent.slot_mapping,
+                token_mask=parent.token_mask,
+                graph=staging_graph,
+                return_mask=parent.return_mask,
+                callback=TransferPlanHandle(_on_staging_done, _on_staging_abort),
+                op_callback_dict=staging_op_callbacks,
+            )
+            self.tasks[staging_task_id] = staging_task
+            self._register_graph_mapping(staging_graph.graph_id, staging_task_id)
+            flexkv_logger.info(
+                f"[FlexKV-PP-Load] parent_task={parent_task_id} launched L3 staging_task={staging_task_id} "
+                f"ops={staging_graph.num_ops}"
+            )
+            try:
+                submit_stage_graphs([staging_graph])
+            except Exception as exc:
+                if not isinstance(exc, KVLaunchPreDispatchError):
+                    staging_task.cancel_requested = True
+                    parent._pp_stage_aborted = parent._pp_stage_failed = True
+                    parent._pp_stage_abort_reason = f"Staging launch is unconfirmed: {exc}"
+                    remaining.discard(pp_rank)
+                    raise
+                self.graph_to_task.pop(staging_graph.graph_id, None)
+                self.tasks.pop(staging_task_id, None)
+                staging_task.status = TaskStatus.FAILED
+                staging_task.transfer_failed = True
+                staging_task.request_returned = True
+                if not getattr(parent, "_pp_stage_abort_reason", None):
+                    parent._pp_stage_abort_reason = f"L3 staging submit failed: {exc}"
+                _on_staging_abort()
+                remaining.discard(pp_rank)
+                _maybe_finalize_parent()
+                raise
+
+        child_task_id = _next_pp_internal_task_id()
+        if not hasattr(parent, "_pp_stage_inflight"):
+            parent._pp_stage_inflight = set()
+        parent._pp_stage_inflight.add(pp_rank)
+
+        def _on_stage_abort() -> None:
+            parent._pp_stage_inflight.discard(pp_rank)
+            parent._pp_stage_aborted = True
+            parent._pp_stage_failed = True
+            if not getattr(parent, "_pp_stage_abort_reason", None):
+                parent._pp_stage_abort_reason = f"pp_rank={pp_rank} H2D failed"
+            rem = getattr(parent, "_pp_stage_remaining", None)
+            if rem is not None:
+                rem.discard(pp_rank)
+                _maybe_finalize_parent()
+
+        def _on_stage_done() -> None:
+            parent._pp_stage_inflight.discard(pp_rank)
+            if child_task.transfer_failed or child_task.cancel_requested:
+                _on_stage_abort()
+                return
+            rem = getattr(parent, "_pp_stage_remaining", None)
+            if rem is not None:
+                rem.discard(pp_rank)
+                _maybe_finalize_parent()
+
+        child_task = KVTask(
+            task_id=child_task_id,
+            dp_client_id=parent.dp_client_id,
+            task_type=TaskType.GET,
+            task_end_op_id=last_op_id,
+            task_end_op_finished=False,
+            status=TaskStatus.RUNNING,
+            token_ids=parent.token_ids,
+            slot_mapping=np.asarray(slot_mapping),
+            token_mask=parent.token_mask,
+            graph=stage_graph,
+            return_mask=parent.return_mask,
+            callback=TransferPlanHandle(_on_stage_done, _on_stage_abort),
+            op_callback_dict={},
+            mamba_slot_mapping=mamba_slots,
+        )
+        self.tasks[child_task_id] = child_task
+        self._register_graph_mapping(stage_graph.graph_id, child_task_id)
+
+        flexkv_logger.info(
+            f"[FlexKV-PP-Load] parent_task={parent_task_id} pp_rank={pp_rank} -> "
+            f"stage_task={child_task_id} mamba_slot={mamba_slots.tolist() if mamba_slots is not None else None} "
+            f"full_slots[:4]={np.asarray(slot_mapping)[:4].tolist()} "
+            f"staging_state={getattr(parent, '_pp_staging_state', 'none')}"
+        )
+        if stage_graph.num_ops == 0:
+            child_task.status = TaskStatus.COMPLETED
+            _on_stage_done()
+        elif getattr(parent, "_pp_staging_state", "done") == "running":
+            parent._pp_waiting_stage_loads.append((child_task, stage_graph, _on_stage_done))
+        elif getattr(parent, "_pp_staging_state", "done") == "failed":
+            self.graph_to_task.pop(stage_graph.graph_id, None)
+            child_task.status = TaskStatus.FAILED
+            child_task.transfer_failed = True
+            _on_stage_done()
+        else:
+            try:
+                submit_stage_graphs([stage_graph])
+            except Exception as exc:
+                if not isinstance(exc, KVLaunchPreDispatchError):
+                    child_task.cancel_requested = True
+                    parent._pp_stage_aborted = parent._pp_stage_failed = True
+                    parent._pp_stage_abort_reason = f"Stage launch is unconfirmed: {exc}"
+                    raise
+                self.graph_to_task.pop(stage_graph.graph_id, None)
+                child_task.status = TaskStatus.FAILED
+                child_task.transfer_failed = True
+                if not getattr(parent, "_pp_stage_abort_reason", None):
+                    parent._pp_stage_abort_reason = f"pp_rank={pp_rank} H2D submit failed: {exc}"
+                _on_stage_abort()
+                raise
+        return child_task_id
+
+    @on_runtime
+    def cancel_pp_stage_load(
+        self,
+        parent_task_id: int,
+        pp_rank: int,
+        reason: Optional[str] = None,
+    ) -> None:
+        """Record a PP stage's cancellation/failure and release parent CPU pins once all stages settle."""
+        parent = self.tasks.get(parent_task_id)
+        if parent is None:
+            return
+        pp_size = int(self.model_config.pp_size)
+        if not 0 <= pp_rank < pp_size:
+            raise ValueError(f"pp_rank={pp_rank} out of range for pp_size={pp_size}")
+        remaining = getattr(parent, "_pp_stage_remaining", None)
+        if remaining is None:
+            remaining = set(range(pp_size))
+            parent._pp_stage_remaining = remaining
+            parent._pp_stage_launched = set()
+        parent._pp_stage_aborted = True
+        if not getattr(parent, "_pp_stage_abort_reason", None):
+            parent._pp_stage_abort_reason = reason or f"pp_rank={pp_rank} cancelled"
+        remaining.discard(int(pp_rank))
+        self._finish_pp_parent(parent)
+
+    def _finish_pp_parent(self, parent):
+        """Release shared read pins only after all stages and staging DMA settle."""
+        if (parent.is_completed() or parent._pp_stage_remaining
+                or getattr(parent, "_pp_stage_inflight", set())
+                or getattr(parent, "_pp_staging_state", None) == "running"):
+            return
+        aborted = getattr(parent, "_pp_stage_aborted", False) or parent.cancel_requested
+        failed = getattr(parent, "_pp_stage_failed", False)
+        callback = parent.callback
+        if callback is not None:
+            # GET plans can reserve a fresh L3 -> host insertion.
+            if (aborted or failed) and callable(getattr(callback, "abort", None)):
+                callback.abort()
+            else:
+                invoke_op_callback(callback)
+        parent.status = TaskStatus.FAILED if failed else TaskStatus.CANCELLED if aborted else TaskStatus.COMPLETED
+        parent.task_end_op_finished = True
+        parent.request_returned = True
+        self._forget_unlaunched_task(parent.task_id)
+        if parent.graph is not None:
+            self.graph_to_task.pop(parent.graph.graph_id, None)
+        parent.shed_heavy_resources()
+        if hasattr(self, "_terminal_tasks"):
+            self._terminal_tasks[parent.task_id] = time.monotonic()
+
+    @on_runtime
     def cancel_tasks(self, task_ids: Union[int, List[int]]) -> None:
         if isinstance(task_ids, int):
             task_ids = [task_ids]
@@ -2197,9 +2894,14 @@ class KVTaskEngine(KVTaskManager):
         """Abort unlaunched tasks owned by the departing DP client registration."""
         cancelled = 0
         for task_id, task in list(self.tasks.items()):
-            if (task.dp_client_id == dp_client_id
-                    and task_id >> DP_TASK_SEQUENCE_BITS == client_generation
-                    and task.status in (TaskStatus.UNREADY, TaskStatus.READY)):
+            if task.dp_client_id != dp_client_id or task_id >> DP_TASK_SEQUENCE_BITS != client_generation:
+                continue
+            if hasattr(task, "_pp_stage_remaining") and not task.is_completed():
+                # The departed client cannot report its missing stages. Submitted
+                # children retain their read pins until their own completions.
+                for rank in tuple(task._pp_stage_remaining):
+                    self.cancel_pp_stage_load(task_id, rank, "DP client disconnected")
+            elif task.status in (TaskStatus.UNREADY, TaskStatus.READY):
                 self._cancel_task(task_id)
                 cancelled += 1
         return cancelled

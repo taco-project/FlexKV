@@ -36,8 +36,10 @@ import socket
 import struct
 import time
 from collections import OrderedDict
+from concurrent.futures import Future
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, fields, replace
+from itertools import count
 from threading import Lock, Thread
 from types import MappingProxyType
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -59,6 +61,7 @@ from flexkv.common.block import as_immutable_int64_tokens
 from flexkv.common.config import (
     GLOBAL_CONFIG_FROM_ENV,
     LayerGroupSpec,
+    configure_mamba_pool,
     recompute_cache_block_counts,
     uses_server_client_mode,
 )
@@ -71,6 +74,7 @@ from flexkv.integration.sglang.direct_l3_publisher import (
     load_mooncake_store_config_and_settings,
     pack_dsv4_indexer_full_pages as _pack_dsv4_indexer_full_pages,
 )
+from flexkv.prefetch.types import PrefetchTicketAdmission
 from flexkv.prefetch.queued import QueuedPrefetchResult
 from flexkv.prefetch.recs import RECSPrefetchAdvisor, RECSPrefetchCandidate
 from flexkv.prefetch.queued import QueuedPrefetchState
@@ -78,6 +82,7 @@ from flexkv.prefetch.queued import QueuedPrefetchState
 logger = logging.getLogger(__name__)
 
 _SGLANG_REQ_ID_UNSET = object()
+_PP_REPLY_SEQUENCE = count(1)
 _EMPTY_RECS_DELTA = MappingProxyType({})
 _UNAVAILABLE_QUEUED_PREFETCH = QueuedPrefetchState(
     ("unavailable", 0), 0, frozenset(), MappingProxyType({}), circuit_open=True
@@ -174,6 +179,60 @@ class _CacheOpContext:
     sglang_req_id: Optional[str]
     start_ns: int
     task_id: int = -1
+
+
+@dataclass
+class _PendingRetrieve:
+    """One non-layerwise restore that has been launched but not waited on.
+
+    The synchronous path (`retrieve_kv`) makes the scheduler thread block in
+    ``kv_manager.wait`` for the whole H2D, serialised in front of the forward
+    that needs the data. That is exactly the blocking handoff the layerwise
+    path exists to avoid, and it is why turning layerwise off costs more than
+    the copy itself.
+
+    Deferring only the wait, not the launch, is enough to overlap it: the
+    scheduler assembles batch N+1 while batch N is still in forward, so a wait
+    issued at the batch seal finds the copy already finished. Data safety does
+    not depend on the timing -- the destination slots are owned by the restore
+    lease from launch until commit, and nothing reads them before the forward.
+    """
+
+    rid: str
+    task_id: int
+    context: _CacheOpContext
+    start_ns: int
+    slots: int
+    swa_slots: int
+    transfer_mode: str
+    mapping_source: Optional[torch.Tensor] = None
+    slot_mapping: Optional[torch.Tensor] = None
+    swa_slot_mapping: Optional[torch.Tensor] = None
+    mamba_slot_mapping: Optional[np.ndarray] = None
+    launch_confirmed: bool = False
+    drain_status: Optional[str] = None
+
+
+@dataclass
+class _StoreAdmission:
+    """Owned CPU snapshots retained through reservation, launch, and reset."""
+
+    stores: List[dict]
+    prepared: list
+    contexts: List[_CacheOpContext]
+    positions: list
+    requests: list
+    future: Optional[Future] = None
+    matches: Optional[list] = None
+    starts: Optional[list] = None
+    asynchronous: bool = False
+    launch_started: bool = False
+    resetting: bool = False
+    result: Optional[List[int]] = None
+    error: str = ""
+    local_error: str = ""
+    retain_slots: bool = False
+    reset: bool = False
 
 
 @dataclass
@@ -296,7 +355,7 @@ class _AdmissionPrefixWindow:
             extras = []
         queries = [query, *(spec for _, spec in extras)]
         hits = self.connector._observe_cpu_prefix_batch(queries)["hits"]
-        for (candidate, spec), hit in zip(extras, hits[1:]):
+        for (candidate, spec), hit in zip(extras, hits[1:], strict=False):
             self.hints[candidate] = None
             if hit is not None and hit > 0:
                 tokens, begin, end, namespace = spec[:4]
@@ -347,6 +406,13 @@ class FlexKVConnector:
     )
 
     @property
+    def has_mamba(self) -> bool:
+        mamba_cfg = getattr(getattr(self, "cache_config", None), "mamba", None)
+        return bool(getattr(self, "_mamba_state_groups", ())) or bool(
+            mamba_cfg is not None and mamba_cfg.enabled
+        )
+
+    @property
     def supports_cache_namespace(self) -> bool:
         """All enabled lookup/store/prefetch paths accept ``namespace``.
 
@@ -372,8 +438,18 @@ class FlexKVConnector:
         attn_tp_group: Any = None,
         attn_cp_group: Any = None,
         draft_kv_pools: Tuple[Any, ...] = (),
+        state_groups: Optional[List[Dict[str, Any]]] = None,
+        attention_layer_ids: Optional[List[int]] = None,
     ) -> None:
         self.page_size = int(page_size)
+        self._mamba_state_groups = list(state_groups or ())
+        self._attention_layer_ids = attention_layer_ids
+        self._mamba_registration = {}
+        self._pending_retrieves = []
+        self._prefetch_admissions = {}
+        self._admission_observation = True
+        self._layerwise_load_tasks = {}
+        self._layerwise_load_status = {}
 
         # 1. Resolve FlexKV config from env + sglang server args.
         self.flexkv_config = FlexKVConfig.from_env()
@@ -389,10 +465,13 @@ class FlexKVConnector:
         self.model_config = self.flexkv_config.model_config
         self.cache_config = self.flexkv_config.cache_config
         self.enable_layerwise = bool(int(os.environ.get("FLEXKV_ENABLE_LAYERWISE_TRANSFER", "0")))
+        self.defer_retrieve_wait = (not self.enable_layerwise and
+                                    os.getenv("FLEXKV_RESTORE_DEFER_WAIT", "0") == "1")
         self._server_client_mode = uses_server_client_mode(self.model_config)
         if (
             self._server_client_mode
             and self.enable_layerwise
+            and attention_layer_ids is None
             and os.getenv("FLEXKV_BATCH_LAYERWISE_RESTORE", "1") == "1"
         ):
             raise ValueError(self._deferred_restore_mode_error)
@@ -488,7 +567,8 @@ class FlexKVConnector:
                 kvcache, self.rank_info, self.cache_config, self.page_size
             )
         self._resolve_dsv4_swa_geometry()
-        kv_caches, indexer_group = self._resolve_kv_buffers(kvcache)
+        attention_pool = getattr(kvcache, "full_kv_pool", kvcache) if attention_layer_ids is not None else kvcache
+        kv_caches, indexer_group = self._resolve_kv_buffers(attention_pool)
 
         if self._draft_kv_pools:
             if self.model_config.pp_size != 1 or self.model_config.kv_dim != 1:
@@ -558,6 +638,8 @@ class FlexKVConnector:
 
         # Heterogeneous groups change the bytes represented by one logical
         # FlexKV block. Recompute CPU/SSD capacities before KVManager starts.
+        if attention_layer_ids is not None:
+            self._configure_mamba_registration(kv_caches, indexer_group)
         self._apply_layer_groups_for_cache_sizing(kv_caches, indexer_group)
         self._label = f"[model_config={self.model_config}, rank_info={self.rank_info}]"
 
@@ -601,6 +683,9 @@ class FlexKVConnector:
             except BaseException:
                 self._decode_l3_store_owner = None
                 raise
+
+        if self._uses_pp_stage_mapping():
+            self._init_pp_stage_control()
 
         # 7. Per-rank TP client registers this rank's GPU buffers.
         self.tp_client = KVTPClient(
@@ -675,7 +760,8 @@ class FlexKVConnector:
         self.l2_features = self._l2_features
         self._async_store_ledger = None
         self._batch_mapping_snapshots = (
-            self._l2_features["FLEXKV_BATCH_MAPPING_SNAPSHOT"]
+            not self.has_mamba
+            and self._l2_features["FLEXKV_BATCH_MAPPING_SNAPSHOT"]
             and self.enable_layerwise
             and self._sync_ctx.pp_size == 1
         )
@@ -1142,6 +1228,7 @@ class FlexKVConnector:
                     swa_aware=self._swa_kv_pool is not None,
                     namespace=namespace,
                     count_only=count_only,
+                    **({"mamba_aware": True} if self.has_mamba else {}),
                     **({"prepared_prefix": prepared} if prepared is not None else {}),
                 )
             except Exception as exc:  # noqa: BLE001
@@ -1158,7 +1245,17 @@ class FlexKVConnector:
                     else (int(_l2_mask_count(matched_mask)) if matched_mask is not None else 0)
                 )
 
-        if self._sync_ctx.needs_sync:
+        if self._uses_pp_stage_mapping():
+            mask = self._as_numpy_mask(token_mask)
+            device_prefix = len(mask) - int(np.count_nonzero(mask))
+            payload = self._sync_ctx.scatter(
+                {"task_id": fkv_task_id, "hit": hit_length, "prefix": device_prefix},
+                channel=FlexKVScatterChannel.LOOKUP,
+            )
+            if device_prefix != payload["prefix"]:
+                raise RuntimeError(f"PP stage prefix differs from lookup owner for rid={rid}")
+            fkv_task_id, hit_length = payload["task_id"], payload["hit"]
+        elif self._sync_ctx.needs_sync:
             local_lookup = getattr(self._sync_ctx, "local_lookup", None)
             if local_lookup is not None:
                 from flexkv.integration.sglang.local_lookup import LocalLookupFallbackError
@@ -1299,6 +1396,14 @@ class FlexKVConnector:
         self, local_length: int, swa_branch: Optional[int], full_length: int, *, rid: str
     ) -> tuple[int, Optional[int], int]:
         """Vote on the usable prefix and its SWA repair boundary together."""
+        if self._uses_pp_stage_mapping():
+            if not self._sync_ctx.needs_sync_without_pp:
+                return local_length, swa_branch, full_length
+            lows, highs = self._sync_ctx.all_reduce_minmax_values(
+                (local_length, swa_branch or 0, full_length), skip_pp=True)
+            if lows[0] != highs[0]:
+                return self._common_device_prefix_length(local_length, lows[0], highs[0], rid), None, 0
+            return local_length, lows[1] if lows[1] == highs[1] > local_length else None, lows[2]
         if not self._sync_ctx.needs_sync:
             return local_length, swa_branch, full_length
         (min_l1, min_branch, min_full), (max_l1, max_branch, _) = self._sync_ctx.all_reduce_minmax_values(
@@ -1321,6 +1426,9 @@ class FlexKVConnector:
 
     def sync_load_ready(self, local_ready: bool) -> bool:
         """Agree on GPU allocation before any rank enters a restore launch."""
+        if self._uses_pp_stage_mapping():
+            return (bool(self._sync_ctx.all_reduce_min(int(local_ready), skip_pp=True))
+                    if self._sync_ctx.needs_sync_without_pp else bool(local_ready))
         if self._sync_ctx.needs_sync:
             return bool(self._sync_ctx.all_reduce_min(int(local_ready)))
         return bool(local_ready)
@@ -1338,6 +1446,7 @@ class FlexKVConnector:
         Remote cancellation is best-effort so abort/cleanup paths never fail
         with a secondary IPC exception; unlaunched tasks expire via server TTL.
         """
+        self._assert_retrieve_release_safe(rid)
         prepared = getattr(self, "_prepared_layerwise_loads", {}).get(rid)
         if prepared is not None:
             if getattr(self, "_layerwise_batch_launch_error", None):
@@ -1376,7 +1485,10 @@ class FlexKVConnector:
                                reason="prepared_layerwise_cancel")
         fkv_task_id = self._pending_lookups.pop(rid, -1)
         context = getattr(self, "_pending_lookup_contexts", {}).pop(rid, None)
-        if fkv_task_id >= 0 and self._sync_ctx.is_sync_leader and self.kv_manager is not None:
+        if fkv_task_id >= 0 and self._uses_pp_stage_mapping():
+            if self._sync_ctx.is_pp_stage_leader:
+                self._cancel_pp_stage_load(fkv_task_id, reason=f"release_pending:{rid}")
+        elif fkv_task_id >= 0 and self._sync_ctx.is_sync_leader and self.kv_manager is not None:
             try:
                 self._cancel_unlaunched_task(fkv_task_id)
             except Exception as exc:  # noqa: BLE001
@@ -1395,10 +1507,284 @@ class FlexKVConnector:
                 reason="lookup_released",
             )
 
+    def retrieve_kv_launch(self, rid: str, slot_mapping: torch.Tensor,
+                           state_slot: Optional[int] = None) -> bool:
+        """Submit the H2D without waiting for it when the deferral is on.
+
+        Returns whether a completion is outstanding for this rid. With
+        ``defer_retrieve_wait`` set the completion is held in
+        ``_pending_retrieves`` and collected at the batch seal instead, so the
+        copy runs underneath the forward that is already in flight rather than
+        in front of the scheduler.
+        """
+        if not self.defer_retrieve_wait:
+            return self.retrieve_kv(rid, slot_mapping, state_slot=state_slot) > 0
+        entry = self._post_retrieve(rid, slot_mapping, state_slot)
+        return entry is not None
+
+    def _assert_retrieve_release_safe(self, rid: Optional[str] = None) -> None:
+        if getattr(self, "_retrieve_launch_error", None):
+            raise RuntimeError("Non-layerwise restore has unknown launch status")
+        if rid is not None and any(
+            entry.rid == rid for entry in getattr(self, "_pending_retrieves", ())
+        ):
+            raise RuntimeError("Non-layerwise restore has not been completely drained")
+
+    def _post_retrieve(
+        self, rid: str, slot_mapping: torch.Tensor, state_slot: Optional[int] = None
+    ) -> Optional[_PendingRetrieve]:
+        """Retain destinations before issuing a confirmed, unmerged launch."""
+        self._assert_retrieve_release_safe(rid)
+        fkv_task_id = self._pending_lookups.get(rid, -1)
+        if fkv_task_id < 0:
+            return None
+        self._release_prefetch_result(rid)
+        entry = _PendingRetrieve(
+            rid=rid, task_id=fkv_task_id,
+            context=self._pop_context("_pending_lookup_contexts", rid, "load", fkv_task_id),
+            start_ns=time.perf_counter_ns(), slots=int(slot_mapping.numel()),
+            swa_slots=0, transfer_mode="no-layerwise", mapping_source=slot_mapping,
+        )
+        self._pending_retrieves.append(entry)
+        self._pending_lookups.pop(rid)
+        self._retrieve_launch_error = "Non-layerwise restore launch is unresolved"
+        sync = self._sync_ctx
+        error = None
+        try:
+            entry.mamba_slot_mapping = self._mamba_slot_mapping(state_slot, required=True)
+            entry.slot_mapping, entry.swa_slot_mapping = self._restore_slot_mappings(slot_mapping)
+            entry.slots = int(entry.slot_mapping.numel())
+            entry.swa_slots = (0 if entry.swa_slot_mapping is None
+                               else int(entry.swa_slot_mapping.numel()))
+        except Exception as exc:  # noqa: BLE001
+            error = str(exc)
+        ready = int(error is None)
+        if getattr(sync, "needs_sync_without_pp", sync.needs_sync):
+            ready = sync.all_reduce_min(ready, skip_pp=True)
+        if not ready:
+            raise RuntimeError(error or "Another rank rejected non-layerwise restore mappings")
+        if self.has_mamba and getattr(sync, "needs_sync_without_pp", sync.needs_sync):
+            agreed_slot = sync.all_reduce_min(int(entry.mamba_slot_mapping[0]), skip_pp=True)
+            if not sync.all_reduce_min(int(agreed_slot == int(entry.mamba_slot_mapping[0])), skip_pp=True):
+                raise RuntimeError("Mamba restore state_slot differs across TP ranks")
+        result = {"rid": rid, "task_id": fkv_task_id, "slots": entry.slots,
+                  "swa_slots": entry.swa_slots, "task_ids": [], "error": None}
+        try:
+            if self._uses_pp_stage_mapping():
+                if sync.is_pp_stage_leader:
+                    stage_tid = self._launch_pp_stage_load(
+                        fkv_task_id, entry.slot_mapping, entry.mamba_slot_mapping
+                    )
+                    result["task_ids"] = [stage_tid]
+            else:
+                if sync.should_send_slot_mapping_to_remote:
+                    self._send_slot_mapping_to_remote(
+                        fkv_task_id, entry.slot_mapping, entry.swa_slot_mapping
+                    )
+                if sync.is_sync_leader:
+                    if self.kv_manager is None:
+                        raise RuntimeError("Non-layerwise restore has no launch owner")
+                    result["task_ids"] = self.kv_manager.launch(
+                        task_ids=[fkv_task_id], slot_mappings=[entry.slot_mapping],
+                        swa_slot_mappings=[entry.swa_slot_mapping], as_batch=False,
+                        layerwise_transfer=False, wait_for_dispatch=True,
+                        **({"mamba_slot_mappings": [entry.mamba_slot_mapping]} if self.has_mamba else {}),
+                    )
+        except Exception as exc:  # noqa: BLE001
+            error = result["error"] = str(exc)
+        if self._uses_pp_stage_mapping():
+            if getattr(sync, "needs_sync_without_pp", sync.needs_sync):
+                result = sync.scatter(result, channel=FlexKVScatterChannel.RESET, blocking=False, skip_pp=True)
+            ack = result.get("task_ids")
+            valid = (error is None and not result.get("error")
+                     and result.get("rid") == rid and result.get("task_id") == fkv_task_id
+                     and result.get("slots") == entry.slots
+                     and isinstance(ack, list) and len(ack) == 1
+                     and type(ack[0]) is int and ack[0] >= 0)
+            if valid:
+                entry.stage_task_id = ack[0]
+        else:
+            if sync.needs_sync:
+                result = sync.scatter(result, channel=FlexKVScatterChannel.RESET, blocking=False)
+            ack = result.get("task_ids")
+            valid = (error is None and not result.get("error")
+                     and result.get("rid") == rid and result.get("task_id") == fkv_task_id
+                     and result.get("slots") == entry.slots
+                     and result.get("swa_slots") == entry.swa_slots
+                     and isinstance(ack, list) and len(ack) == 1
+                     and type(ack[0]) is int and ack[0] == fkv_task_id)
+        acknowledged = int(valid)
+        if getattr(sync, "needs_sync_without_pp", sync.needs_sync):
+            acknowledged = sync.all_reduce_min(acknowledged, skip_pp=True)
+        if not acknowledged:
+            self._retrieve_launch_error = error or result.get("error") or "Invalid non-layerwise launch ACK"
+            raise RuntimeError(self._retrieve_launch_error)
+        entry.launch_confirmed = True
+        self._retrieve_launch_error = None
+        self._log_cache_op(
+            entry.context, "launch", "running", direction="H2D",
+            transfer_mode=entry.transfer_mode, slots=entry.slots, swa_slots=entry.swa_slots,
+        )
+        return entry
+
+    def flush_pending_retrieves(self) -> int:
+        """Settle every deferred restore in one RPC and release the batch.
+
+        Returns the number of requests that could not be restored; the caller
+        must treat a non-zero return as fatal, because admission already
+        counted these slots as cached. One ``wait`` for the whole batch also
+        keeps the per-request cost down to a single launch RPC.
+
+        Skipping when empty is rank-symmetric: a restore is admitted, and so
+        posted to ``_pending_retrieves``, on every rank or on none (the hit
+        length and the task id both arrive through ``lookup_kv``'s scatter).
+        That keeps share=0 batches -- which restore nothing -- free of any
+        extra collective.
+        """
+        if not getattr(self, "_pending_retrieves", None):
+            return 0
+        entries = list(self._pending_retrieves)
+        results = self._settle_retrieves(entries)
+        return sum(1 for loaded, entry in zip(results, entries, strict=False) if loaded < entry.slots)
+
+    def _settle_retrieves(self, entries: List[_PendingRetrieve]) -> List[int]:
+        """Wait on a group of non-layerwise restores and report each result.
+
+        Only the leader talks to FlexKV; followers mirror the leader's verdict
+        through the same collective the sync path used, so every rank agrees on
+        what was loaded before the forward reads those slots.
+        """
+        self._assert_retrieve_release_safe()
+        sync = self._sync_ctx
+        members = [(entry.rid, entry.task_id) for entry in entries]
+        result = {"members": members, "statuses": [], "error": None}
+        if self._uses_pp_stage_mapping():
+            if sync.is_pp_stage_leader:
+                try:
+                    pending = [
+                        getattr(entry, "stage_task_id", entry.task_id)
+                        for entry in entries if entry.drain_status is None
+                    ]
+                    responses = (
+                        self._wait_pp_stage_load(pending, timeout=30.0) if pending else {}
+                    )
+                    for entry in entries:
+                        if entry.drain_status is None:
+                            stid = getattr(entry, "stage_task_id", entry.task_id)
+                            status = _status_value(responses.get(stid))
+                            if status in {"success", "failed", "cancelled"}:
+                                entry.drain_status = status
+                        result["statuses"].append(entry.drain_status)
+                except Exception as exc:  # noqa: BLE001
+                    result["error"] = str(exc)
+            if getattr(sync, "needs_sync_without_pp", sync.needs_sync):
+                result = sync.scatter(result, channel=FlexKVScatterChannel.RESET, blocking=False, skip_pp=True)
+        else:
+            if sync.is_sync_leader:
+                try:
+                    if self.kv_manager is None:
+                        raise RuntimeError("Non-layerwise restore has no drain owner")
+                    pending = [entry.task_id for entry in entries if entry.drain_status is None]
+                    responses = (self.kv_manager.wait(pending, timeout=30.0, completely=True) or {}
+                                 if pending else {})
+                    for entry in entries:
+                        if entry.drain_status is None:
+                            status = _status_value(responses.get(entry.task_id))
+                            if status in {"success", "failed", "cancelled"}:
+                                entry.drain_status = status
+                        result["statuses"].append(entry.drain_status)
+                except Exception as exc:  # noqa: BLE001
+                    result["error"] = str(exc)
+            if sync.needs_sync:
+                result = sync.scatter(result, channel=FlexKVScatterChannel.RESET, blocking=False)
+        statuses = result.get("statuses")
+        drained = (not result.get("error") and result.get("members") == members
+                   and isinstance(statuses, list) and len(statuses) == len(entries)
+                   and all(status in {"success", "failed", "cancelled"} for status in statuses)
+                   and all(entry.launch_confirmed for entry in entries))
+        acknowledged = int(drained)
+        if getattr(sync, "needs_sync_without_pp", sync.needs_sync):
+            acknowledged = sync.all_reduce_min(acknowledged, skip_pp=True)
+        if not acknowledged:
+            raise RuntimeError(result.get("error") or "Non-layerwise restores were not completely drained")
+        loaded = []
+        for entry, status in zip(entries, statuses, strict=True):
+            entry.drain_status = status
+            loaded.append(entry.slots if status == "success" else 0)
+            self._log_cache_op(
+                entry.context, "complete", status, start_ns=entry.start_ns,
+                direction="H2D", transfer_mode=entry.transfer_mode,
+                slots=entry.slots, swa_slots=entry.swa_slots,
+                waited=(time.perf_counter_ns() - entry.start_ns) / 1e6,
+            )
+        settled = {id(entry) for entry in entries}
+        self._pending_retrieves = [entry for entry in self._pending_retrieves if id(entry) not in settled]
+        return loaded
+
+    def _restore_slot_mappings(
+        self, slot_mapping: torch.Tensor
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """Host copies of the full and SWA slot mappings with one host wait.
+
+        Two independent ``.cpu()`` calls meant two *pageable* D2H copies, and
+        each of those ends in ``cudaStreamSynchronize``. On the restore path
+        that runs on the scheduler thread with a forward in flight, so the
+        wait is not the 600KB -- it is whatever the schedule stream still has
+        queued, twice over. Here both copies are issued non-blocking into the
+        caching pinned allocator and a single stream synchronise retires them,
+        which is also the only form the copy engine can run at full rate.
+
+        The buffers are allocated per mapping rather than carved out of one
+        block: these tensors are pickled onto the FlexKV control socket, and
+        a view would serialise its whole base storage.
+        """
+        if not slot_mapping.is_cuda:
+            return (
+                self._to_cpu_int64(slot_mapping),
+                self._build_swa_slot_mapping(slot_mapping),
+            )
+
+        full_device = slot_mapping.to(torch.int64)
+        swa_device = None
+        if self._swa_kv_pool is not None:
+            translate = getattr(self._kvcache, "translate_loc_from_full_to_swa", None)
+            if translate is not None:
+                swa_device = translate(slot_mapping).to(torch.int64)
+
+        slot_mapping_cpu = torch.empty(
+            full_device.numel(), dtype=torch.int64, pin_memory=True
+        )
+        slot_mapping_cpu.copy_(full_device, non_blocking=True)
+        swa_cpu = None
+        if swa_device is not None:
+            swa_cpu = torch.empty(
+                swa_device.numel(), dtype=torch.int64, pin_memory=True
+            )
+            swa_cpu.copy_(swa_device, non_blocking=True)
+        torch.cuda.current_stream(slot_mapping.device).synchronize()
+
+        if swa_cpu is None:
+            return slot_mapping_cpu, None
+        swa_tail = self._trim_swa_slot_mapping(swa_cpu)
+        # The tail is a short suffix of a long buffer; detach it so the
+        # control frame carries the page, not the whole translation.
+        return slot_mapping_cpu, None if swa_tail is None else swa_tail.clone()
+
+    @staticmethod
+    def _trim_swa_slot_mapping(
+        swa_indices: torch.Tensor | np.ndarray,
+    ) -> Optional[torch.Tensor | np.ndarray]:
+        """Keep the mapped CPU suffix without dispatching Torch operations."""
+        unmapped = np.flatnonzero(np.asarray(swa_indices) <= 0)
+        if unmapped.size:
+            swa_indices = swa_indices[int(unmapped[unmapped.size - 1]) + 1 :]
+        return swa_indices if len(swa_indices) else None
+
     def retrieve_kv(
         self,
         rid: str,
         slot_mapping: torch.Tensor,
+        state_slot: Optional[int] = None,
     ) -> int:
         """Synchronous load: ``launch`` + ``wait``.
 
@@ -1406,6 +1792,9 @@ class FlexKVConnector:
         responsible for having allocated ``slot_mapping`` of length
         equal to ``hit_length`` from a prior ``lookup_kv``.
         """
+        if self.has_mamba or state_slot is not None:
+            entry = self._post_retrieve(rid, slot_mapping, state_slot)
+            return 0 if entry is None else self._settle_retrieves([entry])[0]
         if getattr(self, "_sync_load_error", None):
             raise RuntimeError(self._sync_load_error)
         fkv_task_id = self._pending_lookups.pop(rid, -1)
@@ -1530,6 +1919,7 @@ class FlexKVConnector:
         self,
         rid: str,
         slot_mapping: torch.Tensor,
+        state_slot: Optional[int] = None,
         *,
         defer_launch: bool = False,
     ) -> Tuple[int, int]:
@@ -1541,6 +1931,8 @@ class FlexKVConnector:
         ``flush_layerwise_loads`` selects and registers the producer before
         submitting any DMA.
         """
+        if self.has_mamba or state_slot is not None:
+            return self._start_mamba_layerwise(rid, slot_mapping, state_slot, defer_launch)
         assert self.enable_layerwise and self.layer_done_counter is not None, (
             "start_load_kv_layerwise called but layerwise transfer is "
             "disabled. Set FLEXKV_ENABLE_LAYERWISE_TRANSFER=1."
@@ -2367,6 +2759,10 @@ class FlexKVConnector:
                 payload,
                 channel=FlexKVScatterChannel.STORE_READY,
             )
+        if self.has_mamba and getattr(self._sync_ctx, "is_pp_active", False):
+            # Upstream stages enter STORE_START once per scattered item. Followers
+            # fence their own snapshots before submitting the stage mapping.
+            return list(payload)
         return self._agree_ready_store_rids(
             payload, ready_rids, require_all_ranks=require_all_ranks
         )
@@ -2386,6 +2782,510 @@ class FlexKVConnector:
             count = self._sync_ctx.all_reduce_min(count)
             payload = payload[:count]
         return list(payload)
+
+    @property
+    def forward_pause_owner(self):
+        if not self.is_store_sync_leader:
+            return None
+        return getattr(self.kv_manager, "forward_pause_owner", None)
+
+    def submit_store_kv_batch(self, stores: Sequence[dict]) -> _StoreAdmission:
+        """Queue CPU reservation and launch without blocking on their RPCs.
+
+        All ranks call submit/poll in the same order on the scheduler thread.
+        The owner only processes retained CPU token and slot snapshots, never
+        reads GPU storage or enters a distributed collective. Callers retain
+        source locks through native transfer completion or successful reset.
+        ``ValueError`` means every rank rejected the batch before any
+        reservation, so callers may release its sources immediately.
+        """
+        batch = self._prepare_store_batch(stores)
+        self._pending_store_batch = batch
+        self._match_store_batch(batch, asynchronous=True)
+        return batch
+
+    def poll_store_kv_batch(self, batch: _StoreAdmission) -> Optional[List[int]]:
+        """Return None while reservation is pending; otherwise finalize once."""
+        if batch.reset:
+            raise RuntimeError("[FlexKV] store admission was reset")
+        if batch.result is not None:
+            return batch.result
+        if batch is not getattr(self, "_pending_store_batch", None):
+            raise ValueError("store admission does not belong to this connector")
+        ready = (
+            int(batch.future.done()) if self._sync_ctx.is_sync_leader else 1
+        )
+        if self._sync_ctx.pp_size > 1:
+            ready = int(self._sync_ctx.scatter_pp(ready))
+        if getattr(self._sync_ctx, "needs_sync_without_pp", self._sync_ctx.needs_sync):
+            ready = self._sync_ctx.all_reduce_min(ready, skip_pp=True)
+        if not ready:
+            return None
+        return self._complete_store_batch(batch)
+
+    def _prepare_store_batch(self, stores: Sequence[dict]) -> _StoreAdmission:
+        if getattr(self, "_pending_store_batch", None) is not None:
+            raise ValueError("a store admission is already pending")
+        contexts = []
+        prepared = []
+        snapshots = []
+        local_error = ""
+        try:
+            seen = set()
+            for store in stores:
+                if store.get("validation_error"):
+                    raise ValueError(store["validation_error"])
+                rid = store["rid"]
+                if rid in seen or rid in self._inflight_stores:
+                    raise ValueError(f"duplicate inflight store rid: {rid!r}")
+                seen.add(rid)
+                tokens, slots = store["token_ids"], store["kv_indices"]
+                swa = store.get("swa_indices")
+                mamba_mapping = self._mamba_slot_mapping(store.get("state_slot"))
+                if mamba_mapping is not None and len(tokens) % self.page_size:
+                    raise ValueError("Mamba checkpoint must end exactly on a page boundary")
+                if len(tokens) != len(slots):
+                    raise ValueError("store token and slot lengths differ")
+                for mapping in (slots, swa):
+                    if mapping is not None and (
+                        mapping.device.type != "cpu" or mapping.dtype != torch.int64
+                        or mapping.ndim != 1 or len(mapping) != len(slots)
+                    ):
+                        raise ValueError("store sidebands must be equal-length CPU int64 vectors")
+                n = len(tokens) // self.page_size * self.page_size
+                owned = store.get("owned_cpu_snapshot", False)
+                cpu_slots = slots[:n] if owned else slots[:n].clone()
+                cpu_swa = (
+                    None if swa is None else swa[:n] if owned else swa[:n].clone()
+                )
+                prepared.append((cpu_slots, cpu_swa, n))
+                from flexkv.common.block import as_immutable_int64_tokens
+                snapshots.append(dict(store, token_ids=as_immutable_int64_tokens(tokens)[:n],
+                                      kv_indices=cpu_slots, swa_indices=cpu_swa,
+                                      mamba_slot_mapping=mamba_mapping,
+                                      namespace=None if store.get("namespace") is None else list(store["namespace"])))
+                contexts.append(self._new_op_context(
+                    "store", rid, store.get("sglang_req_id", _SGLANG_REQ_ID_UNSET),
+                ))
+        except Exception as exc:
+            local_error = str(exc)
+        if getattr(self._sync_ctx, "needs_sync_without_pp", self._sync_ctx.needs_sync):
+            valid = self._sync_ctx.all_reduce_min(int(not local_error), skip_pp=True)
+        else:
+            valid = int(not local_error)
+        stage_error = ""
+        if not valid:
+            stage_error = local_error or "another rank rejected the store batch"
+        elif self.has_mamba and getattr(self._sync_ctx, "needs_sync_without_pp", self._sync_ctx.needs_sync):
+            local_slots = [int(s["mamba_slot_mapping"][0]) if s["mamba_slot_mapping"] is not None else -1
+                           for s in snapshots]
+            minimum, maximum = self._sync_ctx.all_reduce_minmax_values(local_slots, skip_pp=True)
+            if minimum != maximum:
+                stage_error = "Mamba store state_slot differs across TP ranks"
+        if stage_error:
+            if not self._uses_pp_stage_mapping():
+                raise ValueError(stage_error)
+            # Under PP independent-slot mapping, raising here would skip
+            # scatter(STORE_START) and strand peer PP stages. Keep the batch
+            # aligned through STORE_START: if this is the global leader, it
+            # skips put_match_batch and broadcasts active=False; if a non-leader
+            # stage failed, its stage leader reports failed=True for each active
+            # task_id so PPStageMappingCoordinator aborts it cleanly.
+            pp_rank = getattr(getattr(self, "rank_info", None), "pp_rank", -1)
+            logger.warning(
+                "[FlexKV-PP] store batch rejected on pp_rank=%s; deferring abort through STORE_START: %s",
+                pp_rank,
+                stage_error,
+            )
+            stub_snapshots = [dict(s) for s in stores]
+            stub_prepared = [(None, None, 0) for _ in stores]
+            stub_contexts = [
+                self._new_op_context("store", s["rid"], s.get("sglang_req_id", _SGLANG_REQ_ID_UNSET))
+                for s in stores
+            ]
+            return _StoreAdmission(
+                stub_snapshots, stub_prepared, stub_contexts, [], [],
+                local_error=stage_error,
+            )
+        return _StoreAdmission(
+            snapshots, prepared, contexts,
+            [i for i, p in enumerate(prepared) if p[2]], [],
+        )
+
+    def _validate_store_snapshots(self, batch):
+        page = self.page_size
+        offsets = np.arange(page, dtype=np.int64)
+        for slots, swa, n in batch.prepared:
+            for mapping in (slots, None if swa is None else self._trim_swa_slot_mapping(swa.numpy())):
+                if mapping is None:
+                    continue
+                values = np.asarray(mapping)
+                if values.size == 0:
+                    continue
+                if values.size % page or np.any(values < 0):
+                    raise ValueError("invalid GPU page mapping length or negative slot")
+                pages = values.reshape(-1, page)
+                reps = pages[:, 0]
+                if (np.any(reps % page) or np.unique(reps).size != reps.size
+                        or np.any(pages != reps[:, None] + offsets)):
+                    raise ValueError("invalid GPU page mapping alignment, duplicates or contiguity")
+
+    def _match_store_batch(self, batch: _StoreAdmission, *, asynchronous: bool) -> None:
+        if not self._sync_ctx.is_sync_leader:
+            return
+        batch.future = Future()
+        batch.asynchronous = asynchronous
+        batch.starts = [
+            dict(rid=s["rid"], task_id=-1, active=False, slot_count=p[2],
+                 unmatched_count=0, unmatched_mask=[])
+            for s, p in zip(batch.stores, batch.prepared, strict=False)
+        ]
+        try:
+            batch.requests = [
+                dict(
+                    token_ids=np.ascontiguousarray(
+                        batch.stores[i]["token_ids"], dtype=np.int64,
+                    )[:batch.prepared[i][2]],
+                    token_mask=None, namespace=batch.stores[i].get("namespace"),
+                    compact_result=os.getenv("FLEXKV_COMPACT_PUT", "1") != "0",
+                    **({"mamba_aware": batch.stores[i].get("mamba_slot_mapping") is not None}
+                       if self.has_mamba else {}),
+                )
+                for i in batch.positions
+            ]
+            if not batch.requests or self.kv_manager is None:
+                batch.future.set_result([])
+            elif asynchronous:
+                reservation = self.kv_manager.put_match_batch_async(
+                    batch.requests, validate_slots=lambda: self._validate_store_snapshots(batch))
+                reservation.add_done_callback(
+                    lambda done: self._continue_store_batch(batch, done)
+                )
+            else:
+                batch.future.set_result(self.kv_manager.put_match_batch(
+                    batch.requests, validate_slots=lambda: self._validate_store_snapshots(batch)))
+        except Exception as exc:
+            batch.future.set_exception(exc)
+
+    def _prepare_store_launch(self, batch: _StoreAdmission):
+        if len(batch.matches) != len(batch.positions):
+            raise RuntimeError("store batch match response length mismatch")
+        task_ids, mappings, swa_mappings, active_positions, skipped = [], [], [], [], []
+        for i, (task_id, mask, needs_transfer) in zip(batch.positions, batch.matches, strict=False):
+            slots, swa, n = batch.prepared[i]
+            compact = isinstance(mask, PutTokenRange)
+            if compact:
+                if mask.size != n:
+                    raise ValueError("store match range length mismatch")
+                count = mask.stop - mask.start
+                selection = slice(mask.start, mask.stop)
+            else:
+                mask = np.asarray(mask, dtype=np.bool_)
+                if mask.ndim != 1 or len(mask) != n:
+                    raise ValueError("store match mask length mismatch")
+                count = int(np.count_nonzero(mask))
+                selection = mask
+            if not needs_transfer:
+                skipped.append(int(task_id))
+                continue
+            mappings.append(slots.numpy()[selection])
+            swa_mappings.append(
+                None if swa is None else self._trim_swa_slot_mapping(
+                    swa.numpy()[selection] if count else swa.numpy()
+                )
+            )
+            need_mask = (
+                getattr(self._sync_ctx, "is_cross_node_pp", False)
+                or self._uses_pp_stage_mapping()
+            )
+            if compact and need_mask:
+                mask = mask.to_mask()
+            # An empty Full mask can still own L2->L3 work and a SWA snapshot.
+            task_ids.append(int(task_id))
+            active_positions.append(i)
+            batch.starts[i].update(
+                task_id=int(task_id), unmatched_count=count,
+                unmatched_mask=mask if need_mask else [],
+            )
+        return task_ids, mappings, swa_mappings, active_positions, skipped
+
+    def _continue_store_batch(self, batch: _StoreAdmission, reservation: Future) -> None:
+        # Owner callbacks only touch this batch's retained CPU snapshots. No
+        # distributed operation or scheduler-owned bookkeeping runs here.
+        try:
+            batch.matches = reservation.result()
+            if batch.resetting:
+                batch.future.set_result(batch.matches)
+                return
+            task_ids, mappings, swa_mappings, active_positions, skipped = (
+                self._prepare_store_launch(batch)
+            )
+
+            def launched(done):
+                try:
+                    done.result()
+                    for i in active_positions:
+                        batch.starts[i]["active"] = True
+                    batch.future.set_result(batch.matches)
+                except Exception as exc:
+                    batch.future.set_exception(exc)
+
+            def launch():
+                try:
+                    if batch.resetting or not task_ids:
+                        batch.future.set_result(batch.matches)
+                        return
+                    batch.launch_started = True
+                    if self._uses_pp_stage_mapping():
+                        for i in active_positions:
+                            batch.starts[i]["active"] = True
+                        batch.future.set_result(batch.matches)
+                    else:
+                        self.kv_manager.launch_async(
+                            task_ids=task_ids, slot_mappings=mappings,
+                            swa_slot_mappings=swa_mappings,
+                            layerwise_transfer=False,
+                            **({"mamba_slot_mappings":
+                                [batch.stores[i]["mamba_slot_mapping"] for i in active_positions]}
+                               if self.has_mamba else {}),
+                        ).add_done_callback(launched)
+                except Exception as exc:
+                    batch.future.set_exception(exc)
+
+            def retired(done):
+                try:
+                    done.result()
+                    launch()
+                except Exception as exc:
+                    batch.future.set_exception(exc)
+
+            if skipped:
+                self.kv_manager.cancel_async(skipped).add_done_callback(retired)
+            else:
+                launch()
+        except Exception as exc:
+            batch.future.set_exception(exc)
+
+    def _complete_store_batch(self, batch: _StoreAdmission) -> List[int]:
+        if batch.error:
+            raise RuntimeError(f"[FlexKV] store batch failed: {batch.error}")
+        try:
+            result = self._finalize_store_batch(batch)
+        except Exception as exc:
+            if not batch.error:
+                # Failure after launch/publication cannot be retried as a
+                # second launch. Keep the snapshots until reset proves drain.
+                batch.error = str(exc)
+                batch.retain_slots = True
+            raise
+        batch.result = result
+        self._pending_store_batch = None
+        return result
+
+    def _finalize_store_batch(self, batch: _StoreAdmission) -> List[int]:
+        stores, prepared, contexts = batch.stores, batch.prepared, batch.contexts
+
+        starts = batch.starts if batch.starts is not None else [
+            dict(rid=s["rid"], task_id=-1, active=False, slot_count=p[2],
+                 unmatched_count=0, unmatched_mask=[])
+            for s, p in zip(stores, prepared, strict=False)
+        ]
+        payload = {"stores": starts, "error": ""}
+        if self._sync_ctx.is_sync_leader and self.kv_manager is not None:
+            try:
+                batch.matches = batch.future.result()
+                if not batch.asynchronous:
+                    task_ids, mappings, swa_mappings, active_positions, skipped = (
+                        self._prepare_store_launch(batch)
+                    )
+                    if skipped:
+                        self.kv_manager.cancel(skipped)
+                    if task_ids:
+                        if self._uses_pp_stage_mapping():
+                            for tid, sm, i in zip(task_ids, mappings, active_positions, strict=False):
+                                self._report_pp_stage_mapping(
+                                    tid, sm, batch.stores[i]["mamba_slot_mapping"]
+                                )
+                        else:
+                            batch.launch_started = True
+                            self.kv_manager.launch(
+                                task_ids=task_ids, slot_mappings=mappings,
+                                swa_slot_mappings=swa_mappings, as_batch=False,
+                                layerwise_transfer=False, wait_for_dispatch=True,
+                                **({"mamba_slot_mappings":
+                                [batch.stores[i]["mamba_slot_mapping"] for i in active_positions]}
+                                   if self.has_mamba else {}),
+                            )
+                        for i in active_positions:
+                            starts[i]["active"] = True
+            except Exception as exc:
+                payload["error"] = str(exc)
+                allocated = [int(match[0]) for match in batch.matches or ()]
+                recovery_task_ids = getattr(exc, "task_ids", None)
+                if recovery_task_ids:
+                    allocated = list(recovery_task_ids)
+                    batch.matches = [(tid, None, None) for tid in allocated]
+                if getattr(exc, "retain_slots", False):
+                    payload["retain_slots"] = True
+                if allocated:
+                    try:
+                        self.kv_manager.cancel(allocated)
+                        if batch.launch_started or recovery_task_ids:
+                            responses = self.kv_manager.wait(
+                                allocated, timeout=30.0, completely=True,
+                            ) or {}
+                            if any(
+                                tid not in responses
+                                or not _is_terminal_status(_status_value(responses[tid]))
+                                for tid in allocated
+                            ):
+                                raise RuntimeError("store launch drain incomplete; retain GPU slots")
+                    except Exception as cleanup_error:
+                        payload["error"] += f"; cleanup failed: {cleanup_error}"
+                        payload["retain_slots"] = True
+        if self._sync_ctx.needs_sync:
+            payload = self._sync_ctx.scatter(
+                payload, channel=FlexKVScatterChannel.STORE_START,
+            )
+        if payload["error"]:
+            batch.error = payload["error"]
+            batch.retain_slots = bool(payload.get("retain_slots"))
+            if payload.get("retain_slots"):
+                for start, context in zip(payload["stores"], contexts, strict=False):
+                    if start["task_id"] >= 0:
+                        context.task_id = start["task_id"]
+                        self._inflight_stores[start["rid"]] = start["task_id"]
+                        self._inflight_store_contexts[start["rid"]] = context
+            raise RuntimeError(f"[FlexKV] store batch failed: {payload['error']}")
+        starts = payload["stores"]
+        if len(starts) != len(stores):
+            raise RuntimeError("[FlexKV] store-start batch length mismatch")
+        result = []
+
+        def _abort_remaining_pp_tasks(from_idx: int, reason: str) -> None:
+            if not (
+                self._uses_pp_stage_mapping()
+                and self._sync_ctx.is_pp_stage_leader
+                and not self._sync_ctx.is_sync_leader
+            ):
+                return
+            for rem in starts[from_idx:]:
+                rem_tid = int(rem.get("task_id", -1))
+                if rem.get("active") and rem_tid >= 0:
+                    self._report_pp_stage_mapping(
+                        rem_tid, None, None, failed=True, error=reason
+                    )
+
+        for idx, (store, prepared_store, context, start) in enumerate(
+            zip(stores, prepared, contexts, starts, strict=False)
+        ):
+            rid = store["rid"]
+            slots, swa, n = prepared_store
+            if start["rid"] != rid:
+                _abort_remaining_pp_tasks(idx, f"store-start rid mismatch: leader={start['rid']!r} local={rid!r}")
+                raise RuntimeError("[FlexKV] store-start rid/slot mismatch")
+            if not start["active"]:
+                self._log_cache_op(
+                    context, "complete", "skipped", direction="D2H",
+                    reason="pp_stage_rejected" if batch.local_error else ("already_cached" if n else "partial_block"),
+                    tokens=0,
+                )
+                result.append(-1)
+                continue
+            task_id = int(start["task_id"])
+            if task_id < 0:
+                raise RuntimeError("[FlexKV] invalid store task id")
+            if not batch.local_error and start["slot_count"] != n:
+                _abort_remaining_pp_tasks(
+                    idx,
+                    f"store-start slot_count mismatch: leader={start['slot_count']} local={n}",
+                )
+                raise RuntimeError("[FlexKV] store-start rid/slot mismatch")
+            if batch.local_error and self._uses_pp_stage_mapping():
+                if self._sync_ctx.is_pp_stage_leader and not self._sync_ctx.is_sync_leader:
+                    self._report_pp_stage_mapping(
+                        task_id, None, None, failed=True, error=batch.local_error
+                    )
+                if rid in self._inflight_stores:
+                    result.append(-1)
+                    continue
+            elif (self._uses_pp_stage_mapping() and self._sync_ctx.is_pp_stage_leader
+                  and (batch.asynchronous or not self._sync_ctx.is_sync_leader)):
+                mask = np.asarray(start["unmatched_mask"], dtype=np.bool_)
+                if len(mask) != n:
+                    _abort_remaining_pp_tasks(
+                        idx,
+                        f"invalid per-PP store mask length: mask={len(mask)} local={n}",
+                    )
+                    raise RuntimeError("[FlexKV] invalid per-PP store mask")
+                self._report_pp_stage_mapping(
+                    task_id, slots.numpy()[mask], store["mamba_slot_mapping"]
+                )
+            elif self._sync_ctx.should_send_slot_mapping_to_remote:
+                mask = np.asarray(start["unmatched_mask"], dtype=np.bool_)
+                if len(mask) != n:
+                    raise RuntimeError("[FlexKV] invalid cross-node store mask")
+                swa_mapping = None if swa is None else self._trim_swa_slot_mapping(
+                    swa[mask] if start["unmatched_count"] else swa
+                )
+                self._send_slot_mapping_to_remote(task_id, slots[mask], swa_mapping)
+            context.task_id = task_id
+            self._inflight_stores[rid] = task_id
+            self._inflight_store_contexts[rid] = context
+            self._log_cache_op(
+                context, "launch", "running", direction="D2H",
+                transfer_mode="no-layerwise", tokens=start["unmatched_count"],
+            )
+            result.append(task_id)
+        return result
+
+    def _drain_pending_store_batch(self) -> None:
+        owner = self.forward_pause_owner
+        if owner is not None:
+            owner.resume()
+        batch = getattr(self, "_pending_store_batch", None)
+        if batch is None:
+            return
+        batch.resetting = True
+        status = {"ok": True, "error": ""}
+        if self._sync_ctx.is_sync_leader and self.kv_manager is not None:
+            try:
+                try:
+                    # Reservation may already have filled matches while launch
+                    # is still queued. Fence the complete owner pipeline first.
+                    batch.matches = batch.future.result(timeout=30)
+                except Exception as exc:
+                    if not batch.future.done() or getattr(exc, "retain_slots", False):
+                        raise
+                    if batch.matches is None:
+                        batch.matches = [
+                            (tid, None, None) for tid in getattr(exc, "task_ids", ())
+                        ]
+                task_ids = [int(match[0]) for match in batch.matches]
+                if task_ids:
+                    self.kv_manager.cancel(task_ids)
+                    responses = self.kv_manager.wait(
+                        task_ids, timeout=30.0, completely=True,
+                    ) or {}
+                    if any(
+                        tid not in responses
+                        or not _is_terminal_status(_status_value(responses[tid]))
+                        for tid in task_ids
+                    ):
+                        raise RuntimeError("store reservation drain incomplete; retain GPU slots")
+            except Exception as exc:
+                status = {"ok": False, "error": str(exc)}
+        if getattr(self._sync_ctx, "needs_sync_without_pp", self._sync_ctx.needs_sync):
+            status = self._sync_ctx.scatter(
+                status,
+                channel=FlexKVScatterChannel.STORE_RESET,
+                blocking=True,
+                skip_pp=True,
+            )
+        if not status["ok"]:
+            raise RuntimeError("[FlexKV] store admission reset failed: " + status["error"])
+        batch.reset = True
+        self._pending_store_batch = None
 
     def store_kv(
         self,
@@ -2516,7 +3416,7 @@ class FlexKVConnector:
             starts = frame["starts"]
             if len(starts) != len(entries):
                 raise ValueError("store batch size mismatch")
-            for (rid, indices, _), start in zip(entries, starts):
+            for (rid, indices, _), start in zip(entries, starts, strict=False):
                 if type(start.get("active")) is not bool:
                     raise ValueError(f"invalid store batch status for {rid!r}")
                 if type(start.get("slot_count")) is not int or start["slot_count"] != len(indices):
@@ -3711,6 +4611,7 @@ class FlexKVConnector:
                 prefetch_result = self.kv_manager.prefetch_async(
                     token_ids=np.asarray(token_ids, dtype=np.int64),
                     namespace=namespace,
+                    **({"mamba_aware": True} if self.has_mamba else {}),
                 )
                 # KVManager currently returns
                 # ``(task_id, actual_prefetch_tokens)`` even though older
@@ -3837,6 +4738,7 @@ class FlexKVConnector:
     ):
         if rid in self._prefetch_sessions:
             return self._prefetch_sessions[rid].session_id
+        getattr(self, "_prefetch_admissions", {}).pop(rid, None)
         self._release_prefetch_result(rid)
         payload = {"handle": None, "error": None}
         if self._sync_ctx.is_sync_leader:
@@ -3847,6 +4749,7 @@ class FlexKVConnector:
                         self._chunked_prefetch_options,
                         candidate_start_token=candidate_start_token,
                         swa_aware=self._swa_kv_pool is not None,
+                        **({"mamba_aware": True} if self.has_mamba else {}),
                     ),
                     namespace=namespace,
                 )
@@ -3869,6 +4772,8 @@ class FlexKVConnector:
             return -1
         handle = payload["handle"]
         self._prefetch_sessions[rid] = handle
+        self.__dict__.setdefault("_prefetch_admissions", {})[rid] = PrefetchTicketAdmission(
+            handle.session_id, "admitted")
         return handle.session_id
 
     def observe_ready_prefetch_prefixes(self, request_ids: Sequence[str]) -> dict[str, int]:
@@ -3988,6 +4893,20 @@ class FlexKVConnector:
                     exc,
                 )
 
+    @property
+    def is_prefetch_leader(self):
+        return bool(self._sync_ctx.is_sync_leader)
+
+    def observe_prefetch_admissions(self, rids):
+        """Return admission for the same ticket that start_prefetch acknowledged."""
+        admissions = getattr(self, "_prefetch_admissions", {})
+        return {rid: admissions[rid] for rid in rids if rid in admissions}
+
+    def peek_prefetch_loaded_span(self, rid):
+        spans = getattr(self, "_prefetch_loaded_spans", {}).get(rid, ())
+        tokens = int(getattr(self, "_prefetch_loaded_tokens", {}).get(rid, 0))
+        return tokens, spans[0][0] if spans else None
+
     def pop_prefetch_loaded_span(self, rid):
         spans = getattr(self, "_prefetch_loaded_spans", {}).pop(rid, ())
         tokens = self.pop_prefetch_loaded_tokens(rid)
@@ -3997,7 +4916,11 @@ class FlexKVConnector:
         """Return the successfully materialized REMOTE2H prefix once."""
         return int(self._prefetch_loaded_tokens.pop(rid, 0))
 
-    def cancel_prefetch(self, rid: str) -> None:
+    def cancel_prefetch(self, rid: str, *, ticket: Optional[int] = None) -> None:
+        admissions = getattr(self, "_prefetch_admissions", {})
+        if ticket is not None and getattr(admissions.get(rid), "ticket", None) != ticket:
+            return
+        admissions.pop(rid, None)
         if getattr(self, "_chunked_prefetch", False):
             if getattr(self, "_queued_prefetch_enabled", False) and self._sync_ctx.is_sync_leader:
                 with getattr(self, "_queued_prefetch_cmd_lock", None) or nullcontext():
@@ -4050,6 +4973,179 @@ class FlexKVConnector:
     # Layerwise transfer hooks
     # ------------------------------------------------------------------
 
+    def _start_mamba_layerwise(self, rid, slot_mapping, state_slot, defer_launch):
+        """Launch FULL and checkpoint transfers with one fence per local layer."""
+        if not self.enable_layerwise or self.layer_done_counter is None:
+            raise RuntimeError("Layerwise transfer has no eventfd counter")
+        if defer_launch:
+            raise ValueError("Stateful layerwise restores use a stage-local launch per request")
+        if self._layerwise_batch_launch_error:
+            raise RuntimeError(self._layerwise_batch_launch_error)
+        sync = self._sync_ctx
+        pp = self._uses_pp_stage_mapping()
+        owner = sync.is_pp_stage_leader if pp else sync.is_sync_leader
+        vote = sync.needs_sync_without_pp if pp else sync.needs_sync
+        task_id = self._pending_lookups.get(rid, -1)
+        counter = self.layer_done_counter
+        frame = {"rid": rid, "task_id": task_id, "counter": -1, "error": ""}
+        mapping = state_mapping = None
+        try:
+            if task_id < 0:
+                raise ValueError(f"No pending FlexKV lookup for {rid}")
+            state_mapping = self._mamba_slot_mapping(state_slot, required=True)
+            mapping = self._to_cpu_int64(slot_mapping)
+        except Exception as exc:
+            frame["error"] = str(exc)
+        ready = int(not frame["error"])
+        if vote:
+            ready = sync.all_reduce_min(ready, skip_pp=pp)
+        if not ready:
+            raise RuntimeError(frame["error"] or "Another rank rejected the restore mapping")
+        if vote and state_mapping is not None:
+            lows, highs = sync.all_reduce_minmax_values([int(state_mapping[0])], skip_pp=pp)
+            if lows != highs:
+                raise ValueError("Restore state slot differs across TP ranks")
+        if owner:
+            try:
+                frame["counter"] = counter.update_producer()
+            except Exception as exc:
+                frame["error"] = str(exc)
+        if vote:
+            frame = sync.scatter(frame, channel=FlexKVScatterChannel.LAYERWISE_MANIFEST, skip_pp=pp)
+        producer = frame["counter"]
+        prepared = False
+        error = frame["error"]
+        try:
+            if error or frame["task_id"] != task_id or frame["rid"] != rid:
+                raise RuntimeError(error or "Layerwise restore differs across ranks")
+            if owner:
+                counter.register_task(task_id, producer)
+            else:
+                counter.register_task_with_explicit_counter_id(task_id, producer)
+            counter.set_consumer(task_id)
+            prepared = True
+        except Exception as exc:
+            error = str(exc)
+        ready = int(prepared)
+        if vote:
+            ready = sync.all_reduce_min(ready, skip_pp=pp)
+        if not ready:
+            if prepared:
+                counter.rollback_prepared_transfer(task_id, producer, transfer_added=True)
+            elif owner and producer >= 0 and counter.consumer_index != producer:
+                counter.abort_unregistered_selection(producer)
+            raise RuntimeError(error or "Another rank rejected the layerwise producer")
+        result = {"task_id": -1, "error": ""}
+        if owner:
+            try:
+                if pp:
+                    result["task_id"] = self._launch_pp_stage_load(
+                        task_id, mapping, state_mapping, layerwise_transfer=True, counter_id=producer)
+                else:
+                    launched = self.kv_manager.launch(
+                        task_ids=[task_id], slot_mappings=[mapping],
+                        mamba_slot_mappings=[state_mapping], as_batch=False,
+                        layerwise_transfer=True, counter_id=producer, wait_for_dispatch=True)
+                    if launched != [task_id]:
+                        raise RuntimeError(f"Unexpected launch response {launched!r}")
+                    result["task_id"] = task_id
+            except Exception as exc:
+                result["error"] = str(exc)
+        if vote:
+            result = sync.scatter(result, channel=FlexKVScatterChannel.LAYERWISE_BATCH, skip_pp=pp)
+        if result["error"] or result["task_id"] < 0:
+            self._layerwise_batch_launch_error = result["error"] or "Layerwise launch is unresolved"
+            raise RuntimeError(self._layerwise_batch_launch_error)
+        self._pending_lookups.pop(rid)
+        context = self._pop_context("_pending_lookup_contexts", rid, "load", task_id)
+        local_id = result["task_id"]
+        self._layerwise_load_tasks[rid] = local_id
+        if owner:
+            self._launched_load_contexts[local_id] = context
+        self._release_prefetch_result(rid)
+        return mapping.numel(), producer
+
+    @property
+    def layerwise_pipelined(self) -> bool:
+        return self.layer_done_counter is not None
+
+    def seal_layerwise_batch(self) -> int:
+        if getattr(self, "_layerwise_batch_launch_error", None):
+            raise RuntimeError("Cannot seal a batch with unknown launch status")
+        if getattr(self, "_prepared_layerwise_loads", {}):
+            raise RuntimeError("Deferred layerwise loads must be flushed before sealing")
+        if self.layer_done_counter is None:
+            return -1
+        counter_id = self.layer_done_counter.seal_producer()
+        if counter_id >= 0 and self.has_mamba:
+            # The GLM adapter wires its FULL pool's layer hook here. Its distinct
+            # request/state pool may read checkpoints during prepare_for_extend,
+            # before the FULL forward receives the consumer id.
+            state_layers = {layer - self.rank_info.pp_start_layer
+                            for group in self._mamba_state_groups for layer in group["layer_ids"]}
+            for layer in sorted(state_layers):
+                self.layer_done_counter.wait_sealed_layer(counter_id, layer)
+        return counter_id
+
+    def activate_layerwise_consumer(self, counter_id: int) -> None:
+        if getattr(self, "_layerwise_batch_launch_error", None):
+            raise RuntimeError("Cannot activate a batch with unknown launch status")
+        if self.layer_done_counter is not None:
+            self.layer_done_counter.activate_consumer(counter_id)
+
+    def wait_layerwise_load(self, rid: str, timeout: float = 30.0) -> None:
+        """Confirm a Mamba restore lease is safe to release after its seal.
+
+        All TP/CP ranks in this stage must call with the same rid in order.
+        This waits only on the existing merged task or PP stage child, never
+        on a held PP parent or a downstream stage's admission. Failed/unknown
+        completions retain the lease and fail closed.
+        """
+        pp_stage = getattr(self, "has_mamba", False) and self._uses_pp_stage_mapping()
+        sync = self._sync_ctx
+        owner = sync.is_pp_stage_leader if pp_stage else sync.is_sync_leader
+        tasks = self.__dict__.setdefault("_layerwise_load_tasks", {})
+        statuses = self.__dict__.setdefault("_layerwise_load_status", {})
+        result = {"rid": rid, "status": None, "error": None}
+        if owner:
+            try:
+                if getattr(self, "_layerwise_batch_launch_error", None):
+                    raise RuntimeError("Layerwise launch status is unresolved; retain restore lease")
+                task_id = tasks.get(rid)
+                if task_id is None:
+                    raise RuntimeError(f"No launched layerwise restore for rid={rid}")
+                if task_id not in statuses:
+                    responses = (
+                        self._wait_pp_stage_load([task_id], timeout=timeout) if pp_stage
+                        else self.kv_manager.wait([task_id], timeout=timeout, completely=True)
+                    ) or {}
+                    status = _status_value(responses.get(task_id))
+                    if _is_terminal_status(status):
+                        statuses[task_id] = status
+                        self._launched_load_tids = [tid for tid in self._launched_load_tids if tid != task_id]
+                        context = self._pop_context("_launched_load_contexts", task_id, "load", task_id)
+                        self._log_cache_op(context, "complete", status, direction="H2D",
+                                           transfer_mode="layerwise", source="lease_release")
+                result["status"] = statuses.get(task_id)
+                if result["status"] != "success":
+                    raise RuntimeError(
+                        f"Layerwise restore is not successfully drained: rid={rid}, status={result['status']}"
+                    )
+            except Exception as exc:
+                result["error"] = str(exc)
+        needs_sync = getattr(sync, "needs_sync_without_pp", sync.needs_sync)
+        if needs_sync:
+            result = sync.scatter(result, channel=FlexKVScatterChannel.LAYERWISE_BATCH,
+                                  blocking=False, skip_pp=True)
+        valid = int(result.get("rid") == rid and result.get("status") == "success" and not result.get("error"))
+        if needs_sync:
+            valid = sync.all_reduce_min(valid, skip_pp=True)
+        if not valid:
+            raise RuntimeError(result.get("error") or "Layerwise restore drain agreement failed")
+        task_id = tasks.pop(rid, None)
+        if task_id is not None and task_id not in tasks.values():
+            statuses.pop(task_id, None)
+
     def register_layer_transfer_counter(self, kvcache: Any) -> None:
         """Register the FlexKVLayerDoneCounter onto sglang's KV pool so
         each forward layer blocks on its eventfd. No-op when layerwise
@@ -4078,6 +5174,13 @@ class FlexKVConnector:
     # ------------------------------------------------------------------
 
     def reset(self) -> None:
+        for rid in list(getattr(self, "_layerwise_load_tasks", {})):
+            self.wait_layerwise_load(rid)
+        getattr(self, "_prefetch_admissions", {}).clear()
+        self._drain_pending_store_batch()
+        self._assert_retrieve_release_safe()
+        if self.flush_pending_retrieves():
+            raise RuntimeError("Non-layerwise restore failed during reset")
         if getattr(self, "_sync_load_error", None):
             raise RuntimeError(self._sync_load_error)
         if getattr(self, "_store_batch_error", None):
@@ -4276,6 +5379,17 @@ class FlexKVConnector:
         if getattr(self, "_shutdown_done", False):
             return
         self._shutdown_done = True
+        for attr in ("_pp_stage_report_zmq", "_pp_stage_reply_zmq"):
+            sock = getattr(self, attr, None)
+            if sock is not None:
+                sock.close(linger=0)
+        reply_addr = getattr(self, "_pp_stage_reply_addr", None)
+        if reply_addr is not None:
+            with suppress(FileNotFoundError):
+                os.unlink(reply_addr.removeprefix("ipc://"))
+        relay = getattr(self, "_pp_relay", None)
+        if relay is not None:
+            relay.close()
         # print+flush: survives abrupt exit better than logger buffering into | tee.
         logger.info("[FlexKV] connector shutdown begin %s", self._label)
         if self._sync_ctx.is_sync_leader and self.kv_manager is not None:
@@ -4405,7 +5519,7 @@ class FlexKVConnector:
         active_buffers: List[torch.Tensor] = []
         active_layer_indices: List[int] = []
         sample: Optional[torch.Tensor] = None
-        for layer_idx, (buffer, skip_topk) in enumerate(zip(buffers, skip_mask)):
+        for layer_idx, (buffer, skip_topk) in enumerate(zip(buffers, skip_mask, strict=False)):
             if buffer.ndim != 2:
                 raise RuntimeError(
                     f"FlexKV indexer layer {layer_idx} expects a 2D buffer, "
@@ -4830,6 +5944,403 @@ class FlexKVConnector:
             ),
         ]
 
+    def _uses_pp_stage_layout(self) -> bool:
+        """Several PP stages of this replica share one node's FlexKV."""
+        if not self.has_mamba and getattr(self, "_attention_layer_ids", None) is None:
+            return False
+        return (
+            int(self.model_config.pp_size) > 1
+            and int(self.model_config.nnodes) == 1
+        )
+
+    def _uses_pp_stage_mapping(self) -> bool:
+        """Single-node PP + Mamba: each PP stage reports its own GPU mappings (both embedded and server-client)."""
+        return (
+            self.has_mamba
+            and self._uses_pp_stage_layout()
+            and bool(getattr(self.flexkv_config, "server_recv_port", None))
+        )
+
+    def _init_pp_stage_control(self):
+        from .pp_stage_relay import EmbeddedStageRelay
+
+        sync = self._sync_ctx
+        identity = {}
+        if sync.is_sync_leader:
+            try:
+                if self._server_client_mode:
+                    generation, instance = self.kv_manager.dp_client.registration_identity
+                    endpoint = self.flexkv_config.server_recv_port
+                else:
+                    self._pp_relay = EmbeddedStageRelay(
+                        self.kv_manager.kv_task_engine, self.rank_info.dp_client_id,
+                        self.model_config.pp_size)
+                    generation, instance = 0, self._pp_relay.instance
+                    endpoint = self._pp_relay.endpoint
+                identity = dict(endpoint=endpoint, client_generation=generation, server_instance_id=instance)
+            except Exception as exc:
+                identity = {"error": str(exc)}
+        self._pp_identity = sync.scatter(identity, channel=FlexKVScatterChannel.RESET)
+        if self._pp_identity.get("error"):
+            raise RuntimeError(f"PP control startup failed: {self._pp_identity['error']}")
+
+    def _pp_stage_relay_endpoint(self):
+        return self._pp_identity["endpoint"]
+
+    def _pp_request_identity(self):
+        return dict(dp_client_id=self.rank_info.dp_client_id,
+                    client_generation=self._pp_identity["client_generation"],
+                    server_instance_id=self._pp_identity["server_instance_id"])
+
+    def _report_pp_stage_mapping(
+        self,
+        task_id: int,
+        slot_mapping: Optional[Any],
+        mamba_slot_mapping: Optional[Any] = None,
+        *,
+        failed: bool = False,
+        error: Optional[str] = None,
+    ) -> None:
+        import zmq
+        from flexkv.server.request import ReportPPStageMappingRequest
+
+        sock = getattr(self, "_pp_stage_report_zmq", None)
+        if sock is None:
+            ctx = zmq.Context.instance()
+            sock = ctx.socket(zmq.PUSH)
+            sock.sndtimeo = 1000
+            sock.connect(self._pp_stage_relay_endpoint())
+            self._pp_stage_report_zmq = sock
+        sm_np = (
+            slot_mapping.numpy() if isinstance(slot_mapping, torch.Tensor)
+            else (None if slot_mapping is None else np.asarray(slot_mapping))
+        )
+        msm_np = (
+            mamba_slot_mapping.numpy() if isinstance(mamba_slot_mapping, torch.Tensor)
+            else (None if mamba_slot_mapping is None else np.asarray(mamba_slot_mapping))
+        )
+        req = ReportPPStageMappingRequest(
+            **self._pp_request_identity(),
+            task_id=int(task_id),
+            pp_rank=int(self.rank_info.pp_rank),
+            slot_mapping=sm_np,
+            mamba_slot_mapping=msm_np,
+            failed=failed,
+            error=error,
+        )
+        sock.send_pyobj(req)
+
+    def _get_pp_stage_rpc_sockets(self):
+        import zmq
+
+        push = getattr(self, "_pp_stage_report_zmq", None)
+        if push is None:
+            ctx = zmq.Context.instance()
+            push = ctx.socket(zmq.PUSH)
+            push.sndtimeo = 1000
+            push.connect(self._pp_stage_relay_endpoint())
+            self._pp_stage_report_zmq = push
+        pull = getattr(self, "_pp_stage_reply_zmq", None)
+        reply_addr = getattr(self, "_pp_stage_reply_addr", None)
+        if pull is None:
+            ctx = zmq.Context.instance()
+            seq = next(_PP_REPLY_SEQUENCE)
+            reply_addr = f"ipc:///tmp/flexkv_pp_reply_{os.getpid()}_{self.rank_info.pp_rank}_{seq}"
+            with suppress(FileNotFoundError):
+                os.unlink(reply_addr.removeprefix("ipc://"))
+            pull = ctx.socket(zmq.PULL)
+            pull.bind(reply_addr)
+            self._pp_stage_reply_zmq = pull
+            self._pp_stage_reply_addr = reply_addr
+        return push, pull, reply_addr
+
+    def _recv_pp_stage_reply(self, pull: Any, timeout_s: float, op_name: str) -> Any:
+        timeout_ms = max(1, int(float(timeout_s) * 1000))
+        if pull.poll(timeout_ms) == 0:
+            old_addr = getattr(self, "_pp_stage_reply_addr", None)
+            with suppress(Exception):
+                pull.close(linger=0)
+            if old_addr and old_addr.startswith("ipc://"):
+                with suppress(FileNotFoundError):
+                    os.unlink(old_addr.removeprefix("ipc://"))
+            self._pp_stage_reply_zmq = None
+            self._pp_stage_reply_addr = None
+            raise TimeoutError(
+                f"PP stage RPC '{op_name}' timed out after {timeout_s:.1f}s "
+                f"(pp_rank={self.rank_info.pp_rank})"
+            )
+        return pull.recv_pyobj()
+
+    def _launch_pp_stage_load(
+        self,
+        task_id: int,
+        slot_mapping: Any,
+        mamba_slot_mapping: Optional[Any] = None,
+        timeout: float = 30.0,
+        *,
+        layerwise_transfer: bool = False,
+        counter_id: int = 0,
+    ) -> int:
+        from flexkv.server.request import LaunchPPStageLoadRequest
+
+        push, pull, reply_addr = self._get_pp_stage_rpc_sockets()
+        sm_np = slot_mapping.numpy() if isinstance(slot_mapping, torch.Tensor) else np.asarray(slot_mapping)
+        msm_np = (
+            mamba_slot_mapping.numpy() if isinstance(mamba_slot_mapping, torch.Tensor)
+            else (None if mamba_slot_mapping is None else np.asarray(mamba_slot_mapping))
+        )
+        push.send_pyobj(LaunchPPStageLoadRequest(
+            **self._pp_request_identity(),
+            task_id=int(task_id),
+            pp_rank=int(self.rank_info.pp_rank),
+            slot_mapping=sm_np,
+            mamba_slot_mapping=msm_np,
+            reply_addr=reply_addr,
+            layerwise_transfer=layerwise_transfer,
+            counter_id=counter_id,
+        ))
+        resp = self._recv_pp_stage_reply(pull, timeout, "launch_pp_stage_load")
+        if resp.error_msg:
+            raise RuntimeError(f"PP stage load launch failed: {resp.error_msg}")
+        return int(resp.task_id)
+
+    def _wait_pp_stage_load(self, stage_task_ids: List[int], timeout: float = 30.0) -> dict:
+        from flexkv.server.request import WaitPPStageLoadRequest
+
+        total_timeout = max(0.1, float(timeout))
+        deadline = time.monotonic() + total_timeout
+        pending = [int(t) for t in stage_task_ids]
+        collected: dict = {}
+        terminal_statuses = {"success", "failed", "cancelled", "not_found"}
+        attempt = 0
+
+        while pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise TimeoutError(
+                    f"PP stage load wait exhausted {total_timeout:.1f}s budget for "
+                    f"stage_task_ids={pending} (pp_rank={self.rank_info.pp_rank})"
+                )
+            attempt += 1
+            # Segment the wait so a lost/delayed reply can be re-queried on a
+            # fresh reply socket within the total timeout budget.
+            attempt_wait = min(remaining, max(5.0, total_timeout / 2.0))
+            rpc_timeout = min(remaining + 2.0, attempt_wait + 2.0)
+            push, pull, reply_addr = self._get_pp_stage_rpc_sockets()
+            push.send_pyobj(WaitPPStageLoadRequest(
+                **self._pp_request_identity(),
+                wait_task_ids=list(pending),
+                wait_timeout=float(attempt_wait),
+                completely=True,
+                reply_addr=reply_addr,
+            ))
+            try:
+                resp = self._recv_pp_stage_reply(pull, rpc_timeout, "wait_pp_stage_load")
+            except TimeoutError:
+                if deadline - time.monotonic() > 0.2:
+                    logger.warning(
+                        "[FlexKV-PP] wait_pp_stage_load attempt=%d timed out for %s "
+                        "(pp_rank=%s), re-querying terminal status within remaining %.1fs budget",
+                        attempt, pending, self.rank_info.pp_rank,
+                        max(0.0, deadline - time.monotonic()),
+                    )
+                    continue
+                raise
+            if resp.error_msg:
+                raise RuntimeError(f"PP stage load wait failed: {resp.error_msg}")
+            statuses = resp.status or {}
+            next_pending = []
+            for tid in pending:
+                st = statuses.get(tid)
+                st_val = _status_value(st)
+                if st_val in terminal_statuses:
+                    collected[tid] = st
+                else:
+                    next_pending.append(tid)
+            pending = next_pending
+            if pending and deadline - time.monotonic() <= 0.0:
+                raise TimeoutError(
+                    f"PP stage load still non-terminal after {total_timeout:.1f}s for "
+                    f"stage_task_ids={pending} (pp_rank={self.rank_info.pp_rank})"
+                )
+        return collected
+
+    def _cancel_pp_stage_load(self, task_id: int, reason: str = "") -> None:
+        from flexkv.server.request import CancelPPStageLoadRequest
+
+        push, _, _ = self._get_pp_stage_rpc_sockets()
+        push.send_pyobj(CancelPPStageLoadRequest(
+            **self._pp_request_identity(),
+            task_id=int(task_id),
+            pp_rank=int(self.rank_info.pp_rank),
+            reason=reason,
+        ))
+
+    def _configure_mamba_registration(self, kv_caches, indexer_group) -> None:
+        if (self._is_dsv4 or getattr(self._kvcache, "swa_kv_pool", None) is not None
+                or self._swa_kv_pool is not None):
+            raise ValueError("Mamba currently supports plain FULL/DSA + MAMBA without SWA")
+        if os.getenv("FLEXKV_SERVER_LAUNCH_MODE", "embedded").lower() == "external":
+            raise ValueError("Mamba external server registration requires layout negotiation (not supported)")
+        if self.model_config.tp_size > 1 and not self._sync_ctx.needs_sync:
+            raise ValueError("Mamba TP registration requires collective slot agreement")
+        ids = self._attention_layer_ids
+        if (not ids or len(set(ids)) != len(ids)
+                or len(kv_caches) != len(ids) * self.model_config.kv_dim
+                or any(i < 0 or i >= self.model_config.num_layers for i in ids)):
+            raise ValueError("Mamba requires exact attention_layer_ids matching the Full KV buffers")
+        if self._uses_pp_stage_layout():
+            lo, hi = self.rank_info.pp_start_layer, self.rank_info.pp_end_layer
+            if any(i < lo or i >= hi for i in ids):
+                raise ValueError("Attention layer ids must belong to their PP stage")
+        if getattr(self._kvcache, "use_dsa", False) and indexer_group is None:
+            raise ValueError("Mamba DSA registration requires live Index-K buffers")
+        full_dtypes = (torch.float32, torch.float16, torch.bfloat16)
+        if indexer_group is not None:
+            full_dtypes += (torch.float8_e4m3fn, torch.uint8)
+        sample = kv_caches[0]
+        if (self.model_config.kv_dim not in (1, 2) or sample.ndim != 3
+                or any(dim <= 0 for dim in sample.shape)
+                or sample.dtype not in full_dtypes
+                or any(b.shape != sample.shape or b.dtype != sample.dtype or b.device != sample.device
+                       or not b[0].is_contiguous() or b.stride(0) != b[0].numel()
+                       for b in kv_caches)):
+            raise ValueError("Mamba Full KV buffers require uniform contiguous 3D rows")
+        if ((self.page_size * sample[0].numel() * sample.element_size()) % 8
+                or any(b.data_ptr() % 8 for b in kv_caches)):
+            raise ValueError("Mamba Full KV blocks must be 8-byte aligned for native transfer")
+        global_heads = self.model_config.num_kv_heads
+        tp_size = self.model_config.tp_size
+        if ((global_heads == 1 and sample.shape[1] != 1)
+                or (global_heads != 1 and (global_heads % tp_size != 0
+                    or sample.shape[1] != global_heads // tp_size))):
+            raise ValueError("Mamba Full KV heads must be shared MLA/MQA or exact TP shards")
+        # GQA uses [K_layer0, K_layer1, ..., V_layer0, V_layer1, ...].
+        # num_layers remains L, while its layout has kv_dim=2 and 2L handles;
+        # the native SGLANG backend indexes kv_idx * num_layers + layer_idx.
+        stage_offset = self.rank_info.pp_start_layer if self._uses_pp_stage_layout() else 0
+        local_ids = [i - stage_offset for i in ids]
+        if indexer_group is None:
+            full_specs = [LayerGroupSpec(
+                num_layers=len(ids), num_kv_heads=int(sample.shape[1]), head_size=int(sample.shape[2]),
+                layer_indices=local_ids, dtype=sample.dtype,
+            )]
+        else:
+            full_pool = getattr(self._kvcache, "full_kv_pool", self._kvcache)
+            kpool = int(getattr(full_pool, "index_kpool", 1))
+            # A cached prefix ends on a page boundary, so it cannot need
+            # request-private entries from an unfinished Index-K pool.
+            if (self.model_config.kv_dim != 1 or global_heads != 1
+                    or sample.shape[0] < self.page_size
+                    or getattr(full_pool, "dcp_replicated", False)
+                    or getattr(full_pool, "page_size", self.page_size) != self.page_size
+                    or kpool <= 0 or self.page_size % kpool):
+                raise ValueError("Mamba + DSA requires replicated combined KV and whole Index-K pages")
+            buffers = indexer_group.buffers
+            if (not buffers or any(
+                    b.ndim != 2 or b.shape != buffers[0].shape
+                    or b.shape[0] < sample.shape[0] // self.page_size
+                    or b.shape[1] <= 0 or b.shape[1] % 8 or b.data_ptr() % 8
+                    or b.dtype != torch.uint8 or b.device != sample.device
+                    or not b.is_contiguous() for b in buffers)):
+                raise ValueError("Mamba + DSA requires contiguous, 8-byte aligned uint8 Index-K page rows")
+            if (tp_size > 1 and GLOBAL_CONFIG_FROM_ENV.kv_shared_across_ranks_mode == "sharded"
+                    and any(nbytes % (8 * tp_size) for nbytes in (
+                        self.page_size * sample[0].numel() * sample.element_size(), buffers[0].shape[1],
+                    ))):
+                raise ValueError("Mamba + DSA sharded TP requires 8-byte aligned shards; use rank0_only")
+            full_specs = self._build_indexer_layer_group_specs(
+                kv_caches, indexer_group, attention_layer_ids=local_ids,
+            )
+        specs, layouts, handles = [], [], []
+        state_slots = None
+        names = set()
+        full_device = sample.device
+        for group in self._mamba_state_groups:
+            buffers, layer_ids = list(group["buffers"]), list(group["layer_ids"])
+            if not buffers or len(buffers) != len(layer_ids) or group["name"] in names:
+                raise ValueError("Mamba groups need unique names and one buffer per layer")
+            names.add(group["name"])
+            start = stage_offset
+            stop = start + self.rank_info.num_layers_per_pp_stage
+            if len(set(layer_ids)) != len(layer_ids) or any(i < start or i >= stop for i in layer_ids):
+                raise ValueError("Mamba group layer ids must be unique within this PP stage")
+            if set(layer_ids) & set(ids):
+                raise ValueError("Mamba and Full attention layer ids must be disjoint")
+            sample = buffers[0]
+            if (sample.ndim < 2 or sample.shape[0] <= 0
+                    or sample.dtype not in (torch.float32, torch.float16, torch.bfloat16)):
+                raise ValueError("Mamba state must use non-empty, full-precision slot rows")
+            if any(b.shape != sample.shape or b.dtype != sample.dtype or b.device != full_device
+                   or not b[0].is_contiguous() or b.stride(0) != b[0].numel() for b in buffers):
+                raise ValueError("Mamba state group requires identical shapes/dtypes and contiguous rows")
+            if any(b.data_ptr() % 8 for b in buffers):
+                raise ValueError("Mamba state buffers must be 8-byte aligned for native transfer")
+            if state_slots is not None and state_slots != sample.shape[0]:
+                raise ValueError("Every Mamba tensor group must share the same slot id space")
+            state_slots = int(sample.shape[0])
+            width = int(sample[0].numel())
+            if width * sample.element_size() % 8:
+                raise ValueError("Mamba state slot rows must be 8-byte aligned")
+            specs.append(LayerGroupSpec(num_layers=len(buffers), num_kv_heads=1,
+                                       head_size=width,
+                                       layer_indices=[i - stage_offset for i in layer_ids],
+                                       dtype=sample.dtype))
+            layouts.append(KVCacheLayout(type=KVCacheLayoutType.LAYERFIRST,
+                                         num_layer=len(buffers), num_block=state_slots,
+                                         tokens_per_block=1, num_head=1, head_size=width,
+                                         kv_dim=1, num_kv_heads=max(2, self.model_config.tp_size)))
+            # Views only: no copy of a live checkpoint during registration.
+            handles.append([b.view(state_slots, 1, width) for b in buffers])
+        if self._uses_pp_stage_layout():
+            gathered = self._sync_ctx.all_gather_pp(
+                (full_specs, specs, int(self.rank_info.num_layers_per_pp_stage))
+            )
+            all_full_specs = [g for f_specs, _, _ in gathered for g in f_specs]
+            full_pp_counts = tuple(len(f_specs) for f_specs, _, _ in gathered)
+            full_pp_layers = tuple(int(n_layers) for _, _, n_layers in gathered)
+            all_mamba_specs = [g for _, m_specs, _ in gathered for g in m_specs]
+            mamba_pp_counts = tuple(len(m_specs) for _, m_specs, _ in gathered)
+            model_config = replace(
+                self.model_config,
+                layer_groups=all_full_specs,
+                pp_stage_group_counts=full_pp_counts,
+                pp_stage_num_layers=full_pp_layers,
+            )
+            model_config.freeze()
+            self.model_config = model_config
+            self.flexkv_config.model_config = model_config
+            self.rank_info = replace(self.rank_info, model_config=model_config)
+            configure_mamba_pool(
+                model_config,
+                self.cache_config,
+                all_mamba_specs,
+                pp_stage_group_counts=mamba_pp_counts,
+            )
+        else:
+            model_config = replace(self.model_config, layer_groups=full_specs)
+            model_config.freeze()
+            self.model_config = model_config
+            self.flexkv_config.model_config = model_config
+            self.rank_info = replace(self.rank_info, model_config=model_config)
+            configure_mamba_pool(model_config, self.cache_config, specs)
+        self._mamba_num_gpu_slots = state_slots or 0
+        self._mamba_registration = dict(mamba_layer_groups=specs, mamba_gpu_layouts=layouts,
+                                        mamba_handles_per_group=handles)
+
+    def _mamba_slot_mapping(self, state_slot, *, required=False):
+        if state_slot is None:
+            if self.has_mamba and required and bool(self._mamba_state_groups):
+                raise ValueError("Mamba restore requires a private state_slot")
+            return None
+        if not self.has_mamba:
+            raise ValueError("state_slot supplied without a registered Mamba pool")
+        if isinstance(state_slot, bool) or not isinstance(state_slot, (int, np.integer)):
+            raise ValueError("state_slot must be a physical integer slot id")
+        if state_slot < 0 or state_slot >= self._mamba_num_gpu_slots:
+            raise ValueError("Mamba state_slot is outside the registered GPU pool")
+        return np.array([state_slot], dtype=np.int64)
+
     def _apply_layer_groups_for_cache_sizing(
         self,
         kv_caches: List[torch.Tensor],
@@ -5003,21 +6514,21 @@ class FlexKVConnector:
             kv_caches[0].ndim == 3
         ), f"Expected 3D KV cache tensor, got shape={kv_caches[0].shape}"
 
-        # kv_dim from ModelConfig (MLA→1, non-MLA plain MHA→2). num_kv_heads is
-        # the per-rank physical head count read from the GPU tensor (same value
-        # used for num_head); for MLA the tensor's head axis is 1.
         kv_dim = self.model_config.kv_dim
-        num_blocks, num_kv_heads, head_size = kv_caches[0].shape
+        num_blocks, physical_num_kv_heads, head_size = kv_caches[0].shape
+        global_num_kv_heads = self.model_config.num_kv_heads if self.has_mamba else physical_num_kv_heads
+        # FlexKV uses num_kv_heads == 1 for KV shared across all TP ranks.
+        # TODO: represent partial KV-head replication when 1 < global heads < TP.
 
         gpu_layout = KVCacheLayout(
             type=KVCacheLayoutType.LAYERFIRST,
             num_layer=self.rank_info.num_layers_per_pp_stage,
             num_block=num_blocks // self.page_size,
             tokens_per_block=self.page_size,
-            num_head=num_kv_heads,
+            num_head=physical_num_kv_heads,
             head_size=head_size,
             kv_dim=kv_dim,
-            num_kv_heads=num_kv_heads,
+            num_kv_heads=global_num_kv_heads if self.has_mamba else physical_num_kv_heads,
         )
 
         indexer_layout = None
@@ -5042,19 +6553,51 @@ class FlexKVConnector:
 
         if indexer_group is not None and indexer_layout is not None:
             indexer_buffers = indexer_group.buffers
-            self.tp_client.register_to_server(
-                kv_caches=list(kv_caches) + list(indexer_buffers),
-                kv_layout=gpu_layout,
-                layer_groups=self._build_indexer_layer_group_specs(
-                    kv_caches, indexer_group
-                ),
-                gpu_layouts=[gpu_layout, indexer_layout],
-                handles_per_group=[list(kv_caches), list(indexer_buffers)],
-            )
+            if self.has_mamba:
+                local_full_groups = (
+                    self.model_config.pp_stage_layer_groups(self.rank_info.pp_rank)
+                    if self.model_config.has_pp_stage_layout
+                    else self.model_config.layer_groups
+                )
+                self.tp_client.register_to_server(
+                    kv_caches=list(kv_caches) + list(indexer_buffers),
+                    kv_layout=gpu_layout,
+                    layer_groups=local_full_groups,
+                    gpu_layouts=[
+                        replace(gpu_layout, num_layer=len(self._attention_layer_ids)),
+                        indexer_layout,
+                    ],
+                    handles_per_group=[list(kv_caches), list(indexer_buffers)],
+                    **self._mamba_registration,
+                )
+            else:
+                self.tp_client.register_to_server(
+                    kv_caches=list(kv_caches) + list(indexer_buffers),
+                    kv_layout=gpu_layout,
+                    layer_groups=self._build_indexer_layer_group_specs(
+                        kv_caches, indexer_group
+                    ),
+                    gpu_layouts=[gpu_layout, indexer_layout],
+                    handles_per_group=[list(kv_caches), list(indexer_buffers)],
+                )
         else:
+            full_registration = {}
+            if self.has_mamba:
+                local_full_groups = (
+                    self.model_config.pp_stage_layer_groups(self.rank_info.pp_rank)
+                    if self.model_config.has_pp_stage_layout
+                    else self.model_config.layer_groups
+                )
+                full_registration = dict(
+                    layer_groups=local_full_groups,
+                    gpu_layouts=[replace(gpu_layout, num_layer=len(self._attention_layer_ids))],
+                    handles_per_group=[list(kv_caches)],
+                    **self._mamba_registration,
+                )
             self.tp_client.register_to_server(
                 kv_caches=kv_caches,
                 kv_layout=gpu_layout,
+                **full_registration,
             )
         logger.info("[FlexKV] Registered KV caches to server %s", self._label)
 
@@ -5336,7 +6879,7 @@ class FlexKVConnector:
                 sock.settimeout(30.0)
                 try:
                     ack, fds, flags, _ = socket.recv_fds(sock, 1, 1, socket.MSG_CMSG_CLOEXEC)
-                except socket.timeout as exc:
+                except TimeoutError as exc:
                     raise RuntimeError(
                         "Timed out waiting for ACK from FlexKV layerwise worker"
                     ) from exc
@@ -5410,7 +6953,7 @@ class FlexKVConnector:
         )
         if future is None:
             with getattr(self, "_prepared_prefix_lock", None) or nullcontext():
-                for (rid, _, _), prefix in zip(queries, prepared):
+                for (rid, _, _), prefix in zip(queries, prepared, strict=False):
                     if tracked.get(rid) is prefix:
                         tracked.pop(rid, None)
         return future
@@ -5466,7 +7009,7 @@ class FlexKVConnector:
                     payload["errors"][i] = str(exc)
             if specs:
                 hits, errors = self.kv_manager.peek_cpu_prefix_batch(specs)
-                for i, spec, hit, error in zip(positions, specs, hits, errors):
+                for i, spec, hit, error in zip(positions, specs, hits, errors, strict=False):
                     if error is None and (
                         isinstance(hit, bool)
                         or not isinstance(hit, int)

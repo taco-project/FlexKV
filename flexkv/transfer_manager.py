@@ -36,10 +36,11 @@ import sys
 from flexkv.common.transfer import TransferOpGraph, CompletedOp, RemoteGpuBindings, WorkerKey
 from flexkv.common.config import (
     CacheConfig, LayerGroupSpec, ModelConfig,
-    recompute_cache_block_counts, GLOBAL_CONFIG_FROM_ENV,
+    recompute_cache_block_counts, configure_mamba_pool, GLOBAL_CONFIG_FROM_ENV,
 )
 from flexkv.common.debug import flexkv_logger
 from flexkv.common.numa import numa_spread_enabled, reset_inherited_numa_binding
+from flexkv.common.pool import PoolId
 from flexkv.common.memory_handle import TensorSharedHandle
 from flexkv.common.transfer import DeviceType
 from flexkv.common.storage import KVCacheLayout, KVCacheLayoutType
@@ -112,6 +113,9 @@ class TransferManager:
             RegistrationKey, Optional[List[List[TensorSharedHandle]]]
         ] = {}
         self.swa_layer_groups: Optional[List[LayerGroupSpec]] = None
+        self.mamba_layer_groups: Optional[List[LayerGroupSpec]] = None
+        self.all_mamba_gpu_blocks_per_group: Dict[RegistrationKey, List[List[TensorSharedHandle]]] = {}
+        self.all_mamba_gpu_layouts_per_group: Dict[RegistrationKey, List[KVCacheLayout]] = {}
 
         self.context = zmq.Context(2)
         self.gpu_control_port = f"{gpu_register_port}_control"
@@ -160,10 +164,15 @@ class TransferManager:
                 f"intra_client_id (registered so far: "
                 f"{sorted(self.all_gpu_blocks)}).")
         else:
+            expected_groups = (
+                self.model_config.pp_stage_layer_groups(req.pp_rank)
+                if getattr(self.model_config, "has_pp_stage_layout", False)
+                else self.model_config.layer_groups
+            )
             if (
                 req.layer_groups is not None
-                and self.model_config.layer_groups is not None
-                and self.model_config.layer_groups != req.layer_groups
+                and expected_groups is not None
+                and expected_groups != req.layer_groups
             ):
                 # Validate before mutating any registration maps.  Compact
                 # indexer groups must be identical on every TP/ordinary-CP
@@ -172,8 +181,40 @@ class TransferManager:
                     "layer groups differ across GPU registrations: "
                     f"worker={registration_key}"
                 )
+            mamba_cfg = getattr(getattr(self, "cache_config", None), "mamba", None)
+            mamba_has_pp = mamba_cfg is not None and mamba_cfg.has_pp_stage_layout
+            mamba_fields = (req.mamba_layer_groups, req.mamba_gpu_layouts, req.mamba_handles_per_group)
+            if any(v is not None for v in mamba_fields):
+                if not all(v is not None for v in mamba_fields):
+                    raise ValueError("Mamba registration requires groups, layouts and handles together")
+                if not req.mamba_layer_groups and not mamba_has_pp:
+                    raise ValueError("Mamba registration requires groups, layouts and handles together")
+                if not len(req.mamba_layer_groups) == len(req.mamba_gpu_layouts) == len(req.mamba_handles_per_group):
+                    raise ValueError("Mamba registration group counts differ")
+                if mamba_has_pp:
+                    expected_mamba_groups = mamba_cfg.pp_stage_layer_groups(req.pp_rank)
+                    if expected_mamba_groups != req.mamba_layer_groups:
+                        raise ValueError(
+                            f"Mamba layer groups differ from PP stage {req.pp_rank} layout: "
+                            f"worker={registration_key}"
+                        )
+                elif (getattr(self, "mamba_layer_groups", None) is not None
+                      and self.mamba_layer_groups != req.mamba_layer_groups):
+                    raise ValueError("Mamba layer groups differ across GPU registrations")
+                for group, layout, handles in zip(*mamba_fields, strict=True):
+                    if (layout.tokens_per_block != 1 or layout.kv_dim != 1
+                            or layout.num_layer != group.num_layers or layout.num_head != group.num_kv_heads
+                            or layout.head_size != group.head_size or len(handles) != group.num_layers):
+                        raise ValueError("Mamba registration must describe one physical slot per row")
             try:
                 self.all_gpu_blocks[registration_key] = req.handles
+                if req.mamba_layer_groups is not None:
+                    self.mamba_layer_groups = (
+                        list(mamba_cfg.layer_groups) if mamba_has_pp else req.mamba_layer_groups
+                    )
+                    if req.mamba_layer_groups:
+                        self.all_mamba_gpu_blocks_per_group[registration_key] = req.mamba_handles_per_group
+                        self.all_mamba_gpu_layouts_per_group[registration_key] = req.mamba_gpu_layouts
                 self.all_gpu_layouts[registration_key] = req.gpu_layout
                 self.gpu_device_id_mapping[registration_key] = req.device_id
                 self.gpu_worker_key_mapping[registration_key] = WorkerKey(
@@ -195,7 +236,20 @@ class TransferManager:
                         req.swa_handles_per_group
                     )
                     if req.swa_layer_groups is not None:
-                        if self.swa_layer_groups is None:
+                        if (
+                            self.cache_config.swa is not None
+                            and getattr(self.cache_config.swa, "has_pp_stage_layout", False)
+                        ):
+                            expected_swa = self.cache_config.swa.pp_stage_layer_groups(
+                                req.pp_rank
+                            )
+                            if expected_swa != req.swa_layer_groups:
+                                raise ValueError(
+                                    f"SWA layer groups differ for pp_rank={req.pp_rank}: "
+                                    f"worker={registration_key}"
+                                )
+                            self.swa_layer_groups = self.cache_config.swa.layer_groups
+                        elif self.swa_layer_groups is None:
                             self.swa_layer_groups = req.swa_layer_groups
                         elif self.swa_layer_groups != req.swa_layer_groups:
                             raise ValueError(
@@ -253,6 +307,7 @@ class TransferManager:
         if (
             registration.layer_groups is not None
             or registration.handles_per_group is not None
+            or registration.mamba_handles_per_group is not None
             or registration.swa_handles is not None
         ):
             raise NotImplementedError(
@@ -460,11 +515,34 @@ class TransferManager:
         if not self.cache_config._block_counts_finalized:
             recompute_cache_block_counts(self.model_config, self.cache_config)
 
+        if getattr(self, "mamba_layer_groups", None) is not None:
+            mamba_cfg = getattr(getattr(self, "cache_config", None), "mamba", None)
+            if mamba_cfg is not None and mamba_cfg.has_pp_stage_layout:
+                expected_mamba_keys = {
+                    k for k, wk in self.gpu_worker_key_mapping.items()
+                    if mamba_cfg.pp_stage_layer_groups(wk.pp_rank)
+                }
+                if set(self.all_mamba_gpu_blocks_per_group) != expected_mamba_keys:
+                    raise ValueError("Every TP rank on Mamba-owning PP stages must register Mamba state")
+                configure_mamba_pool(
+                    self.model_config,
+                    self.cache_config,
+                    self.mamba_layer_groups,
+                    pp_stage_group_counts=mamba_cfg.pp_stage_group_counts,
+                )
+            else:
+                if set(self.all_mamba_gpu_blocks_per_group) != set(self.all_gpu_blocks):
+                    raise ValueError("Every TP rank must register Mamba state")
+                configure_mamba_pool(self.model_config, self.cache_config, self.mamba_layer_groups)
+        elif getattr(self.cache_config, "enable_mamba_transfer", False):
+            raise ValueError("Mamba transfer enabled but no state registered")
+
         self.storage_engine = StorageEngine(
             self.model_config,
             self.cache_config,
             num_layers_per_pp_stage,
             swa_layer_groups=self.swa_layer_groups,
+            mamba_layer_groups=self.mamba_layer_groups,
         )
 
         # Logical registration identity is separate from the CUDA device ID.
@@ -570,6 +648,20 @@ class TransferManager:
          else None
          )
 
+        mamba_blocks, mamba_layouts = {}, {}
+        for registration_key in sorted(self.all_mamba_gpu_blocks_per_group):
+            worker_key = self.gpu_worker_key_mapping[registration_key]
+            mamba_blocks.setdefault(worker_key, []).append(self.all_mamba_gpu_blocks_per_group[registration_key])
+            mamba_layouts.setdefault(worker_key, []).append(self.all_mamba_gpu_layouts_per_group[registration_key])
+        mamba_cpu_handle = (self.storage_engine.get_storage_handle(DeviceType.CPU, pool_id=PoolId.MAMBA)
+                            if self.mamba_layer_groups is not None else None)
+        mamba_ssd_handle = (
+            self.storage_engine.get_storage_handle(DeviceType.SSD, pool_id=PoolId.MAMBA)
+            if self.storage_engine.has_storage_handle(DeviceType.SSD, pool_id=PoolId.MAMBA) else None)
+        mamba_remote_handle = (
+            self.storage_engine.get_storage_handle(DeviceType.REMOTE, pool_id=PoolId.MAMBA)
+            if self.storage_engine.has_storage_handle(DeviceType.REMOTE, pool_id=PoolId.MAMBA) else None)
+
         self.transfer_engine = TransferEngine(
             gpu_handles=grouped_gpu_handles,
             model_config=self.model_config,
@@ -586,6 +678,12 @@ class TransferManager:
             swa_layer_groups=self.swa_layer_groups,
             swa_gpu_blocks_per_group=swa_grouped_gpu_blocks_per_group,
             swa_gpu_layouts_per_group=swa_grouped_gpu_layouts_per_group,
+            mamba_cpu_handle=mamba_cpu_handle,
+            mamba_ssd_handle=mamba_ssd_handle,
+            mamba_remote_handle=mamba_remote_handle,
+            mamba_layer_groups=self.mamba_layer_groups,
+            mamba_gpu_blocks_per_group=mamba_blocks or None,
+            mamba_gpu_layouts_per_group=mamba_layouts or None,
         )
         flexkv_logger.info(
             f"Initialized TransferEngine successfully, "
@@ -670,7 +768,7 @@ class TransferManagerOnRemote(TransferManager):
         self._pending_graphs: OrderedDict[int, _PendingRemoteGraph] = OrderedDict()
         self._graph_by_task: Dict[int, int] = {}
         self._pending_slot_mappings: OrderedDict[
-            int, Tuple[float, np.ndarray, Optional[np.ndarray]]
+            int, Tuple[float, np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]
         ] = OrderedDict()
 
         self._worker_thread: threading.Thread | None = None
@@ -814,7 +912,8 @@ class TransferManagerOnRemote(TransferManager):
                         message = self.recv_from_client.recv_pyobj(zmq.NOBLOCK)
                         if isinstance(message, dict) and message.get('type') == 'set_slot_mapping':
                             self._handle_set_slot_mapping(
-                                message['task_id'], message['slot_mapping'], message.get('swa_slot_mapping')
+                                message['task_id'], message['slot_mapping'], message.get('swa_slot_mapping'),
+                                message.get('mamba_slot_mapping'),
                             )
                         else:
                             flexkv_logger.warning("Unexpected message on remote GPU-registration socket")
@@ -921,7 +1020,8 @@ class TransferManagerOnRemote(TransferManager):
         return pending
 
     def _handle_set_slot_mapping(
-        self, task_id: int, slot_mapping: Optional[np.ndarray], swa_slot_mapping: Optional[np.ndarray] = None
+        self, task_id: int, slot_mapping: Optional[np.ndarray], swa_slot_mapping: Optional[np.ndarray] = None,
+        mamba_slot_mapping: Optional[np.ndarray] = None,
     ) -> None:
         graph_id = self._graph_by_task.get(task_id)
         if slot_mapping is None:
@@ -938,7 +1038,7 @@ class TransferManagerOnRemote(TransferManager):
         full = slot_mapping[::stride] // stride
         swa = swa_slot_mapping[::swa_stride] // swa_stride if swa_slot_mapping is not None else None
         mappings = self._pending_slot_mappings
-        mappings[task_id] = (now + self._PENDING_SLOT_MAPPING_TTL_S, full, swa)
+        mappings[task_id] = (now + self._PENDING_SLOT_MAPPING_TTL_S, full, swa, mamba_slot_mapping)
         mappings.move_to_end(task_id)
         graph_id = self._graph_by_task.get(task_id)
         if graph_id is not None:
@@ -974,9 +1074,12 @@ class TransferManagerOnRemote(TransferManager):
             if not spans:  # A fused layerwise op may have an empty FULL or SWA lane.
                 continue
             parts = []
-            for task_id, is_swa, span in spans:
-                _, full, swa = mappings[task_id]
-                blocks = swa if is_swa else full
+            for task_id, pool, span in spans:
+                _, full, swa, mamba = mappings[task_id]
+                if pool == PoolId.MAMBA:
+                    blocks = mamba
+                else:
+                    blocks = swa if pool is True or pool == PoolId.SWA else full
                 if blocks is None:
                     return
                 parts.append(blocks[span])
@@ -1236,6 +1339,14 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
 
         self.command_parent_conn, self.command_child_conn = self.mp_ctx.Pipe()
         self.result_parent_conn, self.result_child_conn = self.mp_ctx.Pipe()
+        self.error_parent_conn, self.error_child_conn = self.mp_ctx.Pipe(duplex=False)
+        self.numa_parent_conn, self.numa_child_conn = self.mp_ctx.Pipe(duplex=False)
+        # multiprocessing.Pipe connections are not thread-safe; embedded PP relay
+        # and the main scheduler thread may submit/wait concurrently.
+        self._command_lock = threading.Lock()
+        self._result_lock = threading.Lock()
+        self._cpu_numa_metadata = None
+        self._worker_error: Optional[str] = None
 
         self.process: Optional[Process] = None
         self.start_event = self.mp_ctx.Event()
@@ -1251,6 +1362,12 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
             self._numa_ranges_lock = self.mp_ctx.Lock()
 
         self._completed_results: List[CompletedOp] = []
+
+    def __getstate__(self) -> Dict[str, Any]:
+        state = self.__dict__.copy()
+        state.pop("_command_lock", None)
+        state.pop("_result_lock", None)
+        return state
 
     def _start_process(self) -> None:
         if self.process is not None and self.process.is_alive():
@@ -1498,10 +1615,11 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
     def submit(self, transfer_graph: TransferOpGraph, task_end_op_id: int = -1) -> None:
         self._check_worker_health()
         nvtx_range = nvtx.start_range(message="TransferManagerInterProcessHandle.submit", color="green")
-        self.command_parent_conn.send({
-            'type': 'submit',
-            'transfer_graph': transfer_graph
-        })
+        with self._command_lock:
+            self.command_parent_conn.send({
+                'type': 'submit',
+                'transfer_graph': transfer_graph
+            })
         nvtx.end_range(nvtx_range)
 
     def submit_batch(self, transfer_graphs: List[TransferOpGraph]) -> None:
@@ -1511,10 +1629,11 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
             message=f"TransferManagerInterProcessHandle.submit_batch count={len(transfer_graphs)}",
             color="green"
         )
-        self.command_parent_conn.send({
-            'type': 'submit_batch',
-            'transfer_graphs': transfer_graphs
-        })
+        with self._command_lock:
+            self.command_parent_conn.send({
+                'type': 'submit_batch',
+                'transfer_graphs': transfer_graphs
+            })
         nvtx.end_range(nvtx_range)
 
     def wait(self, timeout: Optional[Union[int, float]] = None) -> List[CompletedOp]:
@@ -1536,12 +1655,13 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
         self._check_worker_health()
         finished_ops: List[CompletedOp] = []
         try:
-            if self.result_parent_conn.poll(timeout=timeout):
-                received_ops = self.result_parent_conn.recv()
-                finished_ops += received_ops
-                while self.result_parent_conn.poll():
+            with self._result_lock:
+                if self.result_parent_conn.poll(timeout=timeout):
                     received_ops = self.result_parent_conn.recv()
                     finished_ops += received_ops
+                    while self.result_parent_conn.poll():
+                        received_ops = self.result_parent_conn.recv()
+                        finished_ops += received_ops
         except EOFError:
             self._check_worker_health()
 
@@ -1565,7 +1685,8 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
                     "Sending graceful shutdown command to TransferManager subprocess "
                     f"(pid={self.process.pid})"
                 )
-                self.command_parent_conn.send({'type': 'shutdown'})
+                with self._command_lock:
+                    self.command_parent_conn.send({'type': 'shutdown'})
             except (BrokenPipeError, OSError, EOFError) as e:
                 flexkv_logger.warning(
                     f"Failed to send TransferManager shutdown command: {e}; "

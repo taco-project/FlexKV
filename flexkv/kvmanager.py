@@ -15,6 +15,7 @@
 
 import os
 import subprocess
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Optional, Tuple, List, Dict, Union, Iterable, Sequence
 import time
 
@@ -76,6 +77,8 @@ class KVManager:
         )
 
         self.server_client_mode = uses_server_client_mode(model_config)
+        self._store_rpc_executor = (ThreadPoolExecutor(max_workers=1, thread_name_prefix="flexkv-store-rpc")
+                                    if self.server_client_mode else None)
         self.server_launch_mode = GLOBAL_CONFIG_FROM_ENV.server_launch_mode
         if self.server_launch_mode not in ("embedded", "external"):
             raise ValueError(
@@ -111,6 +114,9 @@ class KVManager:
                 self.server_recv_port,
                 model_config=model_config,
                 dp_client_id=dp_client_id,
+                swa_enabled=bool(cache_config.swa is not None and cache_config.swa.enabled),
+                mamba_enabled=bool(getattr(cache_config, "mamba", None)
+                                   and cache_config.mamba.enabled),
             )
         else:
             # In non-server_client_mode, create RedisMeta here and pass to KVTaskEngine
@@ -160,6 +166,9 @@ class KVManager:
     def shutdown(self) -> None:
         flexkv_logger.info("[FLEXKV] KVManager.shutdown begin.")
         if self.server_client_mode:
+            executor = getattr(self, "_store_rpc_executor", None)
+            if executor is not None:
+                executor.shutdown(wait=False, cancel_futures=True)
             try:
                 eviction_log_aggregator.flush()
                 if self.server_launch_mode == "external":
@@ -168,6 +177,8 @@ class KVManager:
                     self.dp_client.shutdown()
             finally:
                 self.dp_client.close()
+                if executor is not None:
+                    executor.shutdown(wait=True)
                 if self.server_handle is not None:
                     self.server_handle.shutdown()
                     self.server_handle = None
@@ -217,6 +228,7 @@ class KVManager:
                   prepared_prefix=None,
                   *,
                   count_only: bool = False,
+                  mamba_aware: bool = False,
                   ) -> Tuple[int, Union[np.ndarray, int]]:
         """Match a prefix and build the load graph; return (task_id, mask).
 
@@ -230,11 +242,13 @@ class KVManager:
         if isinstance(token_mask, torch.Tensor):
             token_mask = token_mask.numpy()
         if self.server_client_mode:
-            task_id, mask = self.dp_client.get_match(token_ids,
-                                                     token_mask,
-                                                     cpu_only=cpu_only,
-                                                     namespace=namespace,
-                                                     swa_aware=swa_aware)
+            task_id, mask = self.dp_client.get_match(
+                token_ids, token_mask, cpu_only=cpu_only, namespace=namespace,
+                swa_aware=swa_aware,
+                **({"mamba_aware": True} if mamba_aware else {}),
+                **({"count_only": True} if count_only else {}),
+                **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
+            )
         else:
             prepared_seq = None
             runtime = getattr(self.kv_task_engine, '_runtime', None)
@@ -264,6 +278,7 @@ class KVManager:
                 cpu_only=cpu_only,
                 namespace=namespace,
                 swa_aware=swa_aware,
+                **({"mamba_aware": True} if mamba_aware else {}),
                 **extra,
             )
         return task_id, mask
@@ -298,6 +313,7 @@ class KVManager:
                   namespace: Optional[List[str]] = None,
                   *,
                   compact_result: bool = False,
+                  mamba_aware: bool = False,
                   skip_empty: bool = False,
                   prepared_remote_match: Optional[StoreMatch] = None,
                   ) -> Optional[Tuple[int, Union[np.ndarray, PutTokenRange]]]:
@@ -312,7 +328,8 @@ class KVManager:
             if prepared_remote_match is not None:
                 raise ValueError("Prepared store lookup requires an in-process manager")
             return self.dp_client.put_match(token_ids, token_mask,
-                                            namespace=namespace, skip_empty=skip_empty)
+                                            namespace=namespace, skip_empty=skip_empty,
+                                            **({"mamba_aware": True} if mamba_aware else {}))
         return self.kv_task_engine.put_match(
             token_ids=token_ids,
             token_mask=token_mask,
@@ -320,12 +337,47 @@ class KVManager:
             compact_result=compact_result,
             skip_empty=skip_empty,
             prepared_remote_match=prepared_remote_match,
+            **({"mamba_aware": True} if mamba_aware else {}),
         )
+
+    def _submit_store_operation(self, fn, *args, **kwargs):
+        if self.server_client_mode:
+            return self._store_rpc_executor.submit(fn, *args, **kwargs)
+        runtime = getattr(self.kv_task_engine, "_runtime", None)
+        if runtime is not None:
+            return runtime.submit(fn, *args, **kwargs)
+        future = Future()
+        try:
+            future.set_result(fn(*args, **kwargs))
+        except Exception as exc:
+            future.set_exception(exc)
+        return future
+
+    def put_match_batch(self, requests, *, validate_slots=None):
+        if validate_slots is not None:
+            validate_slots()
+        records = [dict(request, token_ids=np.asarray(request["token_ids"])) for request in requests]
+        if self.server_client_mode:
+            return self.dp_client.put_match_batch(records)
+        return self.kv_task_engine.put_match_batch(records, dp_client_id=self.dp_client_id)
+
+    def put_match_batch_async(self, requests, *, validate_slots=None):
+        return self._submit_store_operation(self.put_match_batch, requests, validate_slots=validate_slots)
+
+    def launch_async(self, task_ids, slot_mappings, **kwargs):
+        return self._submit_store_operation(
+            self.launch, task_ids, slot_mappings, wait_for_dispatch=True, **kwargs)
+
+    def cancel_async(self, task_ids):
+        if self.server_client_mode:
+            return self._submit_store_operation(self.dp_client.cancel_tasks, task_ids, wait_for_reply=True)
+        return self._submit_store_operation(self.cancel, task_ids)
 
     def prefetch_async(self,
                        token_ids: np.ndarray,
                        namespace: Optional[List[str]] = None,
-                       swa_aware: bool = False) -> int:
+                       swa_aware: bool = False,
+                       mamba_aware: bool = False) -> int:
         """Launch prefetch; return the task_id.
 
         The prefetch is fire-and-forget at launch time. Callers poll progress
@@ -343,12 +395,14 @@ class KVManager:
             token_ids = token_ids.numpy()
         if self.server_client_mode:
             task_id = self.dp_client.prefetch_async(
-                token_ids, namespace=namespace, swa_aware=swa_aware)
+                token_ids, namespace=namespace, swa_aware=swa_aware,
+                **({"mamba_aware": True} if mamba_aware else {}))
         else:
             task_id = self.kv_task_engine.prefetch_async(
                 token_ids,
                 namespace=namespace,
                 swa_aware=swa_aware,
+                mamba_aware=mamba_aware,
             )
         return task_id
 
@@ -420,6 +474,7 @@ class KVManager:
                layerwise_transfer: bool = False,
                counter_id: int = 0,
                *,
+               mamba_slot_mappings=None,
                wait_for_dispatch: bool = False) -> List[int]:
         if isinstance(task_ids, int):
             task_ids = [task_ids]
@@ -436,11 +491,20 @@ class KVManager:
                 sm.numpy() if isinstance(sm, torch.Tensor) else sm
                 for sm in swa_slot_mappings
             ]
+        if mamba_slot_mappings is not None:
+            if not isinstance(mamba_slot_mappings, list):
+                mamba_slot_mappings = [mamba_slot_mappings]
+            mamba_slot_mappings = [
+                sm.numpy() if isinstance(sm, torch.Tensor) else sm
+                for sm in mamba_slot_mappings
+            ]
         if self.server_client_mode:
             return self.dp_client.launch_tasks(
                 task_ids=task_ids,
                 slot_mappings=slot_mappings,
                 swa_slot_mappings=swa_slot_mappings,
+                **({"mamba_slot_mappings": mamba_slot_mappings}
+                   if mamba_slot_mappings is not None else {}),
                 as_batch=as_batch,
                 layerwise_transfer=layerwise_transfer,
                 counter_id=counter_id,
@@ -451,6 +515,8 @@ class KVManager:
                 task_ids,
                 slot_mappings,
                 swa_slot_mappings=swa_slot_mappings,
+                **({"mamba_slot_mappings": mamba_slot_mappings}
+                   if mamba_slot_mappings is not None else {}),
                 as_batch=as_batch,
                 layerwise_transfer=layerwise_transfer,
                 counter_id=counter_id,

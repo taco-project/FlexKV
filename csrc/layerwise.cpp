@@ -436,7 +436,7 @@ void LayerwiseTransferGroup::init_swa_multi_group(
     const std::vector<int64_t> &swa_group_gpu_block_strides,
     const std::vector<int64_t> &swa_group_gpu_layer_strides,
     const std::vector<int64_t> &swa_group_gpu_chunk_sizes, int iouring_entries,
-    int iouring_flags) {
+    int iouring_flags, bool rank_sharded_state) {
   if (has_swa_) {
     throw std::runtime_error(
         "[LayerwiseTransferGroup] init_swa_multi_group() called but SWA was "
@@ -481,6 +481,7 @@ void LayerwiseTransferGroup::init_swa_multi_group(
   swa_cpu_blocks_ = swa_cpu_blocks.data_ptr();
   has_swa_ = true;
   has_swa_multi_group_ = true;
+  rank_sharded_state_ = rank_sharded_state;
 
   swa_enable_ssd_ = !swa_ssd_files.empty();
   if (swa_enable_ssd_) {
@@ -1801,7 +1802,7 @@ void LayerwiseTransferGroup::layerwise_transfer_multi_group(
                                            swa_gpu_block_ids, swa_cpu_block_ids,
                                            transfer_cta_num, use_ce_transfer,
                                            /*kv_dim=*/1,
-                                           /*num_kv_heads=*/1, mode);
+                                           rank_sharded_state_ ? 2 : 1, mode);
               } else {
                 launch_swa_h2d_for_gpu_(d, orig, 1, swa_num_blocks,
                                         swa_gpu_block_ids, swa_cpu_block_ids,

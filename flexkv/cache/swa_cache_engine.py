@@ -16,7 +16,7 @@
 """SWAOpConstructor — SWA peer-op graph builder.
 
 The node-mounted SWA state lives on the Full-KV radix nodes; per-tier match,
-slot allocation, pinning, and ready-node ownership are resolved inside
+slot allocation, pinning, and node ownership are resolved inside
 ``GlobalCacheEngine._get_impl_*`` / ``_put_impl_*`` alongside the Full-KV plan.
 This module is intentionally narrower: given resolved SWA slot ids, it appends
 the peer SWA ops into the same ``TransferOpGraph`` as the Full-KV ops.
@@ -50,10 +50,11 @@ plane's responsibility.
 """
 
 from dataclasses import dataclass
-from typing import List, Optional, Union
+from typing import Any, Optional, Sequence, Union
 
 import numpy as np
 
+from flexkv.common.pool import PoolId
 from flexkv.common.transfer import DeviceType, TransferOp, TransferOpGraph, TransferType
 
 
@@ -70,11 +71,17 @@ class SWAOpConstructor:
     Holds a back-reference to the owning ``GlobalCacheEngine`` to reach the
     cache config. Per-tier SWA primitives live on the engines themselves; the
     Full-KV get/put implementations choose the source/destination slots and this
-    class only appends the corresponding SWA peer ops.
+    class only appends the corresponding SWA peer ops. ``pool_id=MAMBA``
+    reuses these chains with independent Mamba slots and the common Mooncake
+    hash field; the default constructor and SWA wire format are unchanged.
     """
 
-    def __init__(self, global_cache_engine) -> None:
+    def __init__(self, global_cache_engine, pool_id: PoolId = PoolId.SWA) -> None:
         self._gce = global_cache_engine
+        if pool_id not in (PoolId.SWA, PoolId.MAMBA):
+            raise ValueError("Sidecar constructor requires SWA or MAMBA")
+        self.pool_id = pool_id
+        self._pool_name = "mamba" if pool_id == PoolId.MAMBA else "swa"
 
     # --- tier access -------------------------------------------------------
 
@@ -84,7 +91,7 @@ class SWAOpConstructor:
     def _swa_enabled_tier(self, device_type: DeviceType) -> bool:
         """True iff the tier's engine has a node-mounted SWA host pool."""
         engine = self._engine(device_type)
-        return bool(getattr(engine, "swa_enabled", False)) if engine is not None else False
+        return bool(getattr(engine, self._pool_name + "_enabled", False)) if engine is not None else False
 
     @property
     def enabled(self) -> bool:
@@ -94,7 +101,7 @@ class SWAOpConstructor:
         (cheap), but graph construction is suppressed until the data plane lands.
         """
         cfg = getattr(self._gce, "cache_config", None)
-        return bool(getattr(cfg, "enable_swa_transfer", False)) and \
+        return bool(getattr(cfg, "enable_" + self._pool_name + "_transfer", False)) and \
             self._swa_enabled_tier(DeviceType.CPU)
 
     # --- peer-op graph construction (gated) --------------------------------
@@ -105,7 +112,7 @@ class SWAOpConstructor:
                      src_slot_ids: np.ndarray,
                      dst_slot_ids: np.ndarray,
                      dp_client_id: int = 0,
-                     mooncake_tail_hashes: Optional[List[str]] = None) -> Optional[int]:
+                     mooncake_tail_hashes: Optional[Sequence[Any]] = None) -> Optional[int]:
         """Add one peer SWA transfer op (``is_swa=True``) to ``graph``; return op_id.
 
         ``transfer_type`` is a STANDARD type (H2D / D2H / DISK2H / H2DISK /
@@ -122,19 +129,21 @@ class SWAOpConstructor:
         if src.size == 0 or dst.size == 0:
             return None
         is_remote = transfer_type in (TransferType.H2REMOTE, TransferType.REMOTE2H)
-        tail_hashes = (
-            [str(h) for h in mooncake_tail_hashes]
-            if (is_remote and mooncake_tail_hashes)
-            else None
-        )
+        has_hashes = (is_remote and mooncake_tail_hashes is not None
+                      and len(mooncake_tail_hashes) > 0)
+        tail_hashes = ([str(h) for h in mooncake_tail_hashes]
+                       if has_hashes and self.pool_id == PoolId.SWA else None)
+        mamba_hashes = (np.asarray(mooncake_tail_hashes).astype(np.uint64)
+                        if has_hashes and self.pool_id == PoolId.MAMBA else None)
         op = TransferOp(
             graph_id=graph.graph_id,
             transfer_type=transfer_type,
             src_block_ids=src,
             dst_block_ids=dst,
             dp_client_id=dp_client_id,
-            is_swa=True,
+            pool_id=self.pool_id,
             mooncake_store_swa_block_hashes=tail_hashes,
+            mooncake_store_block_hashes=mamba_hashes,
         )
         graph.add_transfer_op(op)
         return op.op_id
@@ -146,7 +155,7 @@ class SWAOpConstructor:
                         ssd_slot_ids: Optional[np.ndarray] = None,
                         remote_slot_ids: Optional[np.ndarray] = None,
                         dp_client_id: int = 0,
-                        mooncake_tail_hashes: Optional[List[str]] = None) -> Optional[int]:
+                        mooncake_tail_hashes: Optional[Sequence[Any]] = None) -> Optional[int]:
         """Build the GET-side SWA load chain into ``graph``; return the terminal
         SWA ``H2D`` op_id (to be appended to the graph's finished_ops_ids so it
         joins the VIRTUAL barrier alongside the full-KV H2D).
@@ -192,7 +201,7 @@ class SWAOpConstructor:
                         remote_slot_ids: Optional[np.ndarray] = None,
                         dp_client_id: int = 0,
                         return_op_ids: bool = False,
-                        mooncake_tail_hashes: Optional[List[str]] = None
+                        mooncake_tail_hashes: Optional[Sequence[Any]] = None
                         ) -> Union[Optional[int], SWAPutChainOpIds]:
         """Build the PUT-side SWA store chain into ``graph``; return the SWA
         ``D2H`` op_id (to be appended to the graph's finished_ops_ids).

@@ -254,6 +254,18 @@ def _unregister_mooncake_regions(
     regions[:] = reversed(failed)
 
 
+def validate_state_buffers(buffers, group, layout):
+    """Verify the byte-addressed snapshot ABI before exposing pointers to native workers."""
+    if len(buffers) != group.num_layers or any(
+        tensor.dtype != group.dtype or not tensor.is_contiguous()
+        or tensor.ndim < 2 or tensor.shape[0] != layout.num_block
+        or tensor[0].numel() != group.num_kv_heads * group.head_size
+        or tensor.data_ptr() % 8 or (tensor[0].numel() * tensor.element_size()) % 8
+        for tensor in buffers
+    ):
+        raise ValueError("Mamba buffers disagree with registered state geometry")
+
+
 def _validate_multi_group_chunk_layout(
     group_chunk_size: int,
     layout_chunk_size: int,
@@ -1208,7 +1220,9 @@ class GPUCPUTransferWorker(TransferWorkerBase):  # this worker only supports non
                  compressor: Optional[CompressionStrategy] = None,
                  layer_groups: Optional[List[LayerGroupSpec]] = None,
                  gpu_blocks_per_group: Optional[List[List[TensorSharedHandle]]] = None,
-                 gpu_layouts_per_group: Optional[List[KVCacheLayout]] = None) -> None:
+                 gpu_layouts_per_group: Optional[List[KVCacheLayout]] = None,
+                 stage_host_offset: int = 0) -> None:
+        self._stage_host_offset = stage_host_offset
         # initialize worker in a new process
         super().__init__(worker_id, transfer_conn, finished_ops_queue, op_buffer_tensor)
 
@@ -1344,7 +1358,7 @@ class GPUCPUTransferWorker(TransferWorkerBase):  # this worker only supports non
         # dangle, so the per-group transfer would read/write freed device
         # memory (observed as the indexer group silently restoring zeros).
         self._multi_group_gpu_blocks_keepalive: list = []
-        cpu_offset_bytes = 0  # byte offset of this group within a CPU block
+        cpu_offset_bytes = getattr(self, "_stage_host_offset", 0)  # stage offset within one TP rank
 
         for gi, (g, gpu_layout) in enumerate(zip(layer_groups, gpu_layouts_per_group)):
             # Per-group dtype: indexer uses uint8 even when main KV is bf16/fp16.
@@ -1626,8 +1640,12 @@ class tpGPUCPUTransferWorker(TransferWorkerBase):
                  compressor: Optional[CompressionStrategy] = None,
                  layer_groups: Optional[List[LayerGroupSpec]] = None,
                  gpu_blocks_per_group: Optional[List[List[List[TensorSharedHandle]]]] = None,
-                 gpu_layouts_per_group: Optional[List[List[KVCacheLayout]]] = None):
+                 gpu_layouts_per_group: Optional[List[List[KVCacheLayout]]] = None,
+                 stage_host_offset: int = 0,
+                 rank_sharded_state: bool = False):
 
+        self._stage_host_offset = stage_host_offset
+        self._rank_sharded_state = rank_sharded_state
         super().__init__(worker_id, transfer_conn, finished_ops_queue, op_buffer_tensor)
         assert len(gpu_blocks) == tp_group_size
         cpu_blocks = materialize_worker_tensor(cpu_blocks)
@@ -1788,7 +1806,7 @@ class tpGPUCPUTransferWorker(TransferWorkerBase):
         # pointers would dangle (mirrors GPUCPUTransferWorker._init_multi_group
         # and LayerwiseWorker._init_multi_group).
         self._multi_group_gpu_blocks_keepalive: list = []
-        cpu_offset_bytes = 0
+        cpu_offset_bytes = getattr(self, "_stage_host_offset", 0)
 
         for gi, g in enumerate(layer_groups):
             # Per-group dtype: indexer uses uint8 even when main KV is bf16/fp16.
@@ -1802,6 +1820,9 @@ class tpGPUCPUTransferWorker(TransferWorkerBase):
             imported_group_blocks = []
             for handles_in_one_gpu in group_gpu_blocks_per_gpu:
                 imported_group_blocks.append(self._import_tensor_handles(handles_in_one_gpu))
+            if getattr(self, "_rank_sharded_state", False):
+                for buffers, layout in zip(imported_group_blocks, gpu_layouts_per_group[gi], strict=True):
+                    validate_state_buffers(buffers, g, layout)
             self._multi_group_gpu_blocks_keepalive.append(imported_group_blocks)
 
             # Build flat pointer list for this group
@@ -1855,6 +1876,10 @@ class tpGPUCPUTransferWorker(TransferWorkerBase):
             # CPU tensor offset for this group (cpu_tensor is uint8 in multi-group)
             cpu_blocks_ptr = self.cpu_tensor.view(-1)[cpu_offset_bytes:].data_ptr()
 
+            # Native TP kernels use num_kv_heads==1 to select replicated MLA.
+            # Recurrent state is rank-private even when a group advertises one head.
+            addressing_heads = (max(2, self.num_kv_heads) if getattr(self, "_rank_sharded_state", False)
+                                else g.num_kv_heads)
             tp_thread_group = TPTransferThreadGroup(
                 self.num_gpus,
                 gpu_block_ptrs_flat,
@@ -1870,7 +1895,7 @@ class tpGPUCPUTransferWorker(TransferWorkerBase):
                 ce_path_opt=GLOBAL_CONFIG_FROM_ENV.ce_path_opt,
                 ce_enable_memcpy2d=GLOBAL_CONFIG_FROM_ENV.enable_ce_memcpy2d,
                 is_blockfirst=(cpu_layout_type == KVCacheLayoutType.BLOCKFIRST),
-                num_kv_heads=g.num_kv_heads,
+                num_kv_heads=addressing_heads,
                 ce_gather_threads=GLOBAL_CONFIG_FROM_ENV.ce_gather_threads,
                 ce_gather_nt=GLOBAL_CONFIG_FROM_ENV.ce_gather_nt,
             )
@@ -1886,7 +1911,7 @@ class tpGPUCPUTransferWorker(TransferWorkerBase):
                 'num_layers': g.num_layers,
                 'chunk_size': chunk_elements * dtype_size_g,
                 'kv_dim': kv_dim,
-                'num_kv_heads': g.num_kv_heads,
+                'num_kv_heads': addressing_heads,
             })
 
             # Advance CPU byte offset for next group
@@ -5089,7 +5114,7 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
         for i, blk_id in enumerate(cpu_block_ids):
             key = build_key(
                 transfer_op.mooncake_store_block_hashes[i],
-                PoolKind.KV,
+                getattr(self, "pool_kind", PoolKind.KV),
                 pp_rank=self.pp_rank,
                 pp_size=self.pp_size,
                 node_layer_start=self.node_layer_start,

@@ -16,6 +16,12 @@ class PrefetchHandle:
 
 
 @dataclass(frozen=True)
+class PrefetchTicketAdmission:
+    ticket: int
+    state: str
+
+
+@dataclass(frozen=True)
 class PrefetchOptions:
     policy: str = "wait_complete"
     chunk_max_blocks: int = 128
@@ -29,11 +35,14 @@ class PrefetchOptions:
     min_load_tokens: int = 0
     # The consumer can resume from the committed prefix before I/O drains.
     fallback_on_timeout: bool = False
+    mamba_aware: bool = False
 
     def validate(self) -> None:
         from .policy import get_policy
 
         get_policy(self.policy)
+        if self.swa_aware and self.mamba_aware:
+            raise ValueError("Joint SWA+Mamba prefetch is not supported")
         if not isinstance(self.fallback_on_timeout, bool):
             raise ValueError("fallback_on_timeout must be a boolean")
         for name in ("chunk_max_blocks", "max_inflight_chunks"):
@@ -107,3 +116,4 @@ class PrefetchCapabilities:
     stop_and_drain: bool = True
     partial_dense: bool = True
     partial_swa_checkpoints: bool = False
+    partial_mamba_checkpoints: bool = False

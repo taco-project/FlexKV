@@ -238,7 +238,8 @@ public:
       const std::vector<int64_t> &swa_group_gpu_block_strides,
       const std::vector<int64_t> &swa_group_gpu_layer_strides,
       const std::vector<int64_t> &swa_group_gpu_chunk_sizes,
-      int iouring_entries = 512, int iouring_flags = 0);
+      int iouring_entries = 512, int iouring_flags = 0,
+      bool rank_sharded_state = false);
 
 private:
   int num_gpus_;
@@ -267,6 +268,7 @@ private:
   // ---- SWA dedicated pool state (sidecar; uniform OR multi-group) ----
   bool has_swa_ = false;
   bool has_swa_multi_group_ = false;
+  bool rank_sharded_state_ = false;
   // Uniform SWA (legacy LAYERFIRST single layout)
   void **swa_gpu_blocks_ = nullptr;    // flat [num_gpus * num_tensors_per_gpu]
   void *swa_cpu_blocks_ = nullptr;

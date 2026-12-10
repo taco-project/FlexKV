@@ -525,7 +525,7 @@ class PrefetchCoordinator:
                 or cap_end_token >= session.target):
             return
         cap = max(session.cursor, cap_end_token)
-        if getattr(session.context, "swa_aware", False):
+        if getattr(session.context, "swa_aware", False) or getattr(session.context, "mamba_aware", False):
             from bisect import bisect_left
             context = session.context
             lock = getattr(context, "query_lock", None)
@@ -1081,7 +1081,12 @@ class PrefetchCoordinator:
                     else:
                         session.reason = "partial_read"
             read = self.chunk_reads.pop(graph_id)
-            if end == chunk.end:
+            checkpoint = getattr(chunk, "swa_completion", None)
+            if end == chunk.end and (
+                getattr(chunk, "swa_op_id", None) is None or (
+                    getattr(checkpoint, "block_results", None) == (True,) and not getattr(checkpoint, "failed", False)
+                )
+            ):
                 committed_bytes = chunk.nbytes
             elif end == chunk.begin:
                 committed_bytes = 0

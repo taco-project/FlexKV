@@ -936,7 +936,7 @@ class FlexKVLayerLoadingEvent:
 
         if self._source_reuse_wait_active or self._source_reuse_wait_failed:
             return False
-        pending = [(fd, count) for fd, count in zip(self.load_event_fds, self.wait_remaining)
+        pending = [(fd, count) for fd, count in zip(self.load_event_fds, self.wait_remaining, strict=False)
                    if count]
         if not pending:
             return True
@@ -1061,6 +1061,8 @@ class FlexKVLayerDoneCounter:
         ]
         self.producer_index = -1
         self.consumer_index = -1
+        self._forward_counter_id: Optional[int] = None
+        self._sealed_batches: Dict[int, tuple[int, ...]] = {}
         self._task_to_producer: Dict[int, int] = {}
         self._consumer_task_ids: List[int] = []
 
@@ -1120,6 +1122,8 @@ class FlexKVLayerDoneCounter:
     def register_task_with_explicit_counter_id(
         self, task_id: int, counter_id: int
     ) -> None:
+        if counter_id in getattr(self, "_sealed_batches", {}):
+            raise RuntimeError("Layerwise counter is still owned by a sealed batch")
         self.expected_transfer_count(counter_id)
         if task_id in self._task_to_producer:
             raise RuntimeError(f"Task {task_id} is already registered")
@@ -1135,6 +1139,8 @@ class FlexKVLayerDoneCounter:
                 return self.consumer_index
 
         self.producer_index = (self.producer_index + 1) % self.num_counters
+        if self.producer_index in getattr(self, "_sealed_batches", {}):
+            raise RuntimeError("Layerwise producer ring is full of unconsumed batches")
         assert self.events[
             self.producer_index
         ]._finished, "Producer event should be finished before reuse"
@@ -1244,10 +1250,55 @@ class FlexKVLayerDoneCounter:
             )
         event.mark_reusable()
 
+    def seal_producer(self) -> int:
+        """Detach the assembled batch so another producer can use its own eventfds."""
+        counter_id = self.consumer_index
+        if counter_id < 0:
+            return -1
+        if self.events[counter_id]._wait_started:
+            raise RuntimeError("Cannot seal a layerwise batch after the forward has started")
+        self._sealed_batches[counter_id] = tuple(self._consumer_task_ids)
+        self.consumer_index = -1
+        self._consumer_task_ids.clear()
+        return counter_id
+
+    def wait_sealed_layer(self, counter_id: int, layer: int) -> None:
+        """Fence a checkpoint that the scheduler can read before consumer activation."""
+        if counter_id not in self._sealed_batches or not 0 <= layer < self.num_layers:
+            raise ValueError("Invalid sealed batch layer")
+        event = self.events[counter_id]
+        remaining = event.wait_remaining[layer]
+        if remaining:
+            try:
+                event.wait(layer, remaining, timeout_s=self.wait_timeout_s)
+            except BaseException:
+                event._source_reuse_wait_failed = True
+                raise
+            event.wait_remaining[layer] = 0
+
+    def activate_consumer(self, counter_id: int) -> None:
+        """Select the eventfds for the batch entering the model forward."""
+        previous = self._forward_counter_id
+        if previous is not None and previous >= 0 and previous != counter_id:
+            # A backend can omit a pool read for the final layer. The preceding
+            # forward has returned, but pending notifications must drain before
+            # another transfer can reuse these eventfds.
+            for layer in range(self.num_layers):
+                self.wait_sealed_layer(previous, layer)
+            self.events[previous].mark_reusable()
+            self._sealed_batches.pop(previous)
+        if counter_id != -1 and counter_id not in self._sealed_batches:
+            raise ValueError(f"Layerwise counter {counter_id} has no sealed batch")
+        self._forward_counter_id = counter_id
+
     def wait_until(self, threshold: int) -> None:
-        if self.consumer_index < 0:
+        # Existing adapters start immediately after set_consumer. An adapter
+        # with a seal hook selects its forward independently from assembly.
+        forward = getattr(self, "_forward_counter_id", None)
+        counter_id = self.consumer_index if forward is None else forward
+        if counter_id < 0:
             return
-        event = self.events[self.consumer_index]
+        event = self.events[counter_id]
         if getattr(event, "_source_reuse_wait_failed", False):
             raise RuntimeError("A previous FlexKV layerwise wait failed on this counter")
         wait_count = event.wait_remaining[threshold]
@@ -1265,7 +1316,7 @@ class FlexKVLayerDoneCounter:
         except TimeoutError as exc:
             if tracking:
                 event._source_reuse_wait_failed = True
-            task_ids = list(getattr(self, "_consumer_task_ids", []))
+            task_ids = list(self._sealed_batches[counter_id] if forward is not None else self._consumer_task_ids)
             rank = getattr(self, "world_rank", -1)
             timeout_s = getattr(self, "wait_timeout_s", None)
             logger.error(
@@ -1275,14 +1326,14 @@ class FlexKVLayerDoneCounter:
                 "wait_count=%d timeout=%s",
                 task_ids,
                 rank,
-                self.consumer_index,
+                counter_id,
                 threshold,
                 wait_count,
                 "-" if timeout_s is None else f"{timeout_s}s",
             )
             raise TimeoutError(
                 "FlexKV layerwise wait timed out: "
-                f"rank={rank}, task_ids={task_ids}, counter_id={self.consumer_index}, "
+                f"rank={rank}, task_ids={task_ids}, counter_id={counter_id}, "
                 f"layer={threshold}, wait_count={wait_count}"
             ) from exc
         except BaseException:
@@ -1294,8 +1345,12 @@ class FlexKVLayerDoneCounter:
                 event._source_reuse_wait_active = False
         event.wait_remaining[threshold] = 0
         if threshold == self.num_layers - 1:
-            self.consumer_index = -1
-            self._consumer_task_ids.clear()
+            if forward is None:
+                self.consumer_index = -1
+                self._consumer_task_ids.clear()
+            else:
+                self._sealed_batches.pop(counter_id)
+                self._forward_counter_id = -1
 
     def can_reuse_dequant_source(self) -> bool:
         """Prove copy quiescence while preserving every ordinary layer wait."""
@@ -1313,6 +1368,8 @@ class FlexKVLayerDoneCounter:
             event.mark_reusable()
         self.producer_index = -1
         self.consumer_index = -1
+        self._forward_counter_id = None
+        getattr(self, "_sealed_batches", {}).clear()
         self._task_to_producer.clear()
         self._consumer_task_ids.clear()
 

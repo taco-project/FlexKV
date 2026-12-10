@@ -99,7 +99,7 @@ from flexkv.server.request import (
     PutRequest,
     LaunchTaskRequest,
     IsReadyRequest,
-    PutMatchRequest,
+    PutMatchRequest, PutMatchBatchRequest,
     RegisterDPClientRequest,
     Response,
     ShutdownRequest,
@@ -595,6 +595,7 @@ def _start_test_kvserver(mock_engine, max_clients: int = 2, endpoint=None):
         GetRequest: server._handle_get_request,
         PutRequest: server._handle_put_request,
         PutMatchRequest: server._handle_put_match_request,
+        PutMatchBatchRequest: server._handle_put_match_batch_request,
         WaitRequest: server._handle_wait_request,
         TryWaitRequest: server._handle_try_wait_request,
         ShutdownRequest: server._handle_shutdown_request,
@@ -1054,6 +1055,7 @@ def test_kvmanager_shutdown_closes_infinite_timeout_rpc(monkeypatch, acknowledge
     monkeypatch.setattr(GLOBAL_CONFIG_FROM_ENV, "server_client_mode", True)
     monkeypatch.setattr(GLOBAL_CONFIG_FROM_ENV, "server_launch_mode", "external")
     engine = MagicMock()
+    engine.cache_config = CacheConfig()
     engine._runtime = None
     waiting = threading.Event()
 
@@ -1749,3 +1751,38 @@ def test_unlaunched_ttl_reaps_on_sync_and_handoff_entrypoints(monkeypatch, tmp_p
 
     assert not engine.tasks and not engine._unlaunched_tasks
     assert cpu.mempool.num_free_blocks == free
+
+def test_server_store_reservation_acknowledges_batch_launch_and_cancel(monkeypatch):
+    monkeypatch.setenv("FLEXKV_SERVER_RPC_TIMEOUT_MS", "2000")
+    engine = MagicMock()
+    engine._runtime = None
+    engine.cache_config = CacheConfig()
+    tokens = np.arange(4)
+    engine.put_match_batch.side_effect = lambda records, dp_client_id: [
+        (r["task_id"], np.ones(len(r["token_ids"]), dtype=bool), True) for r in records
+    ]
+    engine.launch_tasks.side_effect = lambda **kwargs: kwargs["task_ids"]
+    server, port, path, model, thread = _start_test_kvserver(engine)
+    client = KVDPClient(port, model, dp_client_id=0)
+    try:
+        client.start_server_and_register()
+        records = client.put_match_batch([dict(token_ids=tokens, mamba_aware=True), dict(token_ids=tokens)])
+        ids = [r[0] for r in records]
+        assert len(set(ids)) == 2
+        assert all(tid >> DP_TASK_SEQUENCE_BITS == client.registration_identity[0] for tid in ids)
+        assert engine.put_match_batch.call_args.args[0][0]["mamba_aware"]
+        slots = [np.array([13])]
+        assert client.launch_tasks(ids[:1], [tokens], mamba_slot_mappings=slots, wait_for_dispatch=True) == ids[:1]
+        np.testing.assert_array_equal(engine.launch_tasks.call_args.kwargs["mamba_slot_mappings"][0], slots[0])
+        client.cancel_tasks(ids[1:], wait_for_reply=True)
+        engine.cancel_tasks.assert_called_with(ids[1:])
+        engine.put_match_batch.side_effect = ValueError("reservation collision")
+        with pytest.raises(RuntimeError, match="reservation collision"):
+            client.put_match_batch([dict(token_ids=tokens)])
+    finally:
+        client.shutdown()
+        thread.join(timeout=5)
+        client.close()
+        if os.path.exists(path):
+            os.unlink(path)
+    assert not thread.is_alive()

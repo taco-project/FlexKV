@@ -31,7 +31,7 @@ from flexkv.server.request import (
     IsReadyRequest,
     PutRequest,
     GetRequest,
-    PutMatchRequest,
+    PutMatchRequest, PutMatchBatchRequest, PP_STAGE_SEQUENCE_START,
     GetMatchRequest,
     LaunchTaskRequest,
     LaunchTaskResponse,
@@ -135,6 +135,8 @@ class KVDPClient:
         server_recv_port: str,
         model_config: ModelConfig,
         dp_client_id: int,
+        swa_enabled: Optional[bool] = None,
+        mamba_enabled: Optional[bool] = None,
     ):
         # Init inter-process communication
         self._context = zmq.Context(2)
@@ -173,6 +175,8 @@ class KVDPClient:
         self.dp_client_id = dp_client_id
         self.server_recv_port = server_recv_port
         self.model_config = model_config
+        self.swa_enabled = swa_enabled
+        self.mamba_enabled = mamba_enabled
 
         self._registration = (0, "")
         self._task_id_counter = 0
@@ -208,6 +212,10 @@ class KVDPClient:
     def __del__(self) -> None:
         if getattr(self, "_owns_context", False):
             self.close()
+
+    @property
+    def registration_identity(self):
+        return self._registration
 
     @property
     def _client_generation(self) -> int:
@@ -304,7 +312,7 @@ class KVDPClient:
             generation, _ = self._registration
             if not generation:
                 raise RuntimeError("DP client has not registered")
-            if self._task_id_counter >= 1 << DP_TASK_SEQUENCE_BITS:
+            if self._task_id_counter >= PP_STAGE_SEQUENCE_START:
                 raise OverflowError("DP client task ID sequence exhausted")
             task_id = (generation << DP_TASK_SEQUENCE_BITS) | self._task_id_counter
             self._task_id_counter += 1
@@ -325,6 +333,8 @@ class KVDPClient:
             dp_client_id=self.dp_client_id,
             model_config=model_config,
             client_recv_port=client_recv_port,
+            swa_enabled=getattr(self, "swa_enabled", None),
+            mamba_enabled=getattr(self, "mamba_enabled", None),
         )
         with self._registration_lock:
             response = self._call_rpc(register_req, "register")
@@ -388,6 +398,7 @@ class KVDPClient:
         namespace: Optional[List[str]] = None,
         *,
         skip_empty: bool = False,
+        mamba_aware: bool = False,
     ) -> Optional[Tuple[int, np.ndarray]]:
         req = PutMatchRequest(
             dp_client_id=self.dp_client_id,
@@ -396,6 +407,7 @@ class KVDPClient:
             task_id=self._get_task_id(),
             namespace=namespace,
             skip_empty=skip_empty,
+            mamba_aware=mamba_aware,
         )
         response: Response = self._call_rpc(req, "put_match")
         if response.error_msg is not None:
@@ -403,11 +415,20 @@ class KVDPClient:
             raise RuntimeError(f"put_match failed on server: {response.error_msg}")
         return response.task_id, response.mask
 
+    def put_match_batch(self, requests):
+        records = [dict(request, task_id=self._get_task_id()) for request in requests]
+        req = PutMatchBatchRequest(dp_client_id=self.dp_client_id, requests=records)
+        response = self._call_rpc(req, "put_match_batch")
+        if response.error_msg:
+            raise RuntimeError(response.error_msg)
+        return response.results
+
     def prefetch_async(
         self,
         token_ids: np.ndarray,
         namespace: Optional[List[str]] = None,
         swa_aware: bool = False,
+        mamba_aware: bool = False,
     ) -> int:
         req = PrefetchRequest(
             dp_client_id=self.dp_client_id,
@@ -415,6 +436,7 @@ class KVDPClient:
             task_id=self._get_task_id(),
             namespace=namespace,
             swa_aware=swa_aware,
+            mamba_aware=mamba_aware,
         )
         self._send_rpc(req, "prefetch_async")
         return req.task_id
@@ -444,6 +466,9 @@ class KVDPClient:
         cpu_only: bool = False,
         namespace: Optional[List[str]] = None,
         swa_aware: bool = False,
+        prepared_prefix=None,
+        count_only=False,
+        mamba_aware: bool = False,
     ) -> Optional[Tuple[int, np.ndarray]]:
         req = GetMatchRequest(
             dp_client_id=self.dp_client_id,
@@ -453,6 +478,9 @@ class KVDPClient:
             task_id=self._get_task_id(),
             namespace=namespace,
             swa_aware=swa_aware,
+            prepared_prefix=prepared_prefix,
+            count_only=count_only,
+            mamba_aware=mamba_aware,
         )
         response: Response = self._call_rpc(req, "get_match")
         if response.error_msg is not None:
@@ -470,6 +498,7 @@ class KVDPClient:
         swa_slot_mappings: Optional[List[Optional[np.ndarray]]] = None,
         *,
         wait_for_dispatch: bool = False,
+        mamba_slot_mappings: Optional[List[Optional[np.ndarray]]] = None,
     ) -> List[int]:
         batch_id = -1
         if as_batch:
@@ -481,6 +510,7 @@ class KVDPClient:
             swa_slot_mappings=swa_slot_mappings,
             as_batch=as_batch,
             batch_id=batch_id,
+            mamba_slot_mappings=mamba_slot_mappings,
             layerwise_transfer=layerwise_transfer,
             counter_id=counter_id,
         )
@@ -510,10 +540,16 @@ class KVDPClient:
         task_ids: List[int],
         *,
         best_effort: bool = False,
+        wait_for_reply: bool = False,
     ) -> None:
         req = CancelTaskRequest(self.dp_client_id, task_ids)
         timeout = self._scheduler_poll_timeout_ms() if best_effort else None
-        self._send_rpc(req, "cancel_tasks", timeout_ms=timeout)
+        if wait_for_reply:
+            response = self._call_rpc(req, "cancel_tasks", timeout_ms=timeout)
+            if response.error_msg:
+                raise RuntimeError(response.error_msg)
+        else:
+            self._send_rpc(req, "cancel_tasks", timeout_ms=timeout)
 
     def wait(
         self,
@@ -718,6 +754,9 @@ class KVTPClient:
         swa_handles_per_group: Optional[List[List[torch.Tensor]]] = None,
         resume: bool = False,
         layer_owner_ranks: Optional[List[int]] = None,
+        mamba_layer_groups: Optional[List[LayerGroupSpec]] = None,
+        mamba_gpu_layouts: Optional[List[KVCacheLayout]] = None,
+        mamba_handles_per_group: Optional[List[List[torch.Tensor]]] = None,
     ) -> None:
         # Indexed by original layer id, shared by main KV and Index-K groups.
         # Legacy callers without a plan retain round-robin ownership checks.
@@ -739,11 +778,12 @@ class KVTPClient:
             for group_idx, (spec, layout, group_handles) in enumerate(
                 zip(layer_groups, gpu_layouts, handles_per_group)
             ):
-                if not (
-                    spec.num_layers
-                    == layout.num_layer
-                    == len(group_handles)
-                ):
+                expected_handles = spec.num_layers
+                if mamba_layer_groups is not None:
+                    # Hybrid Full groups retain SGLang's K-list then V-list
+                    # pointer order; MLA has one buffer per attention layer.
+                    expected_handles *= layout.kv_dim
+                if spec.num_layers != layout.num_layer or expected_handles != len(group_handles):
                     raise ValueError(
                         "multi-group layer count mismatch: "
                         f"group={group_idx} spec={spec.num_layers} "
@@ -790,6 +830,23 @@ class KVTPClient:
         ):
             raise ValueError("SWA multi-group registration length mismatch")
 
+        mamba_group_fields = (
+            mamba_layer_groups, mamba_gpu_layouts, mamba_handles_per_group,
+        )
+        if any(value is not None for value in mamba_group_fields):
+            if not all(value is not None for value in mamba_group_fields):
+                raise ValueError("Mamba groups, layouts and handles must be provided together")
+            if not mamba_layer_groups or not (
+                len(mamba_layer_groups) == len(mamba_gpu_layouts)
+                == len(mamba_handles_per_group)
+            ):
+                raise ValueError("Mamba multi-group registration length mismatch")
+            for spec, layout, tensors in zip(*mamba_group_fields, strict=True):
+                if spec.num_layers != layout.num_layer or spec.num_layers != len(tensors):
+                    raise ValueError("Mamba multi-group layer count mismatch")
+                if not tensors or any(not tensor.is_cuda for tensor in tensors):
+                    raise ValueError("Mamba group blocks must be non-empty CUDA tensors")
+
         # Use override_device_id if provided, otherwise use self.device_id
         device_id = override_device_id if override_device_id is not None else self.device_id
 
@@ -828,6 +885,13 @@ class KVTPClient:
                     [TensorSharedHandle(t, device_id) for t in group_tensors]
                 )
 
+        mamba_handles_per_group_shared = None
+        if mamba_handles_per_group is not None:
+            mamba_handles_per_group_shared = [
+                [TensorSharedHandle(t, device_id) for t in tensors]
+                for tensors in mamba_handles_per_group
+            ]
+
         register_req = RegisterTPClientRequest(
             dp_client_id=self.dp_client_id,
             pp_rank=self.pp_rank,
@@ -843,6 +907,9 @@ class KVTPClient:
             swa_layer_groups=swa_layer_groups,
             swa_gpu_layouts=swa_gpu_layouts,
             swa_handles_per_group=swa_handles_per_group_shared,
+            mamba_layer_groups=mamba_layer_groups,
+            mamba_gpu_layouts=mamba_gpu_layouts,
+            mamba_handles_per_group=mamba_handles_per_group_shared,
         )
 
         exported_handles = list(handles)
@@ -850,6 +917,8 @@ class KVTPClient:
             exported_handles.extend(group)
         exported_handles.extend(swa_handles_shared or [])
         for group in swa_handles_per_group_shared or []:
+            exported_handles.extend(group)
+        for group in mamba_handles_per_group_shared or []:
             exported_handles.extend(group)
 
         if resume:

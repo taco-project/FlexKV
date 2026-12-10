@@ -5,6 +5,7 @@ from typing import ClassVar, List, Set, Dict, Callable, Tuple, Optional
 
 import numpy as np
 
+from flexkv.common.pool import PoolId
 from flexkv.common.debug import flexkv_logger
 
 
@@ -174,7 +175,21 @@ class TransferOp:
     block_results: Optional[Tuple[bool, ...]] = field(default=None, init=False)
     clean_cache_miss: bool = field(default=False, init=False)
 
+    pool_id: PoolId = PoolId.FULL_KV
+    pp_gpu_block_ids: Optional[Dict[int, np.ndarray]] = None
+    target_pp_rank: Optional[int] = None
+    gpu_bind_offset: Optional[int] = None
+    src_is_staged: bool = False
+    layer_id: int = 0
+    layer_granularity: int = -1
+
     def __post_init__(self) -> None:
+        self.pool_id = PoolId(self.pool_id)
+        if self.is_swa and self.pool_id == PoolId.MAMBA:
+            raise ValueError("conflicting SWA and Mamba pool selectors")
+        if self.is_swa:
+            self.pool_id = PoolId.SWA
+        self.is_swa = self.pool_id == PoolId.SWA
         if self.transfer_type != TransferType.VIRTUAL and \
             self.src_block_ids.size != self.dst_block_ids.size:
             raise ValueError(f"src_block_ids and dst_block_ids must have the same number of physical blocks, but got "
@@ -205,18 +220,23 @@ class LayerwiseTransferOp(TransferOp):
                 graph_id: int,
                 src_block_ids_h2d: np.ndarray,
                 dst_block_ids_h2d: np.ndarray,
-                src_block_ids_disk2h: np.ndarray,
-                dst_block_ids_disk2h: np.ndarray,
+                src_block_ids_disk2h: Optional[np.ndarray] = None,
+                dst_block_ids_disk2h: Optional[np.ndarray] = None,
                 swa_src_block_ids_h2d: Optional[np.ndarray] = None,
                 swa_dst_block_ids_h2d: Optional[np.ndarray] = None,
                 swa_src_block_ids_disk2h: Optional[np.ndarray] = None,
                 swa_dst_block_ids_disk2h: Optional[np.ndarray] = None,
                 dp_client_id: int = 0,
-                counter_id: int = 0) -> None:
+                counter_id: int = 0,
+                mamba_src_block_ids_h2d: Optional[np.ndarray] = None,
+                mamba_dst_block_ids_h2d: Optional[np.ndarray] = None,
+                target_pp_rank: Optional[int] = None) -> None:
         self.src_block_ids_h2d = src_block_ids_h2d
         self.dst_block_ids_h2d = dst_block_ids_h2d
-        self.src_block_ids_disk2h = src_block_ids_disk2h
-        self.dst_block_ids_disk2h = dst_block_ids_disk2h
+        self.src_block_ids_disk2h = (src_block_ids_disk2h if src_block_ids_disk2h is not None
+                                    else np.empty(0, dtype=np.int64))
+        self.dst_block_ids_disk2h = (dst_block_ids_disk2h if dst_block_ids_disk2h is not None
+                                    else np.empty(0, dtype=np.int64))
         # SWA ids default to empty arrays so callers that only need the main-KV
         # path can omit them and __post_init__ assertions still hold (.size on None
         # would AttributeError). Empty SWA arrays drive the cpp fused layer loop
@@ -226,6 +246,15 @@ class LayerwiseTransferOp(TransferOp):
         self.swa_dst_block_ids_h2d = swa_dst_block_ids_h2d if swa_dst_block_ids_h2d is not None else _empty()
         self.swa_src_block_ids_disk2h = swa_src_block_ids_disk2h if swa_src_block_ids_disk2h is not None else _empty()
         self.swa_dst_block_ids_disk2h = swa_dst_block_ids_disk2h if swa_dst_block_ids_disk2h is not None else _empty()
+        self.mamba_src_block_ids_h2d = mamba_src_block_ids_h2d if mamba_src_block_ids_h2d is not None else _empty()
+        self.mamba_dst_block_ids_h2d = mamba_dst_block_ids_h2d if mamba_dst_block_ids_h2d is not None else _empty()
+        if (self.mamba_src_block_ids_h2d.shape != self.mamba_dst_block_ids_h2d.shape
+                or self.mamba_src_block_ids_h2d.ndim != 1
+                or self.mamba_src_block_ids_h2d.dtype != np.int64
+                or self.mamba_dst_block_ids_h2d.dtype != np.int64):
+            raise ValueError("Mamba layerwise IDs must be matching 1D int64 arrays")
+        if self.mamba_src_block_ids_h2d.size and self.swa_src_block_ids_h2d.size:
+            raise ValueError("SWA + Mamba transfer is not supported")
         self.counter_id = counter_id
 
         super().__init__(
@@ -234,6 +263,7 @@ class LayerwiseTransferOp(TransferOp):
             src_block_ids=np.array([], dtype=np.int64),
             dst_block_ids=np.array([], dtype=np.int64),
             dp_client_id=dp_client_id,
+            target_pp_rank=target_pp_rank,
         )
 
     def __post_init__(self) -> None:
@@ -270,6 +300,7 @@ class TransferOpGraph:
         # SEPARATE list because SWA lives in its own GPU pool / slot-id space and
         # must never be rebound with full-KV block ids (see add_transfer_op).
         self._swa_gpu_transfer_op_id: List[int] = []
+        self._source_gpu_ops: Dict[int, Tuple[int, int]] = {}
 
     @classmethod
     def _get_graph_id(cls) -> int:
@@ -356,11 +387,42 @@ class TransferOpGraph:
 
     def set_gpu_blocks(self,
                        gpu_blocks: np.ndarray,
-                       swa_gpu_blocks: Optional[np.ndarray] = None) -> None:
+                       swa_gpu_blocks: Optional[np.ndarray] = None,
+                       mamba_gpu_slots: Optional[np.ndarray] = None,
+                       pp_gpu_blocks: Optional[Dict[int, np.ndarray]] = None,
+                       pp_mamba_gpu_slots: Optional[Dict[int, np.ndarray]] = None) -> None:
         """Bind Full KV and, when supplied, the independent SWA mapping."""
         if swa_gpu_blocks is not None:
             self.set_swa_gpu_blocks(swa_gpu_blocks)
-        self.set_full_gpu_blocks(gpu_blocks)
+        has_mamba = any(self._op_map[i].pool_id == PoolId.MAMBA for i in self._gpu_transfer_op_id)
+        if not has_mamba and pp_gpu_blocks is None:
+            self.set_full_gpu_blocks(gpu_blocks)
+            return
+        if has_mamba and mamba_gpu_slots is not None:
+            count = sum((op.src_block_ids.size if field == "dst_block_ids" else op.dst_block_ids.size)
+                        for op, field, _ in self.gpu_block_spans() if op.pool_id == PoolId.MAMBA)
+            for mapping in [mamba_gpu_slots, *(pp_mamba_gpu_slots or {}).values()]:
+                if mapping.shape != (count,) or mapping.dtype != np.int64 or np.any(mapping < 0):
+                    raise ValueError(f"Expected {count} non-negative int64 Mamba GPU slots")
+        for op, operand, span in self.gpu_block_spans():
+            if op.pool_id == PoolId.SWA:
+                continue
+            count = op.src_block_ids.size if operand == "dst_block_ids" else op.dst_block_ids.size
+            is_mamba = op.pool_id == PoolId.MAMBA
+            ids = mamba_gpu_slots if is_mamba else gpu_blocks
+            if ids is None:
+                raise ValueError("Mamba transfer requires explicit GPU state slot ids")
+            stages = pp_mamba_gpu_slots if is_mamba else pp_gpu_blocks
+            setattr(op, operand, self._select_gpu_ids(ids, span, count))
+            op.pp_gpu_block_ids = ({rank: self._select_gpu_ids(values, span, count) for rank, values in stages.items()}
+                                   if stages is not None else None)
+
+    @staticmethod
+    def _select_gpu_ids(mapping, span, count):
+        selected = mapping[span]
+        if selected.shape != (count,) or selected.dtype != np.int64 or np.any(selected < 0):
+            raise ValueError(f"Invalid GPU binding for {count} blocks")
+        return selected
 
     @property
     def has_swa_gpu_ops(self) -> bool:
@@ -369,6 +431,7 @@ class TransferOpGraph:
     def gpu_block_spans(self):
         """Yield each GPU operand and its slice of a task's FULL or SWA pages."""
         swa_offset = 0
+        mamba_offset = 0
         for op_id in self._gpu_transfer_op_id:
             op = self._op_map[op_id]
             gpu_is_dst = op.transfer_type.name.endswith("2D")
@@ -377,6 +440,11 @@ class TransferOpGraph:
             if op.is_swa:
                 span = slice(swa_offset, swa_offset + count)
                 swa_offset += count
+            elif op.pool_id == PoolId.MAMBA:
+                span = slice(mamba_offset, mamba_offset + count)
+                mamba_offset += count
+            elif op.gpu_bind_offset is not None:
+                span = slice(op.gpu_bind_offset, op.gpu_bind_offset + count)
             elif count and op.transfer_type in (TransferType.DISK2D, TransferType.D2DISK):
                 span = slice(-count, None)
             else:
@@ -385,30 +453,19 @@ class TransferOpGraph:
 
     def set_full_gpu_blocks(self, gpu_blocks: np.ndarray) -> None:
         """Rebind Full KV on a remote PP stage with SWA IDs already bound."""
-        for op_id in self._gpu_transfer_op_id:
-            op = self._op_map[op_id]
-            if op.is_swa:
+        for op, operand, span in self.gpu_block_spans():
+            if op.pool_id != PoolId.FULL_KV:
                 continue
-            transfer_type = op.transfer_type
-            if transfer_type.name.endswith("2D"):
-                if transfer_type == TransferType.DISK2D:
-                    op.dst_block_ids = gpu_blocks[-op.dst_block_ids.size:]
-                else:
-                    op.dst_block_ids = gpu_blocks[:op.dst_block_ids.size]
-            else:
-                if transfer_type == TransferType.D2DISK:
-                    op.src_block_ids = gpu_blocks[-op.src_block_ids.size:]
-                else:
-                    op.src_block_ids = gpu_blocks[:op.src_block_ids.size]
-            assert op.src_block_ids.size == op.dst_block_ids.size, \
-                f"src_block_ids.size={op.src_block_ids.size}, dst_block_ids.size={op.dst_block_ids.size}"
+            setattr(op, operand, gpu_blocks[span])
+            if op.src_block_ids.size != op.dst_block_ids.size:
+                raise ValueError("Full KV mapping does not cover every block in the transfer")
 
     def clear_gpu_blocks(self) -> None:
         """Clear GPU block_ids from the graph.
         """
         for op_id in self._gpu_transfer_op_id:
             op = self._op_map[op_id]
-            if getattr(op, "is_swa", False):
+            if op.pool_id != PoolId.FULL_KV:
                 continue
             # Replace with empty arrays; set_gpu_blocks() will fill them later
             if op.src_block_ids.size > 0:
@@ -543,32 +600,50 @@ class TransferOpGraph:
         return result
 
 # (op id, GPU operand) -> the corresponding slices of each task's local mapping.
-RemoteGpuBindings = Dict[Tuple[int, str], List[Tuple[int, bool, slice]]]
+RemoteGpuBindings = Dict[Tuple[int, str], List[Tuple[int, bool | PoolId, slice]]]
 
 
 def remote_gpu_bindings(
     graph: TransferOpGraph, task_graphs: List[Tuple[int, TransferOpGraph]]
 ) -> RemoteGpuBindings:
     """Describe how to bind a remote graph using the original task IDs."""
+    def binding(task_id, op, span):
+        # Keep the established boolean wire format for Full/SWA clients.
+        return (task_id, PoolId.MAMBA if op.pool_id == PoolId.MAMBA else op.is_swa, span)
+
     if len(task_graphs) == 1 and task_graphs[0][1] is graph:
         task_id = task_graphs[0][0]
         return {
-            (op.op_id, field): [(task_id, op.is_swa, span)]
+            (op.op_id, field): [binding(task_id, op, span)]
             for op, field, span in graph.gpu_block_spans()
         }
 
+    if graph._source_gpu_ops:
+        child_bindings = [
+            {op.op_id: (field, binding(task_id, op, span)) for op, field, span in child.gpu_block_spans()}
+            for task_id, child in task_graphs
+        ]
+        result = {}
+        for merged_id, (child_index, old_id) in graph._source_gpu_ops.items():
+            field, child_binding = child_bindings[child_index][old_id]
+            result[merged_id, field] = [child_binding]
+        return result
+
     # The batch merger concatenates operands in child order for each lane.
-    lanes: Dict[Tuple[TransferType, bool], List[Tuple[int, bool, slice]]] = {}
+    lanes: Dict[Tuple[TransferType, PoolId], List[Tuple[int, PoolId, slice]]] = {}
     for task_id, child in task_graphs:
         for op, _, span in child.gpu_block_spans():
-            lanes.setdefault((op.transfer_type, op.is_swa), []).append((task_id, op.is_swa, span))
+            lanes.setdefault((op.transfer_type, op.pool_id), []).append(binding(task_id, op, span))
     bindings = {
-        (op.op_id, field): lanes[(op.transfer_type, op.is_swa)]
+        (op.op_id, field): lanes[(op.transfer_type, op.pool_id)]
         for op, field, _ in graph.gpu_block_spans()
     }
     for op in graph._op_map.values():
         if op.transfer_type == TransferType.LAYERWISE:
-            for swa, field in ((False, "dst_block_ids_h2d"), (True, "swa_dst_block_ids_h2d")):
+            for swa, field in ((PoolId.FULL_KV, "dst_block_ids_h2d"), (PoolId.SWA, "swa_dst_block_ids_h2d"),
+                               (PoolId.MAMBA, "mamba_dst_block_ids_h2d")):
+                if swa == PoolId.MAMBA and not op.mamba_dst_block_ids_h2d.size:
+                    continue
                 bindings[op.op_id, field] = lanes.get((TransferType.H2D, swa), [])
     return bindings
 
@@ -711,7 +786,7 @@ def _merge_swa_ops(ops: List[TransferOp], transfer_type: TransferType,
     """
     if not ops:
         return None
-    if any(not getattr(op, "is_swa", False) for op in ops):
+    if any(op.pool_id != ops[0].pool_id or op.pool_id == PoolId.FULL_KV for op in ops):
         raise ValueError(
             f"_merge_swa_ops[{transfer_type.name}]: all ops must have is_swa=True"
         )
@@ -746,7 +821,7 @@ def _merge_swa_ops(ops: List[TransferOp], transfer_type: TransferType,
         src_block_ids=src_blocks,
         dst_block_ids=dst_blocks,
         dp_client_id=ops[0].dp_client_id,
-        is_swa=True,
+        pool_id=ops[0].pool_id,
         mooncake_store_swa_block_hashes=merged_swa_hashes,
     )
     _attach_merged_callbacks(
@@ -838,6 +913,74 @@ def merge_to_batch_graph(batch_id: int,
 
     merged_graph = TransferOpGraph()
 
+    # Preserve Mamba's pool identity and completion barriers. CPU-only batches
+    # can fuse lanes; tiered graphs retain their exact dependency structure.
+    all_ops = [op for graph in transfer_graphs for op in graph._op_map.values()
+               if op.transfer_type != TransferType.VIRTUAL]
+    has_mamba = any(op.pool_id == PoolId.MAMBA for op in all_ops)
+    target_pp_rank = None
+    if has_mamba or layerwise_transfer:
+        if len({op.dp_client_id for op in all_ops}) > 1:
+            raise ValueError("Layerwise/Mamba batches must share one DP client")
+        targets = {op.target_pp_rank for op in all_ops}
+        if len(targets) > 1:
+            raise ValueError("Layerwise/Mamba batches must share one target_pp_rank")
+        target_pp_rank = next(iter(targets), None)
+    if has_mamba:
+        directions = {op.transfer_type for op in all_ops}
+        get_types = {TransferType.H2D, TransferType.DISK2H, TransferType.REMOTE2H}
+        put_types = {TransferType.D2H, TransferType.H2DISK, TransferType.H2REMOTE}
+        if not (directions <= get_types or directions <= put_types):
+            raise ValueError("Mamba batches require a single GET or PUT direction")
+        if any(op.pool_id not in (PoolId.FULL_KV, PoolId.MAMBA) for op in all_ops):
+            raise ValueError("SWA + Mamba transfer is not supported")
+        if layerwise_transfer:
+            if directions & {TransferType.REMOTE2H, TransferType.H2REMOTE}:
+                raise ValueError("Mamba layerwise remote GET is not supported")
+            if not directions <= {TransferType.H2D, TransferType.DISK2H}:
+                raise ValueError("Mamba layerwise batches require local GET ops")
+            if any(op.pp_gpu_block_ids is not None and op.target_pp_rank is None
+                   for op in all_ops):
+                raise ValueError(
+                    "Mamba layerwise GET requires stage-local IDs and target_pp_rank, "
+                    "not PP fan-out mappings")
+    if not layerwise_transfer and (has_mamba or any(op.pp_gpu_block_ids is not None for op in all_ops)):
+        # Concatenating by direction would destroy per-tier and cross-pool
+        # dependencies (e.g. publish a remote state key only after Full).
+        # Clone each DAG instead, keeping callbacks and per-key results
+        # local to their original op. A batch ends at the original task
+        # barriers; background L3 writers remain part of the graph drain.
+        callbacks = {}
+        terminals = []
+        for child_idx, (graph, end_id) in enumerate(zip(transfer_graphs, task_end_op_ids, strict=True)):
+            if graph._trigger_ops:
+                raise ValueError("Mamba tier batches do not support trigger ops")
+            if not graph._op_map:
+                if end_id != -1:
+                    raise ValueError("Empty Mamba graph has a task-end op")
+                continue
+            if end_id not in graph._op_map:
+                raise ValueError("Mamba task-end op must belong to its graph")
+            mapping = {}
+            for old_id, op in graph._op_map.items():
+                if op.status != TransferOpStatus.PENDING:
+                    raise ValueError("Cannot batch an already started Mamba graph")
+                clone = replace(op, predecessors=set(), successors=set())
+                merged_graph.add_transfer_op(clone)
+                mapping[old_id] = clone.op_id
+                if old_id in graph._gpu_transfer_op_id:
+                    merged_graph._source_gpu_ops[clone.op_id] = child_idx, old_id
+                if old_id in op_callback_dict:
+                    callbacks[clone.op_id] = op_callback_dict[old_id]
+            for old_id, op in graph._op_map.items():
+                for predecessor in op.predecessors:
+                    if predecessor not in mapping:
+                        raise ValueError("Mamba dependency crosses source graphs")
+                    merged_graph.add_dependency(mapping[old_id], mapping[predecessor])
+            terminals.append(mapping[end_id])
+        end = _add_batch_sink(merged_graph, terminals, all_ops[0].dp_client_id)
+        return merged_graph, end, callbacks
+
     ops_by_type: Dict[TransferType, List[TransferOp]] = {}
     callbacks_by_type: Dict[TransferType, List[Tuple[TransferOp, Callable]]] = {}
     swa_ops_by_type: Dict[TransferType, List[TransferOp]] = {}
@@ -861,7 +1004,7 @@ def merge_to_batch_graph(batch_id: int,
                     f"Batch merge does not support transfer type: {op.transfer_type}. "
                     f"Only DISK2H, H2D, D2H, H2DISK, REMOTE2H, and H2REMOTE are supported."
                 )
-            if getattr(op, "is_swa", False):
+            if op.pool_id != PoolId.FULL_KV:
                 swa_ops_by_type[op.transfer_type].append(op)
                 if op.op_id in op_callback_dict:
                     swa_callbacks_by_type[op.transfer_type].append(
@@ -943,10 +1086,10 @@ def merge_to_batch_graph(batch_id: int,
                     if merged_disk2h_op is not None
                     else np.array([], dtype=np.int64),
                 swa_src_block_ids_h2d=merged_swa_h2d_op.src_block_ids
-                    if merged_swa_h2d_op is not None
+                    if merged_swa_h2d_op is not None and not has_mamba
                     else np.array([], dtype=np.int64),
                 swa_dst_block_ids_h2d=merged_swa_h2d_op.dst_block_ids
-                    if merged_swa_h2d_op is not None
+                    if merged_swa_h2d_op is not None and not has_mamba
                     else np.array([], dtype=np.int64),
                 swa_src_block_ids_disk2h=merged_swa_disk2h_op.src_block_ids
                     if merged_swa_disk2h_op is not None
@@ -956,6 +1099,9 @@ def merge_to_batch_graph(batch_id: int,
                     else np.array([], dtype=np.int64),
                 dp_client_id=dp_client_id,
                 counter_id=counter_id,
+                target_pp_rank=target_pp_rank,
+                mamba_src_block_ids_h2d=merged_swa_h2d_op.src_block_ids if has_mamba and merged_swa_h2d_op else None,
+                mamba_dst_block_ids_h2d=merged_swa_h2d_op.dst_block_ids if has_mamba and merged_swa_h2d_op else None,
             )
             merged_graph.add_transfer_op(layerwise_transfer_op)
 

@@ -29,7 +29,9 @@ def _usable_nodes() -> list[int]:
             if line.startswith("Mems_allowed_list:"):
                 allowed = _parse_cpu_list(line.split(":", 1)[1].strip())
                 requested = os.getenv("FLEXKV_NUMA_NODES", "").strip()
-                return sorted(allowed & _parse_cpu_list(requested) if requested else allowed)
+                if requested:
+                    allowed.intersection_update(_parse_cpu_list(requested))
+                return sorted(allowed)
     return []
 
 

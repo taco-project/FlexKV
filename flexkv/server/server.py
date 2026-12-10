@@ -36,10 +36,14 @@ from flexkv.server.request import (
     IsReadyRequest,
     PutRequest,
     GetRequest,
-    PutMatchRequest,
+    PutMatchRequest, PutMatchBatchRequest, PutMatchBatchResponse,
     GetMatchRequest,
     LaunchTaskRequest,
     LaunchTaskResponse,
+    ReportPPStageMappingRequest,
+    LaunchPPStageLoadRequest,
+    WaitPPStageLoadRequest,
+    CancelPPStageLoadRequest,
     CancelTaskRequest,
     WaitRequest,
     TryWaitRequest,
@@ -193,7 +197,7 @@ class KVServer:
         RegisterDPClientRequest,
         IsReadyRequest,
         GetMatchRequest,
-        PutMatchRequest,
+        PutMatchRequest, PutMatchBatchRequest,
         WaitRequest,
         TryWaitRequest,
         ResetRequest,
@@ -261,9 +265,14 @@ class KVServer:
             GetMatchRequest: self._handle_get_match_request,
             CpuPrefixProbeRequest: self._handle_cpu_prefix_probe_request,
             PutMatchRequest: self._handle_put_match_request,
+            PutMatchBatchRequest: self._handle_put_match_batch_request,
             PrefetchRequest: self._handle_prefetch_request,
             WaitRequest: self._handle_wait_request,
             LaunchTaskRequest: self._handle_launch_task_request,
+            ReportPPStageMappingRequest: self._handle_report_pp_stage_mapping_request,
+            LaunchPPStageLoadRequest: self._handle_launch_pp_stage_load_request,
+            WaitPPStageLoadRequest: self._handle_wait_pp_stage_load_request,
+            CancelPPStageLoadRequest: self._handle_cancel_pp_stage_load_request,
             CancelTaskRequest: self._handle_cancel_task_request,
             TryWaitRequest: self._handle_try_wait_request,
             ShutdownRequest: self._handle_shutdown_request,
@@ -395,7 +404,8 @@ class KVServer:
 
     def _send_error_reply_if_needed(self, req, exc: Exception) -> None:
         launch_ack = isinstance(req, LaunchTaskRequest) and bool(req.rpc_id)
-        if not launch_ack and type(req) not in self._SYNC_REQUEST_TYPES:
+        cancel_ack = isinstance(req, CancelTaskRequest) and bool(req.rpc_id)
+        if not (launch_ack or cancel_ack) and type(req) not in self._SYNC_REQUEST_TYPES:
             return
         error_msg = f"{type(exc).__name__}: {exc}"
         if launch_ack:
@@ -513,6 +523,12 @@ class KVServer:
     def _handle_register_dp_client_request(self, req: RegisterDPClientRequest) -> None:
         """Handle DP client registration request"""
         self._verify_model_config(req.model_config)
+        for name in ("swa", "mamba"):
+            expected = getattr(req, f"{name}_enabled", None)
+            if expected is not None:
+                pool = getattr(self.kv_task_engine.cache_config, name, None)
+                if expected != bool(pool is not None and pool.enabled):
+                    raise ValueError(f"FlexKV {name.upper()} capability mismatch between client and server")
         existing = self.client_manager.client_dict.get(req.dp_client_id)
         same_endpoint = existing is not None and existing.client_recv_port == req.client_recv_port
         if (req.client_generation or req.server_instance_id) and (
@@ -569,6 +585,10 @@ class KVServer:
             task_id=req.task_id,
             namespace=req.namespace,
             swa_aware=req.swa_aware,
+            **({"mamba_aware": True} if getattr(req, "mamba_aware", False) else {}),
+            **({"count_only": True} if getattr(req, "count_only", False) else {}),
+            **({"prepared_prefix": req.prepared_prefix}
+               if getattr(req, "prepared_prefix", None) is not None else {}),
         )
         response = Response(dp_client_id=req.dp_client_id,
                             task_id=req_id, mask=mask)
@@ -584,10 +604,16 @@ class KVServer:
             task_id=req.task_id,
             namespace=req.namespace,
             skip_empty=req.skip_empty,
+            **({"mamba_aware": True} if getattr(req, "mamba_aware", False) else {}),
         )
         response = Response(dp_client_id=req.dp_client_id,
                             task_id=req_id, mask=mask)
         self._reply(req, response)
+
+    def _handle_put_match_batch_request(self, req: PutMatchBatchRequest) -> None:
+        self._validate_task_ids(req, (record["task_id"] for record in req.requests))
+        results = self.kv_task_engine.put_match_batch(req.requests, dp_client_id=req.dp_client_id)
+        self._reply(req, PutMatchBatchResponse(results=results))
 
     def _handle_prefetch_request(self, req: PrefetchRequest) -> None:
         """Handle Prefetch request"""
@@ -598,6 +624,7 @@ class KVServer:
             task_id=req.task_id,
             namespace=req.namespace,
             swa_aware=req.swa_aware,
+            **({"mamba_aware": True} if getattr(req, "mamba_aware", False) else {}),
         )
 
     def _handle_prefetch_control(self, req):
@@ -661,6 +688,113 @@ class KVServer:
         finally:
             reply.close(linger=100)
 
+    def _get_pp_stage_coordinator(self):
+        coord = getattr(self, "_pp_stage_coordinator", None)
+        if coord is None:
+            from flexkv.kvtask import PPStageMappingCoordinator
+
+            def _on_ready(task_id, full_map, mamba_map):
+                pp_summary = {
+                    r: (
+                        int(mamba_map[r][0]) if mamba_map is not None and len(mamba_map[r]) else None,
+                        full_map[r][:4].tolist() if len(full_map[r]) else [],
+                    )
+                    for r in sorted(full_map.keys())
+                }
+                flexkv_logger.info(
+                    f"[FlexKV-PP-Map] launching task_id={task_id} per-PP mappings "
+                    f"(pp_rank -> (mamba_slot, full_slots[:4])): {pp_summary}"
+                )
+                self.kv_task_engine.launch_tasks(
+                    task_ids=[task_id],
+                    slot_mappings=[full_map[0]],
+                    mamba_slot_mappings=[mamba_map[0]] if mamba_map is not None else None,
+                    pp_slot_mappings=[full_map],
+                    pp_mamba_slot_mappings=[mamba_map] if mamba_map is not None else None,
+                    as_batch=False,
+                    layerwise_transfer=False,
+                )
+
+            def _on_abort(task_id, reason):
+                flexkv_logger.warning(
+                    f"[FlexKV-PP-Map] aborting task_id={task_id}: {reason}"
+                )
+                self.kv_task_engine.cancel_tasks([task_id])
+
+            coord = PPStageMappingCoordinator(
+                pp_size=self.model_config.pp_size,
+                on_ready=_on_ready,
+                on_abort=_on_abort,
+            )
+            self._pp_stage_coordinator = coord
+        return coord
+
+    def _send_pp_reply(self, req, response):
+        if not re.fullmatch(r"ipc:///tmp/flexkv_pp_reply_[0-9]+_[0-9]+_[0-9]+", req.reply_addr):
+            raise ValueError("Invalid PP reply endpoint")
+        reply = get_zmq_socket(self.context, zmq.SocketType.PUSH, req.reply_addr, False)
+        try:
+            reply.setsockopt(zmq.SNDTIMEO, 1000)
+            response.rpc_id = req.rpc_id
+            reply.send_pyobj(response)
+        finally:
+            reply.close(linger=1000)
+
+    def _handle_launch_pp_stage_load_request(
+        self, req: LaunchPPStageLoadRequest
+    ) -> None:
+        error = None
+        stage_task_id = -1
+        try:
+            self._validate_task_ids(req, [req.task_id])
+            stage_task_id = self.kv_task_engine.launch_pp_stage_load(
+                parent_task_id=req.task_id,
+                pp_rank=req.pp_rank,
+                slot_mapping=req.slot_mapping,
+                mamba_slot_mapping=req.mamba_slot_mapping,
+                layerwise_transfer=req.layerwise_transfer,
+                counter_id=req.counter_id,
+            )
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+        self._send_pp_reply(req,
+            Response(
+                dp_client_id=req.dp_client_id,
+                task_id=stage_task_id,
+                error_msg=error,
+            )
+        )
+
+    def _handle_wait_pp_stage_load_request(
+        self, req: WaitPPStageLoadRequest
+    ) -> None:
+        self._validate_task_ids(req, req.wait_task_ids)
+        self._pending_waits.append((req, time.monotonic() + max(0, req.wait_timeout), {}))
+
+    def _handle_cancel_pp_stage_load_request(
+        self, req: CancelPPStageLoadRequest
+    ) -> None:
+        self._validate_task_ids(req, [req.task_id])
+        self.kv_task_engine.cancel_pp_stage_load(
+            parent_task_id=req.task_id,
+            pp_rank=req.pp_rank,
+            reason=req.reason or None,
+        )
+
+    def _handle_report_pp_stage_mapping_request(
+        self, req: ReportPPStageMappingRequest
+    ) -> None:
+        self._validate_task_ids(req, [req.task_id])
+        coord = self._get_pp_stage_coordinator()
+        coord.report(
+            task_id=req.task_id,
+            pp_rank=req.pp_rank,
+            slot_mapping=req.slot_mapping,
+            mamba_slot_mapping=req.mamba_slot_mapping,
+            failed=req.failed,
+            error=req.error,
+        )
+
     def _handle_launch_task_request(self, req: LaunchTaskRequest) -> None:
         """Handle LaunchTask request"""
         self._validate_task_ids(req, req.task_ids)
@@ -670,6 +804,8 @@ class KVServer:
             task_ids=req.task_ids,
             slot_mappings=req.slot_mappings,
             swa_slot_mappings=req.swa_slot_mappings,
+            **({"mamba_slot_mappings": req.mamba_slot_mappings}
+               if req.mamba_slot_mappings is not None else {}),
             as_batch=req.as_batch,
             batch_id=req.batch_id,
             layerwise_transfer=req.layerwise_transfer,
@@ -682,6 +818,8 @@ class KVServer:
         """Handle CancelTask request"""
         self._validate_task_ids(req, req.task_ids)
         self.kv_task_engine.cancel_tasks(req.task_ids)
+        if req.rpc_id:
+            self._reply(req, Response(dp_client_id=req.dp_client_id))
 
     def _handle_wait_request(self, req: WaitRequest) -> None:
         """Handle Wait request"""
@@ -690,22 +828,29 @@ class KVServer:
 
     def _drain_pending_waits(self):
         from flexkv.common.request import KVResponse, KVResponseStatus
+        coord = getattr(self, "_pp_stage_coordinator", None)
         for entry in list(self._pending_waits):
             req, deadline, results = entry
             if not self.client_manager.is_current(req):
                 self._pending_waits.remove(entry)
                 continue
             pending = [tid for tid in req.wait_task_ids if tid not in results]
+            ready_to_poll = [
+                tid for tid in pending
+                if coord is None or coord.status(tid)[0] != "pending"
+            ]
             try:
                 engine = self.kv_task_engine
                 runtime = getattr(engine, "_runtime", None)
-                if runtime is None:
+                if not ready_to_poll:
+                    current = {}
+                elif runtime is None:
                     current = engine._wait_impl(
-                        pending, timeout=0, completely=req.completely, only_return_finished=True,
+                        ready_to_poll, timeout=0, completely=req.completely, only_return_finished=True,
                     )
                 else:
                     current = runtime.call(
-                        engine._wait_impl, pending, timeout=0,
+                        engine._wait_impl, ready_to_poll, timeout=0,
                         completely=req.completely, only_return_finished=True,
                     )
                 results.update(current)
@@ -723,16 +868,22 @@ class KVServer:
                 )
             self._pending_waits.remove(entry)
             try:
-                self._reply(req, response)
+                if isinstance(req, WaitPPStageLoadRequest):
+                    self._send_pp_reply(req, response)
+                else:
+                    self._reply(req, response)
             except zmq.ZMQError as exc:
                 flexkv_logger.warning(f"Could not reply to DP client {req.dp_client_id} wait: {exc}")
 
     def _handle_try_wait_request(self, req: TryWaitRequest) -> None:
         """Handle TryWait request"""
         self._validate_task_ids(req, req.try_wait_task_ids)
-        kv_responses = self.kv_task_engine.try_wait(
-            req.try_wait_task_ids,
-        )
+        coord = getattr(self, "_pp_stage_coordinator", None)
+        poll_ids = [
+            tid for tid in req.try_wait_task_ids
+            if coord is None or coord.status(tid)[0] != "pending"
+        ]
+        kv_responses = self.kv_task_engine.try_wait(poll_ids) if poll_ids else {}
         response = Response(dp_client_id=req.dp_client_id, status=kv_responses)
         self._reply(req, response)
 
@@ -751,6 +902,9 @@ class KVServer:
                 if owner == (dp_client_id, client_generation):
                     self.kv_task_engine.release_prefetch(handle)
                     prefetch_clients.pop(handle, None)
+        coordinator = getattr(self, "_pp_stage_coordinator", None)
+        if coordinator is not None:
+            coordinator.forget_generation(client_generation)
         pending_waits = getattr(self, "_pending_waits", None)
         if pending_waits is not None:
             self._pending_waits = [

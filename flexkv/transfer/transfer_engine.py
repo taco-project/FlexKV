@@ -29,7 +29,8 @@ import torch
 
 from flexkv.common.debug import flexkv_logger
 from flexkv.transfer.cuda_sync import synchronize_cuda_devices
-from flexkv.common.storage import StorageHandle
+from flexkv.common.storage import StorageHandle, KVCacheLayoutType
+from flexkv.common.pool import PoolId
 from flexkv.common.transfer import TransferOp, TransferOpGraph, TransferType, CompletedOp, WorkerKey
 from flexkv.common.transfer import get_nvtx_range_color
 from flexkv.transfer.scheduler import TransferScheduler
@@ -167,6 +168,12 @@ class TransferEngine:
         swa_layer_groups: Optional[List[LayerGroupSpec]] = None,
         swa_gpu_blocks_per_group: Optional[Dict[WorkerKey, List]] = None,
         swa_gpu_layouts_per_group: Optional[Dict[WorkerKey, List]] = None,
+        mamba_cpu_handle: Optional[StorageHandle] = None,
+        mamba_layer_groups: Optional[List[LayerGroupSpec]] = None,
+        mamba_gpu_blocks_per_group: Optional[Dict[WorkerKey, List]] = None,
+        mamba_gpu_layouts_per_group: Optional[Dict[WorkerKey, List]] = None,
+        mamba_ssd_handle: Optional[StorageHandle] = None,
+        mamba_remote_handle: Optional[StorageHandle] = None,
         ):
         """
         Initialize transfer engine
@@ -208,6 +215,56 @@ class TransferEngine:
         self._remote_handle = remote_handle
         self._gpu_blocks_per_group = gpu_blocks_per_group
         self._gpu_layouts_per_group = gpu_layouts_per_group
+
+        self._mamba_cpu_handle = mamba_cpu_handle
+        self._mamba_ssd_handle = mamba_ssd_handle
+        self._mamba_remote_handle = mamba_remote_handle
+        self._mamba_layer_groups = mamba_layer_groups
+        self._mamba_gpu_blocks_per_group = mamba_gpu_blocks_per_group
+        self._mamba_gpu_layouts_per_group = mamba_gpu_layouts_per_group
+        self._has_mamba = mamba_cpu_handle is not None
+        if (getattr(cache_config, "enable_mamba_transfer", False) or mamba_layer_groups is not None
+                or mamba_ssd_handle is not None or mamba_remote_handle is not None
+                or mamba_gpu_blocks_per_group is not None
+                or mamba_gpu_layouts_per_group is not None) and not self._has_mamba:
+            raise ValueError("Mamba transfer requires its own registered CPU storage")
+        if self._has_mamba:
+            mamba_has_pp = (
+                cache_config.mamba is not None
+                and cache_config.mamba.has_pp_stage_layout
+            )
+            expected_mamba_worker_keys = (
+                {
+                    wk for wk in gpu_handles
+                    if cache_config.mamba.pp_stage_layer_groups(wk.pp_rank)
+                }
+                if mamba_has_pp
+                else set(gpu_handles)
+            )
+            if (not mamba_layer_groups or not mamba_gpu_blocks_per_group or not mamba_gpu_layouts_per_group
+                    or set(mamba_gpu_blocks_per_group) != expected_mamba_worker_keys
+                    or set(mamba_gpu_layouts_per_group) != expected_mamba_worker_keys
+                    or swa_cpu_handle is not None or cache_config.enable_gds
+                    or cache_config.enable_nixl or cache_config.enable_p2p_cpu
+                    or cache_config.enable_p2p_ssd or cache_config.enable_3rd_remote):
+                raise ValueError("Mamba requires complete registration without SWA/GDS/P2P")
+            if (GLOBAL_CONFIG_FROM_ENV.enable_layerwise_transfer
+                    and cache_config.enable_remote
+                    and not cache_config.use_mooncake_store_backend):
+                raise ValueError("Mamba layerwise remote restore is not supported")
+            if cache_config.enable_ssd and mamba_ssd_handle is None:
+                raise ValueError("Mamba SSD tier requires its own storage handle")
+            if (cache_config.enable_remote and not cache_config.use_mooncake_store_backend
+                    and mamba_remote_handle is None):
+                raise ValueError("Mamba PCFS tier requires its own storage handle")
+            if cache_config.use_mooncake_store_backend and mamba_remote_handle is not None:
+                raise ValueError("Mooncake Mamba must not allocate a remote slot/file handle")
+            for handle in (mamba_cpu_handle, mamba_ssd_handle, mamba_remote_handle):
+                if handle is not None and (
+                        handle.dtype != torch.uint8
+                        or handle.kv_layout.type != KVCacheLayoutType.BLOCKFIRST
+                        or handle.kv_layout.get_block_stride() != mamba_cpu_handle.kv_layout.get_block_stride()):
+                    raise ValueError("Mamba tiers require identical byte-packed BLOCKFIRST snapshots")
 
         # SWA handles and workers
         self._swa_gpu_handles = swa_gpu_handles
@@ -277,55 +334,43 @@ class TransferEngine:
         # finalized, when their pending_count drains to zero.
         self._failed_parent_op_ids: Set[int] = set()
 
-    def _get_multi_group_kwargs_tp1(self, worker_key: WorkerKey) -> dict:
-        """Get multi-group kwargs for TP=1 workers (GPUCPU / GDS)."""
-        if (self.model_config.layer_groups is None or
-                self._gpu_blocks_per_group is None or
-                worker_key not in self._gpu_blocks_per_group):
+    def _group_kwargs(self, worker_key, *, tp, mamba=False):
+        """Bind local groups to this stage's slice of the all-stage host block."""
+        config = self.cache_config.mamba if mamba else self.model_config
+        groups = config.layer_groups
+        blocks = self._mamba_gpu_blocks_per_group if mamba else self._gpu_blocks_per_group
+        layouts = self._mamba_gpu_layouts_per_group if mamba else self._gpu_layouts_per_group
+        if groups is None or not blocks or worker_key not in blocks:
             return {}
-        # For TP=1, there's one device per WorkerKey
-        # _gpu_blocks_per_group[worker_key][0] = per-group handle lists for that device
-        per_device_group_blocks = self._gpu_blocks_per_group[worker_key][0]
-        per_device_group_layouts = self._gpu_layouts_per_group[worker_key][0]
-        if per_device_group_blocks is None or per_device_group_layouts is None:
+        devices = blocks[worker_key]
+        device_layouts = layouts[worker_key]
+        if devices[0] is None or device_layouts[0] is None:
             return {}
-        return dict(
-            layer_groups=self.model_config.layer_groups,
-            gpu_blocks_per_group=per_device_group_blocks,
-            gpu_layouts_per_group=per_device_group_layouts,
+        kwargs = {}
+        if getattr(config, "has_pp_stage_layout", False):
+            stage_slice = config.pp_stage_group_slice(worker_key.pp_rank)
+            handle = self._mamba_cpu_handle if mamba else self._cpu_handle
+            host = handle.kv_layout
+            kwargs["stage_host_offset"] = sum(
+                g.num_layers * host.kv_dim * (host.tokens_per_block // g.compress_ratio)
+                * g.num_kv_heads * g.head_size * g.dtype.itemsize
+                for g in host.layer_groups[:stage_slice.start]
+            )
+            groups = groups[stage_slice]
+        if any(len(x) != len(groups) for x in [*devices, *device_layouts]):
+            raise ValueError(f"GPU group count differs from registration for {worker_key}")
+        kwargs["layer_groups"] = groups
+        kwargs["gpu_blocks_per_group"] = [list(g) for g in zip(*devices, strict=True)] if tp else devices[0]
+        kwargs["gpu_layouts_per_group"] = (
+            [list(g) for g in zip(*device_layouts, strict=True)] if tp else device_layouts[0]
         )
+        return kwargs
+
+    def _get_multi_group_kwargs_tp1(self, worker_key: WorkerKey) -> dict:
+        return self._group_kwargs(worker_key, tp=False)
 
     def _get_multi_group_kwargs_tp(self, worker_key: WorkerKey) -> dict:
-        """Get multi-group kwargs for TP>1 workers (tpGPUCPU / tpGDS)."""
-        if (self.model_config.layer_groups is None or
-                self._gpu_blocks_per_group is None or
-                worker_key not in self._gpu_blocks_per_group):
-            return {}
-        # For TP>1, _gpu_blocks_per_group[worker_key] has tp_size entries (one per device)
-        # Each entry is List[List[TensorSharedHandle]] (per-group handle lists for that device)
-        per_device_data = self._gpu_blocks_per_group[worker_key]
-        per_device_layouts = self._gpu_layouts_per_group[worker_key]
-        if per_device_data[0] is None or per_device_layouts[0] is None:
-            return {}
-
-        num_groups = len(self.model_config.layer_groups)
-        num_devices = len(per_device_data)
-
-        # Restructure: from [device][group] -> [group][device]
-        # gpu_blocks_per_group[group_idx][device_idx] = handles for that group on that device
-        blocks_by_group = []
-        layouts_by_group = []
-        for gi in range(num_groups):
-            group_blocks_per_device = [per_device_data[di][gi] for di in range(num_devices)]
-            group_layouts_per_device = [per_device_layouts[di][gi] for di in range(num_devices)]
-            blocks_by_group.append(group_blocks_per_device)
-            layouts_by_group.append(group_layouts_per_device)
-
-        return dict(
-            layer_groups=self.model_config.layer_groups,
-            gpu_blocks_per_group=blocks_by_group,
-            gpu_layouts_per_group=layouts_by_group,
-        )
+        return self._group_kwargs(worker_key, tp=True)
 
     def _get_swa_multi_group_kwargs_tp1(self, worker_key: WorkerKey) -> dict:
         """Return DSv4 SWA/state sidecar groups for a one-device worker."""
@@ -418,6 +463,66 @@ class TransferEngine:
                 for gi in range(num_groups)
             ],
         )
+
+    def _layerwise_mamba_kwargs(self, wk):
+        if not getattr(self, "_has_mamba", False) or wk not in self._mamba_gpu_blocks_per_group:
+            return {}
+        mg = self._group_kwargs(wk, tp=True, mamba=True)
+        ssd = self._mamba_ssd_handle
+        return dict(rank_sharded_state=True, sidecar_host_offset=mg.get("stage_host_offset", 0),
+                    swa_cpu_blocks=self._mamba_cpu_handle.get_worker_tensor(),
+                    swa_cpu_kv_layout=self._mamba_cpu_handle.kv_layout,
+                    swa_layer_groups=mg["layer_groups"],
+                    swa_gpu_blocks_per_group=mg["gpu_blocks_per_group"],
+                    swa_gpu_layouts_per_group=mg["gpu_layouts_per_group"],
+                    swa_ssd_files=ssd.get_file_list() if ssd else None,
+                    swa_ssd_kv_layout=ssd.kv_layout if ssd else None,
+                    swa_num_blocks_per_file=ssd.num_blocks_per_file if ssd else 0,
+                    swa_dtype=torch.uint8)
+
+    def _start_mamba_workers(self):
+        """Snapshots use independent storage and retain rank-private bytes on MLA models."""
+        common = dict(mp_ctx=self.mp_ctx, finished_ops_queue=self.finished_ops_queue,
+                      op_buffer_tensor=self.pin_buffer.get_buffer(),
+                      cpu_blocks=self._mamba_cpu_handle.get_worker_tensor(),
+                      cpu_kv_layout=self._mamba_cpu_handle.kv_layout, dtype=torch.uint8)
+        gpu_workers = {}
+        for wk in self._mamba_gpu_blocks_per_group:
+            mg = self._group_kwargs(wk, tp=True, mamba=True)
+            gpu_workers[wk] = tpGPUCPUTransferWorker.create_worker(
+                **common, **mg, gpu_blocks=mg["gpu_blocks_per_group"][0],
+                gpu_kv_layouts=mg["gpu_layouts_per_group"][0],
+                tp_group_size=self.model_config.effective_tp_size_per_node,
+                rank_sharded_state=True,
+                use_ce_transfer_h2d=GLOBAL_CONFIG_FROM_ENV.use_ce_transfer_h2d,
+                use_ce_transfer_d2h=GLOBAL_CONFIG_FROM_ENV.use_ce_transfer_d2h,
+                transfer_num_cta_h2d=GLOBAL_CONFIG_FROM_ENV.transfer_num_cta_h2d,
+                transfer_num_cta_d2h=GLOBAL_CONFIG_FROM_ENV.transfer_num_cta_d2h)
+        workers = self._mamba_worker_map
+        workers[TransferType.H2D] = workers[TransferType.D2H] = gpu_workers
+        ssd = self._mamba_ssd_handle
+        if ssd is not None:
+            disk = CPUSSDDiskTransferWorker.create_worker(
+                **common, ssd_files=ssd.get_file_list(), ssd_kv_layout=ssd.kv_layout,
+                num_blocks_per_file=ssd.num_blocks_per_file,
+                layer_groups=self._mamba_layer_groups, cache_config=self.cache_config)
+            workers[TransferType.H2DISK] = workers[TransferType.DISK2H] = disk
+        if self.cache_config.use_mooncake_store_backend:
+            for direction in (TransferType.H2REMOTE, TransferType.REMOTE2H):
+                workers[direction] = MooncakeStoreTransferWorker.create_worker(
+                    **common, cache_config=self.cache_config, pool_kind=PoolKind.MAMBA,
+                    override_global_segment_size=0, read_only=direction == TransferType.REMOTE2H)
+        elif self._mamba_remote_handle is not None:
+            remote = self._mamba_remote_handle
+            handle = CPURemoteTransferWorker.create_worker(
+                **common, remote_file=remote.get_file_list(), remote_kv_layout=remote.kv_layout,
+                remote_config_custom=remote.remote_config_custom, enable_pcfs_sharing=False)
+            workers[TransferType.H2REMOTE] = workers[TransferType.REMOTE2H] = handle
+
+    def _op_workers(self, op):
+        if getattr(op, "pool_id", None) == PoolId.MAMBA:
+            return self._mamba_worker_map
+        return self._swa_worker_map if getattr(op, "is_swa", False) else self._worker_map
 
     def _get_layerwise_swa_kwargs(self, worker_key: WorkerKey) -> dict:
         """SWA args for LayerwiseTransferWorker (uniform or multi-group).
@@ -770,6 +875,9 @@ class TransferEngine:
                     d2h_cta_num=GLOBAL_CONFIG_FROM_ENV.transfer_num_cta_d2h,
                     # Fuse main-KV + uniform/multi-group SWA into one LAYERWISE op.
                     **self._get_layerwise_swa_kwargs(worker_key),
+                    **self._layerwise_mamba_kwargs(worker_key),
+                    stage_num_layers=(self.model_config.pp_stage_num_layers_of(worker_key.pp_rank)
+                                      if getattr(self.model_config, "has_pp_stage_layout", False) else None),
                     **self._get_multi_group_kwargs_tp(worker_key),
                 )
                 self.layerwise_workers[worker_key] = worker
@@ -816,6 +924,9 @@ class TransferEngine:
         # and submitting completion onto the shared finished_ops_queue.
         # Uniform SWA uses the legacy single-group worker. DSv4 state sidecars
         # reuse this channel with heterogeneous multi-group worker arguments.
+        self._mamba_worker_map = {}
+        if getattr(self, "_has_mamba", False):
+            self._start_mamba_workers()
         self._swa_worker_map: Dict[TransferType, Dict[WorkerKey, WorkerHandle]] = {}
         if self._has_swa:
             # When layerwise is on, SWA H2D always runs inside LAYERWISE
@@ -1120,16 +1231,21 @@ class TransferEngine:
                 _wait_worker_ready(worker, transfer_type)
 
         # Wait for all SWA dedicated workers to be ready
-        if self._has_swa:
-            for transfer_type, worker in self._swa_worker_map.items():
+        for sidecar in (self._swa_worker_map, self._mamba_worker_map):
+            for transfer_type, worker in sidecar.items():
                 if isinstance(worker, dict):
                     for wk, w in worker.items():
                         _wait_worker_ready(w, transfer_type, wk)
                 else:
                     _wait_worker_ready(worker, transfer_type)
 
+        if _enable_layerwise and getattr(self, "_has_mamba", False):
+            self._worker_map[TransferType.H2D] = self.d2h_workers
+            if self._ssd_handle is not None:
+                self._worker_map[TransferType.DISK2H] = self.cpussd_write_worker
+
         # Startup assertions: verify layerwise mode worker map consistency
-        if _enable_layerwise:
+        if _enable_layerwise and not getattr(self, "_has_mamba", False):
             assert TransferType.H2D not in self._worker_map, \
                 "H2D worker should not exist in layerwise mode (fused into layerwise worker)"
             assert TransferType.DISK2H not in self._worker_map, \
@@ -1152,7 +1268,9 @@ class TransferEngine:
                 handles.extend(worker.values())
             else:
                 handles.append(worker)
-        for worker in getattr(self, "_swa_worker_map", {}).values():
+        sidecar_workers = [*getattr(self, "_swa_worker_map", {}).values(),
+                           *getattr(self, "_mamba_worker_map", {}).values()]
+        for worker in sidecar_workers:
             if isinstance(worker, dict):
                 handles.extend(worker.values())
             else:
@@ -1209,6 +1327,7 @@ class TransferEngine:
         )
         self._shutdown_worker_handles(handles)
         self._worker_map = {}
+        self._mamba_worker_map = {}
         if hasattr(self, "_swa_worker_map"):
             self._swa_worker_map = {}
 
@@ -1330,7 +1449,7 @@ class TransferEngine:
                 if not self._start_respawn(dead, rejected=worker):
                     self._stop_replacement(worker)
                 continue
-            for mapping in (self._worker_map, self._swa_worker_map):
+            for mapping in (self._worker_map, self._swa_worker_map, getattr(self, "_mamba_worker_map", {})):
                 for direction, handle in mapping.items():
                     if handle is dead:
                         mapping[direction] = worker
@@ -1346,7 +1465,7 @@ class TransferEngine:
             flexkv_logger.info("Mooncake worker %s replaced by %s", dead.worker_id, worker.worker_id)
 
     def _reject_degraded_op(self, op):
-        mapping = self._swa_worker_map if op.is_swa else self._worker_map
+        mapping = self._op_workers(op)
         worker = mapping.get(op.transfer_type)
         if isinstance(worker, dict) or worker not in self._degraded_remote_workers:
             return False
@@ -1376,7 +1495,7 @@ class TransferEngine:
         # The scheduler is the sole owner of both maps. Resolve leases only
         # on failure to avoid a second per-operation tracking structure.
         for op in self.op_id_to_op.values():
-            mapping = self._swa_worker_map if op.is_swa else self._worker_map
+            mapping = self._op_workers(op)
             if mapping.get(op.transfer_type) is handle:
                 self._report_unavailable_op(op)
         self._start_respawn(handle)
@@ -1630,10 +1749,7 @@ class TransferEngine:
         freed) at this level only when its worker_map entry resolves to a
         single worker. Dict-keyed entries (PP fan-out) register and free each
         replica individually."""
-        if getattr(op, "is_swa", False):
-            resolved_worker = self._swa_worker_map.get(op.transfer_type)
-        else:
-            resolved_worker = self._worker_map.get(op.transfer_type)
+        resolved_worker = TransferEngine._op_workers(self, op).get(op.transfer_type)
         return resolved_worker is not None and not isinstance(resolved_worker, dict)
 
     def _finalize_or_discard(self, op: TransferOp, finished_ops: List[TransferOp]) -> None:
@@ -1801,6 +1917,10 @@ class TransferEngine:
             "LAYERWISE worker map must be a Dict[WorkerKey, WorkerHandle]"
 
         sibling_keys = self._match_pp_siblings(worker_map, op.dp_client_id)
+        if op.target_pp_rank is not None:
+            sibling_keys = [wk for wk in sibling_keys if wk.pp_rank == op.target_pp_rank]
+        if op.mamba_src_block_ids_h2d.size and len(sibling_keys) > 1:
+            raise ValueError("Mamba layerwise restores require a stage-specific mapping")
         if not sibling_keys:
             raise ValueError(
                 f"No LAYERWISE worker found matching "
@@ -1824,6 +1944,9 @@ class TransferEngine:
                 swa_dst_block_ids_disk2h=op.swa_dst_block_ids_disk2h.copy(),
                 dp_client_id=op.dp_client_id,
                 counter_id=op.counter_id,
+                mamba_src_block_ids_h2d=op.mamba_src_block_ids_h2d.copy(),
+                mamba_dst_block_ids_h2d=op.mamba_dst_block_ids_h2d.copy(),
+                target_pp_rank=op.target_pp_rank,
             )
             self._submit_replica(replica, op, worker_map[wk], wk)
             flexkv_logger.debug(
@@ -1935,16 +2058,21 @@ class TransferEngine:
             self._assign_swa_op_to_worker(op)
             return
 
-        if op.transfer_type not in self._worker_map:
+        worker_map = self._op_workers(op)
+        if op.transfer_type not in worker_map:
             raise ValueError(f"Unsupported transfer type: {op.transfer_type}")
 
         if op.transfer_type == TransferType.LAYERWISE:
             self._assign_layerwise_op_to_workers(op)
             return
 
-        worker = self._worker_map[op.transfer_type]
+        worker = worker_map[op.transfer_type]
         if isinstance(worker, dict):
             sibling_keys = self._match_pp_siblings(worker, op.dp_client_id)
+            if op.target_pp_rank is not None:
+                sibling_keys = [wk for wk in sibling_keys if wk.pp_rank == op.target_pp_rank]
+            if op.pp_gpu_block_ids is not None and any(w.pp_rank not in op.pp_gpu_block_ids for w in sibling_keys):
+                raise ValueError("Incomplete per-stage GPU mapping")
             if not sibling_keys:
                 raise ValueError(
                     f"No MAIN_KV_{op.transfer_type.name} worker found matching "
@@ -1955,8 +2083,13 @@ class TransferEngine:
                 replica = TransferOp(
                     graph_id=op.graph_id,
                     transfer_type=op.transfer_type,
-                    src_block_ids=op.src_block_ids.copy(),
-                    dst_block_ids=op.dst_block_ids.copy(),
+                    pool_id=op.pool_id,
+                    src_block_ids=(op.pp_gpu_block_ids[wk.pp_rank] if op.pp_gpu_block_ids is not None
+                                   and op.transfer_type in (TransferType.D2H, TransferType.D2DISK)
+                                   else op.src_block_ids).copy(),
+                    dst_block_ids=(op.pp_gpu_block_ids[wk.pp_rank] if op.pp_gpu_block_ids is not None
+                                   and op.transfer_type in (TransferType.H2D, TransferType.DISK2D)
+                                   else op.dst_block_ids).copy(),
                     dp_client_id=op.dp_client_id,
                     mooncake_store_block_hashes=(
                         op.mooncake_store_block_hashes.copy()

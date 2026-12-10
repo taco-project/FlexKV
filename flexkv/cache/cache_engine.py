@@ -26,7 +26,7 @@ from dataclasses import dataclass, field, replace
 
 import numpy as np
 import torch
-from flexkv.cache.mamba_cache_engine import MambaCacheEngineMixin
+from flexkv.cache.mamba_cache_engine import MambaCacheEngineMixin, MambaPlannerMixin, MambaRequestWindow
 from flexkv.common.tracing import nvtx
 from flexkv.c_ext import CRadixNode, CRadixTreeIndex, CMatchResult
 try:
@@ -1011,13 +1011,14 @@ def resolve_get_cache_strategy(
     return temp_cache_strategy
 
 
-class GlobalCacheEngine:
+class GlobalCacheEngine(MambaPlannerMixin):
     def __init__(self, cache_config: CacheConfig, model_config: ModelConfig, redis_meta: RedisMeta = None,
                  event_collector: Optional[KVEventCollector] = None):
         # pybind releases the GIL around radix match/insert/evict. Protect the
         # tree across planning and callback-time rematch+insert transactions.
         self._cache_tree_lock = threading.RLock()
         self.cache_config = cache_config
+        self._validate_mamba_config()
         self.model_config = model_config
         self.tokens_per_block = cache_config.tokens_per_block
 
@@ -1287,6 +1288,7 @@ class GlobalCacheEngine:
         if (
             int(getattr(self, "_inflight_mooncake_put_ops", 0)) > 0
             or int(getattr(self, "_inflight_put_plans", 0)) > 0
+            or int(getattr(self, "_inflight_mamba_plans", 0)) > 0
         ):
             raise RuntimeError(
                 "GlobalCacheEngine.reset requires all in-flight PUT transfers to drain"
@@ -1317,6 +1319,33 @@ class GlobalCacheEngine:
                     engine.mempool.num_free_blocks
                 )
 
+    def _mamba_request_window(self, token_ids, token_mask, slot_mapping, namespace,
+                              prepared, unbound, *, is_put):
+        self._check_unbound_input(token_ids, token_mask)
+        if not unbound:
+            self._check_input(token_ids, token_mask, slot_mapping)
+        start, stop = 0, len(token_ids)
+        if token_mask is not None:
+            positions = np.flatnonzero(token_mask)
+            start, stop = (int(positions[0]), int(positions[positions.size - 1]) + 1) if positions.size else (0, 0)
+            if positions.size != stop - start:
+                raise ValueError("Mamba requires a contiguous token range")
+        block_size = self.tokens_per_block
+        if is_put and (start or stop % block_size):
+            raise ValueError("Mamba PUT requires a contiguous block-aligned prefix")
+        if start % block_size:
+            raise ValueError("Mamba GET requires a block-aligned start")
+        lo, hi = start // block_size, stop // block_size
+        if prepared is None:
+            prepared = SequenceMeta(token_ids[:hi * block_size], block_size, namespace)
+        elif (prepared.tokens_per_block != block_size or tuple(prepared._namespace or ()) != tuple(namespace or ())
+              or prepared.num_blocks < hi or not np.array_equal(
+                  prepared.token_ids[:hi * block_size], token_ids[:hi * block_size])):
+            raise ValueError("Prepared Mamba sequence does not match the requested prefix")
+        blocks = (np.broadcast_to(_ZERO_BLOCK_ID, (hi - lo,)) if unbound
+                  else self.slot_mapping_to_block_ids(slot_mapping, block_size)[:hi - lo])
+        return MambaRequestWindow(lo, hi, blocks, prepared)
+
     @_synchronized_cache_tree
     def get(self,
             request_id: int,
@@ -1330,8 +1359,15 @@ class GlobalCacheEngine:
             prepared_sequence: Optional[SequenceMeta] = None,
             *,
             unbound_gpu_slots: bool = False,
-            count_only: bool = False) \
+            count_only: bool = False,
+            mamba_aware: bool = False) \
                  -> Tuple[Optional[TransferOpGraph], Union[np.ndarray, PutTokenRange, int], Optional[Callable], Dict, int]:
+        if mamba_aware:
+            self._require_mamba_transfer(temp_cache_strategy, swa_aware, is_get=True)
+            req = self._mamba_request_window(token_ids, token_mask, slot_mapping, namespace,
+                                             prepared_sequence, unbound_gpu_slots, is_put=False)
+            strategy = resolve_get_cache_strategy(self.use_mooncake_store_backend, temp_cache_strategy)
+            return self._get_mamba(req, len(token_ids), dp_client_id, count_only, strategy)
         if unbound_gpu_slots and count_only and not temp_cache_strategy.ignore_gpu:
             self._check_unbound_input(token_ids, token_mask)
             aligned_length = (token_ids.shape[0] // self.tokens_per_block) * self.tokens_per_block
@@ -2281,8 +2317,22 @@ class GlobalCacheEngine:
             *,
             compact_result: bool = False,
             unbound_gpu_slots: bool = False,
-            prepared_remote_match: Optional[StoreMatch] = None) \
+            prepared_remote_match: Optional[StoreMatch] = None,
+            mamba_aware: bool = False) \
                 -> Tuple[TransferOpGraph, Union[np.ndarray, PutTokenRange], Callable, Dict, int]:
+        if mamba_aware:
+            self._require_mamba_transfer(temp_cache_strategy)
+            prepared = prepared_remote_match.sequence if isinstance(prepared_remote_match, PreparedStoreMatch) else None
+            req = self._mamba_request_window(token_ids, token_mask, slot_mapping, namespace,
+                                             prepared, unbound_gpu_slots, is_put=True)
+            remote_match = prepared_remote_match
+            if isinstance(prepared_remote_match, PreparedStoreMatch):
+                remote_match = (prepared_remote_match.remote_match
+                                if req.block_end_idx == prepared_remote_match.sequence.num_blocks else None)
+            elif req.block_end_idx != len(token_ids) // self.tokens_per_block:
+                remote_match = None
+            return self._put_mamba(req, len(token_ids), dp_client_id, compact_result, temp_cache_strategy,
+                                   prepared_remote_match=remote_match)
         self._check_input(token_ids, token_mask, slot_mapping)
         # ignore the last incomplete block
         aligned_length = (token_ids.shape[0] // self.tokens_per_block) * self.tokens_per_block
@@ -2370,13 +2420,7 @@ class GlobalCacheEngine:
             for op in transfer_graph._op_map.values()
         ):
             held = max(1, int(plan.remote_put_cpu_blocks_held))
-            put_epoch = int(getattr(self, "_mooncake_put_epoch", 0))
-            self._inflight_mooncake_put_ops = getattr(self, "_inflight_mooncake_put_ops", 0) + 1
-            self._inflight_mooncake_put_cpu_blocks = (
-                getattr(self, "_inflight_mooncake_put_cpu_blocks", 0) + held
-            )
-            self._sync_mooncake_inflight_put_observability()
-            remote_put_credit = [put_epoch, held]
+            remote_put_credit = self._acquire_remote_put_credit(held)
 
         plan_epoch = int(getattr(self, "_cache_reset_epoch", 0))
         put_plan_credit: Optional[List[int]] = None
@@ -3665,6 +3709,15 @@ class GlobalCacheEngine:
             inflight_ops=int(getattr(self, "_inflight_mooncake_put_ops", 0)),
             inflight_cpu_blocks=int(getattr(self, "_inflight_mooncake_put_cpu_blocks", 0)),
         )
+
+    def _acquire_remote_put_credit(self, held: int) -> List[int]:
+        put_epoch = int(getattr(self, "_mooncake_put_epoch", 0))
+        self._inflight_mooncake_put_ops = getattr(self, "_inflight_mooncake_put_ops", 0) + 1
+        self._inflight_mooncake_put_cpu_blocks = (
+            getattr(self, "_inflight_mooncake_put_cpu_blocks", 0) + held
+        )
+        self._sync_mooncake_inflight_put_observability()
+        return [put_epoch, held]
 
     def _release_remote_put_credit(self, remote_put_credit: Optional[List[int]]) -> None:
         if not remote_put_credit:

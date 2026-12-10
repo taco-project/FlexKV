@@ -89,6 +89,11 @@ class WorkerLayerwiseTransferOp:
         self.dst_block_ids_disk2h = transfer_op.dst_block_ids_disk2h
         self.swa_src_block_ids_h2d = transfer_op.swa_src_block_ids_h2d
         self.swa_dst_block_ids_h2d = transfer_op.swa_dst_block_ids_h2d
+        # The fused worker binds its single sidecar lane to the registered
+        # pool. SWA and recurrent state are mutually exclusive at startup.
+        if transfer_op.mamba_src_block_ids_h2d.size:
+            self.swa_src_block_ids_h2d = transfer_op.mamba_src_block_ids_h2d
+            self.swa_dst_block_ids_h2d = transfer_op.mamba_dst_block_ids_h2d
         self.swa_src_block_ids_disk2h = transfer_op.swa_src_block_ids_disk2h
         self.swa_dst_block_ids_disk2h = transfer_op.swa_dst_block_ids_disk2h
         self.counter_id = transfer_op.counter_id

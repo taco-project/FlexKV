@@ -757,7 +757,8 @@ PYBIND11_MODULE(c_ext, m) {
            py::arg("swa_group_gpu_block_strides"),
            py::arg("swa_group_gpu_layer_strides"),
            py::arg("swa_group_gpu_chunk_sizes"),
-           py::arg("iouring_entries") = 512, py::arg("iouring_flags") = 0)
+           py::arg("iouring_entries") = 512, py::arg("iouring_flags") = 0,
+           py::arg("rank_sharded_state") = false)
       .def("layerwise_transfer",
            &flexkv::LayerwiseTransferGroup::layerwise_transfer,
            py::arg("ssd_block_ids"), py::arg("cpu_block_ids_d2h"),

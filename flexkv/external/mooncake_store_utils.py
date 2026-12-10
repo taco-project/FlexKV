@@ -2464,6 +2464,9 @@ class MooncakeStoreCacheEngine:
         )
         swa_cfg = getattr(cache_config, "swa", None)
         self._swa_enabled = swa_cfg is not None and getattr(swa_cfg, "enabled", False)
+        self._mamba_enabled = bool(getattr(getattr(cache_config, "mamba", None), "enabled", False))
+        if self._mamba_enabled and self._swa_enabled:
+            raise ValueError("Mooncake joint SWA+Mamba matching is not supported")
         self._metadata_timeout_s = _default_metadata_timeout_s()
         self._init_metadata_lanes()
 
@@ -2492,6 +2495,10 @@ class MooncakeStoreCacheEngine:
     @property
     def swa_enabled(self) -> bool:
         return self._swa_enabled
+
+    @property
+    def mamba_enabled(self) -> bool:
+        return getattr(self, "_mamba_enabled", False)
 
     def _init_metadata_lanes(self) -> None:
         self.mooncake_store_client: Optional[MooncakeStoreClient] = None
@@ -2583,12 +2590,12 @@ class MooncakeStoreCacheEngine:
     ) -> Tuple[int, int, int, Tuple[int, ...], Optional[Tuple[int, ...]]]:
         n_blocks = len(block_hashes)
         if n_blocks == 0:
-            return 0, 0, 0, (), () if self._swa_enabled else None
+            return 0, 0, 0, (), () if self._swa_enabled or self.mamba_enabled else None
         client = self.mooncake_store_client if query_client is None else query_client
         if client is None:
             raise RuntimeError("Mooncake query client is unavailable")
         kv_keys = [self._build_pool_key(h, PoolKind.KV) for h in block_hashes]
-        if not self._swa_enabled:
+        if not (self._swa_enabled or self.mamba_enabled):
             raw = client.batch_exists_impl(kv_keys)
             if len(raw) != n_blocks:
                 raise RuntimeError("invalid Mooncake KV metadata result length")
@@ -2596,25 +2603,26 @@ class MooncakeStoreCacheEngine:
             kv_matched = self._longest_kv_prefix(list(kv_exists), n_blocks)
             return kv_matched, kv_matched, 0, kv_exists, None
 
-        swa_keys = [self._build_pool_key(h, PoolKind.SWA) for h in block_hashes]
+        kind = PoolKind.MAMBA if self.mamba_enabled else PoolKind.SWA
+        checkpoint_keys = [self._build_pool_key(h, kind) for h in block_hashes]
         flexkv_logger.debug(f"[MooncakeStoreCacheEngine] _joint_match_length kv_keys: {kv_keys}")
-        flexkv_logger.debug(f"[MooncakeStoreCacheEngine] _joint_match_length swa_keys: {swa_keys}")
-        raw = client.batch_exists_impl(kv_keys + swa_keys)
+        flexkv_logger.debug(f"[MooncakeStoreCacheEngine] _joint_match_length checkpoint_keys: {checkpoint_keys}")
+        raw = client.batch_exists_impl(kv_keys + checkpoint_keys)
         flexkv_logger.debug(f"[MooncakeStoreCacheEngine] _joint_match_length raw: {raw}")
         if len(raw) != 2 * n_blocks:
             raise RuntimeError("invalid Mooncake joint metadata result length")
         kv_exists = tuple(int(x) for x in raw[:n_blocks])
-        swa_exists = tuple(int(x) for x in raw[n_blocks:])
+        checkpoint_exists = tuple(int(x) for x in raw[n_blocks:])
         kv_matched = self._longest_kv_prefix(list(kv_exists), n_blocks)
         if kv_matched == 0:
-            return 0, 0, 0, kv_exists, swa_exists
+            return 0, 0, 0, kv_exists, checkpoint_exists
 
         joint_matched = 0
         for L in range(kv_matched, 0, -1):
-            if swa_exists[L - 1] == 1:
+            if checkpoint_exists[L - 1] == 1:
                 joint_matched = L
                 break
-        return joint_matched, kv_matched, joint_matched, kv_exists, swa_exists
+        return joint_matched, kv_matched, joint_matched, kv_exists, checkpoint_exists
 
     def _joint_match_length(
         self, block_hashes: List[str], *, query_client: Optional[MooncakeStoreClient] = None
@@ -2754,19 +2762,24 @@ class MooncakeStoreCacheEngine:
         ):
             all_unmatched_failed = True
 
+        # A stateful model tracks its exact checkpoint separately from the
+        # dense prefix, so a later PUT can fill just the missing state.
+        full_end = kv_matched if self.mamba_enabled else joint_matched
         return MatchResultAccel(
-            num_ready_matched_blocks=joint_matched,
-            num_matched_blocks=joint_matched,
+            num_ready_matched_blocks=full_end,
+            num_matched_blocks=full_end,
             kv_matched_blocks=kv_matched,
-            swa_hit_blocks=swa_hit,
+            swa_hit_blocks=0 if self.mamba_enabled else swa_hit,
+            mamba_hit_blocks=joint_matched if self.mamba_enabled else 0,
             last_ready_node=None,
             last_node=None,
-            last_node_matched_length=joint_matched,
-            physical_blocks=np.arange(joint_matched, dtype=np.int64),
+            last_node_matched_length=full_end,
+            physical_blocks=np.arange(full_end, dtype=np.int64),
             matched_pos=self.MATCHED_POS,
             remote_unavailable=all_unmatched_failed,
             remote_kv_exists=kv_exists,
-            remote_swa_exists=swa_exists,
+            remote_swa_exists=None if self.mamba_enabled else swa_exists,
+            remote_mamba_exists=swa_exists if self.mamba_enabled else None,
         )
 
     def insert(

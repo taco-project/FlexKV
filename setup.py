@@ -426,7 +426,6 @@ else:
         os.environ["TORCH_CUDA_ARCH_LIST"] = detect_cuda_arch()
     print(f"TORCH_CUDA_ARCH_LIST = {os.environ['TORCH_CUDA_ARCH_LIST']}")
 extra_compile_args = [
-    "-std=c++17",
     "-O3",
     f'-DFLEXKV_GIT_COMMIT="{build_git_commit}"',
 ]

@@ -14,6 +14,9 @@ RegistrationKey = Tuple[int, int]
 # Task IDs remain signed int64 for callers that exchange them as tensors.
 # The server assigns generations globally, so the upper bits also distinguish DP clients.
 DP_TASK_SEQUENCE_BITS = 32
+# Client sequences grow from zero. The server allocates PP child sequences
+# from the upper half of the same generation.
+PP_STAGE_SEQUENCE_START = 1 << (DP_TASK_SEQUENCE_BITS - 1)
 MAX_DP_CLIENT_GENERATION = (1 << (63 - DP_TASK_SEQUENCE_BITS)) - 1
 
 
@@ -45,6 +48,8 @@ class RegisterDPClientRequest(DPRequest):
     dp_client_id: int
     model_config: ModelConfig
     client_recv_port: str
+    swa_enabled: Optional[bool] = None
+    mamba_enabled: Optional[bool] = None
 
 
 @dataclass
@@ -79,6 +84,9 @@ class RegisterTPClientRequest:
     swa_layer_groups: Optional[List[LayerGroupSpec]] = None
     swa_gpu_layouts: Optional[List[KVCacheLayout]] = None
     swa_handles_per_group: Optional[List[List[TensorSharedHandle]]] = None
+    mamba_layer_groups: Optional[List[LayerGroupSpec]] = None
+    mamba_gpu_layouts: Optional[List[KVCacheLayout]] = None
+    mamba_handles_per_group: Optional[List[List[TensorSharedHandle]]] = None
 
     @property
     def registration_key(self) -> RegistrationKey:
@@ -118,6 +126,7 @@ class PrefetchRequest(DPRequest):
     namespace: Optional[List[str]] = None
     # Joint Full+SWA prefetch (mooncake): plan SWA REMOTE2H alongside Full.
     swa_aware: bool = False
+    mamba_aware: bool = False
 
 
 @dataclass
@@ -128,6 +137,20 @@ class PutMatchRequest(DPRequest):
     task_id: int = -1
     namespace: Optional[List[str]] = None
     skip_empty: bool = False
+    mamba_aware: bool = False
+
+
+@dataclass
+class PutMatchBatchRequest(DPRequest):
+    dp_client_id: int
+    requests: List[dict]
+
+
+@dataclass
+class PutMatchBatchResponse:
+    results: Optional[list] = None
+    error_msg: Optional[str] = None
+    rpc_id: int = 0
 
 
 @dataclass
@@ -141,6 +164,9 @@ class GetMatchRequest(DPRequest):
     # SWA-aware match: clamp the Full-KV transfer to the reusable SWA window; the
     # SWA window is the trailing block of the returned mask.
     swa_aware: bool = False
+    prepared_prefix: object = None
+    count_only: bool = False
+    mamba_aware: bool = False
 
 
 
@@ -154,6 +180,50 @@ class LaunchTaskRequest(DPRequest):
     layerwise_transfer: bool = False
     counter_id: int = 0  # Counter set index for triple buffering eventfd notification
     swa_slot_mappings: Optional[List[Optional[np.ndarray]]] = None
+    mamba_slot_mappings: Optional[List[Optional[np.ndarray]]] = None
+
+
+@dataclass
+class ReportPPStageMappingRequest(DPRequest):
+    dp_client_id: int
+    task_id: int
+    pp_rank: int
+    slot_mapping: Optional[np.ndarray] = None
+    mamba_slot_mapping: Optional[np.ndarray] = None
+    failed: bool = False
+    error: Optional[str] = None
+    as_batch: bool = False
+    layerwise_transfer: bool = False
+    counter_id: int = 0
+
+
+@dataclass
+class LaunchPPStageLoadRequest(DPRequest):
+    dp_client_id: int
+    task_id: int
+    pp_rank: int
+    slot_mapping: np.ndarray
+    mamba_slot_mapping: Optional[np.ndarray] = None
+    reply_addr: str = ""
+    layerwise_transfer: bool = False
+    counter_id: int = 0
+
+
+@dataclass
+class WaitPPStageLoadRequest(DPRequest):
+    dp_client_id: int
+    wait_task_ids: List[int]
+    wait_timeout: float = 30.0
+    completely: bool = True
+    reply_addr: str = ""
+
+
+@dataclass
+class CancelPPStageLoadRequest(DPRequest):
+    dp_client_id: int
+    task_id: int
+    pp_rank: int
+    reason: str = ""
 
 
 @dataclass

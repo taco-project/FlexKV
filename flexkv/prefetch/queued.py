@@ -342,7 +342,8 @@ class QueuedPrefetch:
                     session.reason not in (None, "complete"),
                     candidate_start, local_h2d_bytes, inflight_started_at, inflight_chunk_bytes,
                     checkpoints, block_size, session.options.min_load_tokens, session.cursor,
-                    getattr(context, "swa_aware", False), ahead, session.fallback,
+                    getattr(context, "swa_aware", False) or getattr(context, "mamba_aware", False),
+                    ahead, session.fallback,
                 )
                 if session.fallback and committed > start:
                     ready[job_id] = QueuedPrefetchResult(queried_tokens, 0, ((start, committed),))
@@ -406,4 +407,5 @@ class QueuedPrefetch:
         return (
             blocks * block_bytes
             + (getattr(backend, "swa_slot_bytes", 0) if session.options.swa_aware else 0)
+            + (getattr(backend, "mamba_slot_bytes", 0) if getattr(session.options, "mamba_aware", False) else 0)
         )

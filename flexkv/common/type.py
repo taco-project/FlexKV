@@ -52,6 +52,7 @@ class MatchResultAccel:
     remote_swa_exists: Optional[Tuple[int, ...]] = None
     last_mamba_node: Optional['CRadixNode'] = None
     mamba_hit_blocks: int = 0
+    remote_mamba_exists: Optional[Tuple[int, ...]] = None
 
     def __post_init__(self) -> None:
         assert self.physical_blocks.ndim == 1
