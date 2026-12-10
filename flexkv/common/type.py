@@ -3,6 +3,7 @@ from typing import Optional, Tuple, TYPE_CHECKING, Union
 import numpy as np
 
 if TYPE_CHECKING:
+    from flexkv.c_ext import CRadixNode
     from flexkv.common.block import SequenceMeta
 
 
@@ -49,6 +50,8 @@ class MatchResultAccel:
     # 0=missing, <0=query error) so PUT only uploads explicitly missing (0) keys.
     remote_kv_exists: Optional[Tuple[int, ...]] = None
     remote_swa_exists: Optional[Tuple[int, ...]] = None
+    last_mamba_node: Optional['CRadixNode'] = None
+    mamba_hit_blocks: int = 0
 
     def __post_init__(self) -> None:
         assert self.physical_blocks.ndim == 1

@@ -12,6 +12,8 @@ from flexkv.server.client import KVTPClient
 from flexkv.transfer.worker import _validate_multi_group_chunk_layout
 
 
+pytestmark = pytest.mark.unit
+
 PAGE_SIZE = 64
 INDEX_HEAD_SIZE = 8448
 MAIN_HEAD_SIZE = 576
@@ -60,6 +62,79 @@ def test_connector_describes_one_indexer_row_per_page():
 
     assert specs[1].head_size == INDEX_HEAD_SIZE
     assert specs[1].compress_ratio == PAGE_SIZE
+
+
+@pytest.mark.parametrize(
+    ("kv_dtype", "expected_block_bytes"),
+    [(torch.bfloat16, 2_976_512), (torch.float8_e4m3fn, 1_534_720)],
+    ids=["bf16", "raw-fp8"],
+)
+def test_glm53_flash_dsa_subpool_registration(kv_dtype, expected_block_bytes):
+    page_size = 256
+    index_kpool = 4
+    num_layers = 11
+    kv_width = 512
+    index_row_bytes = page_size // index_kpool * (128 + 4)
+    connector = FlexKVConnector.__new__(FlexKVConnector)
+    connector.page_size = page_size
+    connector.rank_info = SimpleNamespace(num_layers_per_pp_stage=num_layers)
+    connector.model_config = SimpleNamespace(kv_dim=1, num_kv_heads=1)
+    connector._label = "glm53-flash-dsa-subpool"
+    registered = {}
+    connector.tp_client = SimpleNamespace(register_to_server=registered.update)
+
+    kv = [
+        torch.empty((page_size, 1, kv_width), dtype=kv_dtype)
+        for _ in range(num_layers)
+    ]
+    index = [
+        torch.empty((1, index_row_bytes), dtype=torch.uint8) for _ in range(num_layers)
+    ]
+    index_group = connector._compact_indexer_buffers(
+        index, [False] * num_layers, layer_shard_enabled=False
+    )
+    connector._register_standard_to_server(kv, index_group)
+
+    main_layout, index_layout = registered["gpu_layouts"]
+    specs = registered["layer_groups"]
+    assert main_layout.tokens_per_block == page_size
+    assert index_layout.tokens_per_block == 1
+    assert specs[1].compress_ratio == page_size
+    assert specs[1].head_size == index_layout.head_size == 8448
+    assert specs[1].layer_indices == list(range(num_layers))
+    _validate_multi_group_chunk_layout(
+        specs[1].head_size,
+        index_layout.head_size,
+        group_index=1,
+        group_tpb=page_size // specs[1].compress_ratio,
+        layout_tpb=index_layout.tokens_per_block,
+        head_size=specs[1].head_size,
+        compress_ratio=specs[1].compress_ratio,
+    )
+    host_layout = KVCacheLayout(
+        type=KVCacheLayoutType.BLOCKFIRST,
+        num_layer=num_layers,
+        num_block=1,
+        tokens_per_block=page_size,
+        num_head=1,
+        head_size=kv_width,
+        kv_dim=1,
+        layer_groups=specs,
+    )
+    assert host_layout.get_block_stride() == expected_block_bytes
+
+
+def test_stage_local_indexer_ids_follow_full_attention_layers():
+    connector = FlexKVConnector.__new__(FlexKVConnector)
+    connector.page_size = PAGE_SIZE
+    connector.rank_info = SimpleNamespace(num_layers_per_pp_stage=7)
+    indexers = [torch.empty((1, INDEX_HEAD_SIZE), dtype=torch.uint8) for _ in range(3)]
+    group = connector._compact_indexer_buffers(indexers, [False, True, False], layer_shard_enabled=False)
+    specs = connector._build_indexer_layer_group_specs(
+        [torch.empty((1, 1, MAIN_HEAD_SIZE))], group, attention_layer_ids=[0, 3, 6]
+    )
+    assert specs[0].layer_indices == [0, 3, 6]
+    assert specs[1].layer_indices == [0, 6]
 
 
 def test_connector_compacts_hy4_skip_topk_indexer_group_for_ordinary_cp():

@@ -4718,6 +4718,7 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
         self.pp_size = int(getattr(cache_config, 'mooncake_store_pp_size', 1) or 1)
         self.node_layer_start = int(getattr(cache_config, 'mooncake_store_node_layer_start', 0) or 0)
         self.node_layer_end = int(getattr(cache_config, 'mooncake_store_node_layer_end', 0) or 0)
+        self.layout_version = getattr(cache_config, "mooncake_store_layout_version", "")
         self.total_layers = int(getattr(cache_config, 'mooncake_store_total_layers', 0) or 0)
         self.pool_kind = pool_kind
 
@@ -5094,6 +5095,7 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
                 node_layer_start=self.node_layer_start,
                 node_layer_end=self.node_layer_end,
                 total_layers=self.total_layers,
+                layout_version=getattr(self, "layout_version", ""),
             )
             cpu_ptrs.append(base_ptr + int(blk_id) * block_size_bytes)
             block_sizes.append(block_size_bytes)
@@ -5136,6 +5138,7 @@ class MooncakeStoreTransferWorker(TransferWorkerBase):
                 node_layer_start=self.node_layer_start,
                 node_layer_end=self.node_layer_end,
                 total_layers=self.total_layers,
+                layout_version=getattr(self, "layout_version", ""),
             ))
         return cpu_ptrs, block_sizes, keys
 

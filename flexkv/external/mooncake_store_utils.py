@@ -2458,6 +2458,7 @@ class MooncakeStoreCacheEngine:
         self.node_layer_end = int(
             getattr(cache_config, "mooncake_store_node_layer_end", 0) or 0
         )
+        self.layout_version = getattr(cache_config, "mooncake_store_layout_version", "")
         self.total_layers = int(
             getattr(cache_config, "mooncake_store_total_layers", 0) or 0
         )
@@ -2553,6 +2554,7 @@ class MooncakeStoreCacheEngine:
             node_layer_start=self.node_layer_start,
             node_layer_end=self.node_layer_end,
             total_layers=self.total_layers,
+            layout_version=getattr(self, "layout_version", ""),
         )
 
     def _build_pool_keys_batch(self, block_hashes: np.ndarray, kind: PoolKind) -> List[str]:
@@ -2564,6 +2566,7 @@ class MooncakeStoreCacheEngine:
             node_layer_start=self.node_layer_start,
             node_layer_end=self.node_layer_end,
             total_layers=self.total_layers,
+            layout_version=getattr(self, "layout_version", ""),
         )
 
     def _longest_kv_prefix(self, exists: List[int], n_blocks: int) -> int:

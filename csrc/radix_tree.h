@@ -50,6 +50,22 @@ private:
   CRadixNode *swa_lru_next = nullptr;
   bool on_swa_lru = false;
 
+  // ===== Independent Mamba checkpoint fields =====
+  // Mamba snapshot state attached to this node. Mirrors the Python RadixNode
+  // fields (see flexkv/cache/radixtree.py). mamba_host_slot uses -1 as the
+  // "no slot" sentinel in both implementations. Mamba is a subset of Full:
+  // i.e. a node may have full KV without Mamba (tombstone), but never the reverse.
+  int mamba_host_slot = -1;          // CPU Mamba host pool slot id (-1 = no backup)
+  bool mamba_tombstone = true;       // true = no Mamba data available (default)
+  int mamba_lock_ref = 0;            // Mamba lock reference count
+  uint64_t mamba_last_access_time = 0; // Mamba LRU timestamp
+  // Intrusive Mamba-only LRU doubly-linked list pointers (independent of the
+  // Full-KV leaf_list). Nodes carrying a live Mamba slot are threaded on the
+  // tree's mamba_lru list; Mamba-only eviction walks it from the LRU end.
+  CRadixNode *mamba_lru_prev = nullptr;
+  CRadixNode *mamba_lru_next = nullptr;
+  bool on_mamba_lru = false;
+
   std::deque<HashType> block_hashes;
   std::deque<int64_t> physical_blocks;
   std::unordered_map<HashType, CRadixNode *> children;
@@ -148,6 +164,39 @@ public:
   bool get_on_swa_lru() { return on_swa_lru; }
   void set_on_swa_lru(bool v) { on_swa_lru = v; }
 
+  // ===== Mamba accessors =====
+  int get_mamba_host_slot() { return mamba_host_slot; }
+
+  void set_mamba_host_slot(int slot) { mamba_host_slot = slot; }
+
+  bool get_mamba_tombstone() { return mamba_tombstone; }
+
+  void set_mamba_tombstone(bool tombstone) { mamba_tombstone = tombstone; }
+
+  int get_mamba_lock_ref() { return mamba_lock_ref; }
+
+  void inc_mamba_lock_ref() { mamba_lock_ref++; }
+
+  void dec_mamba_lock_ref() {
+    assert(mamba_lock_ref > 0);
+    mamba_lock_ref--;
+  }
+
+  void set_mamba_last_access_time(uint64_t time) { mamba_last_access_time = time; }
+
+  uint64_t get_mamba_last_access_time() { return mamba_last_access_time; }
+
+  // True iff this node carries a live (non-tombstone) Mamba slot.
+  bool has_mamba() { return !mamba_tombstone && mamba_host_slot >= 0; }
+
+  // ===== Mamba-LRU intrusive list accessors =====
+  CRadixNode *get_mamba_lru_prev() { return mamba_lru_prev; }
+  void set_mamba_lru_prev(CRadixNode *n) { mamba_lru_prev = n; }
+  CRadixNode *get_mamba_lru_next() { return mamba_lru_next; }
+  void set_mamba_lru_next(CRadixNode *n) { mamba_lru_next = n; }
+  bool get_on_mamba_lru() { return on_mamba_lru; }
+  void set_on_mamba_lru(bool v) { on_mamba_lru = v; }
+
   void update_time(int hit_reward_seconds) {
     struct timeval now;
     uint64_t now_time;
@@ -237,7 +286,7 @@ public:
   // locked (I3: swa_lock_ref>0 implies it must stay), or a writer is active.
   bool in_use() {
     assert(0 <= path_lock_cnt && path_lock_cnt <= lock_cnt);
-    return lock_cnt > 0 || swa_lock_ref > 0 || (!ready && !aborted);
+    return lock_cnt > 0 || swa_lock_ref > 0 || mamba_lock_ref > 0 || (!ready && !aborted);
   }
 
   bool evictable();
@@ -294,18 +343,22 @@ public:
   // Full-KV match — no backtracking. nullptr / 0 when no SWA on the path.
   CRadixNode *last_swa_node = nullptr;
   int swa_hit_blocks = 0;
+  CRadixNode *last_mamba_node = nullptr;
+  int mamba_hit_blocks = 0;
 
   CMatchResult(int _num_ready_matched_blocks, int _num_matched_blocks,
                int _last_node_matched_length, CRadixNode *_last_ready_node,
                CRadixNode *_last_node, torch::Tensor blocks,
                torch::Tensor block_node_ids = torch::Tensor(),
-               CRadixNode *_last_swa_node = nullptr, int _swa_hit_blocks = 0)
+               CRadixNode *_last_swa_node = nullptr, int _swa_hit_blocks = 0,
+               CRadixNode *_last_mamba_node = nullptr, int _mamba_hit_blocks = 0)
       : num_ready_matched_blocks(_num_ready_matched_blocks),
         num_matched_blocks(_num_matched_blocks),
         last_node_matched_length(_last_node_matched_length),
         last_ready_node(_last_ready_node), last_node(_last_node),
         physical_blocks(blocks), block_node_ids(block_node_ids),
-        last_swa_node(_last_swa_node), swa_hit_blocks(_swa_hit_blocks) {}
+        last_swa_node(_last_swa_node), swa_hit_blocks(_swa_hit_blocks),
+        last_mamba_node(_last_mamba_node), mamba_hit_blocks(_mamba_hit_blocks) {}
 
   ~CMatchResult() {}
 };
@@ -354,6 +407,26 @@ protected:
   bool prune_aborted_ancestors(CRadixNode *node, std::vector<int64_t> &out_blocks);
   bool prune_after_unlock(CRadixNode *node);
 
+  // Mamba slots that were freed because their node was deleted/invalidated by a
+  // structural change (split / merge / evict). The Python side drains this and
+  // returns the slots to the Mamba host pool, enforcing the Mamba-subset-of-full
+  // invariant (full evicted => Mamba slot must be released).
+  std::vector<int> freed_mamba_slots;
+
+  // Mamba-only LRU (intrusive doubly-linked list with head/tail sentinels).
+  // head side = MRU, tail side = LRU. Nodes carrying a live Mamba slot are
+  // threaded here; evict_mamba() walks from the tail. Independent of the Full-KV
+  // leaf_list so Mamba can be reclaimed without touching Full KV (multi-turn).
+  CRadixNode *mamba_lru_head = nullptr;
+  CRadixNode *mamba_lru_tail = nullptr;
+
+  // True once any Mamba slot has been mounted (set from set_mamba). Gates the I2
+  // tombstone-leaf cascade in the always-running full-KV evict(): mamba_tombstone
+  // DEFAULTS to true, so in a non-Mamba deployment EVERY leaf is a tombstone and
+  // an unconditional cascade would over-evict valid ancestors. evict_mamba() needs
+  // no gate (it only runs when the Mamba-LRU is non-empty, i.e. Mamba is enabled).
+  bool mamba_enabled_ = false;
+
   // Detach a leaf node: remove it from its parent, collect its full physical
   // blocks into out_blocks (+ hashes into out_hashes when non-null), free any
   // SWA slot, and unlink it from leaf_list / node_list. Returns the parent.
@@ -399,6 +472,10 @@ public:
     swa_lru_tail = new CRadixNode(this, true, 0);
     swa_lru_head->set_swa_lru_next(swa_lru_tail);
     swa_lru_tail->set_swa_lru_prev(swa_lru_head);
+    mamba_lru_head = new CRadixNode(this, true, 0);
+    mamba_lru_tail = new CRadixNode(this, true, 0);
+    mamba_lru_head->set_mamba_lru_next(mamba_lru_tail);
+    mamba_lru_tail->set_mamba_lru_prev(mamba_lru_head);
   }
 
   const IEvictionStrategy *get_strategy() const { return strategy_.get(); }
@@ -416,6 +493,8 @@ public:
     // Delete the SWA-LRU sentinels (not part of node_list).
     if (swa_lru_head != nullptr) { delete swa_lru_head; swa_lru_head = nullptr; }
     if (swa_lru_tail != nullptr) { delete swa_lru_tail; swa_lru_tail = nullptr; }
+    if (mamba_lru_head != nullptr) { delete mamba_lru_head; mamba_lru_head = nullptr; }
+    if (mamba_lru_tail != nullptr) { delete mamba_lru_tail; mamba_lru_tail = nullptr; }
 
     if (node_count) {
       FLEXKV_LOG_WARNING(
@@ -445,6 +524,9 @@ public:
     swa_lru_head->set_swa_lru_next(swa_lru_tail);
     swa_lru_tail->set_swa_lru_prev(swa_lru_head);
     freed_swa_slots.clear();
+    mamba_lru_head->set_mamba_lru_next(mamba_lru_tail);
+    mamba_lru_tail->set_mamba_lru_prev(mamba_lru_head);
+    freed_mamba_slots.clear();
   }
 
   bool is_root(CRadixNode *node) { return node == root; }
@@ -576,6 +658,59 @@ public:
     swa_enabled_ = true;  // arm the I2 cascade in full-KV evict()
   }
 
+  // ===== Mamba-LRU intrusive list helpers =====
+  // Insert (or move) node at the MRU side (right after head).
+  void mamba_lru_add_mru(CRadixNode *node) {
+    if (node->get_on_mamba_lru()) {
+      mamba_lru_remove(node);
+    }
+    CRadixNode *nxt = mamba_lru_head->get_mamba_lru_next();
+    node->set_mamba_lru_prev(mamba_lru_head);
+    node->set_mamba_lru_next(nxt);
+    mamba_lru_head->set_mamba_lru_next(node);
+    nxt->set_mamba_lru_prev(node);
+    node->set_on_mamba_lru(true);
+  }
+
+  void mamba_lru_remove(CRadixNode *node) {
+    if (!node->get_on_mamba_lru()) {
+      return;
+    }
+    node->get_mamba_lru_prev()->set_mamba_lru_next(node->get_mamba_lru_next());
+    node->get_mamba_lru_next()->set_mamba_lru_prev(node->get_mamba_lru_prev());
+    node->set_mamba_lru_prev(nullptr);
+    node->set_mamba_lru_next(nullptr);
+    node->set_on_mamba_lru(false);
+  }
+
+  // Least-recently-used Mamba node with mamba_lock_ref == 0 (any node, not just
+  // leaves). Returns nullptr when every Mamba node is locked / list is empty.
+  CRadixNode *mamba_lru_get_lru_unlocked() {
+    CRadixNode *x = mamba_lru_tail->get_mamba_lru_prev();
+    while (x != mamba_lru_head && x->get_mamba_lock_ref() > 0) {
+      x = x->get_mamba_lru_prev();
+    }
+    return x != mamba_lru_head ? x : nullptr;
+  }
+
+  // Mount an Mamba slot on node's trailing page (store side). Caller guarantees
+  // node's LAST page is the target window (split first if not — see I0).
+  void set_mamba(CRadixNode *node, int slot) {
+    assert(node != root);
+    int old = node->get_mamba_host_slot();
+    // A different existing slot means the caller is overwriting a live Mamba
+    // mount. Unmount via record_freed_mamba_slot() first instead of hiding it here.
+    assert(old == -1 || old == slot);
+    node->set_mamba_host_slot(slot);
+    node->set_mamba_tombstone(false);
+    struct timeval now;
+    gettimeofday(&now, nullptr);
+    node->set_mamba_last_access_time((uint64_t)now.tv_sec * 1000000 +
+                                   (uint64_t)now.tv_usec);
+    mamba_lru_add_mru(node);
+    mamba_enabled_ = true;  // arm the I2 cascade in full-KV evict()
+  }
+
   // Refresh a node's SWA recency on read-hit: splice it to the SWA-LRU MRU.
   // SWA recency lives in the LRU list position (evict_swa walks the list, never
   // reads swa_last_access_time), so a hit that only bumped the timestamp would
@@ -612,6 +747,43 @@ public:
   // Full KV where possible (§6.2). Returns the freed full physical blocks (from
   // any leaf deletions) as a tensor; freed SWA slots go into freed_swa_slots.
   virtual int evict_swa(torch::Tensor &evicted_full_blocks, int num_swa_evicted);
+
+  // Refresh a node's Mamba recency on read-hit: splice it to the Mamba-LRU MRU.
+  // Mamba recency lives in the LRU list position (evict_mamba walks the list, never
+  // reads mamba_last_access_time), so a hit that only bumped the timestamp would
+  // NOT survive eviction — we must actually move the node. Mirror of the Python
+  // RadixTreeIndex.promote_mamba. No-op for root or a node with no live Mamba (a
+  // tombstone is not on the Mamba-LRU; re-adding it would corrupt the list).
+  void promote_mamba(CRadixNode *node) {
+    if (node == root || !node->has_mamba()) {
+      return;
+    }
+    struct timeval now;
+    gettimeofday(&now, nullptr);
+    node->set_mamba_last_access_time((uint64_t)now.tv_sec * 1000000 +
+                                   (uint64_t)now.tv_usec);
+    mamba_lru_add_mru(node);  // remove+reinsert = move to MRU (idempotent)
+  }
+
+  // If the node holds a Mamba host-pool slot, record it for release and clear the
+  // node's Mamba state. Called from any path that deletes or invalidates a node
+  // (split / merge / evict / evict_mamba) so the slot is never leaked.
+  void record_freed_mamba_slot(CRadixNode *node) {
+    int slot = node->get_mamba_host_slot();
+    if (slot != -1) {
+      freed_mamba_slots.push_back(slot);
+      node->set_mamba_host_slot(-1);
+      node->set_mamba_tombstone(true);
+    }
+    // Always unlink from the Mamba-LRU (idempotent) so a freed/invalidated node
+    // is never left threaded on the list.
+    mamba_lru_remove(node);
+  }
+
+  // Mamba-only eviction: reclaim `num_mamba_evicted` Mamba slots without touching
+  // Full KV where possible (§6.2). Returns the freed full physical blocks (from
+  // any leaf deletions) as a tensor; freed Mamba slots go into freed_mamba_slots.
+  virtual int evict_mamba(torch::Tensor &evicted_full_blocks, int num_mamba_evicted);
 
   // ===== dual lock (full + swa), tree-level walk — mirror of the Python
   // RadixTreeIndex methods and sglang inc/dec_lock_ref (design §7). FlexKV's SWA
@@ -663,6 +835,21 @@ public:
         clear_aborted(node);
       }
       assert(ready_length == 0);
+    }
+  }
+
+  // Drain and return all Mamba slots freed since the last call.
+  std::vector<int> drain_freed_mamba_slots() {
+    std::vector<int> out;
+    out.swap(freed_mamba_slots);
+    return out;
+  }
+
+  // Buffer a raw Mamba slot id for release (used when the slot has already been
+  // detached from its node, e.g. a root-merge that cannot remount it).
+  void buffer_freed_mamba_slot(int slot) {
+    if (slot != -1) {
+      freed_mamba_slots.push_back(slot);
     }
   }
 

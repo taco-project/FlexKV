@@ -4792,34 +4792,39 @@ class FlexKVConnector:
         self,
         kv_caches: List[torch.Tensor],
         indexer_group: _IndexerBufferGroup,
+        *,
+        attention_layer_ids: Optional[List[int]] = None,
     ) -> List[LayerGroupSpec]:
         _, num_kv_heads, head_size = kv_caches[0].shape
-        if indexer_group.logical_layer_count != self.rank_info.num_layers_per_pp_stage:
+        if attention_layer_ids is None:
+            attention_layer_ids = list(range(self.rank_info.num_layers_per_pp_stage))
+        indexer_buffers = indexer_group.buffers
+        indexer_indices = indexer_group.layer_indices
+        if indexer_group.logical_layer_count != len(attention_layer_ids):
             raise RuntimeError(
                 "FlexKV indexer logical layer count mismatch: "
                 f"indexer={indexer_group.logical_layer_count} "
-                f"pp_stage={self.rank_info.num_layers_per_pp_stage}"
+                f"attention_layers={len(attention_layer_ids)}"
             )
-        indexer_buffers = indexer_group.buffers
+        if (not indexer_buffers or len(indexer_buffers) != len(indexer_indices)
+                or any(i < 0 or i >= len(attention_layer_ids) for i in indexer_indices)):
+            raise ValueError("FlexKV indexer buffers must map to valid attention layer IDs")
         return [
             LayerGroupSpec(
-                num_layers=self.rank_info.num_layers_per_pp_stage,
+                num_layers=len(attention_layer_ids),
                 num_kv_heads=num_kv_heads,
                 head_size=head_size,
-                layer_indices=list(range(self.rank_info.num_layers_per_pp_stage)),
+                layer_indices=list(attention_layer_ids),
                 compress_ratio=1,
                 dtype=kv_caches[0].dtype,
             ),
             LayerGroupSpec(
                 num_layers=len(indexer_buffers),
                 num_kv_heads=1,
-                # GLM DSA stores one flattened index+scale row per complete
-                # KV page: [num_pages, page_size * (head + scale)]. The
-                # physical GPU layout therefore has tokens_per_block=1.
-                # Describe that row as one page so the worker does not
-                # multiply it by page_size a second time.
+                # Each row already packs index keys and scales for one entire
+                # Full KV page, regardless of the DSA pooling factor.
                 head_size=indexer_buffers[0].shape[1],
-                layer_indices=list(indexer_group.layer_indices),
+                layer_indices=[attention_layer_ids[i] for i in indexer_indices],
                 compress_ratio=self.page_size,
                 dtype=indexer_buffers[0].dtype,
             ),

@@ -42,6 +42,7 @@
       "tests/test_gds_get_planning.py",
       "tests/test_get_mask_range.py",
       "tests/test_glm_dsa_indexer_geometry.py",
+      "tests/test_mamba_pp_cpu.py",
       "tests/test_global_prefetch_ready.py",
       "tests/test_gpu_control_listener.py",
       "tests/test_ha_recs_breaker_and_mooncake_recovery.py",

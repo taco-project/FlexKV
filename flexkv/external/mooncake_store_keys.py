@@ -14,8 +14,9 @@ Indexer data is stored inside the KV block payload, not as a separate key.
 
 from __future__ import annotations
 
+import hashlib
 from enum import Enum
-from typing import List, Union
+from typing import Any, List, Union
 
 import numpy as np
 
@@ -23,6 +24,40 @@ import numpy as np
 class PoolKind(str, Enum):
     KV = "FlexKV"
     SWA = "FlexKV_swa"
+    MAMBA = "FlexKV_mamba"
+
+
+def build_layout_fingerprint(model_config: Any, cache_config: Any = None) -> str:
+    """Deterministic short fingerprint isolating model/PP/layer-group/Mamba layouts."""
+    parts = [
+        f"L={getattr(model_config, 'num_layers', 0)}",
+        f"kvd={getattr(model_config, 'kv_dim', 1)}",
+        f"pp={getattr(model_config, 'pp_size', 1)}",
+        f"tp={getattr(model_config, 'tp_size', 1)}",
+        f"dt={getattr(model_config, 'dtype', '')}",
+        f"pp_l={getattr(model_config, 'pp_stage_num_layers', None)}",
+        f"pp_g={getattr(model_config, 'pp_stage_group_counts', None)}",
+    ]
+    lgs = getattr(model_config, "layer_groups", None) or []
+    parts.append(
+        "lg=" + ",".join(
+            f"{g.num_layers}:{g.num_kv_heads}:{g.head_size}:{g.compress_ratio}:{g.dtype}:{g.layer_indices}"
+            for g in lgs
+        )
+    )
+    if cache_config is not None:
+        parts.append(f"tpb={getattr(cache_config, 'tokens_per_block', 0)}")
+        mcfg = getattr(cache_config, "mamba", None)
+        if mcfg is not None and getattr(mcfg, "enabled", False):
+            mlgs = getattr(mcfg, "layer_groups", None) or []
+            parts.append(
+                f"mamba={getattr(mcfg, 'pp_stage_group_counts', None)}:"
+                + ",".join(
+                    f"{g.num_layers}:{g.num_kv_heads}:{g.head_size}:{g.dtype}:{g.layer_indices}"
+                    for g in mlgs
+                )
+            )
+    return hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()[:12]
 
 
 def format_hash_key(block_hash: Union[int, str, np.ndarray]) -> str:
@@ -44,9 +79,12 @@ def build_key(
     node_layer_start: int = 0,
     node_layer_end: int = 0,
     total_layers: int = 0,
+    layout_version: str = "",
 ) -> str:
     """Build a Mooncake-store key from a block hash and a pool kind."""
     base = f"{format_hash_key(block_hash)}_{kind.value}"
+    if layout_version:
+        base += f"_lv_{layout_version}"
     if total_layers > 0 and (node_layer_end - node_layer_start) == total_layers:
         return base
     if pp_size > 1:
@@ -62,11 +100,14 @@ def build_keys_batch(
     node_layer_start: int = 0,
     node_layer_end: int = 0,
     total_layers: int = 0,
+    layout_version: str = "",
 ) -> List[str]:
     """Fast vectorized key construction for a batch of 128-bit block hashes."""
     if len(block_hashes) == 0:
         return []
     suffix = f"_{kind.value}"
+    if layout_version:
+        suffix += f"_lv_{layout_version}"
     if not (total_layers > 0 and (node_layer_end - node_layer_start) == total_layers):
         if pp_size > 1:
             suffix = f"{suffix}_pp_rank_{pp_rank}_of_{pp_size}"

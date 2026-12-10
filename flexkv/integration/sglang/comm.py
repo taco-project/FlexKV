@@ -256,6 +256,9 @@ class FlexKVComm:
         if self._control_inline_bytes and self.pp_size > 1:
             raise ValueError("inline control framing requires node-local PP=1")
 
+        self.needs_sync_without_pp = enable_collective_sync and (
+            self.attn_tp_size > 1 or self.attn_cp_size > 1
+        )
         self.needs_sync = enable_collective_sync and (
             self.pp_size > 1 or self.attn_tp_size > 1 or self.attn_cp_size > 1
         )
@@ -365,6 +368,7 @@ class FlexKVComm:
         *,
         channel: FlexKVScatterChannel,
         blocking: bool = False,
+        skip_pp: bool = False,
     ) -> Any:
         """Hierarchical fan-out: sync_leader → PP stage leaders →
         CP leaders → TP ranks. Returns the leader's payload on every rank.
@@ -389,7 +393,7 @@ class FlexKVComm:
             if channel == FlexKVScatterChannel.LOOKUP_RESULT
             else self._scatter_group
         )
-        if self.pp_size > 1 and self.is_pp_stage_leader:
+        if not skip_pp and self.pp_size > 1 and self.is_pp_stage_leader:
             data = scatter_group(
                 data,
                 self._pp_stage_leader_ranks,
@@ -478,7 +482,36 @@ class FlexKVComm:
             blocking=False,
         )
 
-    def all_reduce_min(self, value: int) -> int:
+    def all_gather_pp(self, data: Any) -> List[Any]:
+        """Gather one object from each PP stage leader, returned in pp_rank order
+        on every rank of the replica. Startup-only."""
+        if self.pp_size <= 1:
+            return [data]
+        gathered: List[Any] = [None] * self.pp_size
+        if self.is_pp_stage_leader:
+            if self.pp_cpu_group is not None:
+                dist.all_gather_object(gathered, data, group=self.pp_cpu_group)
+            else:
+                raise RuntimeError("PP stage leaders require a CPU process group for layout exchange")
+        if self._cp_leader_ranks:
+            gathered = self._scatter_group(
+                gathered,
+                self._cp_leader_ranks,
+                self.is_cp_leader,
+                self._TAG_CP + 90,
+                blocking=True,
+            )
+        if self._tp_group_ranks:
+            gathered = self._scatter_group(
+                gathered,
+                self._tp_group_ranks,
+                self.is_tp_leader,
+                self._TAG_TP + 90,
+                blocking=True,
+            )
+        return gathered
+
+    def all_reduce_min(self, value: int, *, skip_pp: bool = False) -> int:
         """Hierarchical all_reduce(MIN) across TP, CP, PP.
 
         Used to align FlexKV block-count limits across all ranks that
@@ -491,9 +524,9 @@ class FlexKVComm:
             dist.all_reduce(tensor, op=dist.ReduceOp.MIN, group=self.attn_tp_cpu_group)
         if self.attn_cp_size > 1 and self.attn_cp_cpu_group is not None:
             dist.all_reduce(tensor, op=dist.ReduceOp.MIN, group=self.attn_cp_cpu_group)
-        if self.pp_size > 1 and self.is_pp_stage_leader:
+        if not skip_pp and self.pp_size > 1 and self.is_pp_stage_leader:
             self._pp_all_reduce_min_p2p(tensor)
-        if self.pp_size > 1:
+        if not skip_pp and self.pp_size > 1:
             self._bcast_to_stage_members(tensor, self._TAG_AR_BCAST)
         return int(tensor.item())
 
@@ -502,27 +535,29 @@ class FlexKVComm:
         (low,), (high,) = self.all_reduce_minmax_values((value,))
         return low, high
 
-    def all_reduce_minmax_values(self, values: tuple[int, ...]) -> tuple[list[int], list[int]]:
+    def all_reduce_minmax_values(
+        self, values: tuple[int, ...], *, skip_pp: bool = False
+    ) -> tuple[list[int], list[int]]:
         tensor = torch.tensor([values, tuple(-value for value in values)], dtype=torch.int64)
         if self.attn_tp_size > 1 and self.attn_tp_cpu_group is not None:
             dist.all_reduce(tensor, op=dist.ReduceOp.MIN, group=self.attn_tp_cpu_group)
         if self.attn_cp_size > 1 and self.attn_cp_cpu_group is not None:
             dist.all_reduce(tensor, op=dist.ReduceOp.MIN, group=self.attn_cp_cpu_group)
-        if self.pp_size > 1 and self.is_pp_stage_leader:
+        if not skip_pp and self.pp_size > 1 and self.is_pp_stage_leader:
             self._pp_all_reduce_min_p2p(tensor)
-        if self.pp_size > 1:
+        if not skip_pp and self.pp_size > 1:
             self._bcast_to_stage_members(tensor, self._TAG_AR_BCAST)
         low, negative_high = tensor.tolist()
         return low, [-value for value in negative_high]
 
-    def barrier(self) -> None:
+    def barrier(self, *, skip_pp: bool = False) -> None:
         if self.attn_tp_size > 1 and self.attn_tp_cpu_group is not None:
             dist.barrier(group=self.attn_tp_cpu_group)
         if self.attn_cp_size > 1 and self.attn_cp_cpu_group is not None:
             dist.barrier(group=self.attn_cp_cpu_group)
-        if self.pp_size > 1 and self.is_pp_stage_leader:
+        if not skip_pp and self.pp_size > 1 and self.is_pp_stage_leader:
             self._pp_barrier_p2p()
-        if self.pp_size > 1:
+        if not skip_pp and self.pp_size > 1:
             dummy = torch.tensor([0], dtype=torch.int64)
             self._bcast_to_stage_members(dummy, self._TAG_PP_BARRIER_BCAST)
 

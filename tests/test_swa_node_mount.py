@@ -968,3 +968,25 @@ def test_match_result_exposes_swa_source_within_bound():
 if __name__ == "__main__":
     import sys
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+def test_py_mamba_checkpoint_waits_for_ready_full_prefix_and_survives_swa_eviction():
+    idx = RadixTreeIndex(tokens_per_block=TPB)
+    seq = _seq([1, 2, 3, 4])
+    node = idx.insert(seq, _phys(0, 1), is_ready=False)
+    idx.set_mamba(node, slot=4)
+    assert idx.match_prefix(seq).mamba_hit_blocks == 0
+    idx.set_ready(node)
+    assert idx.match_prefix(seq).mamba_hit_blocks == 2
+    assert idx.match_prefix(_seq([1, 2])).mamba_hit_blocks == 0
+    node.inc_mamba_lock_ref()
+    idx.set_swa(node, slot=4)
+    blocks, count = idx.evict_swa(1)
+    assert count == 1 and blocks.size == 0
+    assert idx.drain_freed_swa_slots() == [4]
+    assert idx.match_prefix(seq).last_mamba_node is node
+    assert idx.evict(2)[0].size == 0
+    node.dec_mamba_lock_ref()
+    assert idx.evict_mamba(1)[0].tolist() == [0, 1]
+    assert idx.drain_freed_mamba_slots() == [4]
+    assert idx.is_empty()

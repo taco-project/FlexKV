@@ -1096,6 +1096,15 @@ PYBIND11_MODULE(c_ext, m) {
            py::arg("block_hashes"), py::arg("num_blocks"),
            py::arg("update_cache_info"),
            py::call_guard<py::gil_scoped_release>())
+      .def("drain_freed_mamba_slots",
+           &flexkv::CRadixTreeIndex::drain_freed_mamba_slots)
+      .def("set_mamba", &flexkv::CRadixTreeIndex::set_mamba,
+           py::arg("node"), py::arg("slot"))
+      .def("promote_mamba", &flexkv::CRadixTreeIndex::promote_mamba,
+           py::arg("node"))
+      .def("evict_mamba", &flexkv::CRadixTreeIndex::evict_mamba,
+           py::arg("evicted_full_blocks"), py::arg("num_mamba_evicted"),
+           py::call_guard<py::gil_scoped_release>())
       .def("drain_freed_swa_slots",
            &flexkv::CRadixTreeIndex::drain_freed_swa_slots)
       // ===== SWA node-mount: store-side mount + SWA-only eviction =====
@@ -1133,6 +1142,15 @@ PYBIND11_MODULE(c_ext, m) {
       .def("lock", &flexkv::CRadixNode::lock)
       .def("unlock", &flexkv::CRadixNode::unlock)
       .def("has_swa", &flexkv::CRadixNode::has_swa)
+      .def("has_mamba", &flexkv::CRadixNode::has_mamba)
+      .def_property("mamba_host_slot", &flexkv::CRadixNode::get_mamba_host_slot,
+                    &flexkv::CRadixNode::set_mamba_host_slot)
+      .def_property("mamba_tombstone", &flexkv::CRadixNode::get_mamba_tombstone,
+                    &flexkv::CRadixNode::set_mamba_tombstone)
+      .def_property_readonly("mamba_lock_ref",
+                            &flexkv::CRadixNode::get_mamba_lock_ref)
+      .def("inc_mamba_lock_ref", &flexkv::CRadixNode::inc_mamba_lock_ref)
+      .def("dec_mamba_lock_ref", &flexkv::CRadixNode::dec_mamba_lock_ref)
       .def_property_readonly("parent", &flexkv::CRadixNode::get_parent,
                              py::return_value_policy::reference)
       // ===== SWA accessors (node-attached SWA state) =====
@@ -1162,7 +1180,10 @@ PYBIND11_MODULE(c_ext, m) {
       // ===== SWA node-mount: deepest ready node carrying a live SWA slot =====
       .def_readonly("last_swa_node", &flexkv::CMatchResult::last_swa_node,
                     py::return_value_policy::reference)
-      .def_readonly("swa_hit_blocks", &flexkv::CMatchResult::swa_hit_blocks);
+      .def_readonly("swa_hit_blocks", &flexkv::CMatchResult::swa_hit_blocks)
+      .def_readonly("last_mamba_node", &flexkv::CMatchResult::last_mamba_node,
+                    py::return_value_policy::reference)
+      .def_readonly("mamba_hit_blocks", &flexkv::CMatchResult::mamba_hit_blocks);
 #ifdef FLEXKV_ENABLE_GDS
   // Add GDS Manager class binding
   py::class_<GDSManager>(m, "GDSManager")
