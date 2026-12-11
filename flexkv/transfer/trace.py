@@ -139,6 +139,9 @@ def build_worker_metrics(
         sb = getattr(op, "src_block_ids_h2d", None)
         nb = int(sb.size) if sb is not None else 0
 
+    transferred_bytes = getattr(op, "transferred_bytes", None)
+    if transferred_bytes is None:
+        transferred_bytes = int(bytes_per_block) * int(nb)
     ipc_ms = max(0.0, (received_ns - submitted_ns) / 1e6)
     wait_ms = max(0.0, (launch_ns - received_ns) / 1e6)
     xfer_ms = max(0.0, (launched_ns - launch_ns) / 1e6)
@@ -150,7 +153,7 @@ def build_worker_metrics(
         "worker_id": worker_id,
         "is_h2d": bool(is_h2d),
         "kv_dim": int(kv_dim),
-        "bytes": int(bytes_per_block) * int(nb),
+        "bytes": transferred_bytes,
         "ipc_ms": ipc_ms,
         "wait_ms": wait_ms,
         "xfer_ms": xfer_ms,
