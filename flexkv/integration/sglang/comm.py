@@ -47,6 +47,7 @@ class FlexKVScatterChannel(str, Enum):
     """Logical channels multiplexed over the hierarchical P2P fan-out."""
 
     LOOKUP = "lookup"
+    LOOKUP_RESULT = "lookup_result"
     LAYERWISE_MANIFEST = "layerwise_manifest"
     LAYERWISE_BATCH = "layerwise_batch"
     STORE_COMPLETION = "store_completion"
@@ -69,9 +70,11 @@ _SCATTER_CHANNEL_OFFSETS = {
     FlexKVScatterChannel.STORE_RESET: 8,
     FlexKVScatterChannel.STORE_READY: 9,
     FlexKVScatterChannel.LAYERWISE_BATCH: 10,
+    FlexKVScatterChannel.LOOKUP_RESULT: 13,
 }
 _SCATTER_CHANNEL_TYPES = {
     FlexKVScatterChannel.LOOKUP: dict,
+    FlexKVScatterChannel.LOOKUP_RESULT: torch.Tensor,
     FlexKVScatterChannel.LAYERWISE_MANIFEST: dict,
     FlexKVScatterChannel.STORE_COMPLETION: list,
     FlexKVScatterChannel.PREFETCH_START: dict,
@@ -289,11 +292,19 @@ class FlexKVComm:
         ``blocking=False`` queues isends and reaps later — fine for the
         hot path; ``True`` blocks until the leader's sends drain (used
         on shutdown / barriers).
+
+        ``LOOKUP_RESULT`` sends a fixed CPU int64[2] tensor without object
+        serialization. Its buffer must remain immutable until sends complete.
         """
         channel = self._normalize_scatter_channel(channel)
         self._validate_scatter_payload(data, channel, source="local")
+        scatter_group = (
+            self._scatter_tensor_group
+            if channel == FlexKVScatterChannel.LOOKUP_RESULT
+            else self._scatter_group
+        )
         if self.pp_size > 1 and self.is_pp_stage_leader:
-            data = self._scatter_group(
+            data = scatter_group(
                 data,
                 self._pp_stage_leader_ranks,
                 self.is_pp_leader,
@@ -301,7 +312,7 @@ class FlexKVComm:
                 blocking,
             )
         if self._cp_leader_ranks:
-            data = self._scatter_group(
+            data = scatter_group(
                 data,
                 self._cp_leader_ranks,
                 self.is_cp_leader,
@@ -309,7 +320,7 @@ class FlexKVComm:
                 blocking,
             )
         if self._tp_group_ranks:
-            data = self._scatter_group(
+            data = scatter_group(
                 data,
                 self._tp_group_ranks,
                 self.is_tp_leader,
@@ -342,6 +353,17 @@ class FlexKVComm:
     ) -> None:
         expected_type = _SCATTER_CHANNEL_TYPES[channel]
         if isinstance(data, expected_type):
+            if channel == FlexKVScatterChannel.LOOKUP_RESULT and (
+                data.device.type != "cpu"
+                or data.dtype != torch.int64
+                or data.shape != (2,)
+                or not data.is_contiguous()
+            ):
+                raise TypeError(
+                    "[FlexKV] scatter protocol mismatch: "
+                    f"rank={self.world_rank} channel={channel.value} source={source} "
+                    "expected=contiguous CPU int64 tensor with shape (2,)"
+                )
             return
         raise TypeError(
             "[FlexKV] scatter protocol mismatch: "
@@ -422,6 +444,35 @@ class FlexKVComm:
                 self._async_works.extend(works)
             return data
         return self._recv(group_ranks[0], tag, self._world_cpu_group)
+
+    def _scatter_tensor_group(
+        self,
+        data: torch.Tensor,
+        group_ranks: List[int],
+        is_leader: bool,
+        tag: int,
+        blocking: bool = False,
+    ) -> torch.Tensor:
+        if not group_ranks or self.world_rank not in group_ranks:
+            return data
+        if is_leader:
+            works = []
+            for dst in group_ranks:
+                if dst != self.world_rank:
+                    works.extend(
+                        self._isend_buffers(dst, [data], tag, self._world_cpu_group)
+                    )
+            if blocking:
+                for work in works:
+                    work.wait()
+            else:
+                self._reap_completed_async_works()
+                self._async_works.extend(works)
+        else:
+            dist.irecv(
+                data, src=group_ranks[0], tag=tag, group=self._world_cpu_group
+            ).wait()
+        return data
 
     def _reap_completed_async_works(self) -> None:
         n = len(self._async_works)

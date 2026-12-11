@@ -708,14 +708,10 @@ class FlexKVConnector:
 
         if self._sync_ctx.needs_sync:
             payload = self._sync_ctx.scatter(
-                {
-                    "task_id": fkv_task_id,
-                    "hit": hit_length,
-                },
-                channel=FlexKVScatterChannel.LOOKUP,
+                torch.tensor([fkv_task_id, hit_length], dtype=torch.int64, device="cpu"),
+                channel=FlexKVScatterChannel.LOOKUP_RESULT,
             )
-            fkv_task_id = payload["task_id"]
-            hit_length = payload["hit"]
+            fkv_task_id, hit_length = payload.tolist()
 
         # Page-align: FlexKV transfers whole pages.
         if hit_length > 0 and self.page_size > 1:
