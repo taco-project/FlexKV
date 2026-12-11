@@ -798,6 +798,8 @@ class CacheConfig:
 
     # SWA pool config (DeepSeek V4)
     swa: Optional['SWAPoolConfig'] = None
+    cpu_swa_cache_ratio: Optional[float] = None
+    _cpu_swa_capacity_finalized: bool = False
 
     # Gate for the SWA peer-op DATA-PLANE transfer (SWA_H2D/SWA_D2H ops built into
     # the transfer graph). Default False: the SWA control plane (node-mounted match /
@@ -1061,6 +1063,7 @@ class UserConfig:
     # to the correctness-preserving state restore path.
     swa_multi_group: Optional[bool] = None
     swa: Optional[Dict[str, int]] = None
+    cpu_swa_cache_ratio: Optional[float] = None
 
     enable_chunked_prefetch: bool = False
     prefetch_options: Optional[Dict[str, Any]] = None
@@ -1070,6 +1073,11 @@ class UserConfig:
     prefetch_result_ttl_s: float = 60.0
 
     def __post_init__(self):
+        ratio = self.cpu_swa_cache_ratio
+        if ratio is not None and (
+            isinstance(ratio, bool) or not isinstance(ratio, (int, float)) or not 0 < ratio < 1
+        ):
+            raise ValueError("cpu_swa_cache_ratio must be a number between 0 and 1")
         if self.cpu_cache_gb <= 0:
             raise ValueError(f"Invalid cpu_cache_gb: {self.cpu_cache_gb}")
         if self.ssd_cache_gb < 0:
@@ -1118,6 +1126,8 @@ def load_user_config_from_file(config_file: str) -> UserConfig:
     known_config = {k: v for k, v in config.items() if k in defined_fields}
     extra_config = {k: v for k, v in config.items() if k not in defined_fields}
 
+    if "cpu_swa_cache_ratio" not in known_config:
+        known_config["cpu_swa_cache_ratio"] = _cpu_swa_ratio_from_env()
     user_config = UserConfig(**known_config)
 
     for key, value in extra_config.items():
@@ -1125,9 +1135,15 @@ def load_user_config_from_file(config_file: str) -> UserConfig:
 
     return user_config
 
+def _cpu_swa_ratio_from_env() -> Optional[float]:
+    value = os.getenv("FLEXKV_CPU_SWA_CACHE_RATIO")
+    return float(value) if value is not None else None
+
+
 def load_user_config_from_env() -> UserConfig:
     swa_multi_group_env = os.getenv('FLEXKV_SWA_MULTI_GROUP')
     return UserConfig(
+        cpu_swa_cache_ratio=_cpu_swa_ratio_from_env(),
         enable_chunked_prefetch=bool(int(os.getenv('FLEXKV_ENABLE_CHUNKED_PREFETCH', 0))),
         prefetch_options=json.loads(os.getenv('FLEXKV_PREFETCH_OPTIONS', '{}')),
         prefetch_max_sessions=int(os.getenv('FLEXKV_PREFETCH_MAX_SESSIONS', 128)),
@@ -1200,6 +1216,54 @@ def block_size_in_bytes_for_cache(
     return rank_info.token_size_in_bytes_per_pp_stage * cache_config.tokens_per_block
 
 
+def swa_cpu_kv_layout(model_config: ModelConfig, cache_config: CacheConfig,
+                      num_blocks: int) -> KVCacheLayout:
+    """The CPU SWA layout of ``num_blocks`` pages exactly as ``StorageEngine``
+    builds it (uint8; DSv4 sidecar groups come from ``SWAPoolConfig.layer_groups``)."""
+    swa = cache_config.swa
+    assert swa is not None
+    groups = swa.layer_groups
+    return KVCacheLayout(
+        type=GLOBAL_CONFIG_FROM_ENV.cpu_layout_type,
+        num_layer=swa.num_swa_layers,
+        num_block=num_blocks,
+        tokens_per_block=cache_config.tokens_per_block,
+        num_head=1,
+        head_size=swa.bytes_per_token_per_layer,
+        kv_dim=1,
+        num_kv_heads=1,
+        layer_groups=[
+            group if group.dtype is not None else replace(group, dtype=torch.uint8)
+            for group in groups
+        ] if groups is not None else None,
+        tp_size=model_config.host_rank_copies,
+    )
+
+
+def reserve_cpu_swa_capacity(model_config: ModelConfig, cache_config: CacheConfig) -> bool:
+    """Split the opt-in SGLang budget using the allocated host geometry."""
+    ratio = cache_config.cpu_swa_cache_ratio
+    swa = cache_config.swa
+    if (ratio is None or swa is None or not swa.enabled or not cache_config.enable_cpu
+            or GLOBAL_CONFIG_FROM_ENV.enable_radixshmem):
+        return False
+    layout = swa_cpu_kv_layout(model_config, cache_config, 1)
+    slot_bytes = layout.get_block_stride() * swa.pages_per_slot
+    full_bytes = block_size_in_bytes_for_cache(model_config, cache_config)
+    if (model_config.num_kv_heads == 1
+            and GLOBAL_CONFIG_FROM_ENV.kv_shared_across_ranks_mode == "all_write"):
+        full_bytes *= max(1, model_config.effective_tp_size_per_node)
+    total_bytes = int(cache_config._user_cpu_cache_gb * 1024**3)
+    slots = int(total_bytes * ratio) // slot_bytes
+    blocks = (total_bytes - slots * slot_bytes) // full_bytes
+    if slots < 1 or blocks < 1:
+        raise ValueError("cpu_cache_gb and cpu_swa_cache_ratio must fit an SWA slot and a FULL block")
+    swa.num_slots = slots
+    cache_config.num_cpu_blocks = blocks
+    cache_config._cpu_swa_capacity_finalized = True
+    return True
+
+
 def recompute_cache_block_counts(
     model_config: ModelConfig,
     cache_config: CacheConfig,
@@ -1222,7 +1286,7 @@ def recompute_cache_block_counts(
 
     changed = False
 
-    if cache_config._user_cpu_cache_gb > 0:
+    if cache_config._user_cpu_cache_gb > 0 and not cache_config._cpu_swa_capacity_finalized:
         old_cpu = cache_config.num_cpu_blocks
         new_cpu = (
             convert_to_block_num(
@@ -1271,6 +1335,7 @@ def update_default_config_from_user_config(rank_info: RankInfo,
     cache_config.prefetch_max_reserved_bytes = user_config.prefetch_max_reserved_bytes
     cache_config.prefetch_max_pinned_bytes = user_config.prefetch_max_pinned_bytes
     cache_config.prefetch_result_ttl_s = user_config.prefetch_result_ttl_s
+    cache_config.cpu_swa_cache_ratio = user_config.cpu_swa_cache_ratio
     block_size_in_bytes = block_size_in_bytes_for_cache(
         rank_info.model_config, cache_config, rank_info)
 

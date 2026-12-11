@@ -53,6 +53,7 @@ from flexkv.common.config import (
     GLOBAL_CONFIG_FROM_ENV,
     LayerGroupSpec,
     recompute_cache_block_counts,
+    reserve_cpu_swa_capacity,
 )
 from flexkv.common.request import KVResponseStatus
 from flexkv.common.storage import KVCacheLayout, KVCacheLayoutType
@@ -374,6 +375,9 @@ class FlexKVConnector:
         if self._is_dsv4 and self.cache_config.swa is not None:
             _, _, swa_layer_groups, _, _ = self._build_dsv4_swa_registration()
             self.cache_config.swa.layer_groups = swa_layer_groups
+            if reserve_cpu_swa_capacity(self.model_config, self.cache_config):
+                self.cache_config.num_cpu_blocks = self._sync_ctx.all_reduce_min(self.cache_config.num_cpu_blocks)
+                self.cache_config.swa.num_slots = self._sync_ctx.all_reduce_min(self.cache_config.swa.num_slots)
         self._label = f"[model_config={self.model_config}, rank_info={self.rank_info}]"
 
         # 5. On multi-node setups, every node beyond node 0 needs a
