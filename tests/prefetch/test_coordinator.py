@@ -527,3 +527,49 @@ def test_expired_result_is_safe_empty_terminal_and_tombstones_are_bounded():
     assert len(c.expired) == 8 and not c.sessions
     with pytest.raises(KeyError):
         c.snapshot(handles[0])
+
+
+def test_confirmed_window_starts_transfer_while_later_metadata_is_in_flight():
+    b = Backend(target=4)
+    settled = False
+    b.metadata_done = lambda _: settled
+    b.remote_match_tokens = lambda _: b.target
+    c = PrefetchCoordinator(b, max_reserved_bytes=16)
+    handle = c.start(list(range(12)), PrefetchOptions(chunk_max_blocks=4, overlap_exists=True))
+
+    assert c.tick() == 1
+    assert [(chunk.begin, chunk.end) for chunk in b.sent] == [(0, 4)]
+    finish(c, b.sent[0])
+    assert c.tick() == 0
+    assert not c.snapshot(handle).terminal
+    assert c.snapshot(handle).loaded_tokens == 4
+
+    b.target = 8
+    settled = True
+    assert c.tick() == 1
+    assert [(chunk.begin, chunk.end) for chunk in b.sent] == [(0, 4), (4, 8)]
+    finish(c, b.sent[1])
+    c.tick()
+    assert c.snapshot(handle).terminal and c.snapshot(handle).loaded_tokens == 8
+
+
+def test_overlapped_metadata_failure_drains_first_window():
+    b = Backend(target=4)
+    b.metadata_done = lambda _: False
+    c = PrefetchCoordinator(b, max_reserved_bytes=16)
+    handle = c.start(list(range(12)), PrefetchOptions(chunk_max_blocks=4, overlap_exists=True))
+    assert c.tick() == 1
+
+    def fail(_):
+        raise TimeoutError("later metadata window failed")
+
+    b.metadata_done = lambda _: True
+    b.remote_match_tokens = fail
+    assert c.tick() == 0
+    assert c.reserved_bytes == 4
+    assert not c.snapshot(handle).terminal
+    finish(c, b.sent[0])
+    c.tick()
+    assert c.snapshot(handle).terminal and c.snapshot(handle).loaded_tokens == 4
+    assert c.snapshot(handle).stop_reason == "backend_error"
+    assert c.reserved_bytes == 0

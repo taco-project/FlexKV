@@ -23,6 +23,7 @@ class PrefetchOptions:
     timeout_base_s: float = 2.0
     timeout_per_ki_token_s: float = 0.1
     timeout_max_s: float = 30.0
+    overlap_exists: bool = False
     timeout_budget_s: Optional[float] = None
     candidate_start_token: int = 0
     swa_aware: bool = False
@@ -57,6 +58,9 @@ class PrefetchOptions:
                 or value < 0
             ):
                 raise ValueError(f"{name} must be finite and nonnegative")
+
+        if not isinstance(self.overlap_exists, bool):
+            raise ValueError("overlap_exists must be a Boolean")
 
     def budget(self, candidate_tokens: int) -> float:
         if self.timeout_budget_s is not None:
