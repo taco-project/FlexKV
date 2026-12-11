@@ -455,23 +455,24 @@ def _fetch_remote_fd(pid: int, key: int) -> int:
         sock.settimeout(_vmm_fd_timeout_s())
         sock.connect(path)
         sock.sendall(int(key).to_bytes(4, "little", signed=False))
-        msg, ancdata, flags, _ = sock.recvmsg(
-            1, socket.CMSG_LEN(4 * array.array("i").itemsize)
-        )
-        if not msg:
-            raise RuntimeError("empty response from VMM FD server")
-        if msg[0] == 0:
-            raise KeyError(
-                f"exporter (pid {pid}) has no FD registered under key {key}"
-            )
-        if len(ancdata) != 1:
-            raise RuntimeError(
-                f"expected exactly one SCM_RIGHTS cmsg, got {len(ancdata)}"
-            )
-        _, _, data = ancdata[0]
         fds = array.array("i")
-        fds.frombytes(data[:fds.itemsize])
-        return int(fds[0])
+        msg, ancdata, flags, _ = sock.recvmsg(1, socket.CMSG_SPACE(4 * fds.itemsize))
+        try:
+            for level, kind, data in ancdata:
+                if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+                    fds.frombytes(data[:len(data) - len(data) % fds.itemsize])
+            if flags & socket.MSG_CTRUNC:
+                raise RuntimeError("truncated VMM FD server response")
+            if msg == b"\x00" and not fds:
+                raise KeyError(
+                    f"exporter (pid {pid}) has no FD registered under key {key}"
+                )
+            if msg != b"\x01" or len(fds) != 1:
+                raise RuntimeError("expected a VMM FD server response with one descriptor")
+            return fds.pop()
+        finally:
+            for fd in fds:
+                os.close(fd)
     finally:
         sock.close()
 
