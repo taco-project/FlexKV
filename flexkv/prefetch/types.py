@@ -26,11 +26,14 @@ class PrefetchOptions:
     timeout_budget_s: Optional[float] = None
     candidate_start_token: int = 0
     swa_aware: bool = False
+    fallback_on_timeout: bool = False
 
     def validate(self) -> None:
         from .policy import get_policy
 
         get_policy(self.policy)
+        if not isinstance(self.fallback_on_timeout, bool):
+            raise ValueError("fallback_on_timeout must be a Boolean")
         for name in ("chunk_max_blocks", "max_inflight_chunks"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
@@ -84,6 +87,7 @@ class PrefetchSnapshot:
     sealed_submit_seq: Optional[int]
     lease_valid: bool
     error: Optional[str] = None
+    fallback: bool = False
 
     @property
     def loaded_tokens(self) -> int:

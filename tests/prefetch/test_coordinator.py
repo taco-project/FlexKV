@@ -117,6 +117,46 @@ def test_peer_io_holding_all_credits_is_not_a_permanent_cache_miss():
     assert c.snapshot(second).outcome == "complete"
 
 
+def test_deadline_allows_serving_from_committed_prefix_while_io_drains():
+    c, b, clock, handle = setup("timeout", fallback_on_timeout=True)
+    c.tick()
+    finish(c, b.sent[0])
+    c.tick()
+    assert c.snapshot(handle).loaded_tokens == 4
+    assert c.reserved_bytes == 4
+
+    clock.now = 6
+    c.demand([handle])
+    c.tick()
+    fallback = c.snapshot(handle)
+    assert fallback.fallback and fallback.lease_valid and not fallback.terminal
+    assert fallback.loaded_tokens == 4 and c.reserved_bytes == 4
+    c.release(handle)
+    assert not b.releases and c.reserved_bytes == 4
+
+    finish(c, b.sent[1])
+    c.tick()
+    assert len(b.discards) == 1 and len(b.releases) == 1
+    assert c.reserved_bytes == 0 and not c.graphs
+    assert c.snapshot(handle).terminal and not c.snapshot(handle).lease_valid
+
+
+def test_deadline_fallback_after_final_chunk_submission_keeps_destinations():
+    b = Backend(target=4)
+    clock = Clock()
+    c = PrefetchCoordinator(b, clock=clock)
+    options = PrefetchOptions(policy="timeout", timeout_budget_s=2, fallback_on_timeout=True)
+    handle = c.start(list(range(4)), options)
+    assert c.tick() == 1 and c.snapshot(handle).stop_reason == "complete"
+    clock.now = 3
+    c.tick()
+    assert c.snapshot(handle).fallback and not c.snapshot(handle).terminal
+    assert c.reserved_bytes == 4
+    finish(c, b.sent[0])
+    c.tick()
+    assert c.snapshot(handle).terminal and c.snapshot(handle).loaded_tokens == 0
+    assert c.reserved_bytes == 0 and len(b.discards) == 1
+
 def test_data_session_cap_keeps_slot_until_aborted_io_drains():
     b = Backend(target=4)
     c = PrefetchCoordinator(b, max_data_sessions=1)
