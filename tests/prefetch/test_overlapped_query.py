@@ -19,6 +19,9 @@ def test_query_progress_contains_a_confirmed_prefix_and_its_checkpoints(monkeypa
     hashes = np.arange(300)
     planner = MooncakeChunkPlanner.__new__(MooncakeChunkPlanner)
     planner.block_size = 4
+    planner.block_bytes = 16
+    planner.swa_slot_bytes = 4
+    planner.max_pinned_bytes = 1 << 20
     planner.cache = SimpleNamespace(
         remote_cache_engine=SimpleNamespace(_build_pool_key=lambda h, kind: (int(h), kind.name)),
         swa_op_constructor=SimpleNamespace(enabled=True),
