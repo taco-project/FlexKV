@@ -101,7 +101,7 @@ def test_store_leader_accepts_pinned_sideband_cpu_mapping():
 
 
 def test_lookup_accepts_sglang_array_token_ids():
-    connector = _follower_connector({"task_id": -1, "hit": 0})
+    connector = _follower_connector(torch.tensor([-1, 0], dtype=torch.int64))
     connector._pending_lookups = {}
     connector._pending_lookup_contexts = {}
     token_ids = array("q", [1, 2, 3, 4])
