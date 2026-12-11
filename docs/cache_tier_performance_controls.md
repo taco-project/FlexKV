@@ -258,3 +258,22 @@ The planner properties and mocked registration lifecycle run on CPU. The last
 test requires CUDA and checks bytes in both directions, including pitched rows
 that cross registrations and per-layer completion. These checks do not replace
 model-level output validation.
+
+
+## Scheduler-side prefetch cost estimation
+
+`flexkv.prefetch.recs.RECSPrefetchAdvisor` is a scheduler-side decision API.
+Build candidates in scheduler order with the ready local prefix, remaining
+remote tokens and bytes, and the request's available SWA checkpoints. Pass
+the queued GPU work and the competing P/D transfer load via
+`update_runtime_signals`. `evaluate_batch` returns wait or recompute decisions
+with a deadline and an optional page-aligned partial-fetch limit. The caller
+owns the admission decision and the lifecycle of submitted reads.
+
+`RobustStorageBandwidthTracker.record_chunk` uses scheduler-visible elapsed
+time and bytes committed to the cache. Native bandwidth, read failures and
+clean misses can be recorded separately. The tracker exposes the estimated
+bandwidth and decaying stall risk as `StorageRuntimeMetrics`.
+
+Serving integrations can adopt the advisor independently. Existing
+`wait_complete`, `timeout`, and `best_effort` policies keep their existing calls.
