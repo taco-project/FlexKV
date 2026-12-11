@@ -1,10 +1,11 @@
 
 import json
 import os
+import numpy as np
 import torch
 import tempfile
-from typing import TYPE_CHECKING, Optional, Tuple
-from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Optional, Sequence, Tuple
+from dataclasses import dataclass, field, replace
 
 from flexkv.common.debug import flexkv_logger
 from flexkv.common.config import *
@@ -148,6 +149,144 @@ def _dsv4_swa_padded_bytes_per_token(swa_page_size: int,
     return padded // swa_page_size
 
 
+@dataclass(frozen=True)
+class VllmKVGroup:
+    """The vLLM KV cache group FlexKV stores.
+
+    ``cache_layer_names`` are all of its vLLM cache layers. A group whose
+    layers keep pages of different sizes (DeepSeek-V4.1: compressed KV and
+    indexer K at two compression ratios) is stored as
+    ``ModelConfig.layer_groups``: ``group_layer_names[g]`` are the caches of
+    layer group ``g``, and FlexKV layer ``i`` holds the caches of one model
+    layer, named ``layer_names[i]`` after its attention cache, the name vLLM's
+    attention waits on with ``wait_for_layer_load``. ``kv_shared_across_ranks``
+    says every TP rank holds the same pages of the group. ``swa`` are the
+    sliding-window groups a hit restores with it.
+    """
+    group_id: int
+    cache_layer_names: Tuple[str, ...]
+    num_blocks: int = 0
+    layer_names: Tuple[str, ...] = ()
+    group_layer_names: Tuple[Tuple[str, ...], ...] = ()
+    kv_shared_across_ranks: bool = False
+    swa: Optional["VllmSWAGroups"] = None
+
+
+@dataclass(frozen=True)
+class VllmSWAGroups:
+    """Prefix-cacheable vLLM sliding-window KV cache groups (DeepSeek-V4.1
+    without SWA bounded replay). A hit ending at token ``t`` needs each
+    group's ``window_blocks`` blocks before ``t``; FlexKV snapshots them at a
+    prompt's or an answer's end as pages, and at multiples of ``interval``.
+    All groups share one block id space, and a block
+    is one opaque ``block_bytes`` run in each region of the cache: the whole
+    block of a block-outermost cache, or each layer region of a
+    layer-outermost one, whose bytes ``region_layer_names``' views start. A
+    layer-wise load lands region ``r`` with FlexKV layer ``r``, which the
+    caches in it (``layer_regions``) wait for."""
+    group_ids: Tuple[int, ...]
+    block_size: int
+    window_blocks: int
+    block_bytes: int
+    region_layer_names: Tuple[str, ...]
+    layer_regions: Tuple[Tuple[str, int], ...] = ()
+    interval: int = 0
+
+    @property
+    def window_tokens(self) -> int:
+        return self.block_size * self.window_blocks
+
+    @property
+    def pages(self) -> int:
+        return self.window_blocks * len(self.group_ids)
+
+    def slot_mapping(self, block_ids: Sequence[Sequence[int]], end: int,
+                     tokens_per_block: int, null_block: int) -> Optional[np.ndarray]:
+        """The pages of a snapshot of the window before token ``end``, every
+        group's blocks in turn, as a slot mapping in blocks of
+        ``tokens_per_block``; None unless vLLM still holds them all."""
+        stop = end // self.block_size
+        ids = [b for g in self.group_ids
+               for b in block_ids[g][max(stop - self.window_blocks, 0):stop]]
+        if len(ids) != self.pages or null_block in ids:
+            return None
+        return np.array(ids, dtype=np.int64).repeat(tokens_per_block) * tokens_per_block
+
+
+def _vllm_sliding_window(group) -> Optional[Tuple[int, int]]:
+    """The block size and window of a vLLM sliding-window KV cache group."""
+    params = getattr(getattr(group, "manager_config", None), "params", None)
+    if params is not None:
+        from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+
+        if isinstance(params, SlidingWindowManager.Params):
+            return group.block_size, params.sliding_window
+        return None
+    if getattr(group, "kv_cache_spec", None) is None:
+        return None
+    from vllm.v1.kv_cache_interface import SlidingWindowSpec  # vLLM <= 0.34.0
+
+    shapes = {(spec.block_size, spec.sliding_window)
+              if isinstance(spec, SlidingWindowSpec) else None
+              for spec in _vllm_layer_specs(group)}
+    return shapes.pop() if len(shapes) == 1 else None
+
+
+def vllm_swa_group_ids(kv_cache_config: "KVCacheConfig") -> Tuple[int, ...]:
+    """The prefix-cacheable vLLM sliding-window KV cache groups FlexKV
+    snapshots with the group it stores (DeepSeek-V4.1 without SWA bounded
+    replay)."""
+    groups = kv_cache_config.kv_cache_groups
+    if len(groups) == 1:
+        return ()
+    return tuple(g for g in kv_cache_config.prefix_cacheable_group_ids
+                 if _vllm_sliding_window(groups[g]))
+
+
+def vllm_transfer_group_id(kv_cache_config: "KVCacheConfig") -> int:
+    """The one vLLM KV cache group FlexKV stores: the only group, or with the
+    hybrid KV cache manager the only prefix-cacheable one besides
+    sliding-window ones. DeepSeek-V4.1's sliding-window and compressor-state
+    groups are rebuilt by vLLM's SWA bounded replay after a prefix hit, so
+    they need no store."""
+    groups = kv_cache_config.kv_cache_groups
+    if len(groups) == 1:
+        return 0
+    swa = vllm_swa_group_ids(kv_cache_config)
+    cacheable = [g for g in kv_cache_config.prefix_cacheable_group_ids if g not in swa]
+    if len(cacheable) != 1:
+        raise ValueError(
+            "FlexKV stores one prefix-cacheable vLLM KV cache group besides "
+            f"sliding-window ones, but this model has {len(cacheable)} of "
+            f"{len(groups)} groups; run vLLM with --disable-hybrid-kv-cache-manager")
+    return cacheable[0]
+
+
+def _vllm_layer_specs(group) -> list:
+    """The KV cache specs of a vLLM KV cache group's layers."""
+    specs = getattr(group, "kv_cache_specs", None)
+    if specs is not None:
+        return list(specs.values())
+    from vllm.v1.kv_cache_interface import iter_layer_specs  # vLLM <= 0.34.0
+
+    return list(iter_layer_specs(group.kv_cache_spec))
+
+
+def _vllm_page_bytes(kv_cache_config: "KVCacheConfig") -> dict:
+    """Bytes of one block of every vLLM cache layer, padding included."""
+    layout = getattr(kv_cache_config, "kv_cache_layout", None)
+    if layout is None:
+        return {}
+    from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
+
+    block_outermost = VllmKVCacheLayout[layout].is_block_outermost
+    pages = {}
+    for tensor in kv_cache_config.kv_cache_tensors:
+        page = tensor.layer_stride if block_outermost else tensor.block_stride
+        pages.update(dict.fromkeys(tensor.layers, page))
+    return pages
+
+
 @dataclass
 class FlexKVConfig:
     enable_flexkv: bool = True
@@ -165,6 +304,9 @@ class FlexKVConfig:
 
     # user configKV/flexkv/transfer/worker.py", line 1303, in _transfer_impl
     user_config: UserConfig = field(default_factory=UserConfig)
+
+    # vLLM only: the KV cache group FlexKV stores (set from KVCacheConfig)
+    vllm_kv_group: Optional[VllmKVGroup] = None
 
     def __post_init__(self):
         if self.server_recv_port == "":
@@ -383,6 +525,9 @@ class FlexKVConfig:
         update_default_config_from_user_config(rank_info, self.cache_config, self.user_config)
         self.server_recv_port = GLOBAL_CONFIG_FROM_ENV.server_recv_port
         self.gpu_register_port = self.server_recv_port + "_gpu_register"
+        if GLOBAL_CONFIG_FROM_ENV.dp_direct:
+            # Each DP rank has its own TransferEngine and so its own registration endpoint.
+            self.gpu_register_port += f"_dp{rank_info.dp_client_id}"
 
         logger.info(f"[FlexKV vllm] {self.model_config}, {rank_info}")
 
@@ -502,47 +647,56 @@ class FlexKVConfig:
         kv_cache_config: "KVCacheConfig",
     ) -> None:
         """Populate the packed storage layout from vLLM resolved KV specs."""
-        from vllm.v1.kv_cache_interface import AttentionSpec, MLAAttentionSpec, iter_layer_specs
+        from vllm.v1.kv_cache_interface import AttentionSpec, MLAAttentionSpec
+
+        group_id = vllm_transfer_group_id(kv_cache_config)
+        group = kv_cache_config.kv_cache_groups[group_id]
+        self.vllm_kv_group = VllmKVGroup(
+            group_id, tuple(group.layer_names), kv_cache_config.num_blocks)
+        pages = _vllm_page_bytes(kv_cache_config)
+        if len({pages.get(name) for name in group.layer_names}) > 1:
+            self._configure_vllm_layer_groups(kv_cache_config, group_id, pages)
+            self._configure_vllm_swa_groups(kv_cache_config)
+            return
 
         layouts = set()
-        for group in kv_cache_config.kv_cache_groups:
-            for spec in iter_layer_specs(group.kv_cache_spec):
-                if not isinstance(spec, AttentionSpec):
-                    raise ValueError(
-                        "FlexKV only supports attention KV cache specs; got "
-                        f"{type(spec).__name__}"
-                    )
-                if spec.tokens_per_state != 1:
-                    raise ValueError(
-                        "FlexKV does not support compressed vLLM KV states; "
-                        f"tokens_per_state={spec.tokens_per_state}"
-                    )
-                if (
-                    spec.page_size_padded is not None
-                    and spec.page_size_padded != spec.unpadded_page_size_bytes
-                ):
-                    raise ValueError(
-                        "FlexKV does not support padded vLLM KV pages; "
-                        f"page_size_padded={spec.page_size_padded}, "
-                        f"unpadded={spec.unpadded_page_size_bytes}"
-                    )
-
-                element_size = torch.empty((), dtype=spec.dtype).element_size()
-                if spec.state_content_size_bytes % element_size != 0:
-                    raise ValueError(
-                        "vLLM KV state byte width is not divisible by its "
-                        f"dtype size: bytes={spec.state_content_size_bytes}, "
-                        f"dtype={spec.dtype}"
-                    )
-                layouts.add(
-                    (
-                        spec.num_heads,
-                        spec.state_content_size_bytes // element_size,
-                        spec.dtype,
-                        spec.block_size,
-                        isinstance(spec, MLAAttentionSpec),
-                    )
+        for spec in _vllm_layer_specs(group):
+            if not isinstance(spec, AttentionSpec):
+                raise ValueError(
+                    "FlexKV only supports attention KV cache specs; got "
+                    f"{type(spec).__name__}"
                 )
+            if spec.tokens_per_state != 1:
+                raise ValueError(
+                    "FlexKV does not support compressed vLLM KV states; "
+                    f"tokens_per_state={spec.tokens_per_state}"
+                )
+            if (
+                spec.page_size_padded is not None
+                and spec.page_size_padded != spec.unpadded_page_size_bytes
+            ):
+                raise ValueError(
+                    "FlexKV does not support padded vLLM KV pages; "
+                    f"page_size_padded={spec.page_size_padded}, "
+                    f"unpadded={spec.unpadded_page_size_bytes}"
+                )
+
+            element_size = torch.empty((), dtype=spec.dtype).element_size()
+            if spec.state_content_size_bytes % element_size != 0:
+                raise ValueError(
+                    "vLLM KV state byte width is not divisible by its "
+                    f"dtype size: bytes={spec.state_content_size_bytes}, "
+                    f"dtype={spec.dtype}"
+                )
+            layouts.add(
+                (
+                    spec.num_heads,
+                    spec.state_content_size_bytes // element_size,
+                    spec.dtype,
+                    spec.block_size,
+                    isinstance(spec, MLAAttentionSpec),
+                )
+            )
 
         if len(layouts) != 1:
             raise ValueError(
@@ -573,6 +727,170 @@ class FlexKVConfig:
             f"num_kv_heads_per_rank={physical_num_heads_per_rank}, "
             f"total_storage_heads={self.model_config.num_kv_heads}, "
             f"head_size={physical_head_size}, kv_dim=1, dtype={dtype}"
+        )
+        self._configure_vllm_swa_groups(kv_cache_config)
+
+    def _configure_vllm_swa_groups(self, kv_cache_config: "KVCacheConfig") -> None:
+        """Snapshot vLLM's sliding-window groups at prompt and answer ends, and
+        at multiples of vLLM's prefix_cache_retention_interval, in an SWA pool
+        whose slot holds every group's window blocks. A block is one opaque
+        page per region of the cache that only its group uses: the whole
+        block when blocks are outermost, each layer region when layers are,
+        the groups' layers sharing the regions from the first."""
+        from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
+
+        group_ids = vllm_swa_group_ids(kv_cache_config)
+        if not group_ids:
+            return
+        groups = [kv_cache_config.kv_cache_groups[g] for g in group_ids]
+        shapes = {_vllm_sliding_window(g) for g in groups}
+        tokens_per_block = self.cache_config.tokens_per_block
+        layout = (VllmKVCacheLayout[kv_cache_config.kv_cache_layout]
+                  if kv_cache_config.kv_cache_layout is not None else None)
+        names = {name for g in groups for name in g.layer_names}
+        tensors = kv_cache_config.kv_cache_tensors
+        swa_tensors = [t for t in tensors if t.layers[0] in names]
+        regions: Tuple[str, ...] = ()
+        layer_regions: Tuple[Tuple[str, int], ...] = ()
+        if layout is not None and layout.is_block_outermost:
+            if len({t.block_stride for t in tensors}) == 1:
+                regions = tuple(t.layers[0] for t in swa_tensors if t.offset == 0)[:1]
+                layer_regions = tuple((name, 0) for name in sorted(names))
+        elif (layout is not None and layout.is_layer_compact and layout.is_block_compact
+                and len(swa_tensors) == len(groups) and all(t.offset == 0 for t in swa_tensors)
+                and len({t.block_stride for t in swa_tensors}) == 1
+                and max(len(t.layers) for t in swa_tensors)
+                <= len(self.vllm_kv_group.cache_layer_names)):
+            regions = tuple(max((t.layers for t in swa_tensors), key=len))
+            layer_regions = tuple((name, i) for t in swa_tensors for i, name in enumerate(t.layers))
+        if len(shapes) != 1 or not regions:
+            raise NotImplementedError(
+                "FlexKV snapshots vLLM sliding-window groups of one block size "
+                "and window in a KV cache whose blocks or layers are outermost; "
+                f"got {sorted(shapes)}, layout {kv_cache_config.kv_cache_layout}. "
+                "Otherwise run vLLM with --disable-hybrid-kv-cache-manager")
+        ((block_size, window),) = shapes
+        block_bytes = swa_tensors[0].block_stride
+        if tokens_per_block % block_size or block_bytes % tokens_per_block:
+            raise NotImplementedError(
+                f"FlexKV blocks of {tokens_per_block} tokens cannot hold vLLM "
+                f"sliding-window blocks of {block_size} tokens and {block_bytes} B")
+        retention = getattr(kv_cache_config, "prefix_cache_retention_interval", 0)
+        interval = tokens_per_block if retention is None else retention
+        swa = VllmSWAGroups(tuple(group_ids), block_size,
+                            -(-(window - 1) // block_size), block_bytes, regions, layer_regions, interval)
+        capacities = self.user_config.swa or {}
+        if capacities.get("num_remote_slots", 0):
+            raise NotImplementedError(
+                "FlexKV snapshots vLLM sliding-window groups in the CPU and SSD tiers only")
+        num_slots = capacities.get("num_cpu_slots", SWAPoolConfig.num_slots)
+        self.cache_config.swa = SWAPoolConfig(
+            enabled=True,
+            num_slots=num_slots,
+            num_ssd_slots=capacities.get(
+                "num_ssd_slots", num_slots if self.user_config.ssd_cache_gb > 0 else 0),
+            num_swa_layers=len(regions),
+            bytes_per_token_per_layer=block_bytes // tokens_per_block,
+            window_blocks=1,
+            pages_per_slot=swa.pages,
+        )
+        self.cache_config.enable_swa_transfer = True
+        self.vllm_kv_group = replace(self.vllm_kv_group, swa=swa)
+        logger.info(
+            f"[FlexKV vllm] snapshotting {len(group_ids)} sliding-window groups "
+            f"{list(group_ids)}: {swa.window_blocks} blocks of {block_size} "
+            f"tokens each ({swa.pages} pages of {block_bytes} B per snapshot), "
+            f"{num_slots} CPU snapshots, interval {interval}")
+
+    def _configure_vllm_layer_groups(
+        self,
+        kv_cache_config: "KVCacheConfig",
+        group_id: int,
+        pages: dict,
+    ) -> None:
+        """Store a vLLM KV cache group whose layers keep pages of different
+        sizes, e.g. DeepSeek-V4.1's compressed KV and indexer K, as layer
+        groups: one per vLLM KV cache tensor (its layers share one spec), each
+        page one opaque row per block, padding included. FlexKV layer ``i`` is
+        the ``i``-th model layer with caches in the group.
+
+        A CPU/SSD block keeps one copy of a block's pages when every TP rank
+        holds the same ones (vLLM's ``kv_tp_replicas``, or an MLA first layer),
+        and one per rank otherwise. Of the group's specs only the first layer's
+        decides, as the scheduler KVCacheConfig of vLLM <= 0.34.0 keeps no
+        other, so both sides agree; the workers, which see every spec, refuse a group whose
+        first layer is MLA while other caches differ across ranks.
+        """
+        from vllm.model_executor.models.utils import extract_layer_index
+        from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+        group = kv_cache_config.kv_cache_groups[group_id]
+        specs = _vllm_layer_specs(group)
+        first_spec = specs[0]
+        replicated = (
+            getattr(kv_cache_config, "kv_tp_replicas", 1) >= self.model_config.tp_size)
+        kv_shared_across_ranks = replicated or isinstance(first_spec, MLAAttentionSpec)
+        if kv_shared_across_ranks and not replicated and not all(
+                isinstance(spec, MLAAttentionSpec) for spec in specs):
+            raise ValueError(
+                "FlexKV keeps one copy for every TP rank of a vLLM KV cache group "
+                "whose first layer is MLA, the only layer the scheduler sees, but "
+                "this group also has caches that differ across TP ranks")
+        if self.model_config.pp_size != 1:
+            raise ValueError(
+                "FlexKV stores a vLLM KV cache group with mixed page sizes only "
+                "with pipeline_parallel_size=1")
+
+        # A model layer is named after its shortest cache name, the attention
+        # layer the others (e.g. ``<attn>.indexer.k_cache``) hang off.
+        layer_of = {}
+        model_layers = {}
+        layer_names = []
+        for name in group.layer_names:
+            model_layer = extract_layer_index(name)
+            if model_layer not in model_layers:
+                model_layers[model_layer] = len(layer_names)
+                layer_names.append(name)
+            index = model_layers[model_layer]
+            if len(name) < len(layer_names[index]):
+                layer_names[index] = name
+            layer_of[name] = index
+
+        tokens_per_block = first_spec.block_size
+        layer_groups, group_layer_names = [], []
+        for tensor in kv_cache_config.kv_cache_tensors:
+            names = [name for name in tensor.layers if name in layer_of]
+            if not names:
+                continue
+            layer_groups.append(LayerGroupSpec(
+                num_layers=len(names),
+                num_kv_heads=1,
+                head_size=pages[names[0]],
+                layer_indices=[layer_of[name] for name in names],
+                dtype=torch.uint8,
+                compress_ratio=tokens_per_block,
+            ))
+            group_layer_names.append(tuple(names))
+
+        self.cache_config.tokens_per_block = tokens_per_block
+        self.model_config.num_layers = len(layer_names)
+        self.model_config.num_kv_heads = 1 if kv_shared_across_ranks else (
+            getattr(first_spec, "num_heads", 1) * self.model_config.tp_size)
+        self.model_config.head_size = layer_groups[0].head_size
+        self.model_config.kv_dim = 1
+        self.model_config.dtype = torch.uint8
+        self.model_config.layer_groups = layer_groups
+        self.vllm_kv_group = VllmKVGroup(
+            group_id, tuple(group.layer_names), kv_cache_config.num_blocks,
+            tuple(layer_names), tuple(group_layer_names), kv_shared_across_ranks)
+        logger.info(
+            f"[FlexKV vllm] KV cache group {group_id} as {len(layer_groups)} "
+            f"layer groups over {len(layer_names)} layers, tokens_per_block="
+            f"{tokens_per_block}, page bytes "
+            f"{[g.head_size for g in layer_groups]}, "
+            f"{self.model_config.host_rank_copies} host copies per block "
+            f"(kv_shared_across_ranks={kv_shared_across_ranks}), "
+            f"layers {layer_names}"
         )
 
     def post_init_from_sglang_config(
@@ -844,6 +1162,24 @@ class FlexKVConfig:
             swa_config.num_slots = capacities.get("num_cpu_slots", swa_config.num_slots)
             swa_config.num_ssd_slots = capacities.get("num_ssd_slots", swa_config.num_ssd_slots)
             swa_config.num_remote_slots = capacities.get("num_remote_slots", swa_config.num_remote_slots)
+            # With an SSD tier every PUT that reaches SSD also needs an SSD SWA
+            # slot; with none, each such PUT fails before radix insert and
+            # nothing is stored on CPU either. Default to the CPU slot count
+            # rather than silently storing nothing.
+            if (self.user_config.ssd_cache_gb > 0
+                    and swa_config.num_ssd_slots == 0):
+                if "num_ssd_slots" in capacities:
+                    logger.warning(
+                        "[FlexKV sglang] swa.num_ssd_slots=0 with the SSD tier "
+                        "enabled: every PUT that reaches SSD will fail and "
+                        "store nothing")
+                else:
+                    swa_config.num_ssd_slots = swa_config.num_slots
+                    logger.warning(
+                        "[FlexKV sglang] swa.num_ssd_slots unset with the SSD "
+                        f"tier enabled; defaulting to num_cpu_slots="
+                        f"{swa_config.num_slots}. Set swa.num_ssd_slots to "
+                        "size the SSD SWA tier")
             # Gate the SWA data plane (byte movement) behind an env switch so it
             # can be turned off for A/B or if a byte-layout issue surfaces in
             # production, degrading cleanly to full-KV-only (all build_*_chain

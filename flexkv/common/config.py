@@ -10,7 +10,8 @@ import copy
 
 import torch
 
-from flexkv.common.storage import KVCacheLayout, KVCacheLayoutType
+from flexkv.common.storage import (
+    KVCacheLayout, KVCacheLayoutType, align_host_block_bytes)
 from flexkv.common.debug import flexkv_logger
 from flexkv.prefetch.budget import DEFAULT_PREFETCH_MAX_PINNED_BYTES
 
@@ -408,6 +409,18 @@ class ModelConfig:
         return self.tp_size_per_node * self.cp_size_per_node
 
     @property
+    def host_rank_copies(self) -> int:
+        """Per-rank slices one multi-group CPU/SSD block holds.
+
+        Head-sharded KV (``num_kv_heads > 1``) keeps the heads of every TP rank
+        on the node side by side in the block (a node's pool holds only its own
+        ranks' KV). Rank-shared KV (``num_kv_heads == 1``, MLA / DSv4)
+        is the same on every rank and the transfer addresses a single copy
+        (sharded / rank0_only write one, H2D reads one), so the block holds one.
+        """
+        return 1 if self.num_kv_heads == 1 else self.tp_size_per_node
+
+    @property
     def num_kv_heads_per_node(self) -> int:
         """Number of KV heads visible to a single node."""
         if self.num_kv_heads == 1:
@@ -448,8 +461,8 @@ class ModelConfig:
         """Whole-model per-token KV footprint (bytes) across all layers/groups."""
         kv_dim = self.kv_dim
         if self.layer_groups:
-            # layer_groups store per-GPU num_kv_heads; multiply by tp_size
-            # to get full-model per-token size (matching CPU/SSD block sizing).
+            # layer_groups store per-GPU num_kv_heads; multiply by the
+            # per-rank copies a host block holds (matching CPU/SSD block sizing).
             # Each group may carry its own dtype (None = inherit ModelConfig.dtype),
             # so indexer-as-group (fp8/uint8) and main KV (bf16) sum correctly.
             # ``compress_ratio`` shrinks the per-token contribution. This
@@ -461,7 +474,7 @@ class ModelConfig:
                 * (g.dtype or self.dtype).itemsize
                 // g.compress_ratio
                 for g in self.layer_groups
-            ) * self.tp_size
+            ) * self.host_rank_copies
         return self.num_layers * self.num_kv_heads * self.head_size * kv_dim * self.dtype.itemsize
 
     def __str__(self) -> str:
@@ -642,9 +655,9 @@ RADIX_SWA_WINDOW_BLOCKS = 8
 class SWAPoolConfig:
     """Configuration for SWA (Sliding Window Attention) host pool(s).
 
-    SWA is managed at PAGE granularity: one pool slot stores exactly one
-    ``tokens_per_block`` page of SWA KV, and all SWA IO moves a whole page
-    (one slot) at a time.
+    SWA is managed at PAGE granularity: one pool slot stores
+    ``pages_per_slot`` ``tokens_per_block`` pages of SWA KV, and all SWA IO
+    moves whole slots.
     """
     enabled: bool = False
     num_slots: int = 1024              # Number of CPU SWA pool slots
@@ -662,6 +675,8 @@ class SWAPoolConfig:
     evict_ratio: float = 0.1           # Fraction of pool to evict when full
     pin_memory: bool = True            # Use pinned memory for async DMA
     layer_groups: Optional[List['LayerGroupSpec']] = None
+    # Pages of one snapshot, e.g. the window blocks of every vLLM SWA group.
+    pages_per_slot: int = 1
 
     def for_ssd_tier(self) -> "SWAPoolConfig":
         """Derive the SSD-tier SWA config (same slot geometry, num_ssd_slots slots).
@@ -858,9 +873,31 @@ GLOBAL_CONFIG_FROM_ENV: Namespace = Namespace(
     server_client_mode=bool(int(os.getenv('FLEXKV_SERVER_CLIENT_MODE', 0))),
     server_launch_mode=os.getenv('FLEXKV_SERVER_LAUNCH_MODE', 'embedded').lower(),
     server_recv_port=os.getenv('FLEXKV_SERVER_RECV_PORT', 'ipc:///tmp/flexkv_server'),
+    # radixshmem only: every DP rank runs its own KVTaskEngine on the shared
+    # radix-server instead of one KVServer per node serving them all.
+    dp_direct=bool(int(os.getenv('FLEXKV_DP_DIRECT', 0))),
 
     enable_radixshmem=bool(int(os.getenv('FLEXKV_ENABLE_RADIXSHMEM', 0))),
     radixshmem_server_name=os.getenv('FLEXKV_RADIXSHMEM_SERVER_NAME', '') or '/flexkv',
+    # Index-only radix-server of the SSD tier (slot id = FlexKV SSD block id).
+    # Empty = no SSD tier in radixshmem mode.
+    radixshmem_ssd_server_name=os.getenv('FLEXKV_RADIXSHMEM_SSD_SERVER_NAME', ''),
+    # Reader of a peer's SSD blocks for PEERSSD2H: "module:factory"; empty = the
+    # shared-filesystem reader (flexkv.transfer.workers.peer_ssd).
+    remote_ssd_reader=os.getenv('FLEXKV_REMOTE_SSD_READER', ''),
+    # Where every node's TE publishes its SSD file manifest for that reader.
+    peer_ssd_manifest_dir=os.getenv('FLEXKV_PEER_SSD_MANIFEST_DIR', ''),
+    # SSD write-through placement: "local" writes every new block to this
+    # node's SSD; "global_dedup" first looks the prefix up cluster-wide, skips
+    # what a peer's SSD holds and writes the rest to that peer (H2PEERSSD).
+    ssd_write_mode=os.getenv('FLEXKV_SSD_WRITE_MODE', 'local').lower(),
+    # global_dedup: share of SSD writes that skip the cluster lookup and stay local.
+    ssd_dedup_local_fraction=float(os.getenv('FLEXKV_SSD_DEDUP_LOCAL_FRACTION', 0) or 0),
+    # global_dedup: how long a peer whose allocate failed is written around.
+    ssd_dedup_peer_backoff_s=float(os.getenv('FLEXKV_SSD_DEDUP_PEER_BACKOFF_S', 10) or 0),
+    # "" = FlexKV hashes token ids itself (XXH64). Otherwise the engine's hash scheme
+    # (e.g. "sglang-sha256-i64-v1"): every request must pass the engine's per-block hashes.
+    hash_scheme=os.getenv('FLEXKV_HASH_SCHEME', '').strip(),
 
     index_accel=bool(int(os.getenv('FLEXKV_INDEX_ACCEL', 1))),
     cpu_layout_type=KVCacheLayoutType(os.getenv('FLEXKV_CPU_LAYOUT', 'BLOCKFIRST').upper()),
@@ -894,8 +931,6 @@ GLOBAL_CONFIG_FROM_ENV: Namespace = Namespace(
     hit_reward_seconds=int(os.getenv('FLEXKV_HIT_REWARD_SECONDS', 0)),
     eviction_policy=os.getenv('FLEXKV_EVICTION_POLICY', 'lru'),
     slru_protected_threshold=int(os.getenv('FLEXKV_SLRU_PROTECTED_THRESHOLD', 2)),
-
-    enable_mps=bool(int(os.getenv('FLEXKV_ENABLE_MPS', 1))),
 
     enable_collective_sync=bool(int(os.getenv('FLEXKV_ENABLE_COLLECTIVE_SYNC', 1))),
 
@@ -1152,7 +1187,7 @@ def block_size_in_bytes_for_cache(
                     f"does not divide tokens_per_block="
                     f"{cache_config.tokens_per_block}"
                 )
-        return model_config.tp_size * sum(
+        return align_host_block_bytes(model_config.host_rank_copies * sum(
             group.num_layers
             * model_config.kv_dim
             * (cache_config.tokens_per_block // group.compress_ratio)
@@ -1160,7 +1195,7 @@ def block_size_in_bytes_for_cache(
             * group.head_size
             * (group.dtype or model_config.dtype).itemsize
             for group in model_config.layer_groups
-        )
+        ))
     if rank_info is None:
         raise ValueError(
             "rank_info is required when model_config.layer_groups is None")

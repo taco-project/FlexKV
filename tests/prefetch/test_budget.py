@@ -13,6 +13,7 @@ from types import ModuleType, SimpleNamespace as NS
 
 import pytest
 
+from flexkv.common.storage import align_host_block_bytes
 from flexkv.prefetch.budget import DEFAULT_PREFETCH_MAX_PINNED_BYTES, resolve_prefetch_budget
 from flexkv.prefetch.types import PrefetchCapacityExhausted
 
@@ -39,12 +40,15 @@ def geometry(monkeypatch):
     # Execute the real block sizing function; only the optional native-facing
     # config types are substituted. Fractional compressed tokens must stay exact.
     config = ModuleType("flexkv.common.config")
-    config.block_size_in_bytes_for_cache = function("flexkv/common/config.py", "block_size_in_bytes_for_cache")
+    config.block_size_in_bytes_for_cache = function(
+        "flexkv/common/config.py", "block_size_in_bytes_for_cache",
+        align_host_block_bytes=align_host_block_bytes,
+    )
     config.RankInfo = lambda model: NS(token_size_in_bytes_per_pp_stage=model.token_bytes)
     config.GLOBAL_CONFIG_FROM_ENV = NS(kv_shared_across_ranks_mode="sharded")
     monkeypatch.setitem(sys.modules, "flexkv.common.config", config)
     model = NS(num_kv_heads=2, token_bytes=GIB // 4, layer_groups=None,
-               effective_tp_size_per_node=4, tp_size=1, kv_dim=1, dtype=NS(itemsize=1),
+               effective_tp_size_per_node=4, tp_size=1, host_rank_copies=1, kv_dim=1, dtype=NS(itemsize=1),
                nnodes=1, use_trtllm_subprocess=False)
     cache = NS(tokens_per_block=4, num_cpu_blocks=512, swa=None,
                prefetch_max_pinned_bytes=DEFAULT_PREFETCH_MAX_PINNED_BYTES)
@@ -77,9 +81,10 @@ def test_exact_compressed_blocks_and_registered_sidecars(geometry, replicas):
     cache.num_cpu_blocks = 256
     cache.swa = NS(enabled=True, multi_group=True, snapshot_bytes=11)
     budget = resolve_prefetch_budget(model, cache)
-    assert budget.block_bytes == 3 * replicas  # rounding bytes/token would give zero
+    physical_block_bytes = align_host_block_bytes(3) * replicas
+    assert budget.block_bytes == physical_block_bytes  # rounding bytes/token would give zero
     assert budget.swa_slot_bytes == 11 * replicas
-    assert budget.byte_limit == 127 * 3 * replicas
+    assert budget.byte_limit == 127 * physical_block_bytes
     assert resolve_prefetch_budget(model, cache, swa_aware=False).swa_slot_bytes == 0
 
 
