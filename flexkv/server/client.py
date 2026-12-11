@@ -27,6 +27,7 @@ from flexkv.server.request import (
     PutMatchRequest,
     GetMatchRequest,
     LaunchTaskRequest,
+    LaunchTaskResponse,
     CancelTaskRequest,
     WaitRequest,
     TryWaitRequest,
@@ -283,8 +284,34 @@ class KVDPClient:
                 layerwise_transfer=layerwise_transfer,
                 counter_id=counter_id,
             )
-            self.send_to_server.send_pyobj(req)
-            return [batch_id] if as_batch else task_ids
+            expected_ids = [batch_id] if as_batch else task_ids
+            if not layerwise_transfer:
+                self.send_to_server.send_pyobj(req)
+                return expected_ids
+
+            # Use an isolated reply so a late acknowledgement cannot satisfy
+            # the next command on the long-lived DP response socket.
+            path = os.path.join("/tmp", "flexkv-launch-" + uuid.uuid4().hex)
+            req.reply_port = "ipc://" + path
+            reply = get_zmq_socket(
+                zmq.Context.instance(), zmq.SocketType.PULL, req.reply_port, True,
+            )
+            try:
+                self.send_to_server.send_pyobj(req, flags=zmq.NOBLOCK)
+                if not reply.poll(30000):
+                    raise TimeoutError("layerwise launch acknowledgement timed out")
+                response = reply.recv_pyobj()
+                if not isinstance(response, LaunchTaskResponse):
+                    raise RuntimeError("Invalid FlexKV layerwise launch acknowledgement")
+                if response.error is not None:
+                    raise RuntimeError(response.error)
+                if response.task_ids != expected_ids:
+                    raise RuntimeError("FlexKV layerwise launch acknowledged unexpected task IDs")
+                return expected_ids
+            finally:
+                reply.close(linger=0)
+                with suppress(FileNotFoundError):
+                    os.unlink(path)
 
     def cancel_tasks(
         self,

@@ -138,6 +138,13 @@ class LaunchTaskRequest:
     layerwise_transfer: bool = False
     counter_id: int = 0  # Counter set index for triple buffering eventfd notification
     swa_slot_mappings: Optional[List[Optional[np.ndarray]]] = None
+    reply_port: Optional[str] = None
+
+
+@dataclass
+class LaunchTaskResponse:
+    task_ids: List[int] = field(default_factory=list)
+    error: Optional[str] = None
 
 
 @dataclass
