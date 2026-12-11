@@ -44,6 +44,7 @@ class Session:
     error: Optional[str] = None
     discard_result: bool = False
     sealed_at: Optional[float] = None
+    fallback: bool = False
 
 
 class PrefetchCoordinator:
@@ -124,6 +125,18 @@ class PrefetchCoordinator:
             session.version += 1
             self.backend.cancel_query(session.context)
 
+    def _seal_for_policy(self, session, reason):
+        if (
+            reason == "deadline"
+            and session.options.fallback_on_timeout
+            and session.reason in (None, "complete", "partial_read")
+        ):
+            # The serving request can resume from the prefix published so far.
+            # Claimed destinations remain reserved until the worker completes.
+            session.fallback = True
+            session.reason = None
+        self.seal(session, reason)
+
     def stop(self, handle, reason="request_abort"):
         if handle in self.expired:
             return self.expired[handle]
@@ -145,7 +158,7 @@ class PrefetchCoordinator:
                 "demand", self.clock(), session.deadline
             )
             if reason:
-                self.seal(session, reason)
+                self._seal_for_policy(session, reason)
 
     def tick(self):
         batch = []
@@ -158,7 +171,7 @@ class PrefetchCoordinator:
                 "tick", self.clock(), session.deadline
             )
             if reason:
-                self.seal(session, reason)
+                self._seal_for_policy(session, reason)
             self._commit_ready(session)
             self._finalize(session)
             if session.reason is not None:
@@ -231,7 +244,7 @@ class PrefetchCoordinator:
         )
         if reason:
             self.backend.discard(session.context, chunk)
-            self.seal(session, reason)
+            self._seal_for_policy(session, reason)
             self._finalize(session)
             return None
         if (
@@ -269,7 +282,7 @@ class PrefetchCoordinator:
             graph_id, chunk = next(iter(session.chunks.items()))
             if not chunk.done:
                 break
-            if session.discard_result or chunk.begin != session.committed:
+            if session.discard_result or session.fallback or chunk.begin != session.committed:
                 self.backend.discard(session.context, chunk)
             else:
                 try:
@@ -415,6 +428,7 @@ class PrefetchCoordinator:
             session.sealed_seq,
             not session.released and not session.discard_result,
             session.error,
+            session.fallback,
         )
 
     def next_wakeup(self, poll_s):
