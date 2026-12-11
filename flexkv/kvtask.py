@@ -1642,7 +1642,9 @@ class KVTaskEngine(KVTaskManager):
         self._update_tasks(timeout=0)
         # PUT match only plans the graph. Launch replaces these placeholders
         # with the real slots before the graph can run.
-        fake_slot_mapping = np.broadcast_to(np.zeros((), dtype=token_ids.dtype), token_ids.shape)
+        fake_slot_mapping = np.broadcast_to(
+            np.zeros((), dtype=token_ids.dtype), token_ids.shape
+        )
         result_task_id, return_mask = self._put_match_impl(token_ids,
                                                            fake_slot_mapping,
                                                            is_fake_slot_mapping=True,
