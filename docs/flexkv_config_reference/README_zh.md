@@ -33,6 +33,7 @@ enable_gds: false
 - `ssd_cache_dir`：SSD 缓存数据的存放目录。若有多块 SSD，可通过分号 `;` 分隔多个挂载路径。例如 `ssd_cache_dir: /data0/flexkv_ssd/;/data1/flexkv_ssd/`，以提升带宽。
 - `enable_gds`：是否启用 GPU Direct Storage（GDS）。如硬件和驱动支持，开启后可提升 SSD 到 GPU 的数据吞吐能力。默认关闭。
 - `swa_multi_group`：DeepSeek-V4 SWA sidecar 开关。未配置或设为 `true` 时，SWA KV 会与 attention/indexer compress state 一起存取；显式设为 `false` 时保留 SWA KV 存取，但不注册或存取 state。
+- `cpu_swa_cache_ratio`: 适用于 SGLang 上由 FlexKV 分配的 DeepSeek-V4 CPU 缓存。设置介于 0 和 1 之间的比例，从 CPU 预算分配完整 SWA 槽，剩余字节用于 FULL 块。未设置时沿用配置的 SWA 槽数。外部 RadixShmem 池由服务端预算决定。
 
 如需切换到 SWA-only，可在配置文件中显式添加：
 
@@ -62,6 +63,7 @@ swa_multi_group: false
 | `FLEXKV_MOONCAKE_MR_SPLIT_POLICY` | str | `strict` | Mooncake external MR 切分策略：`strict` 同时保持 KV block、指针和大小对齐；`block_boundary` 保证每个 KV block 完整位于单个 MR，同时允许派生 MR 的指针/大小不对齐。2 GiB 等小 MR 上限可在 YAML/JSON 中设置 `mooncake_mr_split_policy: block_boundary` |
 | `FLEXKV_CUDAHOST_CHUNK_SIZE_GB` | float | 0 | HugePage host buffer 执行 `cudaHostRegister` 时的分段大小，单位为 GB。默认 `0` 表示整块一次性注册；设为大于 0 时按该大小分段注册（并对应分段反注册），可避免超大 buffer 一次注册失败。分段大小会自动向下对齐到 4 KiB 页边界，并预留少量对齐余量 |
 | `FLEXKV_SWA_MULTI_GROUP` | bool | 未设置（自动开启） | DeepSeek-V4 下未设置或设为 `1` 时，SWA KV 与 attention/indexer compress state 一起存取；设为 `0` 时只保留 SWA KV 存取 |
+| `FLEXKV_CPU_SWA_CACHE_RATIO` | float | unset | 适用于 SGLang 上由 FlexKV 分配的 DeepSeek-V4 CPU 缓存。设置介于 0 和 1 之间的比例，从 CPU 预算分配完整 SWA 槽，剩余字节用于 FULL 块。未设置时沿用配置的 SWA 槽数。外部 RadixShmem 池由服务端预算决定。 |
 
 ---
 
