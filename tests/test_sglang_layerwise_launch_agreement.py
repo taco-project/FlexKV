@@ -12,6 +12,7 @@ import torch
 import zmq
 
 from flexkv.integration.sglang.connector import FlexKVConnector
+from flexkv.server import client as client_module
 from flexkv.server.client import KVDPClient
 from flexkv.server.server import KVServer
 
@@ -116,3 +117,25 @@ def test_layerwise_server_acknowledges_actual_dispatch(failure):
         client.send_to_server.close(linger=0)
         client.recv_from_server.close(linger=0)
         receiver.close(linger=0)
+
+def test_ack_timeout_does_not_consume_the_legacy_response_socket(monkeypatch):
+    monkeypatch.setattr(client_module, "_LAYERWISE_LAUNCH_ACK_TIMEOUT_MS", 20)
+    context = zmq.Context.instance()
+    with context.socket(zmq.PULL) as receiver:
+        port = receiver.bind_to_random_port("tcp://127.0.0.1")
+        client = KVDPClient(f"tcp://127.0.0.1:{port}", Mock(), dp_client_id=0)
+        try:
+            with pytest.raises(TimeoutError, match="acknowledgement timed out"):
+                client.launch_tasks([1], [np.arange(4)], as_batch=True, layerwise_transfer=True)
+            assert receiver.poll(2000)
+            expired = receiver.recv_pyobj()
+            assert expired.reply_port is not None
+
+            assert client.launch_tasks([2], [np.arange(4)]) == [2]
+            assert receiver.poll(2000)
+            ordinary = receiver.recv_pyobj()
+            assert ordinary.reply_port is None and ordinary.task_ids == [2]
+            assert not client.recv_from_server.poll(0)
+        finally:
+            client.send_to_server.close(linger=0)
+            client.recv_from_server.close(linger=0)

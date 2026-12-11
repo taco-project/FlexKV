@@ -40,6 +40,9 @@ from flexkv.server.request import (
     Response
 )
 
+
+_LAYERWISE_LAUNCH_ACK_TIMEOUT_MS = 30_000
+
 class KVDPClient:
     def __init__(
         self,
@@ -298,7 +301,7 @@ class KVDPClient:
             )
             try:
                 self.send_to_server.send_pyobj(req, flags=zmq.NOBLOCK)
-                if not reply.poll(30000):
+                if not reply.poll(_LAYERWISE_LAUNCH_ACK_TIMEOUT_MS):
                     raise TimeoutError("layerwise launch acknowledgement timed out")
                 response = reply.recv_pyobj()
                 if not isinstance(response, LaunchTaskResponse):
