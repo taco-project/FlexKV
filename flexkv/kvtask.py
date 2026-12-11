@@ -1640,7 +1640,9 @@ class KVTaskEngine(KVTaskManager):
                   block_hashes: Optional[np.ndarray] = None) -> Tuple[int, np.ndarray]:
         """``swa=False`` stores Full KV only (no SWA/state snapshot)."""
         self._update_tasks(timeout=0)
-        fake_slot_mapping = np.zeros_like(token_ids)
+        # PUT match only plans the graph. Launch replaces these placeholders
+        # with the real slots before the graph can run.
+        fake_slot_mapping = np.broadcast_to(np.zeros((), dtype=token_ids.dtype), token_ids.shape)
         result_task_id, return_mask = self._put_match_impl(token_ids,
                                                            fake_slot_mapping,
                                                            is_fake_slot_mapping=True,
