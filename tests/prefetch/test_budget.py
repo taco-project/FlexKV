@@ -3,7 +3,7 @@
 import ast
 from concurrent.futures import ThreadPoolExecutor
 from copy import copy
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -12,7 +12,17 @@ import threading
 from types import ModuleType, SimpleNamespace as NS
 
 import pytest
+import torch
 
+from flexkv.common.config import (
+    CacheConfig,
+    ModelConfig,
+    RankInfo,
+    UserConfig,
+    load_user_config_from_env,
+    load_user_config_from_file,
+    update_default_config_from_user_config,
+)
 from flexkv.common.storage import align_host_block_bytes
 from flexkv.prefetch.budget import DEFAULT_PREFETCH_MAX_PINNED_BYTES, resolve_prefetch_budget
 from flexkv.prefetch.types import PrefetchCapacityExhausted
@@ -165,20 +175,9 @@ def test_task_engine_initializes_the_real_planner_with_automatic_budget(geometry
         engine._prefetch_backend.executor.shutdown()
 
 
-def config_type(name):
-    # Load the actual field declarations without the optional native imports.
-    path = ROOT / "flexkv/common/config.py"
-    cls = next(n for n in ast.parse(path.read_text()).body
-               if isinstance(n, ast.ClassDef) and n.name == name)
-    cls.body = [n for n in cls.body if isinstance(n, ast.AnnAssign)
-                and n.target.id in ("enable_chunked_prefetch", "prefetch_max_pinned_bytes")]
-    return execute([cls], path, dict(dataclass=dataclass,
-        DEFAULT_PREFETCH_MAX_PINNED_BYTES=DEFAULT_PREFETCH_MAX_PINNED_BYTES))[name]
-
-
-@pytest.mark.parametrize("name", ["UserConfig", "CacheConfig"])
-def test_config_defaults_share_the_128_gib_ceiling(name):
-    assert config_type(name)().prefetch_max_pinned_bytes == 128 * GIB
+@pytest.mark.parametrize("config_type", [UserConfig, CacheConfig])
+def test_config_defaults_share_the_128_gib_ceiling(config_type):
+    assert config_type().prefetch_max_pinned_bytes == 128 * GIB
 
 
 @pytest.mark.parametrize("setting", [None, 2 * GIB, 64 * GIB])
@@ -186,11 +185,9 @@ def test_file_limit_defaults_to_128_gib_and_honors_explicit_values(tmp_path, set
     config = {"enable_chunked_prefetch": True}
     if setting is not None:
         config["prefetch_max_pinned_bytes"] = setting
-    load = function("flexkv/common/config.py", "load_user_config_from_file",
-                    UserConfig=config_type("UserConfig"), fields=fields, json=json)
     path = tmp_path / "budget.json"
     path.write_text(json.dumps(config))
-    cfg = load(str(path))
+    cfg = load_user_config_from_file(str(path))
     assert cfg.enable_chunked_prefetch
     assert cfg.prefetch_max_pinned_bytes == (128 * GIB if setting is None else setting)
     assert not hasattr(cfg, "override_prefetch_max_pinned_bytes")
@@ -202,11 +199,7 @@ def test_environment_limit_defaults_to_128_gib_and_honors_explicit_values(monkey
         monkeypatch.delenv("FLEXKV_PREFETCH_MAX_PINNED_BYTES", raising=False)
     else:
         monkeypatch.setenv("FLEXKV_PREFETCH_MAX_PINNED_BYTES", str(setting))
-    load = function("flexkv/common/config.py", "load_user_config_from_env", UserConfig=NS,
-                    os=os, json=json, parse_path_list=lambda value: [value],
-                    _is_rocm_runtime=lambda: False, _parse_swa_multi_group_env=lambda value: None,
-                    DEFAULT_PREFETCH_MAX_PINNED_BYTES=DEFAULT_PREFETCH_MAX_PINNED_BYTES)
-    cfg = load()
+    cfg = load_user_config_from_env()
     assert cfg.prefetch_max_pinned_bytes == (128 * GIB if setting is None else setting)
 
 
@@ -226,18 +219,10 @@ def test_invalid_configured_limit_is_rejected(geometry, limit):
 
 
 def test_user_limit_is_copied_to_runtime_cache_config():
-    class GeometryBoundary(Exception):
-        pass
-    def sizing(*args):
-        raise GeometryBoundary
-    copy_config = function("flexkv/common/config.py", "update_default_config_from_user_config",
-                           block_size_in_bytes_for_cache=sizing)
-    user = NS(enable_chunked_prefetch=True, prefetch_options={}, prefetch_max_sessions=128,
-              prefetch_max_reserved_bytes=512 * 1024**2, prefetch_max_pinned_bytes=64 * GIB,
-              prefetch_result_ttl_s=60)
-    cache = NS(prefetch_max_pinned_bytes=128 * GIB)
-    with pytest.raises(GeometryBoundary):
-        copy_config(NS(model_config=object()), cache, user)
+    model = ModelConfig(num_layers=2, num_kv_heads=2, head_size=8, dtype=torch.float16)
+    cache = CacheConfig()
+    user = UserConfig(cpu_cache_gb=1, ssd_cache_gb=0, prefetch_max_pinned_bytes=64 * GIB)
+    update_default_config_from_user_config(RankInfo(model), cache, user)
     assert cache.prefetch_max_pinned_bytes == 64 * GIB
 
 
