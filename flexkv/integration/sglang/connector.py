@@ -1142,9 +1142,13 @@ class FlexKVConnector:
             )
             return n, producer_id
 
-        if self._sync_ctx.is_sync_leader and self.kv_manager is not None:
+        result = {"error": None, "task_ids": []}
+        self._layerwise_batch_launch_error = "Immediate layerwise launch is unresolved"
+        if self._sync_ctx.is_sync_leader:
             try:
-                launched_task_ids = self.kv_manager.launch(
+                if self.kv_manager is None:
+                    raise RuntimeError("FlexKV task owner is unavailable")
+                result["task_ids"] = self.kv_manager.launch(
                     task_ids=[fkv_task_id],
                     slot_mappings=[slot_mapping_cpu],
                     swa_slot_mappings=[swa_slot_mapping],
@@ -1152,39 +1156,33 @@ class FlexKVConnector:
                     layerwise_transfer=True,
                     counter_id=producer_id,
                 )
-            except Exception as exc:  # noqa: BLE001
-                self._log_cache_op(
-                    context,
-                    "complete",
-                    "failed",
-                    start_ns=load_start_ns,
-                    direction="H2D",
-                    transfer_mode="layerwise",
-                    stage="launch",
-                    error=str(exc),
-                )
-                raise
-            # A layerwise launch is always merged into a batch task. Track the
-            # IDs returned by launch(), not the lookup task ID that the merge
-            # removes from FlexKV's task table.
-            self._launched_load_tids.extend(launched_task_ids)
-            for launched_task_id in launched_task_ids:
-                self._launched_load_contexts[launched_task_id] = replace(
-                    context,
-                    task_id=launched_task_id,
-                    start_ns=load_start_ns,
-                )
-            self._log_cache_op(
-                context,
-                "launch",
-                "running",
-                direction="H2D",
-                flexkv_batch_task_ids=launched_task_ids,
-                transfer_mode="layerwise",
-                slots=n,
-                swa_slots=swa_slots,
-                producer_id=producer_id,
+                if len(result["task_ids"]) != 1 or result["task_ids"][0] < 0:
+                    raise RuntimeError("Layerwise merge did not return one valid batch task")
+                self._launched_load_tids.extend(result["task_ids"])
+                for launched_task_id in result["task_ids"]:
+                    self._launched_load_contexts[launched_task_id] = replace(
+                        context, task_id=launched_task_id, start_ns=load_start_ns,
+                    )
+            except Exception as exc:
+                result["error"] = str(exc) or repr(exc)
+        if self._sync_ctx.needs_sync:
+            result = self._sync_ctx.scatter(
+                result, channel=FlexKVScatterChannel.LAYERWISE_BATCH, blocking=True
             )
+        if result["error"] is not None:
+            self._layerwise_batch_launch_error = result["error"]
+            self._log_cache_op(
+                context, "complete", "failed", start_ns=load_start_ns,
+                direction="H2D", transfer_mode="layerwise", stage="launch",
+                error=result["error"],
+            )
+            raise RuntimeError(f"Layerwise launch failed: {result['error']}")
+        self._layerwise_batch_launch_error = None
+        self._log_cache_op(
+            context, "launch", "running", direction="H2D",
+            flexkv_batch_task_ids=result["task_ids"], transfer_mode="layerwise",
+            slots=n, swa_slots=swa_slots, producer_id=producer_id,
+        )
 
         return n, producer_id
 
@@ -1258,7 +1256,7 @@ class FlexKVConnector:
                         start_ns=min(m.start_ns for m in members),
                     )
             except Exception as exc:
-                result["error"] = str(exc)
+                result["error"] = str(exc) or repr(exc)
         if self._sync_ctx.needs_sync:
             result = self._sync_ctx.scatter(
                 result, channel=FlexKVScatterChannel.LAYERWISE_BATCH, blocking=True
