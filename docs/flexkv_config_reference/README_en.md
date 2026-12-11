@@ -126,9 +126,15 @@ Some configurations can only be set through environment variables.
 
 ### CUDA MPS (Multi-Process Service)
 
-| Environment Variable | Type | Default | Description |
-|---------------------|------|---------|-------------|
-| `FLEXKV_ENABLE_MPS` | bool | 1 | Whether to automatically manage CUDA MPS startup and shutdown. Set to 0 to disable |
+FlexKV does not start or stop CUDA MPS (`FLEXKV_ENABLE_MPS` has been removed); start the MPS daemon manually **before launching the inference engine**. A process that initializes CUDA before the daemon is running does not join MPS.
+
+FlexKV's transfer workers are separate processes, and the default H2D/D2H copies are SM kernels. Without MPS the GPU time-slices them against the inference engine's kernels, so transfers, layerwise H2D included, do not overlap with computation.
+
+```bash
+nvidia-cuda-mps-control -d            # start the MPS daemon
+# launch the inference engine
+echo quit | nvidia-cuda-mps-control   # stop the daemon after the engine exits
+```
 
 ---
 
@@ -167,6 +173,7 @@ Notes:
 |---------------------|------|---------|-------------|
 | `FLEXKV_MAX_FILE_SIZE_GB` | float | -1 | Maximum size of a single SSD file, -1 means unlimited |
 | `FLEXKV_IOURING_ENTRIES` | int | 512 | io_uring queue depth. Recommended to set to `512` to improve concurrent I/O performance |
+| `FLEXKV_HOST_BLOCK_ALIGN` | int | 1 | Pad each multi-layer-group CPU/SSD block to a multiple of this many bytes. Set `4096` with an SSD tier so SSD I/O can use O_DIRECT (DeepSeek V4.1 blocks are not 4 KiB multiples) |
 | `FLEXKV_IOURING_FLAGS` | int | 0 | io_uring flags, default is 0 |
 | `FLEXKV_SSD_IO_OPT` | bool | 1 | Master switch for SSD↔CPU transfer I/O optimization (on by default). When enabled, the system automatically coalesces many small scattered I/Os into fewer large ones, cutting syscall overhead and improving transfer efficiency; set to `0` to fall back to the most basic one-I/O-per-chunk transfers (correct but slower) |
 

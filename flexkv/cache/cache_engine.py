@@ -926,8 +926,12 @@ class CacheStrategy:
     ignore_remote: bool = False
     # if True, will not use GDS
     ignore_gds: bool = False
+    # if True, a PUT stores Full KV only (no SWA/state snapshot): an
+    # intermediate store whose window would never be resumed from
+    ignore_swa: bool = False
 
 DEFAULT_CACHE_STRATEGY = CacheStrategy()
+FULL_ONLY_PUT_STRATEGY = CacheStrategy(ignore_swa=True)
 
 CPUONLY_CACHE_STRATEGY = CacheStrategy(ignore_gpu=False, ignore_ssd=True, ignore_remote=True, ignore_gds=True)
 
@@ -950,6 +954,13 @@ def resolve_get_cache_strategy(
 
 
 class GlobalCacheEngine:
+    """Plan request transfers across the configured cache tiers.
+
+    The CPU/SSD path may include peer CPU/SSD sources when P2P is enabled.
+    The REMOTE tier is a separate planning choice, not a synonym for peer
+    access within the CPU or SSD tier.
+    """
+
     def __init__(self, cache_config: CacheConfig, model_config: ModelConfig, redis_meta: RedisMeta = None,
                  event_collector: Optional[KVEventCollector] = None):
         # pybind releases the GIL around radix match/insert/evict. Protect the
@@ -1008,37 +1019,7 @@ class GlobalCacheEngine:
             self.cpu_cache_engine = self._build_cpu_cache_engine(cache_config, event_collector)
             self.cache_engines[DeviceType.CPU] = self.cpu_cache_engine
         if cache_config.enable_ssd:
-            if cache_config.enable_p2p_ssd:
-                self.ssd_cache_engine = HierarchyLRCacheEngine.from_cache_config(
-                    cache_config, self.node_id, DeviceType.SSD, meta=self.redis_meta)
-            elif self.index_accel:
-                self.ssd_cache_engine = CacheEngineAccel(
-                    device_type=DeviceType.SSD,
-                    num_total_blocks=cache_config.num_ssd_blocks,
-                    tokens_per_block=cache_config.tokens_per_block,
-                    evict_ratio=self.evict_ratio,
-                    hit_reward_seconds=self.hit_reward_seconds,
-                    evict_start_threshold=self.evict_start_threshold,
-                    eviction_policy=self.eviction_policy,
-                    event_collector=event_collector,
-                    metrics_collector=self._metrics_collector,
-                    protected_threshold=self.protected_threshold,
-                    swa_config=cache_config.swa,
-                )
-            else:
-                self.ssd_cache_engine = CacheEngine(
-                    device_type=DeviceType.SSD,
-                    num_total_blocks=cache_config.num_ssd_blocks,
-                    tokens_per_block=cache_config.tokens_per_block,
-                    evict_ratio=self.evict_ratio,
-                    hit_reward_seconds=self.hit_reward_seconds,
-                    evict_start_threshold=self.evict_start_threshold,
-                    eviction_policy=self.eviction_policy,
-                    event_collector=event_collector,
-                    metrics_collector=self._metrics_collector,
-                    protected_threshold=self.protected_threshold,
-                    swa_config=cache_config.swa,
-                )
+            self.ssd_cache_engine = self._build_ssd_cache_engine(cache_config, event_collector)
             self.cache_engines[DeviceType.SSD] = self.ssd_cache_engine
         if cache_config.enable_remote:
             if self.use_mooncake_store_backend:
@@ -1094,6 +1075,43 @@ class GlobalCacheEngine:
 
         # Update initial mempool stats
         self._update_mempool_metrics()
+
+    def _build_ssd_cache_engine(self,
+                                cache_config: CacheConfig,
+                                event_collector: Optional[KVEventCollector]):
+        """Pick the index engine of the SSD tier (a subclass may override it,
+        like ``_build_cpu_cache_engine``)."""
+        if cache_config.enable_p2p_ssd:
+            return HierarchyLRCacheEngine.from_cache_config(
+                cache_config, self.node_id, DeviceType.SSD, meta=self.redis_meta)
+        elif self.index_accel:
+            return CacheEngineAccel(
+                device_type=DeviceType.SSD,
+                num_total_blocks=cache_config.num_ssd_blocks,
+                tokens_per_block=cache_config.tokens_per_block,
+                evict_ratio=self.evict_ratio,
+                hit_reward_seconds=self.hit_reward_seconds,
+                evict_start_threshold=self.evict_start_threshold,
+                eviction_policy=self.eviction_policy,
+                event_collector=event_collector,
+                metrics_collector=self._metrics_collector,
+                protected_threshold=self.protected_threshold,
+                swa_config=cache_config.swa,
+            )
+        else:
+            return CacheEngine(
+                device_type=DeviceType.SSD,
+                num_total_blocks=cache_config.num_ssd_blocks,
+                tokens_per_block=cache_config.tokens_per_block,
+                evict_ratio=self.evict_ratio,
+                hit_reward_seconds=self.hit_reward_seconds,
+                evict_start_threshold=self.evict_start_threshold,
+                eviction_policy=self.eviction_policy,
+                event_collector=event_collector,
+                metrics_collector=self._metrics_collector,
+                protected_threshold=self.protected_threshold,
+                swa_config=cache_config.swa,
+            )
 
     def _build_cpu_cache_engine(self,
                                 cache_config: CacheConfig,
@@ -1173,9 +1191,11 @@ class GlobalCacheEngine:
             dp_client_id: int,
             temp_cache_strategy: CacheStrategy = DEFAULT_CACHE_STRATEGY,
             namespace: Optional[List[str]] = None,
-            swa_aware: bool = False) \
+            swa_aware: bool = False,
+            block_hashes: Optional[np.ndarray] = None) \
                  -> Tuple[TransferOpGraph, np.ndarray, Callable, Dict, int]:
-        req = self._prepare_request(token_ids, token_mask, slot_mapping, namespace)
+        req = self._prepare_request(token_ids, token_mask, slot_mapping, namespace,
+                                   block_hashes=block_hashes)
         if req.block_end_idx == 0:
             transfer_graph = TransferOpGraph.create_empty_graph()
             return_mask = np.zeros_like(token_mask, dtype=np.bool_)
@@ -1188,8 +1208,8 @@ class GlobalCacheEngine:
             self.use_mooncake_store_backend, temp_cache_strategy)
 
         if not self.cache_config.enable_remote or temp_cache_strategy.ignore_remote:
-            # from this entrance, we will also handle the case of peer_cpu and peer_ssd
-            plan = self._get_impl_local(
+            # CPU/SSD planning can still include peer CPU/SSD sources.
+            plan = self._get_impl_cpu_ssd(
                 request_id,
                 sequence_meta,
                 block_start_idx,
@@ -1201,7 +1221,7 @@ class GlobalCacheEngine:
             )
         else:
             #TODO pcfs will be supported later
-            plan = self._get_impl_global(
+            plan = self._get_impl_with_remote(
                 request_id,
                 sequence_meta,
                 block_start_idx,
@@ -1464,7 +1484,7 @@ class GlobalCacheEngine:
         # of fragment1..3, so reporting on either one alone would be a lie.
         return [op_resident, op_staged]
 
-    def _get_impl_global(self,
+    def _get_impl_with_remote(self,
             request_id: int,
             sequence_meta: SequenceMeta,
             block_mask_start: int,
@@ -1474,8 +1494,9 @@ class GlobalCacheEngine:
             dp_client_id: int,
             swa_aware: bool = False) \
                  -> GetTransferPlan:
-        """
-        transfer pattern:
+        """Plan a GET with the REMOTE tier eligible alongside CPU/SSD.
+
+        Transfer pattern:
 
         GPU: (gpu cached) | fragment1 | fragment2      | fragment3      | (need compute)
                                ↑          ↑               ↑
@@ -1492,9 +1513,10 @@ class GlobalCacheEngine:
         assert self.cpu_cache_engine is not None
         assert self.remote_cache_engine is not None
         if self.index_accel:
-            cpu_matched_result, ssd_matched_result, remote_matched_result = self.match_all_accel(sequence_meta)
+            cpu_matched_result, ssd_matched_result, remote_matched_result = self.match_cpu_ssd_remote_accel(
+                sequence_meta)
         else:
-            cpu_matched_result, ssd_matched_result, remote_matched_result = self.match_all(sequence_meta)
+            cpu_matched_result, ssd_matched_result, remote_matched_result = self.match_cpu_ssd_remote(sequence_meta)
         transfer_graph = TransferOpGraph()
         swa_reservation: Optional[SWAReadReservation] = None
         swa_read_source: SWAReadSource = SWAReadSource()
@@ -1838,7 +1860,7 @@ class GlobalCacheEngine:
             swa_reservation=swa_reservation,
         )
 
-    def _get_impl_local(self,
+    def _get_impl_cpu_ssd(self,
                         request_id: int,
                         sequence_meta: SequenceMeta,
                         block_mask_start: int,
@@ -1848,8 +1870,9 @@ class GlobalCacheEngine:
                         dp_client_id: int,
                         swa_aware: bool = False) \
                             -> GetTransferPlan:
-        """
-        transfer pattern:
+        """Plan a GET from CPU/SSD, including configured peer sources.
+
+        Transfer pattern:
 
         GPU          : (gpu cached) | fragment1 | fragment2      | (need compute)
                                ↑          ↑
@@ -1867,10 +1890,10 @@ class GlobalCacheEngine:
         assert self.cpu_cache_engine is not None
 
         if self.index_accel:
-            cpu_matched_result, ssd_matched_result = self.match_local_accel(
+            cpu_matched_result, ssd_matched_result = self.match_cpu_ssd_accel(
                 sequence_meta, temp_cache_strategy, is_put=False, gpu_matched_blocks=block_mask_start)
         else:
-            cpu_matched_result, ssd_matched_result = self.match_local(sequence_meta, temp_cache_strategy)
+            cpu_matched_result, ssd_matched_result = self.match_cpu_ssd(sequence_meta, temp_cache_strategy)
 
         transfer_graph = TransferOpGraph()
         swa_reservation: Optional[SWAReadReservation] = None
@@ -1891,7 +1914,7 @@ class GlobalCacheEngine:
             if enable_gpu:
                 swa_reservation = self._reserve_swa_read_source(
                     transfer_graph, swa_read_source, protected_cpu_node, dp_client_id)
-            # Align with _get_impl_global: only refuse Full-only restore when
+            # Align with _get_impl_with_remote: only refuse Full-only restore when
             # compute needs GPU SWA but reservation failed. Prefetch
             # (not enable_gpu) leaves Full intact; SWA is staged separately.
             # (When no SWA source exists, _select_swa_read_source already
@@ -2152,9 +2175,11 @@ class GlobalCacheEngine:
             slot_mapping: np.ndarray,
             dp_client_id: int,
             temp_cache_strategy: CacheStrategy = DEFAULT_CACHE_STRATEGY,
-            namespace: Optional[List[str]] = None) \
+            namespace: Optional[List[str]] = None,
+            block_hashes: Optional[np.ndarray] = None) \
                 -> Tuple[TransferOpGraph, np.ndarray, Callable, Dict, int]:
-        req = self._prepare_request(token_ids, token_mask, slot_mapping, namespace)
+        req = self._prepare_request(token_ids, token_mask, slot_mapping, namespace,
+                                   block_hashes=block_hashes)
         block_start_idx, block_end_idx = req.block_start_idx, req.block_end_idx
         # the mask should has a prefix of True
         assert block_start_idx == 0
@@ -2162,7 +2187,7 @@ class GlobalCacheEngine:
 
         assert not temp_cache_strategy.ignore_gpu
         if not self.cache_config.enable_remote or temp_cache_strategy.ignore_remote:
-            plan = self._put_impl_local(
+            plan = self._put_impl_cpu_ssd(
                 request_id,
                 sequence_meta,
                 block_start_idx,
@@ -2172,7 +2197,7 @@ class GlobalCacheEngine:
                 dp_client_id,
             )
         else:
-            plan = self._put_impl_global(
+            plan = self._put_impl_with_remote(
                 request_id,
                 sequence_meta,
                 block_start_idx,
@@ -2219,7 +2244,7 @@ class GlobalCacheEngine:
 
         return transfer_graph, return_mask, callback, op_callback_dict, task_end_op_id
 
-    def _put_impl_global(self,
+    def _put_impl_with_remote(self,
             request_id: int,
             sequence_meta: SequenceMeta,
             block_mask_start: int,
@@ -2228,8 +2253,9 @@ class GlobalCacheEngine:
             temp_cache_strategy: CacheStrategy,
             dp_client_id: int) \
                 -> PutTransferPlan:
-        """
-        transfer pattern:
+        """Plan a PUT with the REMOTE tier eligible alongside CPU/SSD.
+
+        Transfer pattern:
 
         GPU:   (skipped)  | fragment1      | fragment2      | (uncompleted block)
                                ↓                ↓
@@ -2253,12 +2279,11 @@ class GlobalCacheEngine:
         assert self.remote_cache_engine is not None
 
         if self.index_accel:
-            cpu_matched_result, ssd_matched_result, remote_matched_result = self.match_all_accel(sequence_meta,
-                                                                                               temp_cache_strategy=temp_cache_strategy,
-                                                                                               is_get=False)
+            cpu_matched_result, ssd_matched_result, remote_matched_result = self.match_cpu_ssd_remote_accel(
+                sequence_meta, temp_cache_strategy=temp_cache_strategy, is_get=False)
         else:
-            cpu_matched_result, ssd_matched_result, remote_matched_result = self.match_all(sequence_meta,
-                                                                                           temp_cache_strategy=temp_cache_strategy)
+            cpu_matched_result, ssd_matched_result, remote_matched_result = self.match_cpu_ssd_remote(
+                sequence_meta, temp_cache_strategy=temp_cache_strategy)
         # PUT sources must be addresses in this process's registered host
         # buffers. A hierarchical match may select a peer node, which is a
         # valid GET source but cannot back local H2DISK/H2REMOTE writes -- and
@@ -2342,7 +2367,7 @@ class GlobalCacheEngine:
         remote_swa_slot = -1
         mooncake_swa_tail_hash: Optional[str] = None
 
-        if self.swa_op_constructor.enabled:
+        if self.swa_op_constructor.enabled and not temp_cache_strategy.ignore_swa:
             cpu_swa_slot = self.cpu_cache_engine._alloc_swa_slot(
                 cpu_matched_result.last_node)
             if cpu_swa_slot >= 0 and put_to_ssd:
@@ -2587,7 +2612,7 @@ class GlobalCacheEngine:
             deferred_release=deferred_release,
         )
 
-    def _put_impl_local(self,
+    def _put_impl_cpu_ssd(self,
             request_id: int,
             sequence_meta: SequenceMeta,
             block_mask_start: int,
@@ -2596,8 +2621,9 @@ class GlobalCacheEngine:
             temp_cache_strategy: CacheStrategy,
             dp_client_id: int) \
                 -> PutTransferPlan:
-        """
-        transfer pattern:
+        """Plan a PUT through CPU/SSD without the REMOTE tier.
+
+        Transfer pattern:
 
         GPU:   (skipped)  | fragment1      | fragment2      | (uncompleted block)
                                 ↓                ↓
@@ -2615,11 +2641,11 @@ class GlobalCacheEngine:
         assert self.cpu_cache_engine is not None
 
         if self.index_accel:
-            cpu_matched_result, ssd_matched_result = self.match_local_accel(sequence_meta,
+            cpu_matched_result, ssd_matched_result = self.match_cpu_ssd_accel(sequence_meta,
                                                                             temp_cache_strategy=temp_cache_strategy,
                                                                             is_put=True)
         else:
-            cpu_matched_result, ssd_matched_result = self.match_local(sequence_meta,
+            cpu_matched_result, ssd_matched_result = self.match_cpu_ssd(sequence_meta,
                                                                       temp_cache_strategy=temp_cache_strategy,
                                                                       is_put=True)
         cpu_matched_blocks = cpu_matched_result.physical_blocks[
@@ -2659,9 +2685,10 @@ class GlobalCacheEngine:
 
         if len(fragment12_cpu_blocks) < fragment12_num_blocks or \
             len(fragment2_ssd_blocks) < fragment2_num_blocks:
-            print(f"[WARNING] PUT request {request_id} FAILED: "
-                  f"CPU={len(fragment12_cpu_blocks)}/{fragment12_num_blocks}, "
-                  f"SSD={len(fragment2_ssd_blocks)}/{fragment2_num_blocks}")
+            flexkv_logger.warning(
+                f"PUT request {request_id} FAILED: "
+                f"CPU={len(fragment12_cpu_blocks)}/{fragment12_num_blocks}, "
+                f"SSD={len(fragment2_ssd_blocks)}/{fragment2_num_blocks}")
             self.cpu_cache_engine.recycle(fragment12_cpu_blocks)
             if enable_ssd:
                 self.ssd_cache_engine.recycle(fragment2_ssd_blocks)
@@ -2670,7 +2697,7 @@ class GlobalCacheEngine:
         cpu_swa_slot = -1
         ssd_swa_slot = -1
 
-        if self.swa_op_constructor.enabled:
+        if self.swa_op_constructor.enabled and not temp_cache_strategy.ignore_swa:
             cpu_swa_slot = self.cpu_cache_engine._alloc_swa_slot(
                 cpu_matched_result.last_node)
             if cpu_swa_slot >= 0 and fragment2_num_blocks > 0:
@@ -3280,12 +3307,18 @@ class GlobalCacheEngine:
             self._release_swa_read_reservation(swa_reservation)
 
     @nvtx.annotate("Match Prefix Accel", color="yellow")
-    def match_local_accel(self,
+    def match_cpu_ssd_accel(self,
                         sequence_meta: SequenceMeta,
                         temp_cache_strategy: CacheStrategy = DEFAULT_CACHE_STRATEGY,
                         is_put: bool = False,
                         gpu_matched_blocks: int = 0) \
                             -> Tuple[MatchResultAccel, MatchResultAccel]:
+        """Match the CPU/SSD tier set using accelerated indexes.
+
+        P2P-enabled tiers may choose peer matches for GET. PUT consults their
+        local indexes so insertion anchors refer to this node's buffers.
+        The REMOTE tier is not part of this match.
+        """
         #from flexkv.common.debug import flexkv_logger, summarize_id_tensor
         cpu_matched_result = MatchResultAccel()
         ssd_matched_result = MatchResultAccel()
@@ -3513,11 +3546,16 @@ class GlobalCacheEngine:
             pass
 
     @nvtx.annotate("Match Prefix", color="yellow")
-    def match_local(self,
+    def match_cpu_ssd(self,
                     sequence_meta: SequenceMeta,
                     temp_cache_strategy: CacheStrategy = DEFAULT_CACHE_STRATEGY,
                     is_put: bool = False) \
                         -> Tuple[MatchResult, MatchResult]:
+        """Match the configured CPU/SSD tier set.
+
+        Tier engines determine local or distributed index coverage. This tier
+        set does not include the REMOTE tier.
+        """
         cpu_matched_result = MatchResult()
         ssd_matched_result = MatchResult()
         if self.cpu_cache_engine:
@@ -3528,11 +3566,16 @@ class GlobalCacheEngine:
         return cpu_matched_result, ssd_matched_result
 
     @nvtx.annotate("Match All Prefix accel", color="yellow")
-    def match_all_accel(self,
+    def match_cpu_ssd_remote_accel(self,
                         sequence_meta: SequenceMeta,
                         temp_cache_strategy: CacheStrategy = DEFAULT_CACHE_STRATEGY,
                         is_get: bool = True) \
                             -> Tuple[MatchResultAccel, MatchResultAccel, MatchResultAccel]:
+        """Match CPU/SSD and the REMOTE tier using accelerated indexes.
+
+        The cache strategy can skip SSD or REMOTE. For a KV-sharing REMOTE
+        tier, GET may use its distributed snapshot; PUT uses its local index.
+        """
         cpu_matched_result = MatchResultAccel()
         ssd_matched_result = MatchResultAccel()
         remote_matched_result = MatchResultAccel()
@@ -3552,10 +3595,15 @@ class GlobalCacheEngine:
         return cpu_matched_result, ssd_matched_result, remote_matched_result
 
     @nvtx.annotate("Match All Prefix", color="yellow")
-    def match_all(self,
+    def match_cpu_ssd_remote(self,
                   sequence_meta: SequenceMeta,
                   temp_cache_strategy: CacheStrategy = DEFAULT_CACHE_STRATEGY) \
                       -> Tuple[MatchResult, MatchResult, MatchResult]:
+        """Match the configured CPU/SSD/REMOTE tier set.
+
+        Tier engines determine local or distributed index coverage. SSD and
+        REMOTE participate only when enabled by the cache strategy.
+        """
         cpu_matched_result = MatchResult()
         ssd_matched_result = MatchResult()
         remote_matched_result = MatchResult()
@@ -3568,11 +3616,18 @@ class GlobalCacheEngine:
 
         return cpu_matched_result, ssd_matched_result, remote_matched_result
 
+    # Compatibility aliases for callers using the previous tier-set names.
+    match_local_accel = match_cpu_ssd_accel
+    match_local = match_cpu_ssd
+    match_all_accel = match_cpu_ssd_remote_accel
+    match_all = match_cpu_ssd_remote
+
     def _prepare_request(self,
                          token_ids: np.ndarray,
                          token_mask: np.ndarray,
                          slot_mapping: np.ndarray,
-                         namespace: Optional[List[str]]) -> RequestWindow:
+                         namespace: Optional[List[str]],
+                         block_hashes: Optional[np.ndarray] = None) -> RequestWindow:
         """Shared GET/PUT prologue.
 
         Validates the arrays, drops the trailing partial block (``token_mask``
@@ -3596,7 +3651,8 @@ class GlobalCacheEngine:
             slot_mapping, self.tokens_per_block)[:block_end_idx - block_start_idx]
         sequence_meta = SequenceMeta(token_ids=aligned_token_ids,
                                      tokens_per_block=self.cache_config.tokens_per_block,
-                                     namespace=namespace)
+                                     namespace=namespace,
+                                     block_hashes=block_hashes)
         return RequestWindow(block_start_idx, block_end_idx, gpu_block_ids, sequence_meta)
 
     def _check_input(self,

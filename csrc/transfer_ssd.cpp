@@ -7,6 +7,7 @@
 #include <vector>
 
 #include <algorithm>
+#include <atomic>
 #include <deque>
 #include <future>
 #include <mutex>
@@ -16,6 +17,13 @@
 #include <thread>
 
 #include "transfer_ssd.h"
+
+namespace {
+// Largest single read/write handed to io_uring. The kernel stops one I/O at
+// MAX_RW_COUNT (~2 GiB) and an SQE length is 32-bit, so bigger runs go out as
+// several SQEs.
+constexpr int64_t kMaxIoBytes = int64_t{1} << 30;
+}  // namespace
 
 namespace flexkv {
 
@@ -143,6 +151,7 @@ static void transfer_blocks_impl(
       int infile = raw / num_files_per_device;
       if (can_merge && !segments.empty() &&
           segments.back().count < kMaxIov &&
+          (segments.back().count + 1) * chunk_size_in_bytes <= kMaxIoBytes &&
           segments.back().fd_idx == fd_idx &&
           segments.back().infile_start + segments.back().count == infile) {
         segments.back().count++;
@@ -333,14 +342,24 @@ void transfer_kv_blocks_ssd(
       (block_stride_in_bytes > ssd_layer_stride_in_bytes);
   IOUring &iouring = ioctx.get_iouring();
 
-  auto is_4k_aligned = [](int64_t v) -> bool { return v % 4096 == 0; };
-  const bool base_aligned =
-      (static_cast<uintptr_t>(cpu_tensor_ptr) % 4096 == 0);
+  // Reads and writes only need the device's direct-I/O alignment (512 on most
+  // NVMe). ext4 serializes direct writes that are not 4 KiB-aligned per inode,
+  // but they still beat buffered writes of the same blocks several times over
+  // (and buffered writes take the same inode lock).
+  const int64_t direct_align = ioctx.get_direct_align();
+  auto is_4k_aligned = [direct_align](int64_t v) -> bool {
+    return v % direct_align == 0;
+  };
+  const bool base_aligned = is_4k_aligned(static_cast<int64_t>(cpu_tensor_ptr));
   bool is_direct;
   if (enable_block_first_transfer) {
+    // One I/O per block covering [start_layer, start_layer + num_layers):
+    // only its start offsets and length have to be aligned.
+    const int64_t start_layer = cpu_layer_id_list_ptr[0];
     is_direct = base_aligned && is_4k_aligned(block_stride_in_bytes) &&
-                is_4k_aligned(cpu_layer_stride_in_bytes) &&
-                is_4k_aligned(ssd_layer_stride_in_bytes);
+                is_4k_aligned(start_layer * cpu_layer_stride_in_bytes) &&
+                is_4k_aligned(start_layer * ssd_layer_stride_in_bytes) &&
+                is_4k_aligned(num_layers * cpu_layer_stride_in_bytes);
   } else {
     is_direct = base_aligned && is_4k_aligned(block_stride_in_bytes) &&
                 is_4k_aligned(chunk_size_in_bytes) &&
@@ -351,6 +370,19 @@ void transfer_kv_blocks_ssd(
                   is_4k_aligned(ssd_kv_stride_in_bytes)));
   }
 
+  if (!is_direct) {
+    static std::atomic<bool> warned{false};
+    if (!warned.exchange(true)) {
+      FLEXKV_LOG_WARNING(
+          "operation=ssd_transfer act=open status=degraded mode=buffered "
+          "reason=not_4k_aligned block_stride=%ld chunk=%ld base_aligned=%d "
+          "hint=\"O_DIRECT needs a 4096-byte aligned block stride; SSD I/O goes "
+          "through the page cache (multi-group layouts: set "
+          "FLEXKV_HOST_BLOCK_ALIGN=4096)\"",
+          static_cast<long>(block_stride_in_bytes),
+          static_cast<long>(chunk_size_in_bytes), base_aligned ? 1 : 0);
+    }
+  }
   std::vector<std::vector<int>> &fds = ioctx.get_fds(is_read, is_direct);
 
   std::vector<std::vector<int>> cpu_blocks_partition(num_devices,
@@ -401,18 +433,14 @@ void transfer_kv_blocks_ssd(
         if (iouring.enabled()) {
           IOCallable do_io = [&](int fd, void *cpu_ptr, int64_t ssd_offset,
                                  int64_t size, bool is_read) {
-            int rc;
-            if (is_read) {
-              rc = iouring.prep_read(fd, cpu_ptr, size, ssd_offset);
+            for (int64_t done = 0; done < size; done += kMaxIoBytes) {
+              void *ptr = static_cast<char *>(cpu_ptr) + done;
+              const int64_t off = ssd_offset + done;
+              const int64_t len = std::min(kMaxIoBytes, size - done);
+              const int rc = is_read ? iouring.prep_read(fd, ptr, len, off)
+                                     : iouring.prep_write(fd, ptr, len, off);
               if (rc < 0 &&
-                  !transfer_full(fd, cpu_ptr, (size_t)size, (off_t)ssd_offset,
-                                 true))
-                throw std::runtime_error("Failed to transfer block");
-            } else {
-              rc = iouring.prep_write(fd, cpu_ptr, size, ssd_offset);
-              if (rc < 0 &&
-                  !transfer_full(fd, cpu_ptr, (size_t)size, (off_t)ssd_offset,
-                                 false))
+                  !transfer_full(fd, ptr, (size_t)len, (off_t)off, is_read))
                 throw std::runtime_error("Failed to transfer block");
             }
           };
@@ -424,13 +452,13 @@ void transfer_kv_blocks_ssd(
             const struct iovec *stable = iov_arena.back().data();
             int rc;
             if (is_read) {
-              rc = iouring.prep_readv(fd, stable, iovcnt, ssd_offset);
+              rc = iouring.prep_readv(fd, stable, iovcnt, ssd_offset, total_size);
               if (rc < 0 &&
                   !transfer_iov_full(fd, stable, iovcnt, (off_t)ssd_offset,
                                      (size_t)total_size, true))
                 throw std::runtime_error("Failed to transfer block (vectored)");
             } else {
-              rc = iouring.prep_writev(fd, stable, iovcnt, ssd_offset);
+              rc = iouring.prep_writev(fd, stable, iovcnt, ssd_offset, total_size);
               if (rc < 0 &&
                   !transfer_iov_full(fd, stable, iovcnt, (off_t)ssd_offset,
                                      (size_t)total_size, false))
