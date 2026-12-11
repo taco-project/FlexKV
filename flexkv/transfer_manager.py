@@ -28,6 +28,7 @@ from flexkv.common.config import (
     recompute_cache_block_counts, GLOBAL_CONFIG_FROM_ENV,
 )
 from flexkv.common.debug import flexkv_logger
+from flexkv.common.cpu_affinity import apply_configured_cpu_affinity
 from flexkv.common.numa import reset_inherited_numa_binding
 from flexkv.common.memory_handle import TensorSharedHandle
 from flexkv.common.pool import PoolId
@@ -1117,6 +1118,7 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
         # This process allocates the shared CPU KV pool for all GPUs and spawns
         # the transfer workers; drop the launcher's (GPU0) NUMA binding first.
         reset_inherited_numa_binding("TransferManager")
+        apply_configured_cpu_affinity("TransferManager")
 
         # multiprocessing.Process owns its children's exit status. A generic
         # waitpid(-1) handler can steal that status and leave join() hanging.
