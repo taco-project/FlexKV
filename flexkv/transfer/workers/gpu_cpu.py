@@ -644,6 +644,7 @@ class GPUCPUTransferWorker(TransferWorkerBase):
         self._layerwise_completion_timeout_s = float(
             GLOBAL_CONFIG_FROM_ENV.layerwise_completion_timeout_s)
 
+        self._layerwise_byte_offsets = self._build_layerwise_byte_offsets()
         if not self._completion.needs_eventfd:
             return
         if self.region_batch is None:
@@ -1348,6 +1349,33 @@ class GPUCPUTransferWorker(TransferWorkerBase):
                 f"[worker {self.worker_id}] layerwise transfer did not "
                 f"complete: {err}")
 
+    def _build_layerwise_byte_offsets(self) -> Dict[PoolId, List[int]]:
+        """Cumulative GPU payload bytes per block, indexed by original layer."""
+        offsets = {}
+        for pool in self._ordered_pools():
+            region_bytes = [region.kv_dim * sum(region.gpu_chunk_sizes) for region in pool.regions]
+            prefix = [0]
+            for members in pool.layer_members:
+                prefix.append(prefix[len(prefix) - 1] + sum(region_bytes[index] for index, _ in members))
+            offsets[pool.pool_id] = prefix
+        return offsets
+
+    def _layerwise_payload_bytes(
+        self, first_layer: int, layer_granularity: int, full_blocks: int, swa_blocks: int,
+    ) -> int:
+        last_layer = self.num_layers if layer_granularity < 0 else min(
+            first_layer + layer_granularity, self.num_layers,
+        )
+        moved = 0
+        for pool_id, count in ((PoolId.FULL_KV, full_blocks), (PoolId.SWA, swa_blocks)):
+            if not count:
+                continue
+            prefix = self._layerwise_byte_offsets[pool_id]
+            first = min(max(0, first_layer), len(prefix) - 1)
+            last = min(last_layer, len(prefix) - 1)
+            moved += count * (prefix[last] - prefix[first])
+        return moved
+
     def _launch_layerwise(self, transfer_op: WorkerLayerwiseTransferOp) -> bool:
         src = torch.from_numpy(
             transfer_op.src_block_ids_h2d).to(dtype=torch.int64).pin_memory()
@@ -1363,19 +1391,19 @@ class GPUCPUTransferWorker(TransferWorkerBase):
         else:
             swa_src = swa_dst = None
 
+        layer_id = max(0, int(getattr(transfer_op, "layer_id", 0) or 0))
+        layer_granularity = int(getattr(transfer_op, "layer_granularity", -1) or -1)
         start_time = time.time()
         self._layerwise_transfer_impl(
             src, dst, swa_src, swa_dst, transfer_op.counter_id,
-            layer_id=int(getattr(transfer_op, "layer_id", 0) or 0),
-            layer_granularity=int(
-                getattr(transfer_op, "layer_granularity", -1) or -1),
+            layer_id=layer_id, layer_granularity=layer_granularity,
         )
         end_time = time.time()
 
-        transfer_size = self._pools[PoolId.FULL_KV].bytes_per_block * len(src)
-        swa_pool = self._pools.get(PoolId.SWA)
-        if swa_src is not None and swa_pool is not None:
-            transfer_size += swa_pool.bytes_per_block * len(swa_src)
+        transfer_size = self._layerwise_payload_bytes(
+            layer_id, layer_granularity, len(src), 0 if swa_src is None else len(swa_src),
+        )
+        transfer_op.transferred_bytes = transfer_size
         self._log_transfer_performance(
             transfer_op, transfer_size, start_time, end_time)
         return True

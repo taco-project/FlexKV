@@ -211,3 +211,34 @@ def test_record_transfer_duration_caches_label_children():
         {"transfer_type": "D2H"},
     ]
     assert len(c.transfer_e2e_duration_seconds.observations) == 4
+
+
+def test_layerwise_payload_counts_actual_rank_copies_and_partial_layers(monkeypatch):
+    from types import SimpleNamespace as NS
+    from flexkv.common.pool import PoolId
+    from flexkv.transfer.workers.gpu_cpu import GPUCPUTransferWorker
+
+    worker = GPUCPUTransferWorker.__new__(GPUCPUTransferWorker)
+    worker.num_layers = 3
+    worker._pools = {
+        PoolId.FULL_KV: NS(
+            pool_id=PoolId.FULL_KV,
+            regions=[NS(kv_dim=1, gpu_chunk_sizes=[16, 16]), NS(kv_dim=2, gpu_chunk_sizes=[8, 8])],
+            layer_members=[[(0, 0)], [(0, 1), (1, 0)], []],
+        ),
+        PoolId.SWA: NS(
+            pool_id=PoolId.SWA,
+            regions=[NS(kv_dim=1, gpu_chunk_sizes=[4, 4])],
+            layer_members=[[], [(0, 0)], [(0, 1)]],
+        ),
+    }
+    worker._layerwise_byte_offsets = worker._build_layerwise_byte_offsets()
+    assert worker._layerwise_payload_bytes(0, -1, 2, 3) == 240
+    assert worker._layerwise_payload_bytes(1, 1, 2, 3) == 152
+    assert worker._layerwise_payload_bytes(2, 1, 0, 3) == 24
+
+    trace = _reload_trace()
+    monkeypatch.setattr(trace, "_TIMING_ON", True)
+    op = NS(transfer_type=TransferType.LAYERWISE, transferred_bytes=152)
+    metrics = trace.build_worker_metrics(op, 0, 10, 20, 30, 0, 100, 1, True)
+    assert metrics["bytes"] == 152
