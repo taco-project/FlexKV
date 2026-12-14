@@ -1,3 +1,6 @@
+import atexit
+from contextlib import suppress
+import math
 import multiprocessing as mp
 import os
 import time
@@ -321,42 +324,64 @@ def _vmm_fd_server_path(pid: Optional[int] = None) -> str:
     return os.path.join(root, f"flexkv_vmm_fd_{pid}.sock")
 
 
+def _unlink_vmm_fd_socket(path: str, owner_pid: int) -> None:
+    if os.getpid() == owner_pid:
+        with suppress(FileNotFoundError):
+            os.unlink(path)
+
+
+def _vmm_fd_timeout_s() -> float:
+    value = float(os.getenv("FLEXKV_VMM_FD_SOCKET_TIMEOUT_S", "5.0"))
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError("FLEXKV_VMM_FD_SOCKET_TIMEOUT_S must be positive and finite")
+    return value
+
+
 def _vmm_fd_server_ensure_started() -> None:
     """Idempotently start the SCM_RIGHTS FD-serving thread for this process."""
     state = _VMM_FD_SERVER_STATE
     with state["lock"]:
         if state["sock"] is not None:
             return
-        path = _vmm_fd_server_path()
+        timeout_s = _vmm_fd_timeout_s()
+        pid = os.getpid()
+        path = _vmm_fd_server_path(pid)
         # Best-effort cleanup of a stale socket left by a crashed prior run
         # under the same PID (unlikely but possible after PID recycling).
-        try:
+        with suppress(FileNotFoundError):
             os.unlink(path)
-        except FileNotFoundError:
-            pass
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        srv.bind(path)
-        # Restrict access: only the owning UID should be able to obtain FDs.
-        # ``chmod 0600`` blocks other users on the host from stealing KV cache
-        # buffers even if they know the socket path.
-        os.chmod(path, 0o600)
-        srv.listen(16)
-        state["sock"] = srv
+        try:
+            srv.bind(path)
+        except OSError:
+            srv.close()
+            raise
+        try:
+            # Only the owning UID should be able to obtain KV cache FDs.
+            os.chmod(path, 0o600)
+            srv.listen(16)
+            thread = threading.Thread(
+                target=_vmm_fd_server_loop,
+                args=(timeout_s,),
+                name="flexkv-vmm-fd-server",
+                daemon=True,
+            )
+            state["sock"] = srv
+            thread.start()
+        except BaseException:
+            state["sock"] = None
+            srv.close()
+            _unlink_vmm_fd_socket(path, pid)
+            raise
         state["path"] = path
-
-        thread = threading.Thread(
-            target=_vmm_fd_server_loop,
-            name="flexkv-vmm-fd-server",
-            daemon=True,
-        )
         state["thread"] = thread
-        thread.start()
+        atexit.register(_unlink_vmm_fd_socket, path, pid)
         flexkv_logger.info(
             f"[VMM] FD-serving thread started at {path} (SCM_RIGHTS)."
         )
 
 
-def _vmm_fd_server_loop() -> None:
+def _vmm_fd_server_loop(timeout_s: float) -> None:
     """Accept-and-serve loop: read a 4-byte key, reply with the matching FD."""
     state = _VMM_FD_SERVER_STATE
     srv = state["sock"]
@@ -366,22 +391,30 @@ def _vmm_fd_server_loop() -> None:
         except OSError:
             return
         try:
-            raw = conn.recv(4)
+            deadline = time.monotonic() + timeout_s
+            raw = bytearray()
+            while len(raw) < 4:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("VMM FD key receive timed out")
+                conn.settimeout(remaining)
+                chunk = conn.recv(4 - len(raw))
+                if not chunk:
+                    break
+                raw.extend(chunk)
             if len(raw) != 4:
-                conn.close()
                 continue
             key = int.from_bytes(raw, "little", signed=False)
-            fd = state["fd_by_key"].get(key)
-            if fd is None:
-                # Signal "unknown key" by sending a single zero byte with
-                # no ancillary FD.
-                conn.sendmsg([b"\x00"])
-            else:
-                conn.sendmsg(
-                    [b"\x01"],
-                    [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
-                      array.array("i", [fd]))],
-                )
+            with state["lock"]:
+                conn.settimeout(max(0, deadline - time.monotonic()))
+                fd = state["fd_by_key"].get(key)
+                if fd is None:
+                    conn.sendmsg([b"\x00"])
+                else:
+                    conn.sendmsg(
+                        [b"\x01"],
+                        [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))],
+                    )
         except Exception as exc:
             flexkv_logger.warning(f"[VMM] FD-serving loop error: {exc}")
         finally:
@@ -399,6 +432,16 @@ def _vmm_fd_server_register(fd: int) -> int:
         return key
 
 
+def _close_exported_vmm_fd(fd: int, key: Optional[int]) -> None:
+    state = _VMM_FD_SERVER_STATE
+    with state["lock"]:
+        if key is not None and state["fd_by_key"].get(key) == fd:
+            del state["fd_by_key"][key]
+        if fd in _EXPORTED_VMM_FDS:
+            _EXPORTED_VMM_FDS.remove(fd)
+    os.close(fd)
+
+
 def _fetch_remote_fd(pid: int, key: int) -> int:
     """Connect to the exporter's SCM_RIGHTS server and dup the target FD."""
     path = _vmm_fd_server_path(pid)
@@ -409,25 +452,27 @@ def _fetch_remote_fd(pid: int, key: int) -> int:
         )
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
+        sock.settimeout(_vmm_fd_timeout_s())
         sock.connect(path)
         sock.sendall(int(key).to_bytes(4, "little", signed=False))
-        msg, ancdata, flags, _ = sock.recvmsg(
-            1, socket.CMSG_LEN(4 * array.array("i").itemsize)
-        )
-        if not msg:
-            raise RuntimeError("empty response from VMM FD server")
-        if msg[0] == 0:
-            raise KeyError(
-                f"exporter (pid {pid}) has no FD registered under key {key}"
-            )
-        if len(ancdata) != 1:
-            raise RuntimeError(
-                f"expected exactly one SCM_RIGHTS cmsg, got {len(ancdata)}"
-            )
-        _, _, data = ancdata[0]
         fds = array.array("i")
-        fds.frombytes(data[:fds.itemsize])
-        return int(fds[0])
+        msg, ancdata, flags, _ = sock.recvmsg(1, socket.CMSG_SPACE(4 * fds.itemsize))
+        try:
+            for level, kind, data in ancdata:
+                if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+                    fds.frombytes(data[:len(data) - len(data) % fds.itemsize])
+            if flags & socket.MSG_CTRUNC:
+                raise RuntimeError("truncated VMM FD server response")
+            if msg == b"\x00" and not fds:
+                raise KeyError(
+                    f"exporter (pid {pid}) has no FD registered under key {key}"
+                )
+            if msg != b"\x01" or len(fds) != 1:
+                raise RuntimeError("expected a VMM FD server response with one descriptor")
+            return fds.pop()
+        finally:
+            for fd in fds:
+                os.close(fd)
     finally:
         sock.close()
 
@@ -665,11 +710,7 @@ class TensorSharedHandle:
 
         Prefers CU_MEM_HANDLE_TYPE_FABRIC because the resulting 64-byte
         handle is byte-serializable and can travel over the existing ZMQ
-        transport unchanged. Only falls back to POSIX FD when the
-        allocation explicitly does not permit fabric, and even then only
-        emits a clear NotImplementedError since FD passing requires an
-        auxiliary UDS channel that the FlexKV control plane does not
-        currently expose.
+        transport unchanged. POSIX FD exports use the Unix socket side channel.
         """
         assert libcuda is not None
         data_ptr = tensor.data_ptr()
@@ -695,6 +736,8 @@ class TensorSharedHandle:
         )
         _check_cu("cuMemRetainAllocationHandle", res)
 
+        exported_fd = None
+        fd_key = None
         try:
             prop = CUmemAllocationProp()
             res = libcuda.cuMemGetAllocationPropertiesFromHandle(
@@ -737,11 +780,8 @@ class TensorSharedHandle:
                 )
                 _check_cu("cuMemExportToShareableHandle(POSIX_FD)", res)
                 exported_fd = int(fd_out.value)
-                _EXPORTED_VMM_FDS.append(exported_fd)
-                key = _vmm_fd_server_register(exported_fd)
-                self._exported_vmm_fd = exported_fd
-                self._exported_vmm_fd_key = key
-                self.ipc_handle = _pack_vmm_fd(os.getpid(), key)
+                fd_key = _vmm_fd_server_register(exported_fd)
+                self.ipc_handle = _pack_vmm_fd(os.getpid(), fd_key)
                 self.handle_type = "vmm_posix_fd"
             else:
                 raise RuntimeError(
@@ -777,8 +817,18 @@ class TensorSharedHandle:
                 f"offset={self.offset}, size={self.vmm_allocation_size}, "
                 f"granularity={self.vmm_granularity}"
             )
+            if exported_fd is not None:
+                _EXPORTED_VMM_FDS.append(exported_fd)
+                self._exported_vmm_fd = exported_fd
+                self._exported_vmm_fd_key = fd_key
+                exported_fd = None
         finally:
-            libcuda.cuMemRelease(mem_handle)
+            try:
+                if exported_fd is not None:
+                    with suppress(OSError):
+                        _close_exported_vmm_fd(exported_fd, fd_key)
+            finally:
+                libcuda.cuMemRelease(mem_handle)
 
     def _init_from_ipc_handle(
         self,
@@ -901,15 +951,9 @@ class TensorSharedHandle:
         key = getattr(self, "_exported_vmm_fd_key", None)
         if fd is None:
             return False
-        state = _VMM_FD_SERVER_STATE
-        with state["lock"]:
-            if key is not None and state["fd_by_key"].get(key) == fd:
-                del state["fd_by_key"][key]
         try:
-            os.close(fd)
+            _close_exported_vmm_fd(fd, key)
         finally:
-            if fd in _EXPORTED_VMM_FDS:
-                _EXPORTED_VMM_FDS.remove(fd)
             self._exported_vmm_fd = None
             self._exported_vmm_fd_key = None
         return True
