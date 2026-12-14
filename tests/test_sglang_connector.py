@@ -77,7 +77,7 @@ def test_lookup_accepts_sglang_array_token_ids():
     connector._sync_ctx = SimpleNamespace(
         is_sync_leader=False,
         needs_sync=True,
-        scatter=MagicMock(return_value={"task_id": -1, "hit": 0}),
+        scatter=MagicMock(return_value=torch.tensor([-1, 0], dtype=torch.int64)),
     )
     connector._pending_lookups = {}
     connector._pending_lookup_contexts = {}
