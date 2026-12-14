@@ -737,11 +737,12 @@ class FlexKVConfig:
         page per region of the cache that only its group uses: the whole
         block when blocks are outermost, each layer region when layers are,
         the groups' layers sharing the regions from the first."""
-        from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
-
         group_ids = vllm_swa_group_ids(kv_cache_config)
         if not group_ids:
             return
+
+        from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
+
         groups = [kv_cache_config.kv_cache_groups[g] for g in group_ids]
         shapes = {_vllm_sliding_window(g) for g in groups}
         tokens_per_block = self.cache_config.tokens_per_block
