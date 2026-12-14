@@ -157,6 +157,8 @@ When enabled (off by default; set `FLEXKV_ENABLE_CPU_CACHE_NUMA_SPREAD=1`), Flex
 | `FLEXKV_ENABLE_CPU_CACHE_NUMA_SPREAD` | int | 0 | Only `0` / `1` are accepted; other values fail at startup. `1`: enable the NUMA spreading above (reset inherited binding, split the CPU pool per node, register Mooncake MRs per region). `0`: legacy behaviour, memory follows the launcher's binding |
 | `FLEXKV_NUMA_NODES` | str | unset | Node list to spread over, e.g. `0,1` or `0-3`, intersected with the process's `Mems_allowed`. When unset, all nodes in `Mems_allowed` that have CPUs are used (memory-only CXL/HBM nodes are skipped). Nothing is done when fewer than 2 nodes remain |
 
+On Linux, set `FLEXKV_CPUS` to an explicit CPU list (for example `8-11,24-27`) or set `FLEXKV_CPUS_PER_NODE` to reserve that many physical cores with their SMT siblings at the end of each allowed NUMA node. An explicit list takes precedence. These settings bind the standalone KVServer and TransferManager after the NUMA reset above. Embedded runtimes keep their host process placement. Both settings are unset by default.
+
 Notes:
 
 - A warning is logged and the pool is not split in these cases: the container forbids `mbind` / `set_mempolicy` (Docker needs `--cap-add SYS_NICE`), or `lcm(block size, page/mapping alignment)` is too coarse for an even split. This fallback is **not** the same as `0`: the binding KVServer / TransferManager inherited has already been reset (CPU affinity widened to all participating nodes; interleave mempolicy when `set_mempolicy` succeeded), so the pool follows the reset policy rather than the launcher's binding. Set `0` for the exact legacy behaviour.

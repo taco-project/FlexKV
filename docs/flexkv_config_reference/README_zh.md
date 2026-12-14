@@ -155,6 +155,8 @@ FlexKV 的 KVServer 由 `dp_client_id == 0` 的调用方拉起（例如 SGLang �
 | `FLEXKV_ENABLE_CPU_CACHE_NUMA_SPREAD` | int | 0 | 只接受 `0` / `1`，其他值启动时报错。`1`：开启上述 NUMA 分布（重置继承的绑定、CPU 池按节点分段、Mooncake MR 按段注册）。`0`：保持旧行为，内存跟随启动进程的绑定 |
 | `FLEXKV_NUMA_NODES` | str | 未设置 | 参与分布的节点列表，例如 `0,1` 或 `0-3`，会与进程的 `Mems_allowed` 取交集。未设置时使用 `Mems_allowed` 中所有带 CPU 的节点（不含仅有内存的 CXL/HBM 节点）。可用节点少于 2 个时不做任何处理 |
 
+Linux 下可用 `FLEXKV_CPUS` 指定 CPU 列表，例如 `8-11,24-27`。也可用 `FLEXKV_CPUS_PER_NODE` 在每个可用 NUMA 节点选择末尾指定数量的物理核及其 SMT 线程。显式 CPU 列表优先。配置在重置 NUMA 绑定后应用于独立的 KVServer 和 TransferManager，进程内运行时沿用宿主进程的放置。默认均未设置。
+
 说明：
 
 - 以下情况会打印告警并退回为不分段：容器禁止 `mbind` / `set_mempolicy`（Docker 需 `--cap-add SYS_NICE`），或 `lcm(block 大小, 页/映射对齐)` 太大、无法均匀切分。注意退回后**不等同于** `0`：KVServer / TransferManager 继承的绑定此时已被重置（CPU 亲和性扩展到所有参与节点；`set_mempolicy` 成功时内存策略为 interleave），CPU 池按重置后的策略分配，而不是跟随启动进程的绑定。需要完全的旧行为请设为 `0`。
