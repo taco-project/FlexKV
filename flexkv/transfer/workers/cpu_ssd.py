@@ -4,6 +4,7 @@ Native engine is io_uring (``c_ext.SSDIOCTX`` + ``transfer_kv_blocks_ssd``); a
 ``StorageBackend`` replaces it wholesale when one is supplied.
 """
 
+import fcntl
 import logging
 import time
 from dataclasses import replace
@@ -88,6 +89,11 @@ class CPUSSDDiskTransferWorker(TransferWorkerBase):
         self._pin_op_buffer()
         cpu_blocks = materialize_worker_tensor(cpu_blocks)
         self.ssd_files = ssd_files
+        storage = getattr(cache_config, "_ssd_storage", None)
+        self._ssd_storage = storage
+        if storage is not None and compressor and not isinstance(compressor, NullCompressionStrategy):
+            raise ValueError("SSD persistence requires durable compression metadata")
+        self._ssd_lease = storage.worker_lease() if storage is not None else None
         self.num_blocks_per_file = num_blocks_per_file
         self.num_files = sum(len(file_list) for file_list in ssd_files.values())
 
@@ -379,7 +385,37 @@ class CPUSSDDiskTransferWorker(TransferWorkerBase):
                 cpu_ids, ssd_ids, is_read, layer_id, layer_end, num_threads
             )
 
+    def shutdown(self):
+        super().shutdown()
+        if getattr(self, "_ssd_lease", None) is not None:
+            self._ssd_lease.close()
+
     def launch_transfer(self, transfer_op: WorkerTransferOp) -> bool:
+        if self._ssd_storage is None and transfer_op.ssd_index_id is None:
+            return self._launch_transfer(transfer_op)
+        if self._ssd_storage is None or not transfer_op.ssd_index_id:
+            raise RuntimeError("Missing SSD allocation identity")
+        # Workers can outlive the planner and need their own fence until I/O completes.
+        from radixshmem import RadixClient
+        from radixshmem.persist import WriterLock
+        name = self._ssd_storage.name
+        with open(self._ssd_storage.marker, "rb") as guard:
+            fcntl.flock(guard, fcntl.LOCK_SH)
+            lock = WriterLock(name)
+            try:
+                client = RadixClient(name)
+                try:
+                    info = client.info
+                    if (info.mode != "ready" or info.index_name != name
+                            or info.index_id != transfer_op.ssd_index_id):
+                        raise RuntimeError("Stale SSD allocation")
+                finally:
+                    client.close()
+                return self._launch_transfer(transfer_op)
+            finally:
+                del lock
+
+    def _launch_transfer(self, transfer_op: WorkerTransferOp) -> bool:
         if self._backend is not None:
             return self._run_backend(transfer_op)
         src_block_ids, dst_block_ids = self.get_transfer_block_ids(transfer_op)

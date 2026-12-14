@@ -91,14 +91,55 @@ def radix_ssd_server_name() -> Optional[str]:
     return name
 
 
+def prepare_ssd_persistence(model_config, cache_config):
+    """Keep existing slot metadata current even when checkpointing is disabled."""
+    name = radix_ssd_server_name()
+    deadline = time.monotonic() + SSD_READY_TIMEOUT_S
+    while True:
+        try:
+            probe = radixshmem.RadixClient(name)
+            break
+        except Exception as exc:
+            if not _nothing_answers(exc) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.5)
+    try:
+        info = probe.info
+    finally:
+        probe.close()
+    cache_config._ssd_storage = None
+    dirs = cache_config.ssd_cache_dir
+    marker = os.path.abspath(ssd_marker_path(dirs)) if dirs else None
+    if not getattr(info, "persist_enabled", False):
+        if not marker:
+            return None, None
+        if not os.path.exists(marker + ".meta"):
+            try:
+                with open(marker) as f:
+                    previous = json.load(f)
+                    if not isinstance(previous, dict) or not previous.get("storage_id"):
+                        return None, None
+            except (FileNotFoundError, ValueError):
+                return None, None
+    if not marker or info.data_plane or info.world_size > 1:
+        raise ValueError("Persistent SSD storage needs a directory and a standalone index-only server")
+    from flexkv.server.ssd_persistence import prepare
+    scheme = GLOBAL_CONFIG_FROM_ENV.hash_scheme or "xxh64-v1"
+    return prepare(model_config, cache_config, info, name, marker,
+                   num_layers_per_pp_stage(model_config, cache_config), scheme)
+
+
 def ssd_index_geometry(cache_config: CacheConfig) -> "radixshmem.Geometry":
-    """Geometry of the index-only SSD server: slot id == FlexKV SSD block id, so
-    the counts are FlexKV's SSD block / SWA slot counts and the bytes are 0 (the
-    data lives in FlexKV's SSD files)."""
+    """Each index slot maps to the same block ID in FlexKV's SSD files."""
     _ensure_radixshmem()
     swa = swa_pool_config(cache_config)
     swa_slots = int(swa.num_ssd_slots) if swa is not None else 0
+    storage = getattr(cache_config, "_ssd_storage", None)
+    spec = {} if storage is None else dict(storage_id=storage.storage_id,
+                                          slot_meta_path=storage.meta_path,
+                                          hash_scheme=storage.hash_scheme)
     return radixshmem.Geometry(
+        **spec,
         block_size=int(cache_config.tokens_per_block),
         full_slots=int(cache_config.num_ssd_blocks),
         swa_slots=swa_slots,
@@ -109,21 +150,22 @@ def ssd_index_geometry(cache_config: CacheConfig) -> "radixshmem.Geometry":
 def attach_ssd_index_client(cache_config: CacheConfig,
                             *,
                             attach_index: bool = True,
+                            timeout_s: Optional[float] = None,
                             label: str = "radixshmem-ssd") -> "radixshmem.RadixClient":
-    """A ready client on this node's index-only SSD radix-server, configured with
-    FlexKV's SSD counts. Fails closed when the server has a data plane (its
-    slots would not be FlexKV's SSD blocks) or published other counts (another
-    FlexKV configured it with a different SSD size)."""
+    """Attach only if the index-only server matches this node's SSD layout."""
     name = radix_ssd_server_name()
     if name is None:
         raise ValueError(f"{label}: FLEXKV_RADIXSHMEM_SSD_SERVER_NAME is not set")
     geometry = ssd_index_geometry(cache_config)
-    # An index-only server joins its cluster only once this node's FlexKV
-    # configured it, and waits for every peer's FlexKV to do the same: allow
-    # for nodes that come up far apart (a slow model load on another node).
     client = attach_radix_client(name, geometry=geometry, attach_index=attach_index,
-                                 timeout_s=SSD_READY_TIMEOUT_S, label=label)
+                                 timeout_s=timeout_s or SSD_READY_TIMEOUT_S, label=label)
     try:
+        if getattr(cache_config, "_ssd_storage", None) is not None:
+            if client.info.world_size > 1 or client.info.index_name != name:
+                raise ValueError("Persistent SSD storage requires a standalone index")
+            if (getattr(client.info, "persist_enabled", False)
+                    and client.geometry["storage_id"] != geometry.storage_id):
+                raise ValueError("SSD server and FlexKV disagree on storage identity")
         if client.info.data_plane:
             raise ValueError(
                 f"{label}: radix-server {name} has a data plane (--data-bytes); the SSD tier "
@@ -147,8 +189,6 @@ def attach_ssd_index_client(cache_config: CacheConfig,
 
 
 def ssd_marker_path(cache_dir) -> str:
-    """The marker next to the node's shared SSD files: ``{"index_id", "layout"}``
-    of the SSD index that last described them."""
     first = cache_dir if isinstance(cache_dir, str) else cache_dir[0]
     return os.path.join(first, f"{SSD_FILE_PREFIX}.json")
 
@@ -162,20 +202,13 @@ def _ssd_files_entry(handle: StorageHandle) -> Dict[str, Any]:
 
 def claim_ssd_files(cache_config: CacheConfig, handles: Dict[str, Optional[StorageHandle]],
                     label: str = "TransferManager-SSD") -> None:
-    """Make the SSD index describe what this node's SSD files hold before the TE
-    serves.
-
-    Every FlexKV of the node (FLEXKV_DP_DIRECT ranks, FLEXKV_INSTANCE_NUM > 1, a
-    restarted one) maps the same files, and the index-only SSD radix-server
-    outlives them. The marker next to the files names the index
-    (``NodeInfo.index_id``, new for each region and each reset) that last
-    described them and their layout. When both match, the index is kept;
-    otherwise its blocks were written under another layout, into files created
-    since (creating or resizing a file drops the marker), or the index started
-    over, so it is cleared and the marker rewritten. ``handles`` maps "full" /
-    "swa" to the SSD storage handles."""
+    """Validate recovered storage by storage_id and legacy files by index_id and layout."""
     from flexkv.storage.allocator import shared_ssd_files_lock
 
+    storage = getattr(cache_config, "_ssd_storage", None)
+    if storage is not None:
+        storage.check()
+        return
     layout = {kind: _ssd_files_entry(h) for kind, h in handles.items() if h is not None}
     path = ssd_marker_path(cache_config.ssd_cache_dir)
     with shared_ssd_files_lock(path):
@@ -526,7 +559,16 @@ def attach_radix_client(name: Optional[str] = None,
         client.close()
         raise RuntimeError(f"{label}: radix-server {name} failed to configure: {e}") from e
     if attach_index:
-        _attach_index(client, name, deadline, label)
+        if getattr(spec, "slot_meta_path", "") and not getattr(info, "persist_enabled", False):
+            # Recreate the lock after a reboot so attach takes a shared lock.
+            from radixshmem.persist import WriterLock
+            fence = WriterLock(name)
+            try:
+                _attach_index(client, name, deadline, label)
+            finally:
+                del fence
+        else:
+            _attach_index(client, name, deadline, label)
     flexkv_logger.info(
         f"{label}: attached radix-server {name} ({where}): index={info.index_name}, "
         f"rank={info.rank}/{info.world_size}, data_plane={info.data_plane}, "

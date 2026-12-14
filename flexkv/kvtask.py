@@ -282,6 +282,9 @@ class KVTaskManager:
             self.remote_process.join()
             self.remote_process.close()
             self.remote_process = None
+        close_ssd = getattr(getattr(self, "cache_engine", None), "close_ssd", None)
+        if close_ssd is not None:
+            close_ssd()
 
     @staticmethod
     def _operation_name(task_type: TaskType) -> str:

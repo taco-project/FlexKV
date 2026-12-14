@@ -87,13 +87,10 @@ class StorageEngine:
                  cache_config: CacheConfig,
                  num_layers_per_pp_stage: int,
                  swa_layer_groups: Optional[List[LayerGroupSpec]] = None,
-                 radix_client: Any = None):
-        """Initialize storage engine.
-
-        ``radix_client`` (a ``radixshmem.RadixClient``, radixshmem mode) makes the
-        CPU FULL / SWA pools views of the radix-server's SlotStore instead of
-        allocations of this process; see ``_attach_radix_pool``.
-        """
+                 radix_client: Any = None,
+                 plan_ssd: bool = False):
+        """Use radix_client for shared CPU pools or plan_ssd to compute layouts without allocation."""
+        self._plan_ssd = plan_ssd
         self._radix_client = radix_client
         # One registry, keyed by the endpoint (pool + tier) plus device id.
         #
@@ -153,7 +150,7 @@ class StorageEngine:
             )
             if self._radix_client is not None:
                 self._attach_radix_pool(self._cpu_layout, buffer_dtype, is_swa=False)
-            else:
+            elif not plan_ssd:
                 self.allocate(
                     device_type=DeviceType.CPU,
                     layout=self._cpu_layout,
@@ -235,7 +232,7 @@ class StorageEngine:
                 )
                 if self._radix_client is not None:
                     self._attach_radix_pool(self._swa_cpu_layout, torch.uint8, is_swa=True)
-                else:
+                elif not plan_ssd:
                     self.allocate(
                         device_type=DeviceType.CPU,
                         layout=self._swa_cpu_layout,
@@ -513,7 +510,12 @@ class StorageEngine:
         elif device_type == DeviceType.SSD:
             cache_dir = kwargs.get('cache_dir')
             max_file_size_gb = kwargs.get('max_file_size_gb', -1)
-            if raw_data is not None:
+            prepared = getattr(self._cache_config, "_ssd_storage", None)
+            if prepared is not None and not self._plan_ssd:
+                storage_handle = prepared.handles[pool_id]
+                if storage_handle.kv_layout != layout or storage_handle.dtype != dtype:
+                    raise ValueError("Transfer layout differs from the configured SSD storage")
+            elif raw_data is not None:
                 assert isinstance(raw_data, str) or \
                     (isinstance(raw_data, list) and all(isinstance(x, str) for x in raw_data)), \
                     "raw_data for SSDAllocator must be str or List[str]"
@@ -552,6 +554,7 @@ class StorageEngine:
                     file_prefix=file_prefix,
                     max_file_size_gb=max_file_size_gb,
                     marker=marker,
+                    plan_only=self._plan_ssd,
                 )
         elif device_type == DeviceType.REMOTE:
             file_path = kwargs.get('file_path')

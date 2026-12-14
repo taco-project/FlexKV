@@ -863,14 +863,19 @@ class SSDAllocator(BaseStorageAllocator):
             # when we don't set max_file_size_gb, we will create a file, size is exactly the required capacity
             cfg_max_blocks_per_file = total_blocks_per_device
 
+        plan_only = kwargs.get("plan_only", False)
         with shared_ssd_files_lock(marker):
+            if marker and not plan_only and os.path.exists(marker + ".meta"):
+                raise RuntimeError("Persistent SSD files must be prepared before Configure")
             return cls._allocate_files(layout, dtype, cache_dir, file_prefix, block_size,
-                                       total_blocks_per_device, cfg_max_blocks_per_file, marker)
+                                       total_blocks_per_device, cfg_max_blocks_per_file, marker,
+                                       plan_only)
 
     @classmethod
     def _allocate_files(cls, layout: KVCacheLayout, dtype: torch.dtype, cache_dir: List[str],
                         file_prefix: str, block_size: int, total_blocks_per_device: int,
-                        cfg_max_blocks_per_file: int, marker: Optional[str]) -> StorageHandle:
+                        cfg_max_blocks_per_file: int, marker: Optional[str],
+                        plan_only: bool = False) -> StorageHandle:
         num_ssd_devices = len(cache_dir)
         # Files from a previous run are reused, so the space they hold counts as free.
         free_bytes = cls.get_file_size_limit(cache_dir[0]) + cls._reusable_bytes(cache_dir[0], f"{file_prefix}_0_")
@@ -908,7 +913,8 @@ class SSDAllocator(BaseStorageAllocator):
             ssd_files[i] = []
             for j in range(num_files_per_device):
                 file_path = os.path.join(cache_dir[i], f"{file_prefix}_{i}_{j}.bin")
-                changed |= cls._create_file(file_path, real_file_size)
+                if not plan_only:
+                    changed |= cls._create_file(file_path, real_file_size)
                 ssd_files[i].append(file_path)
                 file_count += 1
                 if file_count % max(1, total_num_files // 10) == 0 or file_count == total_num_files:

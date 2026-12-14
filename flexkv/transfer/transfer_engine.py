@@ -174,7 +174,8 @@ class TransferEngine:
         # radixshmem SSD index: a peer's SSD blocks reach this CPU as PEERSSD2H.
         self._radix_ssd_server = (
             GLOBAL_CONFIG_FROM_ENV.radixshmem_ssd_server_name
-            if GLOBAL_CONFIG_FROM_ENV.enable_radixshmem and ssd_handle is not None else "")
+            if GLOBAL_CONFIG_FROM_ENV.enable_radixshmem and ssd_handle is not None
+            and getattr(cache_config, "_ssd_storage", None) is None else "")
         self._remote_handle = remote_handle
         self._gpu_blocks_per_group = gpu_blocks_per_group
         self._gpu_layouts_per_group = gpu_layouts_per_group
