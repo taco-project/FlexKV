@@ -41,7 +41,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import torch
 
 from flexkv.common.config import (GLOBAL_CONFIG_FROM_ENV, CacheConfig, LayerGroupSpec,
-                                  ModelConfig, SWAPoolConfig)
+                                  ModelConfig, swa_cpu_kv_layout, SWAPoolConfig)
 from flexkv.common.debug import flexkv_logger
 from flexkv.common.storage import KVCacheLayout, KVCacheLayoutType, StorageHandle
 
@@ -304,25 +304,6 @@ def swa_pool_config(cache_config: CacheConfig) -> Optional[SWAPoolConfig]:
     if swa is None or not swa.enabled:
         return None
     return swa
-
-
-def swa_cpu_kv_layout(model_config: ModelConfig, cache_config: CacheConfig,
-                      num_blocks: int) -> KVCacheLayout:
-    """The CPU SWA layout of ``num_blocks`` pages exactly as ``StorageEngine``
-    builds it (uint8; DSv4 sidecar groups come from ``SWAPoolConfig.layer_groups``)."""
-    swa = cache_config.swa
-    return KVCacheLayout(
-        type=GLOBAL_CONFIG_FROM_ENV.cpu_layout_type,
-        num_layer=swa.num_swa_layers,
-        num_block=num_blocks,
-        tokens_per_block=cache_config.tokens_per_block,
-        num_head=1,
-        head_size=swa.bytes_per_token_per_layer,
-        kv_dim=1,
-        num_kv_heads=1,
-        layer_groups=_resolve_groups(swa.layer_groups, torch.uint8),
-        tp_size=model_config.host_rank_copies,
-    )
 
 
 def swa_block_bytes(model_config: ModelConfig, cache_config: CacheConfig) -> int:

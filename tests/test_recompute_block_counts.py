@@ -5,13 +5,17 @@ import torch
 
 from flexkv.common.config import (
     CacheConfig,
+    GLOBAL_CONFIG_FROM_ENV,
     LayerGroupSpec,
     ModelConfig,
     RankInfo,
     UserConfig,
+    SWAPoolConfig,
     block_size_in_bytes_for_cache,
     convert_to_block_num,
     recompute_cache_block_counts,
+    reserve_cpu_swa_capacity,
+    swa_cpu_kv_layout,
     update_default_config_from_user_config,
 )
 from flexkv.common.storage import (
@@ -210,3 +214,46 @@ def test_split_kv_host_block_has_a_slot_per_tp_rank_on_its_node(tp_size, nnodes)
 
     assert model_config.host_rank_copies == 8
     assert block_size_in_bytes_for_cache(model_config, cache_config) == 8 * 2 * page
+
+@pytest.mark.parametrize("ratio", [None, 0.2, 0.25])
+@pytest.mark.parametrize("external", [False, True])
+def test_cpu_swa_capacity_reserves_aligned_slots(monkeypatch, ratio, external):
+    monkeypatch.setattr(GLOBAL_CONFIG_FROM_ENV, "enable_radixshmem", external)
+    monkeypatch.setattr(GLOBAL_CONFIG_FROM_ENV, "cpu_layout_type", KVCacheLayoutType.BLOCKFIRST)
+    monkeypatch.setattr(GLOBAL_CONFIG_FROM_ENV, "kv_shared_across_ranks_mode", "sharded")
+    group = LayerGroupSpec(
+        num_layers=2, num_kv_heads=1, head_size=585, layer_indices=[0, 1], dtype=torch.uint8,
+    )
+    model = ModelConfig(
+        num_layers=2, num_kv_heads=1, head_size=128, kv_dim=1,
+        tp_size=4, dtype=torch.bfloat16, layer_groups=[group],
+    )
+    config = CacheConfig(
+        enable_cpu=True, tokens_per_block=64, cpu_swa_cache_ratio=ratio,
+        swa=SWAPoolConfig(enabled=True, num_slots=22, layer_groups=[group], pages_per_slot=2),
+        _user_cpu_cache_gb=1,
+    )
+    recompute_cache_block_counts(model, config)
+    original = config.num_cpu_blocks
+    if ratio is None or external:
+        assert not reserve_cpu_swa_capacity(model, config)
+        assert (config.num_cpu_blocks, config.swa.num_slots) == (original, 22)
+        return
+
+    assert reserve_cpu_swa_capacity(model, config)
+    budget = 2**30
+    slot_bytes = 2 * swa_cpu_kv_layout(model, config, 1).get_block_stride()
+    full_bytes = block_size_in_bytes_for_cache(model, config)
+    assert config.swa.num_slots == int(budget * ratio) // slot_bytes
+    assert config.num_cpu_blocks == (budget - config.swa.num_slots * slot_bytes) // full_bytes
+    assert config.num_cpu_blocks < original
+    config.num_cpu_blocks -= 1  # A subsequent rank-capacity agreement can trim the count.
+    agreed = config.num_cpu_blocks
+    recompute_cache_block_counts(model, config)
+    assert config.num_cpu_blocks == agreed
+
+
+@pytest.mark.parametrize("value", [0, 1, -1, True, float("nan")])
+def test_cpu_swa_capacity_rejects_invalid_fractions(value):
+    with pytest.raises(ValueError, match="cpu_swa_cache_ratio"):
+        UserConfig(cpu_cache_gb=1, ssd_cache_gb=0, cpu_swa_cache_ratio=value)
