@@ -136,9 +136,15 @@ disabled. Re-enabling it restores only entries whose hashes still match.
   retain `FLEXKV_IOURING_ENTRIES` and `FLEXKV_IOURING_FLAGS`. If a writer dies,
   submitted io_uring writes can outlive its file lock. Confirm that these
   operations have finished before reusing the same storage.
-- Use uncompressed local SSD I/O on a standalone server. This covers process
-  restarts. Power loss, clustered persistence and cross-node NIXL writes are
-  outside this protocol.
+- Use uncompressed local SSD I/O on a standalone server. Clustered persistence
+  and cross-node NIXL writes are outside this protocol.
+- Process restarts can recover the cache within the same Linux boot. FlexKV
+  records the kernel `boot_id` in `flexkv_rsm_ssd.json`. After any host reboot,
+  including a clean reboot, or when upgrading a marker without a boot ID,
+  FlexKV assigns a new `storage_id`, rebuilds slot metadata, and starts with an
+  empty index. This prevents stale hashes from matching overwritten data.
+  Cache initialization fails if FlexKV cannot read a valid ID from
+  `/proc/sys/kernel/random/boot_id`.
 
 ### Multi-node cluster
 

@@ -24,7 +24,7 @@ from flexkv.common.config import (CacheConfig, GLOBAL_CONFIG_FROM_ENV as env, La
 from flexkv.common.pool import PoolId
 from flexkv.common.storage import KVCacheLayoutType
 from flexkv.common.transfer import DeviceType, TransferType as T
-from flexkv.server import shm_radix_bootstrap as boot
+from flexkv.server import shm_radix_bootstrap as boot, ssd_persistence
 from flexkv.server.ssd_persistence import SSDWriter, prepare
 from flexkv.storage.storage_engine import StorageEngine
 from flexkv.transfer.worker_op import WorkerTransferOp
@@ -362,6 +362,51 @@ def test_replaced_ssd_segment_disables_old_planner(cfg, tmp_path):
             engine.cache_config._ssd_storage.check_attachment(engine.ssd_cache_engine.client)
 
 
+@pytest.mark.parametrize("checkpoint_after_reboot", [True, False])
+def test_reboot_discards_stale_slot_hashes(cfg, tmp_path, monkeypatch, checkpoint_after_reboot):
+    with server(cfg), planner(cfg, tmp_path) as engine, workers(engine) as disk:
+        put(engine, disk, 0)
+        old = engine.cache_config._ssd_storage
+    checkpoint = rsm._core.load_checkpoint(cfg.persist_dir, cfg.name[1:]).checkpoint
+    assert checkpoint.header.block_count == 6
+    marker = Path(old.marker)
+    current_boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    assert json.loads(marker.read_text())["boot_id"] == current_boot
+
+    # Simulate new KV bytes reaching disk while the old meta and checkpoint survive.
+    for path, size in old.files():
+        with open(path, "r+b") as f:
+            f.write(bytes(size))
+    boot_file = tmp_path / "boot_id"
+    boot_file.write_text(str(uuid.uuid4()))
+    monkeypatch.setattr(ssd_persistence, "_BOOT_ID_PATH", boot_file)
+    restarted = cfg if checkpoint_after_reboot else replace(cfg, persist_dir="")
+    with server(restarted), planner(restarted, tmp_path) as engine, workers(engine) as disk:
+        meta = engine._slot_meta
+        assert meta.storage_id != old.storage_id
+        assert json.loads(marker.read_text())["boot_id"] == boot_file.read_text()
+        assert engine.ssd_cache_engine.client.total_blocks() == 0
+        for kind, count in zip((rsm.ComponentType.FULL, rsm.ComponentType.SWA), meta.num_slots):
+            assert all(meta.read(kind, i) == 0 for i in range(count))
+        original = put(engine, disk, 100)
+    with server(cfg), planner(cfg, tmp_path) as engine, workers(engine) as disk:
+        assert engine._slot_meta.storage_id == meta.storage_id
+        if checkpoint_after_reboot:
+            read(engine, disk, 100, original)
+        else:
+            assert engine.ssd_cache_engine.client.total_blocks() == 0
+
+
+@pytest.mark.parametrize("value", [None, "", "invalid", str(uuid.UUID(int=0))])
+def test_boot_id_unavailable(tmp_path, monkeypatch, value):
+    path = tmp_path / "boot_id"
+    if value is not None:
+        path.write_text(value)
+    monkeypatch.setattr(ssd_persistence, "_BOOT_ID_PATH", path)
+    with pytest.raises(RuntimeError, match="boot ID"):
+        ssd_persistence._read_boot_id()
+
+
 def test_lost_ssd_file(cfg, tmp_path):
     with server(cfg), planner(cfg, tmp_path) as engine, workers(engine) as disk:
         put(engine, disk, 0)
@@ -455,7 +500,13 @@ def test_prepare_reuses_marker_once_and_rechecks_on_attach(tmp_path, monkeypatch
     assert "_kv_shape" not in layout[0]
     if legacy:
         layout[0] = asdict(config._ssd_storage.handles[PoolId.FULL_KV].kv_layout)
+        del marker["boot_id"]
         path.write_text(json.dumps(marker, default=str))
+        original_id = meta.storage_id
+        meta = prepare(*args)
+        assert meta.storage_id != original_id
+        marker = json.loads(path.read_text())
+        layout = marker["layout"][PoolId.FULL_KV.name]
 
     with patch("flexkv.server.ssd_persistence.open", wraps=open) as opened:
         reused = prepare(*args)

@@ -119,7 +119,8 @@ FlexKV 在首次 Configure 前读取服务的持久化设置。它在第一个 S
 - `storage_id` 标识一组 SSD 文件及其布局，`index_id` 标识一次索引实例和重置代数。禁止在外部原地改写数据或单独替换 meta。
 - 一个 SSD 目录只供同一版权重使用。同形状换权重时使用新目录。保留 `FLEXKV_HASH_SCHEME` 原有含义，外部传入的块 hash 必须跨重启稳定。
 - 第一次启用前先停掉所有旧客户端并排空写入。SSD 读写沿用 `FLEXKV_IOURING_ENTRIES` 和 `FLEXKV_IOURING_FLAGS`。如果写 worker 被强杀，文件锁释放后内核仍可能完成已提交的 io_uring 写。复用同一存储前需确认旧 I/O 已结束。
-- 仅支持单机、无压缩的本地 SSD 路径。集群持久化和跨机 NIXL 写入不在此模式内。该协议覆盖进程重启，不保证机器断电后的数据一致性。
+- 仅支持单机、无压缩的本地 SSD 路径。集群持久化和跨机 NIXL 写入不在此模式内。
+- 同一次系统启动期间，进程重启可以恢复缓存。FlexKV 在 `flexkv_rsm_ssd.json` 中记录 Linux 的 `boot_id`。机器重启后（包括正常重启），或首次升级遇到缺少 `boot_id` 的旧文件时，FlexKV 会更换 `storage_id`、重建 meta 并从空索引开始，避免旧 hash 指向已被覆盖的数据。若无法从 `/proc/sys/kernel/random/boot_id` 读取有效值，FlexKV 会停止初始化该缓存。
 
 ### 4.3 多机（一个集群）
 

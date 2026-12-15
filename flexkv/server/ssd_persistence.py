@@ -3,7 +3,8 @@ from __future__ import annotations
 import json
 import os
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from pathlib import Path
 
 from radixshmem import RadixClient
 from radixshmem.persist import SlotMetaWriter, WriterLock, create_slot_meta
@@ -13,6 +14,19 @@ from flexkv.common.storage import KVCacheLayout
 from flexkv.storage.allocator import SSDAllocator
 from flexkv.storage.shared_ssd_files import shared_ssd_files_lock, ssd_files
 from flexkv.storage.storage_engine import build_ssd_handles
+
+
+_BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
+
+
+def _read_boot_id() -> str:
+    try:
+        boot_id = uuid.UUID(_BOOT_ID_PATH.read_text(encoding="ascii").strip())
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"Cannot verify SSD cache boot ID from {_BOOT_ID_PATH}") from exc
+    if boot_id.int == 0:
+        raise RuntimeError("Cannot verify SSD cache with a zero boot ID")
+    return str(boot_id)
 
 
 def _layout_identity(layout: KVCacheLayout) -> dict:
@@ -37,6 +51,7 @@ class SSDStorage:
     storage_id: str
     hash_scheme: str
     handles: dict
+    boot_id: str = field(init=False, default_factory=_read_boot_id)
 
     @property
     def meta_path(self):
@@ -55,8 +70,8 @@ class SSDStorage:
             if st.st_size != size:
                 raise ValueError(f"Wrong SSD file size: {path}")
             files.append([os.path.abspath(path), st.st_dev, st.st_ino, size])
-        return dict(name=self.name, storage_id=self.storage_id, hash_scheme=self.hash_scheme,
-                    layout=layout, files=files)
+        return dict(name=self.name, storage_id=self.storage_id, boot_id=self.boot_id,
+                    hash_scheme=self.hash_scheme, layout=layout, files=files)
 
     def check_attachment(self, client) -> None:
         # Another startup may have rebuilt the files between prepare and attach.
@@ -72,13 +87,9 @@ class SSDStorage:
         if marker is None:
             with open(self.marker) as f:
                 marker = json.load(f)
-        expected = self.identity()
-        if marker != expected:
-            # Older markers also recorded the derived shape. Verify it without rewriting the file.
-            for pool, handle in self.handles.items():
-                expected["layout"][pool.name][0]["_kv_shape"] = list(handle.kv_layout.kv_shape)
-            if marker != expected:
-                raise ValueError("SSD storage changed, restart FlexKV before reattaching")
+        # A previous boot may have persisted KV bytes before the matching meta invalidation.
+        if marker != self.identity():
+            raise ValueError("SSD storage changed, restart FlexKV before reattaching")
         return self._open_meta()
 
     def _open_meta(self):
