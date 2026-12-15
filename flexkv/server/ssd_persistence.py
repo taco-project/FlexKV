@@ -52,6 +52,7 @@ class SSDStorage:
     hash_scheme: str
     handles: dict
     boot_id: str = field(init=False, default_factory=_read_boot_id)
+    peer_enabled: bool = False
 
     @property
     def meta_path(self):
@@ -81,6 +82,7 @@ class SSDStorage:
             raise ValueError("SSD storage changed during attach")
         if client.index_changed():
             raise RuntimeError("SSD index changed during attach")
+        self.peer_enabled = client.is_distributed()
 
     def check(self, *, marker=None):
         """Only prepare() can reuse a marker read under the same creation lock."""

@@ -563,10 +563,10 @@ class TransferManager:
                 and GLOBAL_CONFIG_FROM_ENV.radixshmem_ssd_server_name):
             from flexkv.server.shm_radix_bootstrap import claim_ssd_files
             claim_ssd_files(self.cache_config, {"full": ssd_handle, "swa": swa_ssd_handle})
-            # Peers read this node's SSD blocks by the radixshmem SSD index:
-            # tell them where the files are.
+            # NIXL publishes its own endpoints. Shared-file readers need file paths.
             from flexkv.transfer.workers.peer_ssd import publish_ssd_manifest
-            if getattr(self.cache_config, "_ssd_storage", None) is None:
+            storage = getattr(self.cache_config, "_ssd_storage", None)
+            if storage is None or (storage.peer_enabled and not GLOBAL_CONFIG_FROM_ENV.remote_ssd_reader):
                 publish_ssd_manifest(self.cache_config, ssd_handle, swa_ssd_handle)
 
         self.transfer_engine = TransferEngine(

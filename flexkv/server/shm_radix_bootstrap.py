@@ -116,8 +116,8 @@ def prepare_ssd_persistence(model_config, cache_config):
     marker = os.path.abspath(ssd_marker_path(dirs)) if dirs else None
     if not getattr(info, "persist_enabled", False) and not (marker and has_persistent_storage(marker)):
         return None
-    if not marker or info.data_plane or info.world_size > 1:
-        raise ValueError("Persistent SSD storage needs a directory and a standalone index-only server")
+    if not marker or info.data_plane:
+        raise ValueError("Persistent SSD storage needs a directory and an index-only server")
     from flexkv.server.ssd_persistence import prepare
     scheme = GLOBAL_CONFIG_FROM_ENV.hash_scheme or "xxh64-v1"
     return prepare(model_config, cache_config, info, name, marker,
@@ -155,11 +155,9 @@ def attach_ssd_index_client(cache_config: CacheConfig,
     client = attach_radix_client(name, geometry=geometry, attach_index=attach_index,
                                  timeout_s=timeout_s or SSD_READY_TIMEOUT_S, label=label)
     try:
-        if getattr(cache_config, "_ssd_storage", None) is not None:
-            if client.info.world_size > 1 or client.info.index_name != name:
-                raise ValueError("Persistent SSD storage requires a standalone index")
-            if (getattr(client.info, "persist_enabled", False)
-                    and client.geometry["storage_id"] != geometry.storage_id):
+        if getattr(cache_config, "_ssd_storage", None) is not None and client.info.persist_enabled:
+            if (client.geometry["storage_id"] != geometry.storage_id
+                    or client.geometry["slot_meta_path"] != geometry.slot_meta_path):
                 raise ValueError("SSD server and FlexKV disagree on storage identity")
         if client.info.data_plane:
             raise ValueError(
@@ -550,7 +548,7 @@ def attach_radix_client(name: Optional[str] = None,
         if getattr(spec, "slot_meta_path", "") and not getattr(info, "persist_enabled", False):
             # Recreate the lock after a reboot so attach takes a shared lock.
             from radixshmem.persist import WriterLock
-            fence = WriterLock(name)
+            fence = WriterLock(info.index_name)
             try:
                 _attach_index(client, name, deadline, label)
             finally:

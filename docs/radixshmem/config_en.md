@@ -96,11 +96,11 @@ export FLEXKV_CPU_LAYOUT=BLOCKFIRST
 The server waits for a client's geometry and creates its regions before becoming
 ready. It may start after the engine; FlexKV retries within `READY_TIMEOUT_S`.
 
-### Persistent SSD index on one node
+### Persistent SSD index
 
-Keep the CPU service above. Set a stable `ssd_cache_dir`, a positive
-`ssd_cache_gb` and the following variable in the engine environment. All
-processes must share the same SSD paths and `/dev/shm` mount.
+Keep the CPU service above on each node. Set a stable `ssd_cache_dir` and a
+positive `ssd_cache_gb` in the engine. Processes on the same node must share
+the SSD paths and `/dev/shm` mount. For a single node, run the following.
 
 ```bash
 export FLEXKV_RADIXSHMEM_SSD_SERVER_NAME=/flexkv_ssd
@@ -136,15 +136,53 @@ disabled. Re-enabling it restores only entries whose hashes still match.
   retain `FLEXKV_IOURING_ENTRIES` and `FLEXKV_IOURING_FLAGS`. If a writer dies,
   submitted io_uring writes can outlive its file lock. Confirm that these
   operations have finished before reusing the same storage.
-- Use uncompressed local SSD I/O on a standalone server. Clustered persistence
-  and cross-node NIXL writes are outside this protocol.
-- Process restarts can recover the cache within the same Linux boot. FlexKV
-  records the kernel `boot_id` in `flexkv_rsm_ssd.json`. After any host reboot,
-  including a clean reboot, or when upgrading a marker without a boot ID,
-  FlexKV assigns a new `storage_id`, rebuilds slot metadata, and starts with an
-  empty index. This prevents stale hashes from matching overwritten data.
-  Cache initialization fails if FlexKV cannot read a valid ID from
-  `/proc/sys/kernel/random/boot_id`.
+- Persistence requires uncompressed SSD data. Process restarts can recover the
+  cache within the same Linux boot. FlexKV records the kernel `boot_id` in
+  `flexkv_rsm_ssd.json`. After any host reboot, including a clean reboot, or
+  when upgrading a marker without a boot ID, FlexKV assigns a new `storage_id`,
+  rebuilds slot metadata, and starts with an empty index. This prevents stale
+  hashes from matching overwritten data. Cache initialization fails if FlexKV
+  cannot read a valid ID from `/proc/sys/kernel/random/boot_id`.
+
+#### Two-node SSD index cluster
+
+Each node keeps its own SSD data, slot metadata and checkpoints. It restores
+its local index and registers its routes again. Checkpoints do not form a global
+snapshot. Use the same model, layout and hash scheme on both nodes and a
+separate `--cluster-id` for the SSD tier.
+
+With etcd and Redis Cluster running, start an index-only SSD server on each
+node. Omit `--data-bytes`. On node B, replace `nodeA` and `10.0.0.11` with
+`nodeB` and `10.0.0.12`.
+
+```bash
+export RADIXSHMEM_REDIS_ADDRS=10.0.0.1:7001,10.0.0.1:7002,10.0.0.1:7003
+radix-server --name /flexkv_ssd --persist-dir /mnt/ssd/index \
+    --expected-min-nodes 2 --registry etcd://10.0.0.1:2379 --cluster-id kv_ssd \
+    --node-name nodeA --rpc-address 10.0.0.11 --rpc-port 24611
+```
+
+Configure both engines to use NIXL and a shared endpoint directory. Set the
+IP on each node to its own peer-reachable address.
+
+```bash
+export FLEXKV_RADIXSHMEM_SSD_SERVER_NAME=/flexkv_ssd
+export FLEXKV_PEER_SSD_MANIFEST_DIR=/shared/flexkv-manifests
+export FLEXKV_REMOTE_SSD_READER=flexkv.transfer.workers.peer_ssd_nixl:make_reader
+export FLEXKV_NIXL_SSD_IP=10.0.0.11
+export FLEXKV_SSD_WRITE_MODE=global_dedup
+```
+
+Start FlexKV on both nodes so each client supplies its local SSD layout.
+Wait for both indexes to report READY and all NIXL pool endpoints to come up
+before serving traffic. Before restarting a node, stop new requests to it and
+drain local and peer I/O.
+
+Persistent `global_dedup` requires a backend with `write_bound` so the target
+can validate its index and update slot metadata. The default shared-file
+reader supports only peer reads with persistence. Keep
+`FLEXKV_SSD_WRITE_MODE=local` and make each node's SSD files visible to its peer
+when using that reader.
 
 ### Multi-node cluster
 

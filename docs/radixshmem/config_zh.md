@@ -100,9 +100,9 @@ export FLEXKV_CPU_LAYOUT=BLOCKFIRST
 server 起来后打印 `Waiting for a client's geometry`；FlexKV 的第一个进程 attach 时交出几何，server 建区域后 ready。
 server 可晚于引擎启动，FlexKV 在 `READY_TIMEOUT_S`（600 s）内重试连接。
 
-### 单机 SSD 索引持久化
+### SSD 索引持久化
 
-在上面的 CPU 服务之外，再启动一个独立的 SSD 索引服务。给推理引擎配置固定的 `ssd_cache_dir` 和正数 `ssd_cache_gb`，让服务与所有客户端共享同一个 `/dev/shm` 和相同的 SSD 路径。
+每个节点保留上面的 CPU 服务，另启一个 SSD 索引服务。给推理引擎配置固定的 `ssd_cache_dir` 和正数 `ssd_cache_gb`。同一节点的服务和客户端共享 `/dev/shm` 和 SSD 路径。单机启动示例如下。
 
 ```bash
 # 在推理引擎环境设置
@@ -119,8 +119,34 @@ FlexKV 在首次 Configure 前读取服务的持久化设置。它在第一个 S
 - `storage_id` 标识一组 SSD 文件及其布局，`index_id` 标识一次索引实例和重置代数。禁止在外部原地改写数据或单独替换 meta。
 - 一个 SSD 目录只供同一版权重使用。同形状换权重时使用新目录。保留 `FLEXKV_HASH_SCHEME` 原有含义，外部传入的块 hash 必须跨重启稳定。
 - 第一次启用前先停掉所有旧客户端并排空写入。SSD 读写沿用 `FLEXKV_IOURING_ENTRIES` 和 `FLEXKV_IOURING_FLAGS`。如果写 worker 被强杀，文件锁释放后内核仍可能完成已提交的 io_uring 写。复用同一存储前需确认旧 I/O 已结束。
-- 仅支持单机、无压缩的本地 SSD 路径。集群持久化和跨机 NIXL 写入不在此模式内。
-- 同一次系统启动期间，进程重启可以恢复缓存。FlexKV 在 `flexkv_rsm_ssd.json` 中记录 Linux 的 `boot_id`。机器重启后（包括正常重启），或首次升级遇到缺少 `boot_id` 的旧文件时，FlexKV 会更换 `storage_id`、重建 meta 并从空索引开始，避免旧 hash 指向已被覆盖的数据。若无法从 `/proc/sys/kernel/random/boot_id` 读取有效值，FlexKV 会停止初始化该缓存。
+- 持久化要求 SSD 数据无压缩。同一次系统启动期间，进程重启可以恢复缓存。FlexKV 在 `flexkv_rsm_ssd.json` 中记录 Linux 的 `boot_id`。机器重启后（包括正常重启），或首次升级遇到缺少 `boot_id` 的旧文件时，FlexKV 会更换 `storage_id`、重建 meta 并从空索引开始，避免旧 hash 指向已被覆盖的数据。若无法从 `/proc/sys/kernel/random/boot_id` 读取有效值，FlexKV 会停止初始化该缓存。
+
+#### 两节点 SSD 索引集群
+
+每个节点独立保存 SSD 数据、Slot Meta 和 checkpoint，恢复本地索引后重新注册路由。各节点的 checkpoint 不构成全局快照。两端使用相同的模型、布局和哈希方案，SSD 的 `--cluster-id` 与 CPU 集群分开。
+
+在两台机器上分别用以下命令启动 SSD 索引服务，省略 `--data-bytes`。假设 etcd 和 Redis Cluster 已就绪。节点 B 将 `nodeA` 和 `10.0.0.11` 换成 `nodeB` 和 `10.0.0.12`。
+
+```bash
+export RADIXSHMEM_REDIS_ADDRS=10.0.0.1:7001,10.0.0.1:7002,10.0.0.1:7003
+radix-server --name /flexkv_ssd --persist-dir /mnt/ssd/index \
+    --expected-min-nodes 2 --registry etcd://10.0.0.1:2379 --cluster-id kv_ssd \
+    --node-name nodeA --rpc-address 10.0.0.11 --rpc-port 24611
+```
+
+两端推理引擎统一使用 NIXL，共享端点目录。将 IP 改为对端能访问的本机地址。
+
+```bash
+export FLEXKV_RADIXSHMEM_SSD_SERVER_NAME=/flexkv_ssd
+export FLEXKV_PEER_SSD_MANIFEST_DIR=/shared/flexkv-manifests
+export FLEXKV_REMOTE_SSD_READER=flexkv.transfer.workers.peer_ssd_nixl:make_reader
+export FLEXKV_NIXL_SSD_IP=10.0.0.11
+export FLEXKV_SSD_WRITE_MODE=global_dedup
+```
+
+启动两端 FlexKV，由各自的客户端提交 SSD 布局。等两个索引都进入 READY 且各池 NIXL 端点就绪后再接收请求。重启前停止向相关节点发起新请求，排空本地和跨机 I/O。
+
+持久化模式下，`global_dedup` 要求传输后端支持 `write_bound`，由目标节点校验索引并更新 Slot Meta。默认共享文件后端只支持跨机读，要求两端能访问对方的 SSD 文件，并保留 `FLEXKV_SSD_WRITE_MODE=local`。
 
 ### 4.3 多机（一个集群）
 

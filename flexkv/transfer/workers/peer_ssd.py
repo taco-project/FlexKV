@@ -14,9 +14,7 @@ SSD with its ``write()``:
     peer published (one host, or a shared file system) and serves validation,
     not production.
 
-Every node's TE publishes where its SSD files are and how they are laid out
-(:func:`publish_ssd_manifest`); a reader resolves a peer's rank in the SSD
-index cluster to its node name through the SSD radix-server.
+Shared-file readers use the file manifest. NIXL readers publish endpoint addresses.
 """
 
 import importlib
@@ -110,6 +108,7 @@ def publish_ssd_manifest(cache_config: CacheConfig,
     tmp = f"{path}.{os.getpid()}.tmp"
     with open(tmp, "w") as f:
         json.dump({"version": _MANIFEST_VERSION, "node_name": node_name,
+                   "read_only": getattr(cache_config, "_ssd_storage", None) is not None,
                    "written": time.time(), **entries}, f)
     os.replace(tmp, path)
     flexkv_logger.info(f"[peer-ssd] published SSD manifest {path}")
@@ -123,7 +122,7 @@ class SharedFileRemoteSSDReader:
     def __init__(self, worker: "PeerSSDReadWorker", pool_id: PoolId):
         self._worker = worker
         self._kind = "swa" if pool_id is PoolId.SWA else "full"
-        self._ioctx: Dict[int, Any] = {}
+        self._ioctx: Dict[int, tuple[Any, bool]] = {}
         self._node_names: Dict[int, str] = {}
         self._client = None
 
@@ -140,7 +139,7 @@ class SharedFileRemoteSSDReader:
             raise RuntimeError(f"[peer-ssd] no SSD index node has rank {rank}")
         return name
 
-    def _peer_ctx(self, rank: int) -> Any:
+    def _peer_ctx(self, rank: int) -> tuple[Any, bool]:
         ctx = self._ioctx.get(rank)
         if ctx is not None:
             return ctx
@@ -162,15 +161,15 @@ class SharedFileRemoteSSDReader:
                 f"({mine}, {w.num_blocks_per_file}); the shared-file reader needs them equal")
         ctx = c_ext.SSDIOCTX(files, len(files), GLOBAL_CONFIG_FROM_ENV.iouring_entries,
                              GLOBAL_CONFIG_FROM_ENV.iouring_flags)
-        self._ioctx[rank] = ctx
+        self._ioctx[rank] = ctx, manifest.get("read_only", False)
         flexkv_logger.info(f"[peer-ssd] opened {node}'s {self._kind} SSD files (rank {rank})")
-        return ctx
+        return self._ioctx[rank]
 
     def read(self, peer_rank: int, pool_id: PoolId, src_ssd_blocks: torch.Tensor,
              dst_cpu_blocks: torch.Tensor, layer_id: int, layer_end: int) -> None:
         w = self._worker
         own = w.ioctx
-        w.ioctx = self._peer_ctx(peer_rank)
+        w.ioctx, _ = self._peer_ctx(peer_rank)
         try:
             w.read_local_layout(src_ssd_blocks, dst_cpu_blocks, layer_id, layer_end)
         finally:
@@ -180,7 +179,10 @@ class SharedFileRemoteSSDReader:
               dst_ssd_blocks: torch.Tensor) -> None:
         w = self._worker
         own = w.ioctx
-        w.ioctx = self._peer_ctx(peer_rank)
+        ctx, read_only = self._peer_ctx(peer_rank)
+        if read_only:
+            raise RuntimeError("Persistent SSD writes require a target-side writer")
+        w.ioctx = ctx
         try:
             w.write_local_layout(src_cpu_blocks, dst_ssd_blocks)
         finally:
@@ -209,6 +211,10 @@ class PeerSSDReadWorker(CPUSSDDiskTransferWorker):
         self.ssd_server_name = ssd_server_name
         self.ssd_pages_per_slot = int(kwargs["cache_config"].swa.pages_per_slot) if pool_id is PoolId.SWA else 1
         self._reader = _load_reader(self, pool_id)
+        if (self._ssd_storage is not None and GLOBAL_CONFIG_FROM_ENV.ssd_write_mode == "global_dedup"
+                and not callable(getattr(self._reader, "write_bound", None))):
+            self.shutdown()
+            raise ValueError("Persistent global_dedup requires a peer SSD reader with write_bound, such as NIXL")
 
     def shutdown(self):
         # Keep the worker's writer lock until all incoming writes have drained.
