@@ -200,6 +200,7 @@ def test_seal_fences_each_state_layer_before_exposing_batch():
 
 def test_pp_idle_accounts_for_admission_and_inflight_store():
     c = connector()
+    assert not c.has_pending_store_operations()
     c._pending_store_batch = object()
     assert c.has_pending_store_operations()
     c._pending_store_batch = None

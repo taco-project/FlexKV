@@ -3861,7 +3861,7 @@ class FlexKVConnector:
         return self._async_store_ledger
 
     def has_pending_store_operations(self) -> bool:
-        return self._pending_store_batch is not None or bool(self._inflight_stores)
+        return getattr(self, "_pending_store_batch", None) is not None or bool(self._inflight_stores)
 
     def check_completed_stores(self) -> List[str]:
         ledger = getattr(self, "_async_store_ledger", None)
