@@ -233,6 +233,49 @@ def test_unpublished_swa_slots_are_not_restored(cfg, tmp_path):
         check_surviving_prefix(engine, disk, originals, rsm.COMPONENT_MASK_FULL | rsm.COMPONENT_MASK_SWA)
 
 
+@pytest.mark.parametrize("checkpointing", [True, False])
+def test_reset_disallows_restore_from_old_checkpoint(cfg, tmp_path, checkpointing):
+    with server(cfg), planner(cfg, tmp_path) as engine, workers(engine) as disk:
+        put(engine, disk, 0)
+        storage = engine.cache_config._ssd_storage
+    path = Path(cfg.persist_dir) / (cfg.name.lstrip("/") + ".ckpt")
+    old_checkpoint = path.read_bytes()
+    assert rsm._core.load_checkpoint(cfg.persist_dir, cfg.name[1:]).checkpoint.header.block_count == 6
+
+    active = cfg if checkpointing else replace(cfg, persist_dir="")
+    with server(active), planner(active, tmp_path) as engine, workers(engine):
+        meta = storage.check()
+        assert engine.ssd_cache_engine.client.total_blocks() == (6 if checkpointing else 0)
+        engine.reset()
+        assert engine.ssd_cache_engine.client.total_blocks() == 0
+        for kind, count in zip((rsm.ComponentType.FULL, rsm.ComponentType.SWA), meta.num_slots):
+            assert all(meta.read(kind, slot) == 0 for slot in range(count))
+
+    # Reproduce a crash before replacement without racing the checkpoint thread.
+    if checkpointing:
+        path.write_bytes(old_checkpoint)
+    else:
+        assert path.read_bytes() == old_checkpoint
+    with server(cfg), planner(cfg, tmp_path) as engine, workers(engine) as disk:
+        assert engine._slot_meta.storage_id == storage.storage_id
+        assert engine.ssd_cache_engine.client.total_blocks() == 0
+        check_read(engine, disk, 0, put(engine, disk, 0))
+
+
+def test_reset_stops_before_clearing_trees_on_meta_error(cfg, tmp_path):
+    with server(cfg), planner(cfg, tmp_path) as engine, workers(engine) as disk:
+        put(engine, disk, 0)
+        cpu, ssd = engine.cpu_cache_engine.client, engine.ssd_cache_engine.client
+        with patch.object(engine, "_slot_meta") as meta:
+            meta.invalidate_all.side_effect = OSError("meta write failed")
+            with pytest.raises(OSError, match="meta write failed"):
+                engine.reset()
+        assert cpu.total_blocks() == ssd.total_blocks() == 6
+        engine.reset()
+        assert cpu.total_blocks() == ssd.total_blocks() == 0
+        check_read(engine, disk, 100, put(engine, disk, 100))
+
+
 def test_overwrite_with_checkpoints_disabled(cfg, tmp_path):
     with server(cfg), planner(cfg, tmp_path, count=12) as engine, workers(engine) as disk:
         originals = {base: put(engine, disk, base) for base in (0, 100)}

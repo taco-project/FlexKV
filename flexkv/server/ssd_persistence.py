@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -57,6 +59,16 @@ class SSDStorage:
     @property
     def meta_path(self):
         return self.marker + ".meta"
+
+    @contextmanager
+    def reset_lock(self, *, exclusive: bool):
+        # Each incoming write needs its own lock until its last page and hash are published.
+        with open(self.meta_path, "r+b") as guard:
+            try:
+                fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB if exclusive else fcntl.LOCK_SH)
+            except BlockingIOError as exc:
+                raise RuntimeError("SSD reset busy, drain peer writes and retry") from exc
+            yield
 
     def files(self):
         for handle in self.handles.values():

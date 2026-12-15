@@ -759,20 +759,23 @@ class NixlRemoteSSDReader:
         if (len(set(slots)) != len(slots)
                 or any(b != slots[i // pages] * pages + i % pages for i, b in enumerate(dst))):
             raise ValueError("Expected complete, distinct SSD slots")
-        info = self._writer.validate(req["index_id"])
-        count = info.geometry["pools"][self._pool]["num_slots"]
-        if any(slot < 0 or slot >= count for slot in slots):
-            raise ValueError("SSD slot outside the index pool")
-        meta = self._writer.meta
-        if meta is None:
+        storage = self._worker._ssd_storage
+        guard = storage.reset_lock(exclusive=False) if storage is not None else contextlib.nullcontext()
+        with guard:
+            info = self._writer.validate(req["index_id"])
+            count = info.geometry["pools"][self._pool]["num_slots"]
+            if any(slot < 0 or slot >= count for slot in slots):
+                raise ValueError("SSD slot outside the index pool")
+            meta = self._writer.meta
+            if meta is None:
+                yield
+                return
+            kind = ComponentType.SWA if self._pool == "swa" else ComponentType.FULL
+            for slot in slots:
+                meta.invalidate(kind, slot)
             yield
-            return
-        kind = ComponentType.SWA if self._pool == "swa" else ComponentType.FULL
-        for slot in slots:
-            meta.invalidate(kind, slot)
-        yield
-        for slot, h in zip(slots, hashes):
-            meta.publish(kind, slot, h)
+            for slot, h in zip(slots, hashes):
+                meta.publish(kind, slot, h)
 
     def _peer(self, rank: int, writing: bool = False) -> Tuple[str, str, int]:
         if rank not in self._node_names:

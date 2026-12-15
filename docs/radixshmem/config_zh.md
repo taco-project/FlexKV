@@ -116,6 +116,8 @@ FlexKV 在首次 Configure 前读取服务的持久化设置。它在第一个 S
 
 - 重启 CPU 或 SSD 索引服务时，先停止本节点上使用它的 FlexKV 进程，再启动服务和客户端。FlexKV 启动时会触发 SSD 索引恢复。运行中的 FlexKV 检测到共享内存被删除或替换后，会将 GET 视为未命中并跳过 PUT，直到 FlexKV 重启。
 - SSD Worker 在启动时获取共享的 `WriterLock`，退出时等 I/O 结束后释放。索引恢复会等待所有旧 Worker 释放锁，包括空闲的 Worker。文件重建发生在 Configure 之前，修改布局或重建文件前必须先停掉所有使用者并排空 I/O。
+- 换权重前，暂停所有客户端的请求并排空本地和跨机 I/O，在各节点执行 `reset_cache()`。只要目录已启用过持久化，FlexKV 就会先调用 `SlotMetaWriter.invalidate_all()` 原地清零所有池的 meta，再清空索引。即使暂时关闭 checkpoint，旧快照也无法恢复这些条目。请同步升级 radixshmem 扩展。
+- 如果仍有 NIXL 写入，重置会报忙。清零失败时，部分 meta 可能已经清零。请保持请求暂停，排查后重试，等所有节点成功后再恢复服务。单独调用 `RadixClient.reset()` 只会清空索引。
 - `storage_id` 标识一组 SSD 文件及其布局，`index_id` 标识一次索引实例和重置代数。禁止在外部原地改写数据或单独替换 meta。
 - 一个 SSD 目录只供同一版权重使用。同形状换权重时使用新目录。保留 `FLEXKV_HASH_SCHEME` 原有含义，外部传入的块 hash 必须跨重启稳定。
 - 第一次启用前先停掉所有旧客户端并排空写入。SSD 读写沿用 `FLEXKV_IOURING_ENTRIES` 和 `FLEXKV_IOURING_FLAGS`。如果写 worker 被强杀，文件锁释放后内核仍可能完成已提交的 io_uring 写。复用同一存储前需确认旧 I/O 已结束。

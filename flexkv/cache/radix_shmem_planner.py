@@ -434,10 +434,17 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
 
     @_synchronized_cache_tree
     def reset(self) -> None:
-        # KVTaskManager drains transfers before resetting the shared pools.
-        super().reset()
-        if self._slot_meta is not None and self.ssd_cache_engine.client.index_changed():
-            raise RuntimeError("SSD index changed during reset, restart FlexKV")
+        if self._slot_meta is None:
+            return super().reset()
+        client = self.ssd_cache_engine.client
+        with self.cache_config._ssd_storage.reset_lock(exclusive=True):
+            if client.index_changed():
+                raise RuntimeError("SSD index changed before reset, restart FlexKV")
+            # An older checkpoint may still reference these slots even with checkpointing off.
+            self._slot_meta.invalidate_all()
+            super().reset()
+            if client.index_changed():
+                raise RuntimeError("SSD index changed during reset, restart FlexKV")
 
     def close_ssd(self):
         if self._slot_meta is not None:

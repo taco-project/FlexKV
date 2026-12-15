@@ -60,6 +60,26 @@ def test_nixl_peer_write_after_restart(cfg, tmp_path, pool):
                     assert os.pread(f.fileno(), size, offset) == expected[i * size:(i + 1) * size]
 
 
+def test_reset_rejects_inflight_peer_write(cfg, tmp_path):
+    with server(cfg), planner(cfg, tmp_path) as engine, workers(engine) as disk:
+        worker = disk[PoolId.FULL_KV]
+        worker.ssd_server_name = cfg.name
+        worker.ssd_pages_per_slot = 1
+        with (patch.object(env, "peer_ssd_manifest_dir", str(tmp_path)),
+              patch.object(NixlRemoteSSDReader, "_start", lambda self: self._ready.set()),
+              closing(NixlRemoteSSDReader(worker, PoolId.FULL_KV)) as peer):
+            req = dict(pool="full", dst=[2], hashes=[17], index_id=peer._client.info.index_id)
+            with peer._guard_write(req):
+                with pytest.raises(RuntimeError, match="SSD reset busy"):
+                    engine.reset()
+            assert engine._slot_meta.read(rsm.ComponentType.FULL, 2) == 17
+            engine.reset()
+            assert engine._slot_meta.read(rsm.ComponentType.FULL, 2) == 0
+            with pytest.raises(RuntimeError, match="Stale"):
+                with peer._guard_write(req):
+                    pytest.fail("pre-reset allocation admitted")
+
+
 @contextmanager
 def cluster_node(cfg, root, node, seed=False):
     directory = root / node

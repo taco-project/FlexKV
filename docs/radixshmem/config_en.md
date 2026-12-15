@@ -126,6 +126,16 @@ disabled. Re-enabling it restores only entries whose hashes still match.
   release this lock, including idle workers. File rebuilding happens before
   Configure, so stop all users and drain I/O before replacing files or
   changing layouts.
+- Before changing weights, pause requests on all clients, drain local and peer
+  I/O, and run `reset_cache()` on every node. For directories that have used
+  persistence, FlexKV clears slot metadata in every pool in place before
+  resetting the index. This prevents an old checkpoint from restoring those
+  entries even if checkpointing is temporarily disabled. Upgrade the radixshmem
+  extension to one that provides `SlotMetaWriter.invalidate_all()`.
+- Reset reports busy if an incoming NIXL write is in progress. An I/O error
+  can leave the metadata partially cleared. Keep requests paused, resolve the
+  error and retry until all nodes succeed. Calling `RadixClient.reset()` alone
+  clears only the index.
 - `storage_id` identifies the files and layout. `index_id` identifies a server
   instance and reset generation. Never modify data in place or replace
   metadata separately.
