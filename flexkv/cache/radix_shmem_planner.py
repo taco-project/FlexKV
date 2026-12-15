@@ -264,12 +264,7 @@ def _chain_writer_done(prev: Optional[Callable], hold: _CpuSourceHold, op_id: in
 
 
 class _PeerSsdWrite:
-    """The SSD part of a PUT placed on peer `rank`'s SSD (global dedup).
-
-    Its slots were allocated in the peer's pools at plan time; the H2PEERSSD
-    ops (FULL, and the SWA window) report per-block outcomes. Once all of
-    them landed, one remote insert publishes the path on the peer; a failed
-    write gives the slots back only when the peer confirmed completion."""
+    """Publish successful peer SSD writes and recycle slots only on confirmed failure."""
 
     def __init__(self, owner: "RadixShmemCacheEngine", engine: CacheEngineRadixShmem,
                  rank: int, sequence_meta: SequenceMeta, path_end: int,
@@ -507,7 +502,7 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
         )
         if self._slot_meta is not None:
             try:
-                engine._ssd_guard = cache_config._ssd_storage.bind_index(client, timeout=30)
+                cache_config._ssd_storage.check_attachment(client)
                 self._ssd_index_id = client.info.index_id
             except BaseException:
                 engine.close()

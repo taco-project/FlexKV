@@ -1875,20 +1875,7 @@ class KVTaskEngine(KVTaskManager):
 
     @on_runtime
     def reset_cache(self) -> None:
-        """Invalidate the cache across ALL tiers (CPU + SSD + remote): drop the
-        whole prefix tree and return every block to the mempool.
-
-        Used after a weight update (e.g. verl RL rollout) so that KV computed
-        against stale weights is never reused.
-
-        The caller must drain transfers first, in both chunked-prefetch and
-        legacy mode. Resetting a busy cache can recycle destinations while DMA
-        still writes to them; clearing Python callbacks cannot make that safe.
-
-        Chunked-prefetch mode additionally seals admission before the drain
-        check, so a retry after the first call makes progress rather than
-        racing newly admitted sessions.
-        """
+        """Clear all cache tiers after the caller drains local transfers and incoming peer writes."""
         coordinator = getattr(self, "_prefetch", None)
         if coordinator is not None:
             coordinator.stop_all("reset")

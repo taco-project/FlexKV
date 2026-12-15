@@ -110,8 +110,9 @@ radix-server --name /flexkv_ssd --persist-dir /mnt/ssd/index
 ```
 
 FlexKV reads the server setting before Configure and maintains
-`flexkv_rsm_ssd.json`, its `.meta` file and locks in the first SSD directory.
-It invalidates each destination before dispatch and publishes prefix hashes
+`flexkv_rsm_ssd.json` and its `.meta` file in the first SSD directory.
+The adjacent `.lock` file serializes storage initialization.
+FlexKV invalidates each destination before dispatch and publishes prefix hashes
 only after every FULL layer and SWA page succeeds, before index insertion.
 Once provisioned, the files follow this protocol even while checkpointing is
 disabled. Re-enabling it restores only entries whose hashes still match.
@@ -120,9 +121,14 @@ disabled. Re-enabling it restores only entries whose hashes still match.
   server, then start the clients again. FlexKV triggers SSD index recovery at
   startup. If a running client detects a removed or replaced shared memory
   segment, GETs miss and PUTs are skipped until that client restarts.
+- SSD workers acquire a shared `WriterLock` at startup and release it at
+  shutdown after I/O drains. Index recovery waits for all old workers to
+  release this lock, including idle workers. File rebuilding happens before
+  Configure, so stop all users and drain I/O before replacing files or
+  changing layouts.
 - `storage_id` identifies the files and layout. `index_id` identifies a server
-  instance and reset generation. Stop all users before replacing files or
-  changing layouts. Never modify data in place or replace metadata separately.
+  instance and reset generation. Never modify data in place or replace
+  metadata separately.
 - Dedicate the directory to one set of model weights. Use a fresh directory for
   new weights even if shapes match. `FLEXKV_HASH_SCHEME` keeps its existing
   meaning. Caller-supplied block hashes must remain stable across restarts.

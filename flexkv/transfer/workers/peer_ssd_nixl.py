@@ -25,7 +25,6 @@ FULL pool; SWA uses port + 1) / ``FLEXKV_NIXL_UCX_DEVICES`` /
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import glob
 import json
 import mmap
@@ -695,7 +694,6 @@ class NixlRemoteSSDReader:
 
     def __init__(self, worker: Any, pool_id: PoolId):
         from flexkv.common.config import GLOBAL_CONFIG_FROM_ENV
-        import radixshmem
 
         self._worker = worker
         self._pool = "swa" if pool_id is PoolId.SWA else "full"
@@ -703,7 +701,8 @@ class NixlRemoteSSDReader:
         self._dir = GLOBAL_CONFIG_FROM_ENV.peer_ssd_manifest_dir
         if not self._dir:
             raise RuntimeError("the NIXL SSD reader needs FLEXKV_PEER_SSD_MANIFEST_DIR to find peers")
-        self._client = radixshmem.RadixClient(worker.ssd_server_name)
+        self._writer = worker._bind_ssd_writer(worker.ssd_server_name)
+        self._client = self._writer.client
         self.node = self._client.info.node_name or f"rank{self._client.info.rank}"
         self._node_names: Dict[int, str] = {}
         self.endpoint: Optional[NixlSSDEndpoint] = None
@@ -752,12 +751,11 @@ class NixlRemoteSSDReader:
         self._ready.wait()
         if self.endpoint is not None:
             self.endpoint.close()
-        self._client.close()
+            self.endpoint = None
 
     @contextlib.contextmanager
     def _guard_write(self, req):
         from radixshmem import ComponentType
-        from radixshmem.persist import WriterLock
 
         pages = self._worker.ssd_pages_per_slot
         dst, hashes = req["dst"], req.get("hashes", [])
@@ -769,43 +767,20 @@ class NixlRemoteSSDReader:
         if (len(set(slots)) != len(slots)
                 or any(b != slots[i // pages] * pages + i % pages for i, b in enumerate(dst))):
             raise ValueError("Expected complete, distinct SSD slots")
-        storage = self._worker._ssd_storage
-        info = self._client.info
-        if info.index_id != req["index_id"]:
-            info = self._client.status()
-        name = info.index_name
+        info = self._writer.validate(req["index_id"])
+        count = info.geometry["pools"][self._pool]["num_slots"]
+        if any(slot < 0 or slot >= count for slot in slots):
+            raise ValueError("SSD slot outside the index pool")
+        meta = self._writer.meta
+        if meta is None:
+            yield
+            return
         kind = ComponentType.SWA if self._pool == "swa" else ComponentType.FULL
-        with contextlib.ExitStack() as stack:
-            if storage is not None:
-                marker = stack.enter_context(open(storage.marker, "rb"))
-                fcntl.flock(marker, fcntl.LOCK_SH)
-            fence = WriterLock(name if info.persist_enabled else name + ".peer")
-            try:
-                # reset() locks the region itself. The separate writer fence survives region replacement.
-                leaf = name.lstrip("/")
-                path = os.path.join(info.hugepage_path, leaf) if info.hugepage_path else ""
-                region = stack.enter_context(open(path if os.path.exists(path) else "/dev/shm/" + leaf, "rb"))
-                fcntl.flock(region, fcntl.LOCK_SH)
-                now = self._client.status()
-                if (now.mode != "ready" or now.data_plane or now.index_name != name
-                        or now.index_id != req["index_id"] or now.persist_enabled != info.persist_enabled):
-                    raise RuntimeError("Stale SSD allocation")
-                if now.persist_enabled and (storage is None or now.geometry["storage_id"] != storage.storage_id
-                                            or now.geometry["slot_meta_path"] != storage.meta_path):
-                    raise RuntimeError("Wrong SSD storage")
-                count = now.geometry["pools"][self._pool]["num_slots"]
-                if any(slot < 0 or slot >= count for slot in slots):
-                    raise ValueError("SSD slot outside the index pool")
-                meta = storage.check() if storage is not None else None
-                if meta is not None:
-                    for slot in slots:
-                        meta.invalidate(kind, slot)
-                yield
-                if meta is not None:
-                    for slot, h in zip(slots, hashes):
-                        meta.publish(kind, slot, h)
-            finally:
-                del fence
+        for slot in slots:
+            meta.invalidate(kind, slot)
+        yield
+        for slot, h in zip(slots, hashes):
+            meta.publish(kind, slot, h)
 
     def _peer(self, rank: int, writing: bool = False) -> Tuple[str, str, int]:
         if rank not in self._node_names:

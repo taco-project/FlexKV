@@ -1,14 +1,12 @@
 from __future__ import annotations
 
-import fcntl
 import json
 import os
-import time
 import uuid
-from contextlib import ExitStack
 from dataclasses import dataclass
 
-from radixshmem.persist import SlotMetaWriter, create_slot_meta
+from radixshmem import RadixClient
+from radixshmem.persist import SlotMetaWriter, WriterLock, create_slot_meta
 
 from flexkv.common.pool import PoolId
 from flexkv.common.storage import KVCacheLayout
@@ -60,36 +58,14 @@ class SSDStorage:
         return dict(name=self.name, storage_id=self.storage_id, hash_scheme=self.hash_scheme,
                     layout=layout, files=files)
 
-    def bind_index(self, client, timeout):
-        # The marker fences old writers even when the server disables checkpointing.
-        generation = client.info.index_id.partition(".")[0].encode()
-        deadline = time.monotonic() + timeout
-        with shared_ssd_files_lock(self.marker), open(self.marker + ".users", "a+b") as users:
-            guard = open(self.marker, "rb")
-            try:
-                # Another startup may have rebuilt the files between prepare and attach.
-                marker = json.load(guard)
-                if not isinstance(marker, dict) or marker.get("storage_id") != self.storage_id:
-                    raise ValueError("SSD storage changed during attach")
-                users.seek(0)
-                if users.read() != generation:
-                    while True:
-                        try:
-                            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                            break
-                        except BlockingIOError:
-                            if time.monotonic() >= deadline:
-                                raise TimeoutError("Old SSD writers have not drained")
-                            time.sleep(0.05)
-                    users.truncate(0)
-                    users.write(generation)
-                fcntl.flock(guard, fcntl.LOCK_SH)
-                if client.index_changed():
-                    raise RuntimeError("SSD index changed during attach")
-                return guard
-            except BaseException:
-                guard.close()
-                raise
+    def check_attachment(self, client) -> None:
+        # Another startup may have rebuilt the files between prepare and attach.
+        with open(self.marker) as f:
+            marker = json.load(f)
+        if not isinstance(marker, dict) or marker.get("storage_id") != self.storage_id:
+            raise ValueError("SSD storage changed during attach")
+        if client.index_changed():
+            raise RuntimeError("SSD index changed during attach")
 
     def check(self, *, marker=None):
         """Only prepare() can reuse a marker read under the same creation lock."""
@@ -113,20 +89,60 @@ class SSDStorage:
         return meta
 
 
-def prepare(model, config, info, name, marker, layers, scheme):
-    """Reuse or create SSD storage before index configuration.
+class SSDWriter:
+    """Keep index recovery waiting until the worker's last I/O completes."""
 
-    Save the prepared handles on config and return the slot metadata writer.
-    """
+    def __init__(self, name: str, storage: SSDStorage | None):
+        self._lock = self.meta = None
+        self.client = RadixClient(name)
+        try:
+            # Recovery takes the exclusive lock before publishing READY. Never
+            # hold the shared lock while waiting for the server to configure.
+            info = self.client.info
+            if info.mode != "ready" or info.data_plane or not info.index_id or not info.index_name:
+                raise RuntimeError("SSD index is not ready for writes")
+            if info.persist_enabled and storage is None:
+                raise RuntimeError("Missing persistent SSD storage")
+            self._uuid = info.index_id.partition(".")[0]
+            # A peer without persistent storage uses the cluster's peer lock.
+            lock_name = info.index_name if storage is not None else info.index_name + ".peer"
+            self._lock = WriterLock(lock_name)
+            now = self.validate(info.index_id)
+            if now.index_name != info.index_name or now.persist_enabled != info.persist_enabled:
+                raise RuntimeError("SSD index changed during worker startup")
+            if storage is not None:
+                if now.persist_enabled and (now.geometry["storage_id"] != storage.storage_id
+                                            or now.geometry["slot_meta_path"] != storage.meta_path):
+                    raise RuntimeError("Wrong SSD storage")
+                self.meta = storage.check()
+        except BaseException:
+            self.close()
+            raise
+
+    def validate(self, index_id: str):
+        # A reset changes the generation within the same instance. A worker
+        # must never follow a replacement server, even if given its new ID.
+        info = self.client.status()
+        if (info.mode != "ready" or info.data_plane or info.index_id != index_id
+                or info.index_id.partition(".")[0] != self._uuid):
+            raise RuntimeError("Stale SSD allocation")
+        return info
+
+    def close(self) -> None:
+        self.meta = self._lock = None
+        self.client.close()
+
+
+def prepare(model, config, info, name, marker, layers, scheme):
+    """Prepare SSD files before Configure and return the slot metadata writer."""
     swa = config.swa
     handles = build_ssd_handles(model, config, layers)
     counts = (config.num_ssd_blocks, swa.num_ssd_slots if PoolId.SWA in handles else 0, 0)
     SSDAllocator.ensure_directories(config.ssd_cache_dir)
-    with shared_ssd_files_lock(marker), ExitStack() as stack:
-        current = None
+    with shared_ssd_files_lock(marker):
         try:
-            current = stack.enter_context(open(marker))
-            previous = json.load(current)
+            with open(marker) as f:
+                previous = json.load(f)
         except (FileNotFoundError, ValueError):
             previous = {}
         sid = previous.get("storage_id") if isinstance(previous, dict) else None
@@ -142,9 +158,7 @@ def prepare(model, config, info, name, marker, layers, scheme):
         if meta is None:
             if info.mode != "waiting":
                 raise ValueError("Cannot change SSD storage under a configured index")
-            if current is not None:
-                # Bound planners and in-flight transfers hold this marker shared.
-                fcntl.flock(current, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Rebuilding files requires a coordinated stop of all previous users.
             SSDAllocator.check_capacity(*handles.values())
             storage.storage_id = uuid.uuid4().hex
             # Invalidate old slots before resizing any data file.

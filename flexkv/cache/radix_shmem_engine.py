@@ -245,8 +245,6 @@ class CacheEngineRadixShmem:
         client, self._client, self._tree = self._client, None, None
         if client is not None:
             client.close()
-        if getattr(self, "_ssd_guard", None) is not None:
-            self._ssd_guard.close()
 
     @staticmethod
     def _hashes(sequence_meta: SequenceMeta, query_end: Optional[int]) -> np.ndarray:

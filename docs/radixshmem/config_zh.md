@@ -112,10 +112,11 @@ export FLEXKV_RADIXSHMEM_SSD_SERVER_NAME=/flexkv_ssd
 radix-server --name /flexkv_ssd --persist-dir /mnt/ssd/index
 ```
 
-FlexKV 在首次 Configure 前读取服务的持久化设置。它在第一个 SSD 目录维护 `flexkv_rsm_ssd.json`、相邻的 `.meta` 和锁文件。每次写之前先将目标 slot 的 meta 置零，等所有 FULL 层和 SWA 页写成功后，发布前缀块 hash，再插入索引。关闭持久化后，已经启用过的文件仍按这个顺序写。再次启用时，只恢复 checkpoint 与 meta 匹配的条目。没有 checkpoint 且从未启用过的目录沿用原来的流程。
+FlexKV 在首次 Configure 前读取服务的持久化设置。它在第一个 SSD 目录维护 `flexkv_rsm_ssd.json`、相邻的 `.meta` 和用于串行化文件初始化的 `.lock`。每次写之前先将目标 slot 的 meta 置零，等所有 FULL 层和 SWA 页写成功后，发布前缀块 hash，再插入索引。关闭持久化后，已经启用过的文件仍按这个顺序写。再次启用时，只恢复 checkpoint 与 meta 匹配的条目。没有 checkpoint 且从未启用过的目录沿用原来的流程。
 
 - 重启 CPU 或 SSD 索引服务时，先停止本节点上使用它的 FlexKV 进程，再启动服务和客户端。FlexKV 启动时会触发 SSD 索引恢复。运行中的 FlexKV 检测到共享内存被删除或替换后，会将 GET 视为未命中并跳过 PUT，直到 FlexKV 重启。
-- `storage_id` 标识一组 SSD 文件及其布局，`index_id` 标识一次索引实例和重置代数。布局或文件身份变化时应先停掉所有使用者，再启动新的索引服务和 FlexKV。禁止在外部原地改写数据或单独替换 meta。
+- SSD Worker 在启动时获取共享的 `WriterLock`，退出时等 I/O 结束后释放。索引恢复会等待所有旧 Worker 释放锁，包括空闲的 Worker。文件重建发生在 Configure 之前，修改布局或重建文件前必须先停掉所有使用者并排空 I/O。
+- `storage_id` 标识一组 SSD 文件及其布局，`index_id` 标识一次索引实例和重置代数。禁止在外部原地改写数据或单独替换 meta。
 - 一个 SSD 目录只供同一版权重使用。同形状换权重时使用新目录。保留 `FLEXKV_HASH_SCHEME` 原有含义，外部传入的块 hash 必须跨重启稳定。
 - 第一次启用前先停掉所有旧客户端并排空写入。SSD 读写沿用 `FLEXKV_IOURING_ENTRIES` 和 `FLEXKV_IOURING_FLAGS`。如果写 worker 被强杀，文件锁释放后内核仍可能完成已提交的 io_uring 写。复用同一存储前需确认旧 I/O 已结束。
 - 仅支持单机、无压缩的本地 SSD 路径。集群持久化和跨机 NIXL 写入不在此模式内。该协议覆盖进程重启，不保证机器断电后的数据一致性。

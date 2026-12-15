@@ -1,14 +1,16 @@
 import fcntl
 import os
 import threading
-from contextlib import closing
+from contextlib import ExitStack, closing, contextmanager
+from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 import torch
 
-from test_ssd_persistence import cfg, planner, server, rsm
+from test_ssd_persistence import cfg, env, planner, server, rsm
 from flexkv.common.pool import PoolId
 from flexkv.transfer.workers.peer_ssd import PeerSSDReadWorker
 from flexkv.transfer.workers.peer_ssd_nixl import (
@@ -16,20 +18,28 @@ from flexkv.transfer.workers.peer_ssd_nixl import (
 )
 
 
+@contextmanager
 def reader(engine, pool):
-    receiver = object.__new__(NixlRemoteSSDReader)
-    receiver._client = engine.ssd_cache_engine.client
-    receiver._pool = "swa" if pool is PoolId.SWA else "full"
-    receiver._worker = SimpleNamespace(pool_id=pool, _ssd_storage=engine.cache_config._ssd_storage,
-                                       ssd_pages_per_slot=2 if pool is PoolId.SWA else 1)
-    return receiver
+    # Skip GPU registration and the live listener, but exercise real worker locks.
+    worker = PeerSSDReadWorker.__new__(PeerSSDReadWorker)
+    worker.pool_id = pool
+    worker.ssd_pages_per_slot = 2 if pool is PoolId.SWA else 1
+    worker.ssd_server_name = engine.ssd_cache_engine.client.name
+    worker._ssd_storage = engine.cache_config._ssd_storage
+    worker._ssd_writer = None
+    try:
+        with (patch.object(env, "peer_ssd_manifest_dir", "/tmp"),
+              patch.object(NixlRemoteSSDReader, "_start", lambda self: self._ready.set())):
+            worker._reader = NixlRemoteSSDReader(worker, pool)
+        yield worker._reader
+    finally:
+        worker.shutdown()
 
 
 def test_restarted_peer_rejects_old_write_before_meta_or_data(cfg, tmp_path):
     with server(cfg), planner(cfg, tmp_path) as engine:
         old = engine.ssd_cache_engine.client.info.index_id
-    with server(cfg), planner(cfg, tmp_path) as engine:
-        peer = reader(engine, PoolId.SWA)
+    with server(cfg), planner(cfg, tmp_path) as engine, reader(engine, PoolId.SWA) as peer:
         kind = rsm.ComponentType.SWA
         engine._slot_meta.publish(kind, 2, 111)
         req = dict(dst=[4, 5], hashes=[222], pool="swa", index_id=old)
@@ -46,30 +56,68 @@ def test_restarted_peer_rejects_old_write_before_meta_or_data(cfg, tmp_path):
             with peer._guard_write({**req, "index_id": current}):
                 pytest.fail("pre-reset allocation reached storage")
         assert engine._slot_meta.read(kind, 2) == 111
+        with peer._guard_write({**req, "index_id": peer._client.info.index_id}):
+            assert engine._slot_meta.read(kind, 2) == 0
+        assert engine._slot_meta.read(kind, 2) == 222
+        # Even a matching request for a replacement server cannot reuse this worker.
+        other = replace(peer._client.info, index_id="another.0")
+        with patch.object(peer._client, "status", return_value=other):
+            with pytest.raises(RuntimeError, match="Stale"):
+                with peer._guard_write({**req, "index_id": other.index_id}):
+                    pytest.fail("a different server reused an old worker")
 
 
-def test_peer_write_drains_after_error_under_both_locks(cfg, tmp_path):
+def locked(path):
+    with open(path, "rb") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return False
+        except BlockingIOError:
+            return True
+
+
+def test_peer_without_meta_holds_one_writer_lock_until_shutdown(cfg, tmp_path):
+    cfg = replace(cfg, persist_dir="")
+    path = "/dev/shm" + cfg.name + ".peer.lock"
     with server(cfg), planner(cfg, tmp_path) as engine:
-        peer = reader(engine, PoolId.SWA)
+        with (patch("flexkv.server.ssd_persistence.WriterLock", wraps=rsm.persist.WriterLock) as lock,
+              reader(engine, PoolId.FULL_KV) as peer):
+            assert peer._writer.meta is None
+            assert locked(path)
+            req = dict(dst=[1], hashes=[123], pool="full", index_id=peer._client.info.index_id)
+            for _ in range(2):
+                with peer._guard_write(req):
+                    assert locked(path)
+            lock.assert_called_once_with(cfg.name + ".peer")
+            assert locked(path)
+        assert not locked(path)
+
+
+def test_peer_write_drains_after_error_under_writer_lock(cfg, tmp_path):
+    region = "/dev/shm" + cfg.name
+    with ExitStack() as stack:
+        with server(cfg), planner(cfg, tmp_path) as engine:
+            peer = stack.enter_context(reader(engine, PoolId.SWA))
+            info, meta = peer._client.info, engine._slot_meta
+        # Only the worker still holds the writer lock. Replay the stopped server's status.
+        stack.enter_context(patch.object(peer._client, "status", return_value=info))
+        stack.enter_context(open(region, "a+b"))
+        paths = (peer._worker._ssd_storage.marker, region + ".lock", region)
+        assert tuple(map(locked, paths)) == (False, True, False)
         kind = rsm.ComponentType.SWA
         ep = object.__new__(NixlSSDEndpoint)
         ep.name, ep.chunk_blocks, ep.block_bytes, ep.slot_bytes = "B", 1, 64, 64
         ep.ssd_location = lambda b: (1, b * 64)
         ep._write_guard = peer._guard_write
         ep._post = lambda op, local, *_: (op, local[0][0])
-        engine._slot_meta.publish(kind, 2, 111)
+        meta.publish(kind, 2, 111)
         drained = []
 
         def done(handle):
-            for ext in ("", ".lock"):
-                with open("/dev/shm" + cfg.name + ext, "rb") as f:
-                    with pytest.raises(BlockingIOError):
-                        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            assert engine._slot_meta.read(kind, 2) == 0
             if handle == ("READ", 1):
                 raise _TransferFailed("bad second page")
             if handle == ("WRITE", 0):
-                drained.append(handle)
+                drained.append((tuple(map(locked, paths)), meta.read(kind, 2)))
                 return len(drained) > 1
             return True
 
@@ -78,8 +126,11 @@ def test_peer_write_drains_after_error_under_both_locks(cfg, tmp_path):
                    hashes=[222], index_id=peer._client.info.index_id)
         with pytest.raises(RuntimeError, match="bad second page"):
             ep._serve_write("A", req, SimpleNamespace(count=2, ptr=int))
-        assert len(drained) == 2
-        assert engine._slot_meta.read(kind, 2) == 0
+        # Only the writer lock is held while the failed request drains.
+        assert drained == [((False, True, False), 0)] * 2
+        assert meta.read(kind, 2) == 0
+        assert tuple(map(locked, paths)) == (False, True, False)
+    assert not any(map(locked, paths))
 
 
 @pytest.mark.parametrize("reply", [None, (True,)])
@@ -121,8 +172,7 @@ def test_uncertain_write_is_not_a_negative_ack():
 @pytest.mark.parametrize("pool", [PoolId.FULL_KV, PoolId.SWA])
 def test_nixl_peer_ack_includes_hash_and_all_pages(cfg, tmp_path, pool):
     pytest.importorskip("nixl._api")
-    with server(cfg), planner(cfg, tmp_path) as engine:
-        peer = reader(engine, pool)
+    with server(cfg), planner(cfg, tmp_path) as engine, reader(engine, pool) as peer:
         handle = peer._worker._ssd_storage.handles[pool]
         files = handle.get_file_list()
         size = handle.kv_layout.get_elements_per_block() * handle.dtype.itemsize
@@ -140,11 +190,10 @@ def test_nixl_peer_ack_includes_hash_and_all_pages(cfg, tmp_path, pool):
             dst = list(range(pages * 2, pages * 3))
             args = (b.name, list(range(pages)), dst, 10)
             h = (1 << 64) - 12
-            sender = reader(engine, pool)
-            sender.endpoint, sender._timeout = a, 10
-            sender._ready_peer = lambda rank, writing: (b.name, "", 0)
-            sender.write_bound(1, pool, torch.arange(pages), torch.tensor(dst),
-                               peer._client.info.index_id, np.array([h], dtype=np.uint64))
+            with (patch.object(peer, "endpoint", a),
+                  patch.object(peer, "_ready_peer", return_value=(b.name, "", 0))):
+                peer.write_bound(1, pool, torch.arange(pages), torch.tensor(dst),
+                                 peer._client.info.index_id, np.array([h], dtype=np.uint64))
             assert engine._slot_meta.read(kind, 2) == h
             expected = data.tobytes()
             data.fill(0)

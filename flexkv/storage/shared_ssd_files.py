@@ -64,11 +64,7 @@ def legacy_ssd_files_lock(marker: Optional[str]):
 
 
 def invalidate_changed_files(marker: str, handle: StorageHandle) -> None:
-    """Under the creation lock, invalidate the old index before changing any file.
-
-    Otherwise an interrupted allocation can leave correctly sized, empty files
-    next to a marker that still vouches for their old contents.
-    """
+    """Under the creation lock, remove the stale marker before creating or resizing SSD files."""
     if not os.path.exists(marker):
         return
     for path, size in ssd_files(handle):

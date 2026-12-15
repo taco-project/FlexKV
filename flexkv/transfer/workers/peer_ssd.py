@@ -211,12 +211,12 @@ class PeerSSDReadWorker(CPUSSDDiskTransferWorker):
         self._reader = _load_reader(self, pool_id)
 
     def shutdown(self):
-        try:
-            close = getattr(self._reader, "close", None)
-            if close is not None:
-                close()
-        finally:
-            super().shutdown()
+        # Keep the worker's writer lock until all incoming writes have drained.
+        close = getattr(getattr(self, "_reader", None), "close", None)
+        if close is not None:
+            close()
+            self._reader = None
+        super().shutdown()
 
     def read_local_layout(self, src_ssd_blocks: torch.Tensor, dst_cpu_blocks: torch.Tensor,
                           layer_id: int, layer_end: int) -> None:

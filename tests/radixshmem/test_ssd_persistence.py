@@ -5,7 +5,7 @@ import subprocess
 import sys
 import time
 import uuid
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,7 +25,7 @@ from flexkv.common.pool import PoolId
 from flexkv.common.storage import KVCacheLayoutType
 from flexkv.common.transfer import DeviceType, TransferType as T
 from flexkv.server import shm_radix_bootstrap as boot
-from flexkv.server.ssd_persistence import prepare
+from flexkv.server.ssd_persistence import SSDWriter, prepare
 from flexkv.storage.storage_engine import StorageEngine
 from flexkv.transfer.worker_op import WorkerTransferOp
 from flexkv.transfer.workers.cpu_ssd import CPUSSDDiskTransferWorker as Worker
@@ -44,7 +44,7 @@ def cfg(tmp_path):
     config = rsm.ServerConfig(name=name, persist_dir=str(tmp_path / "ckpt"),
                               persist_interval_s=1, background_evict_ratio=0)
     yield config
-    for suffix in ("", ".sock", ".lock"):
+    for suffix in ("", ".sock", ".lock", ".peer.lock"):
         Path("/dev/shm" + name + suffix).unlink(missing_ok=True)
 
 
@@ -358,12 +358,8 @@ def test_replaced_ssd_segment_disables_old_planner(cfg, tmp_path):
         handle.abort()
         assert not engine.get(10, *request(), 0)[0].num_ops
         assert not engine.put(11, *request(100), 0)[0].num_ops
-        with closing(rsm.RadixClient(cfg.name)) as client:
-            with pytest.raises(TimeoutError, match="not drained"):
-                engine.cache_config._ssd_storage.bind_index(client, timeout=0)
-            engine.close_ssd()
-            with engine.cache_config._ssd_storage.bind_index(client, timeout=0):
-                pass
+        with pytest.raises(RuntimeError, match="SSD index changed during attach"):
+            engine.cache_config._ssd_storage.check_attachment(engine.ssd_cache_engine.client)
 
 
 def test_lost_ssd_file(cfg, tmp_path):
@@ -377,30 +373,65 @@ def test_lost_ssd_file(cfg, tmp_path):
         assert engine.ssd_cache_engine.client.total_blocks() == 0
 
 
-def test_storage_rebuild_after_restart_with_old_worker(cfg, tmp_path):
+def test_worker_does_not_lock_an_unconfigured_server(cfg):
+    with server(cfg), patch("flexkv.server.ssd_persistence.WriterLock") as lock:
+        with pytest.raises(RuntimeError, match="not ready"):
+            SSDWriter(cfg.name, None)
+        lock.assert_not_called()
+
+
+def test_failed_worker_init_releases_writer_lock(cfg, tmp_path):
+    with server(cfg), planner(cfg, tmp_path) as engine:
+        storage = engine.cache_config._ssd_storage
+        with (patch.object(storage, "check", side_effect=ValueError("bad metadata")),
+              pytest.raises(ValueError, match="bad metadata") as error):
+            SSDWriter(cfg.name, storage)
+    # Keep the traceback alive so garbage collection cannot mask a leaked lock.
+    assert error.traceback
+    with server(replace(cfg, persist_fence_wait_s=0)), planner(cfg, tmp_path, head_size=64) as fresh:
+        assert fresh._slot_meta.storage_id != storage.storage_id
+
+
+def test_restore_waits_for_last_idle_worker(cfg, tmp_path):
     with ExitStack() as stack:
         with server(cfg), planner(cfg, tmp_path) as engine:
-            storage = engine.cache_config._ssd_storage
-            original = storage.identity()
             disk = stack.enter_context(workers(engine))
-            graph, _, handle, _, _ = engine.put(1, *request(), 0)
-            queued = next(op for op in graph._op_map.values() if op.transfer_type == T.H2DISK)
-            handle.abort()
-        stack.enter_context(server(cfg))
-        # A worker holds the marker shared only while transferring data.
-        with open(storage.marker, "rb") as guard:
-            fcntl.flock(guard, fcntl.LOCK_SH)
-            with pytest.raises(BlockingIOError), planner(cfg, tmp_path, head_size=64):
-                pass
-            assert storage.identity() == original
-            assert storage.check().storage_id == storage.storage_id
-        # An idle worker no longer blocks rebuild, but cannot use its stale allocation.
-        fresh = stack.enter_context(planner(cfg, tmp_path, head_size=64))
+            original = put(engine, disk, 0)
+            geometry = boot.ssd_index_geometry(engine.cache_config)
+        with server(cfg) as fresh:
+            fresh.configure(geometry)
+            with pytest.raises(TimeoutError):
+                fresh.wait_ready(0.1)
+            disk[PoolId.FULL_KV].shutdown()
+            with pytest.raises(TimeoutError):
+                fresh.wait_ready(0.1)
+            stack.close()
+            assert fresh.wait_ready(5).mode == "ready"
+            with planner(cfg, tmp_path) as engine, workers(engine) as disk:
+                read(engine, disk, 0, original)
+
+
+def test_planner_and_workers_leave_marker_unlocked(cfg, tmp_path):
+    with server(cfg), planner(cfg, tmp_path) as engine, workers(engine) as disk:
+        marker = engine.cache_config._ssd_storage.marker
+        assert not Path(marker + ".users").exists()
+        with open(marker, "rb") as f:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            put(engine, disk, 0)
+
+
+def test_storage_rebuild_after_worker_shutdown(cfg, tmp_path):
+    with server(cfg), planner(cfg, tmp_path) as engine, workers(engine):
+        storage = engine.cache_config._ssd_storage
+        graph, _, handle, _, _ = engine.put(1, *request(), 0)
+        queued = next(op for op in graph._op_map.values() if op.transfer_type == T.H2DISK)
+        handle.abort()
+    with server(cfg), planner(cfg, tmp_path, head_size=64) as fresh:
         assert fresh._slot_meta.storage_id != storage.storage_id
-        with pytest.raises(RuntimeError, match="Stale SSD allocation"):
-            transfer(disk[queued.pool_id], queued)
+        with workers(fresh) as new_disk, pytest.raises(RuntimeError, match="Stale SSD allocation"):
+            transfer(new_disk[queued.pool_id], queued)
         with pytest.raises(ValueError, match="SSD storage changed during attach"):
-            storage.bind_index(fresh.ssd_cache_engine.client, timeout=0)
+            storage.check_attachment(fresh.ssd_cache_engine.client)
 
 
 def test_missing_meta_still_requires_preparation_with_checkpoints_off(cfg, tmp_path):
