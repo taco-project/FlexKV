@@ -1420,6 +1420,10 @@ class TransferEngine:
         block_results: Optional[Tuple[bool, ...]],
     ) -> None:
         """Accumulate per-worker outcomes; every participating worker must win."""
+        if op.transfer_type == TransferType.H2PEERSSD and (
+                block_results is None or len(block_results) != len(op.src_block_ids)):
+            op.block_results = ()  # Keep unknown outcomes distinct from a confirmed failure.
+            return
         if block_results is None:
             return
         normalized = tuple(bool(result) for result in block_results)

@@ -545,15 +545,17 @@ def _dedup_peer(engine, local_blocks: int, peer_blocks: int, peer: int = 3,
     def _take(rank, n_full, n_swa=0):
         calls["take"].append((rank, n_full, n_swa))
         if not take_ok:
-            return None, None, "allocate error MEMPOOL_FULL"
+            return None, None, None, "allocate error MEMPOOL_FULL"
         return (np.arange(500, 500 + n_full, dtype=np.int64),
-                np.arange(700, 700 + n_swa, dtype=np.int64) if n_swa else None, "")
+                np.arange(700, 700 + n_swa, dtype=np.int64) if n_swa else None, SimpleNamespace(index_id="peer-uuid.3"), "")
 
-    def _insert(rank, seq, path_end, full, swa=None):
+    def _insert(rank, seq, path_end, full, swa=None, *, target):
+        assert target.index_id == "peer-uuid.3"
         calls["insert"].append((rank, path_end, full.tolist(), None if swa is None else swa.tolist()))
         return len(full)
 
-    def _recycle(rank, slots, component=None):
+    def _recycle(rank, slots, component=None, *, target):
+        assert target.index_id == "peer-uuid.3"
         calls["recycle"].append((rank, list(slots), component))
         return True
     ssd.match, ssd.remote_take = _match, _take        # type: ignore[method-assign]
@@ -615,6 +617,30 @@ def test_global_dedup_writes_the_rest_to_the_peer_holding_the_prefix(ok):
             assert engine._ssd_dedup_stats.get("fallback_backoff") == 1
 
 
+@pytest.mark.parametrize("outcome", ["timeout", "missing", "insert_timeout"])
+def test_peer_write_never_recycles_on_lost_reply(outcome):
+    from flexkv.common.transfer import CompletedOp
+    with _engine() as (engine, _):
+        with _dedup_peer(engine, local_blocks=0, peer_blocks=4) as calls:
+            graph, _, cb, callbacks = _put(engine, *_request(10), complete=False)
+            ops = _ops(graph)
+            op, = ops[TransferType.H2PEERSSD, PoolId.FULL_KV]
+            d2h, = ops[TransferType.D2H, PoolId.FULL_KV]
+            callbacks[d2h.op_id]()
+            if outcome == "insert_timeout":
+                def lost_insert(*args, **kwargs):
+                    calls["insert"].append(kwargs["target"].index_id)
+                    raise TimeoutError()
+                engine.ssd_cache_engine.remote_insert = lost_insert
+            if outcome != "missing":
+                results = (True,) * 6 if outcome == "insert_timeout" else None
+                callbacks[op.op_id](CompletedOp(graph.graph_id, op.op_id, block_results=results))
+            cb()
+            assert calls["insert"] == (["peer-uuid.3"] if outcome == "insert_timeout" else [])
+            assert not calls["recycle"]
+            assert bool(engine._uncertain_peer_sources) == (outcome != "insert_timeout")
+
+
 def test_global_dedup_abort_returns_the_peer_slots():
     with _engine() as (engine, _):
         tok, mask, sm = _request(10)
@@ -658,6 +684,14 @@ def test_global_dedup_carries_the_swa_window_to_the_peer(pages):
             (swa_op,) = ops[(TransferType.H2PEERSSD, PoolId.SWA)]
             (full_op,) = ops[(TransferType.H2PEERSSD, PoolId.FULL_KV)]
             assert (TransferType.H2DISK, PoolId.SWA) not in ops
+            from flexkv.transfer.worker_op import WorkerTransferOp
+            hashes = engine.ssd_cache_engine._hashes(_seq(tok), 10)
+            for op, count in ((full_op, 4), (swa_op, SWA_W)):
+                worker_op = WorkerTransferOp(op)
+                assert worker_op.ssd_index_id == "peer-uuid.3"
+                np.testing.assert_array_equal(worker_op.ssd_block_hashes, hashes[-count:])
+            sources = {op.op_id for op in graph._op_map.values() if op.transfer_type == TransferType.D2H}
+            assert sources.issubset(swa_op.predecessors) and sources.issubset(full_op.predecessors)
             first = 700 * pages
             assert swa_op.dst_block_ids.tolist() == list(range(first, first + SWA_W * pages))
             assert len(swa_op.src_block_node_ids) == SWA_W * pages
@@ -670,7 +704,7 @@ def test_global_dedup_carries_the_swa_window_to_the_peer(pages):
                                               block_results=(True,) * 4))
             assert calls["insert"] == []                # waits for the window too
             op_cbs[swa_op.op_id](CompletedOp(graph_id=graph.graph_id, op_id=swa_op.op_id,
-                                             block_results=(True,) * SWA_W))
+                                             block_results=(True,) * (SWA_W * pages)))
             cb()
         assert calls["insert"] == [(3, 10, [500, 501, 502, 503], list(range(700, 700 + SWA_W)))]
 

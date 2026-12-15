@@ -412,33 +412,35 @@ class CacheEngineRadixShmem:
 
     # -- a peer's pools (SSD global dedup) ----------------------------------
     def remote_take(self, rank: int, num_full: int,
-                    num_swa: int = 0) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], str]:
+                    num_swa: int = 0) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], Any, str]:
         """Allocate `num_full` FULL (and `num_swa` SWA) slots in peer `rank`'s
         pools, all or none, evicting there as `take` does here. Returns
-        (full, swa, "") or (None, None, reason)."""
+        (full, swa, target, "") or (None, None, None, reason)."""
         comps = [(COMPONENT_FULL, int(num_full))]
         if num_swa > 0:
             comps.append((COMPONENT_SWA, int(num_swa)))
         try:
             rep = self._client.remote_allocate_components(int(rank), comps)
         except Exception as e:  # noqa: BLE001 - the caller writes locally instead
-            return None, None, f"allocate raised {e!r}"
+            return None, None, None, f"allocate raised {e!r}"
         if rep.status != radixshmem.RemoteStatus.OK:
-            return None, None, f"allocate status {rep.status}"
+            return None, None, None, f"allocate status {rep.status}"
+        if not rep.target.index_id:
+            return None, None, None, "allocate missing target identity"
         slots = list(rep.slots)
         if (rep.error != radixshmem.InsertError.OK or len(slots) != len(comps)
                 or any(len(s) != n for s, (_, n) in zip(slots, comps))):
             for s, (comp, _) in zip(slots, comps):  # all-or-none: nothing to hold
                 if len(s) > 0:
-                    self.remote_recycle(rank, s, comp)
-            return None, None, f"allocate error {rep.error}"
+                    self.remote_recycle(rank, s, comp, target=rep.target)
+            return None, None, None, f"allocate error {rep.error}"
         full = np.asarray(slots[0], dtype=np.int64)
         swa = np.asarray(slots[1], dtype=np.int64) if num_swa > 0 else None
-        return full, swa, ""
+        return full, swa, rep.target, ""
 
     def remote_insert(self, rank: int, sequence_meta: SequenceMeta, path_end: int,
                       full_slots: np.ndarray,
-                      swa_slots: Optional[np.ndarray] = None) -> int:
+                      swa_slots: Optional[np.ndarray] = None, *, target: Any) -> int:
         """Publish blocks `[path_end - len(full_slots), path_end)` (and the
         SWA window ending at `path_end`) in peer `rank`'s tree, which must
         hold `[0, path_end - len(full_slots))`. The peer keeps what it holds
@@ -452,7 +454,7 @@ class CacheEngineRadixShmem:
                          np.ascontiguousarray(swa_slots, dtype=np.int32)))
         res = self._client.remote_insert_path(
             int(rank), np.ascontiguousarray(hashes), start,
-            np.ascontiguousarray(full_slots, dtype=np.int32), runs, True)
+            np.ascontiguousarray(full_slots, dtype=np.int32), runs, True, target)
         if res.remote_status != radixshmem.RemoteStatus.OK:
             raise RuntimeError(f"remote insert on rank {rank}: {res.remote_status}")
         landed = len(full_slots) - len(res.full.unused_slots)
@@ -463,12 +465,12 @@ class CacheEngineRadixShmem:
         return landed
 
     def remote_recycle(self, rank: int, slots: np.ndarray,
-                       component: radixshmem.ComponentType = COMPONENT_FULL) -> bool:
+                       component: radixshmem.ComponentType = COMPONENT_FULL, *, target: Any) -> bool:
         if slots is None or len(slots) == 0:
             return True
         try:
             st = self._client.remote_recycle(
-                int(rank), np.ascontiguousarray(slots, dtype=np.int32), component)
+                int(rank), np.ascontiguousarray(slots, dtype=np.int32), component, target)
         except Exception as e:  # noqa: BLE001
             flexkv_logger.error(f"radixshmem {self.medium}: recycle of {len(slots)} "
                                 f"{component} slots on rank {rank} raised {e!r}")

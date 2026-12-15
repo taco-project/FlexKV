@@ -25,6 +25,7 @@ FULL pool; SWA uses port + 1) / ``FLEXKV_NIXL_UCX_DEVICES`` /
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import glob
 import json
 import mmap
@@ -64,6 +65,14 @@ class PeerUnavailable(RuntimeError):
     """An expected miss (this endpoint still starting, the peer not serving yet
     or backing off after a drop): the prefetch misses, no stack trace needed."""
     quiet = True
+
+
+class _TransferFailed(RuntimeError):
+    """NIXL returned a terminal error and released the handle."""
+
+
+class UnconfirmedWrite(TimeoutError):
+    uncertain = quiet = True
 
 
 class PeerTimeout(TimeoutError):
@@ -181,9 +190,11 @@ class NixlSSDEndpoint:
                  chunk_blocks: int = 0,
                  num_chunks: int = 4,
                  num_servers: int = 2,
+                 write_guard=None,
                  posix_params: Optional[Dict[str, str]] = None):
         require_nixl()
         self.name = name
+        self._write_guard = write_guard
         self.port = int(port)
         self.block_bytes = int(block_bytes)
         self._cpu_ptr, self._cpu_bytes = int(cpu_ptr), int(cpu_bytes)
@@ -271,7 +282,7 @@ class NixlSSDEndpoint:
     def close(self) -> None:
         self._stop.set()
         for t in self._threads:
-            t.join(timeout=2)
+            t.join()
         for fd in list(self._fds.values()) + list(self._dfds.values()):
             try:
                 os.close(fd)
@@ -384,16 +395,15 @@ class NixlSSDEndpoint:
         self._request(peer, "R", src_blocks, dst_blocks, timeout_s, write_window_s)
 
     def write(self, peer: str, src_blocks: Sequence[int], dst_blocks: Sequence[int],
-              timeout_s: float, write_window_s: Optional[float] = None) -> None:
-        """Have ``peer`` store this node's CPU blocks ``src_blocks`` in its SSD
-        blocks ``dst_blocks`` (allocated there by the caller). Raises on error
-        or timeout; the destination blocks then hold undefined bytes and the
-        caller gives them back. Past the request's deadline the peer neither
-        reads the source blocks nor writes its SSD any more, as for `read`."""
-        self._request(peer, "W", src_blocks, dst_blocks, timeout_s, write_window_s)
+              timeout_s: float, write_window_s: Optional[float] = None, *,
+              index_id: str = "", pool: str = "", hashes: Sequence[int] = ()) -> None:
+        """UnconfirmedWrite means neither the source nor destination can be reused."""
+        fields = dict(index_id=index_id, pool=pool, hashes=[int(h) for h in hashes])
+        self._request(peer, "W", src_blocks, dst_blocks, timeout_s, write_window_s, fields)
 
     def _request(self, peer: str, op: str, src_blocks: Sequence[int], dst_blocks: Sequence[int],
-                 timeout_s: float, write_window_s: Optional[float]) -> None:
+                 timeout_s: float, write_window_s: Optional[float],
+                 fields: Optional[dict] = None) -> None:
         if len(src_blocks) != len(dst_blocks):
             raise ValueError("src and dst block lists differ in length")
         if len(src_blocks) == 0:
@@ -402,15 +412,18 @@ class NixlSSDEndpoint:
             write_window_s = timeout_s - min(5.0, timeout_s / 3)
         rid = uuid.uuid4().hex[:16]
         waiter = [threading.Event(), None]
-        with self._lock:
-            self._waiters[rid] = waiter
         body = {"id": rid, "op": op, "base": self._cpu_ptr, "block": self.block_bytes,
                 "ip": self.contact[0], "port": self.contact[1],
                 "expires": time.time() + write_window_s,
                 "src": [int(b) for b in src_blocks], "dst": [int(b) for b in dst_blocks]}
+        if fields:
+            body.update(fields)
+        payload = _REQ + json.dumps(body).encode()
+        with self._lock:
+            self._waiters[rid] = waiter
         try:
             try:
-                self.agent.send_notif(peer, _REQ + json.dumps(body).encode())
+                self.agent.send_notif(peer, payload)
             except Exception as e:  # noqa: BLE001
                 self.drop(peer, repr(e), broken=True)
                 raise
@@ -419,6 +432,10 @@ class NixlSSDEndpoint:
                 raise TimeoutError(
                     f"[peer-ssd-nixl] {peer} did not answer a {len(src_blocks)}-block "
                     f"{'read' if op == 'R' else 'write'} in {timeout_s:.0f}s")
+        except Exception as e:
+            if op == "W":
+                raise UnconfirmedWrite(str(e)) from e
+            raise
         finally:
             with self._lock:
                 self._waiters.pop(rid, None)
@@ -536,7 +553,7 @@ class NixlSSDEndpoint:
         state = self.agent.check_xfer_state(handle)
         if state == "ERR":
             self.agent.release_xfer_handle(handle)
-            raise RuntimeError("NIXL transfer failed")
+            raise _TransferFailed("NIXL transfer failed")
         if state == "DONE":
             self.agent.release_xfer_handle(handle)
             return True
@@ -590,15 +607,23 @@ class NixlSSDEndpoint:
 
 
     def _serve_write(self, sender: str, req: Dict[str, Any], staging: _Staging) -> None:
-        """The mirror of `_serve`: a UCX read of chunk k+1 from the writer's
-        CPU pool overlaps the SSD write of chunk k. Past the deadline nothing
-        new is posted: the writer may have reused its source blocks and given
-        the destination blocks back."""
-        if int(req["block"]) != self.block_bytes:
-            raise ValueError(f"block size {req['block']} != this node's {self.block_bytes}")
-        src, dst, base = req["src"], req["dst"], int(req["base"])
+        src, dst = req["src"], req["dst"]
+        if (int(req["block"]) != self.block_bytes or not src or len(src) != len(dst)
+                or any(type(b) is not int or b < 0 for b in src + dst)):
+            raise ValueError("Invalid peer write size")
+        if time.time() > float(req.get("expires", float("inf"))):
+            raise TimeoutError("write request expired before it was served")
+        files = [self.ssd_location(b) for b in dst]
+        if self._write_guard is None:
+            if req.get("index_id"):
+                raise ValueError("Endpoint cannot validate SSD allocations")
+            return self._write_chunks(sender, req, staging, files)
+        with self._write_guard(req):
+            self._write_chunks(sender, req, staging, files)
+
+    def _write_chunks(self, sender, req, staging, files_of) -> None:
+        src, base = req["src"], int(req["base"])
         expires = float(req.get("expires", float("inf")))
-        files_of = [self.ssd_location(b) for b in dst]  # range check before any I/O
         chunks = [(i, min(i + self.chunk_blocks, len(src))) for i in range(0, len(src), self.chunk_blocks)]
         free = deque(range(staging.count))
         nets: deque = deque()    # (chunk, buffer, handle)
@@ -606,39 +631,55 @@ class NixlSSDEndpoint:
         nxt = done = 0
         bb, sb = self.block_bytes, self.slot_bytes
 
-        def _expire() -> None:
-            for _, _, h in list(nets) + list(disks):
-                while not self._done(h):
-                    time.sleep(_IDLE_SLEEP_S)
-            raise TimeoutError("write request expired before it was served")
+        def finished(pending):
+            try:
+                return self._done(pending[0][2])
+            except _TransferFailed:
+                pending.popleft()
+                raise
 
-        while done < len(chunks):
-            while free and nxt < len(chunks):
-                if time.time() > expires:
-                    _expire()
-                buf = free.popleft()
-                lo, hi = chunks[nxt]
-                local = [(staging.ptr(buf) + j * sb, bb, 0) for j in range(hi - lo)]
-                remote = [(base + int(b) * bb, bb, 0) for b in src[lo:hi]]
-                nets.append((nxt, buf, self._post("READ", local, remote, "DRAM", sender)))
-                nxt += 1
-            progressed = False
-            if nets and self._done(nets[0][2]):
-                c, buf, _ = nets.popleft()
-                if time.time() > expires:
-                    _expire()
-                lo, hi = chunks[c]
-                local = [(staging.ptr(buf) + j * sb, bb, 0) for j in range(hi - lo)]
-                files = [(off, bb, fd) for fd, off in files_of[lo:hi]]
-                disks.append((c, buf, self._post("WRITE", local, files, "FILE", self.name)))
-                progressed = True
-            if disks and self._done(disks[0][2]):
-                _, buf, _ = disks.popleft()
-                free.append(buf)
-                done += 1
-                progressed = True
-            if not progressed:
-                time.sleep(_IDLE_SLEEP_S)
+        try:
+            while done < len(chunks):
+                while free and nxt < len(chunks):
+                    if time.time() > expires:
+                        raise TimeoutError("peer write expired")
+                    buf = free.popleft()
+                    lo, hi = chunks[nxt]
+                    local = [(staging.ptr(buf) + j * sb, bb, 0) for j in range(hi - lo)]
+                    remote = [(base + int(b) * bb, bb, 0) for b in src[lo:hi]]
+                    nets.append((nxt, buf, self._post("READ", local, remote, "DRAM", sender)))
+                    nxt += 1
+                progressed = False
+                if nets and finished(nets):
+                    c, buf, _ = nets.popleft()
+                    if time.time() > expires:
+                        raise TimeoutError("peer write expired")
+                    lo, hi = chunks[c]
+                    local = [(staging.ptr(buf) + j * sb, bb, 0) for j in range(hi - lo)]
+                    files = [(off, bb, fd) for fd, off in files_of[lo:hi]]
+                    disks.append((c, buf, self._post("WRITE", local, files, "FILE", self.name)))
+                    progressed = True
+                if disks and finished(disks):
+                    _, buf, _ = disks.popleft()
+                    free.append(buf)
+                    done += 1
+                    progressed = True
+                if not progressed:
+                    time.sleep(_IDLE_SLEEP_S)
+        finally:
+            # Even on an error, finish every submitted operation before answering or reusing staging.
+            for pending in (nets, disks):
+                while pending:
+                    try:
+                        if finished(pending):
+                            pending.popleft()
+                        else:
+                            time.sleep(_IDLE_SLEEP_S)
+                    except _TransferFailed:
+                        continue
+                    except Exception as exc:
+                        flexkv_logger.error(f"[peer-ssd-nixl] cannot confirm transfer completion: {exc!r}")
+                        time.sleep(1)
 
 
 class NixlRemoteSSDReader:
@@ -689,6 +730,7 @@ class NixlRemoteSSDReader:
                 cpu_bytes=int(cpu.numel() * cpu.element_size()),
                 block_bytes=int(self._worker.block_stride_in_bytes),
                 ssd_files=self._worker.ssd_files,
+                write_guard=self._guard_write,
                 ucx_devices=os.getenv("FLEXKV_NIXL_UCX_DEVICES", ""),
                 posix_params={"use_uring": os.getenv("FLEXKV_NIXL_POSIX_URING", "true")},
             )
@@ -696,7 +738,7 @@ class NixlRemoteSSDReader:
             path = os.path.join(self._dir, f"{self.node}.nixl-{self._pool}"
                                 f"{f'.{rank}' if rank else ''}.json")
             with open(f"{path}.tmp", "w") as f:
-                json.dump({"agent": self.endpoint.name, "ip": _default_ip(), "port": port}, f)
+                json.dump({"agent": self.endpoint.name, "ip": _default_ip(), "port": port, "write_version": 2}, f)
             os.replace(f"{path}.tmp", path)
             flexkv_logger.info(f"[peer-ssd-nixl] {self.endpoint.name} serving after "
                                f"{time.monotonic() - t0:.1f}s; contact {path}")
@@ -706,7 +748,66 @@ class NixlRemoteSSDReader:
         finally:
             self._ready.set()
 
-    def _peer(self, rank: int) -> Tuple[str, str, int]:
+    def close(self) -> None:
+        self._ready.wait()
+        if self.endpoint is not None:
+            self.endpoint.close()
+        self._client.close()
+
+    @contextlib.contextmanager
+    def _guard_write(self, req):
+        from radixshmem import ComponentType
+        from radixshmem.persist import WriterLock
+
+        pages = self._worker.ssd_pages_per_slot
+        dst, hashes = req["dst"], req.get("hashes", [])
+        if (req.get("pool") != self._pool or not req.get("index_id")
+                or pages <= 0 or not dst or len(hashes) * pages != len(dst)
+                or any(type(h) is not int or not 0 < h < 2**64 for h in hashes)):
+            raise ValueError("Invalid SSD pool, allocation or prefix hashes")
+        slots = [b // pages for b in dst[::pages]]
+        if (len(set(slots)) != len(slots)
+                or any(b != slots[i // pages] * pages + i % pages for i, b in enumerate(dst))):
+            raise ValueError("Expected complete, distinct SSD slots")
+        storage = self._worker._ssd_storage
+        info = self._client.info
+        if info.index_id != req["index_id"]:
+            info = self._client.status()
+        name = info.index_name
+        kind = ComponentType.SWA if self._pool == "swa" else ComponentType.FULL
+        with contextlib.ExitStack() as stack:
+            if storage is not None:
+                marker = stack.enter_context(open(storage.marker, "rb"))
+                fcntl.flock(marker, fcntl.LOCK_SH)
+            fence = WriterLock(name if info.persist_enabled else name + ".peer")
+            try:
+                # reset() locks the region itself. The separate writer fence survives region replacement.
+                leaf = name.lstrip("/")
+                path = os.path.join(info.hugepage_path, leaf) if info.hugepage_path else ""
+                region = stack.enter_context(open(path if os.path.exists(path) else "/dev/shm/" + leaf, "rb"))
+                fcntl.flock(region, fcntl.LOCK_SH)
+                now = self._client.status()
+                if (now.mode != "ready" or now.data_plane or now.index_name != name
+                        or now.index_id != req["index_id"] or now.persist_enabled != info.persist_enabled):
+                    raise RuntimeError("Stale SSD allocation")
+                if now.persist_enabled and (storage is None or now.geometry["storage_id"] != storage.storage_id
+                                            or now.geometry["slot_meta_path"] != storage.meta_path):
+                    raise RuntimeError("Wrong SSD storage")
+                count = now.geometry["pools"][self._pool]["num_slots"]
+                if any(slot < 0 or slot >= count for slot in slots):
+                    raise ValueError("SSD slot outside the index pool")
+                meta = storage.check() if storage is not None else None
+                if meta is not None:
+                    for slot in slots:
+                        meta.invalidate(kind, slot)
+                yield
+                if meta is not None:
+                    for slot, h in zip(slots, hashes):
+                        meta.publish(kind, slot, h)
+            finally:
+                del fence
+
+    def _peer(self, rank: int, writing: bool = False) -> Tuple[str, str, int]:
         if rank not in self._node_names:
             for rec in self._client.nodes():
                 if int(rec.get("rank", -1)) >= 0:
@@ -724,6 +825,8 @@ class NixlRemoteSSDReader:
                     c = json.load(f)
             except (FileNotFoundError, ValueError):
                 continue
+            if writing and c.get("write_version") != 2:
+                continue
             contacts.append((c["agent"], c["ip"], int(c["port"])))
         if not contacts:
             raise PeerUnavailable(f"[peer-ssd-nixl] {node} does not serve its SSD yet")
@@ -739,13 +842,16 @@ class NixlRemoteSSDReader:
         with _peer_errors_expected(agent):
             self.endpoint.read(agent, src_ssd_blocks.tolist(), dst_cpu_blocks.tolist(), self._timeout)
 
-    def write(self, peer_rank: int, pool_id: PoolId, src_cpu_blocks: torch.Tensor,
-              dst_ssd_blocks: torch.Tensor) -> None:
-        agent, ip, port = self._ready_peer(int(peer_rank))
+    def write_bound(self, peer_rank: int, pool_id: PoolId, src_cpu_blocks: torch.Tensor,
+                    dst_ssd_blocks: torch.Tensor, index_id: str, hashes: Sequence[int]) -> None:
+        if not index_id or hashes is None or pool_id is not self._worker.pool_id:
+            raise ValueError("Missing SSD allocation identity or wrong pool")
+        agent, _, _ = self._ready_peer(int(peer_rank), writing=True)
         with _peer_errors_expected(agent):
-            self.endpoint.write(agent, src_cpu_blocks.tolist(), dst_ssd_blocks.tolist(), self._timeout)
+            self.endpoint.write(agent, src_cpu_blocks.tolist(), dst_ssd_blocks.tolist(), self._timeout,
+                                index_id=index_id, pool=self._pool, hashes=hashes)
 
-    def _ready_peer(self, peer_rank: int) -> Tuple[str, str, int]:
+    def _ready_peer(self, peer_rank: int, writing: bool = False) -> Tuple[str, str, int]:
         if not self._ready.is_set():
             # Fail at once: a request waiting here would only delay its miss.
             now = time.monotonic()
@@ -757,7 +863,7 @@ class NixlRemoteSSDReader:
             raise PeerUnavailable("[peer-ssd-nixl] this node's NIXL endpoint is still starting")
         if self._error is not None:
             raise RuntimeError(f"[peer-ssd-nixl] endpoint unavailable: {self._error!r}")
-        agent, ip, port = self._peer(peer_rank)
+        agent, ip, port = self._peer(peer_rank, writing)
         self.endpoint.connect(agent, ip, port, self._timeout)
         return agent, ip, port
 

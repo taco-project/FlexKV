@@ -207,7 +207,16 @@ class PeerSSDReadWorker(CPUSSDDiskTransferWorker):
         super().__init__(*args, **kwargs)
         self.pool_id = pool_id
         self.ssd_server_name = ssd_server_name
+        self.ssd_pages_per_slot = int(kwargs["cache_config"].swa.pages_per_slot) if pool_id is PoolId.SWA else 1
         self._reader = _load_reader(self, pool_id)
+
+    def shutdown(self):
+        try:
+            close = getattr(self._reader, "close", None)
+            if close is not None:
+                close()
+        finally:
+            super().shutdown()
 
     def read_local_layout(self, src_ssd_blocks: torch.Tensor, dst_cpu_blocks: torch.Tensor,
                           layer_id: int, layer_end: int) -> None:
@@ -223,9 +232,7 @@ class PeerSSDReadWorker(CPUSSDDiskTransferWorker):
                             layer_id=0, layer_granularity=-1)
 
     def _launch_write(self, transfer_op: WorkerTransferOp) -> WorkerTransferResult:
-        """H2PEERSSD: ``src_block_node_ids`` names the peer. A failure is
-        reported per block, not raised: the PUT has its CPU copy, and the plan
-        gives the peer's slots back."""
+        """Return per-page results or None when the write may still be running."""
         src, dst = self.get_transfer_block_ids(transfer_op)
         ranks = transfer_op.src_block_node_ids
         n = len(src)
@@ -236,15 +243,21 @@ class PeerSSDReadWorker(CPUSSDDiskTransferWorker):
             peers = torch.unique(torch.as_tensor(ranks, dtype=torch.int64)).tolist()
             if len(peers) != 1:
                 raise RuntimeError(f"H2PEERSSD op spans ranks {peers}")
-            write = getattr(self._reader, "write", None)
-            if write is None:
-                raise RuntimeError(f"{type(self._reader).__name__} cannot write a peer's SSD")
-            write(int(peers[0]), self.pool_id, src, dst)
+            write_bound = getattr(self._reader, "write_bound", None)
+            if write_bound is not None:
+                write_bound(int(peers[0]), self.pool_id, src, dst,
+                            transfer_op.ssd_index_id, transfer_op.ssd_block_hashes)
+            elif self._ssd_storage is None:
+                self._reader.write(int(peers[0]), self.pool_id, src, dst)
+            else:
+                raise RuntimeError("Persistent SSD writes require a target-side writer")
         except Exception as e:  # noqa: BLE001
             # A timeout or a peer backing off is the expected way a write fails.
             flexkv_logger.warning(
                 f"[peer-ssd] H2PEERSSD of {n} blocks failed: {e!r}",
                 exc_info=not (getattr(e, "quiet", False) or isinstance(e, TimeoutError)))
+            if getattr(e, "uncertain", False):
+                return WorkerTransferResult(transfer_op.transfer_op_id)
             return WorkerTransferResult(transfer_op.transfer_op_id, (False,) * n)
         self._log_transfer_performance(
             transfer_op, int(self.block_stride_in_bytes) * transfer_op.valid_block_num,

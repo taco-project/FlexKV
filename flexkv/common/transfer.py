@@ -249,6 +249,7 @@ class TransferOp:
     io_skipped: bool = False
     span_gate: Tuple[Tuple[int, int], ...] = ()
     ssd_index_id: Optional[str] = None  # Includes the reset generation.
+    ssd_block_hashes: Optional[np.ndarray] = None  # One per logical slot, including multi-page SWA.
     # Filled by the scheduler as partial-capable worker completions arrive.
     block_results: Optional[Tuple[bool, ...]] = field(default=None, init=False)
 
