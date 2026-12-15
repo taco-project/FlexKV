@@ -1112,6 +1112,12 @@ class TransferEngine:
                                 else:
                                     op_id = payload
                                 self._op_worker.pop(op_id, None)
+                                if op_succeeded and block_results is not None:
+                                    # Persistent local SSD writes must complete in full.
+                                    parent_id = self._child_to_parent_op_id.get(op_id, op_id)
+                                    op = self.op_id_to_op[parent_id]
+                                    if op.transfer_type == TransferType.H2DISK and op.ssd_index_id is not None:
+                                        op_succeeded = len(block_results) == op.valid_block_num and all(block_results)
                                 if not op_succeeded:
                                     # Keep trace state consistent even on failure.
                                     trace.dec_inflight()

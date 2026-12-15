@@ -389,8 +389,9 @@ class _AttachedSegments:
         self._inodes: Dict[str, int] = {}
         for client in clients:
             info = getattr(client, "info", None)
+            directory = getattr(info, "hugepage_path", "") or shm_dir
             for name in (getattr(info, "index_name", ""), getattr(info, "data_name", "")):
-                path = os.path.join(shm_dir, str(name).lstrip("/")) if name else ""
+                path = os.path.join(directory, str(name).lstrip("/")) if name else ""
                 if path and os.path.exists(path):
                     self._inodes[path] = os.stat(path).st_ino
         self._next = 0.0
@@ -446,35 +447,26 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
         self._uncertain_peer_sources: List[_CpuSourceHold] = []
         self._ssd_dedup_logged = time.monotonic()
         self._ssd_dedup_rng = np.random.default_rng()
-        self._ssd_recovery = self._slot_meta = self._ssd_lease = None
+        self._slot_meta = self._ssd_index_id = None
         super().__init__(cache_config, model_config, redis_meta, event_collector)
         ssd = getattr(self, "ssd_cache_engine", None)
-        if self._slot_meta is not None:
-            from flexkv.server.ssd_recovery import SSDRecovery
-            self._ssd_recovery = SSDRecovery(self)
-            ssd = None  # SSDRecovery owns the SSD restart check.
         self._segments = _AttachedSegments(
             [getattr(e, "client", None) for e in (self.cpu_cache_engine, ssd)])
 
     @_synchronized_cache_tree
     def reset(self) -> None:
-        recovery = self._ssd_recovery
-        if recovery and (recovery.paused or recovery.active):
-            raise RuntimeError("SSD reset needs a ready index and drained transfers")
+        # KVTaskManager drains transfers before resetting the shared pools.
         super().reset()
-        if recovery:
+        if self._slot_meta is not None:
             client = self.ssd_cache_engine.client
-            recovery.paused = True
-            if not client.index_changed():
-                recovery.index_id = client.info.index_id
-                recovery.paused = False
+            if client.index_changed():
+                raise RuntimeError("SSD index changed during reset, restart FlexKV")
+            self._ssd_index_id = client.info.index_id
 
     def close_ssd(self):
-        if self._ssd_recovery is not None:
-            self._ssd_recovery.stop()
+        if self._slot_meta is not None:
             self.ssd_cache_engine.close()
-            self._slot_meta = None
-            self._ssd_lease.close()
+            self._slot_meta = self._ssd_index_id = None
 
     def _build_cpu_cache_engine(self,
                                 cache_config: CacheConfig,
@@ -502,17 +494,8 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
                                 event_collector: Optional[KVEventCollector]):
         """Validate persistent SSD files before Configure can restore the index."""
         from flexkv.server.shm_radix_bootstrap import prepare_ssd_persistence
-        if self._ssd_recovery is None:
-            self._slot_meta, self._ssd_lease = prepare_ssd_persistence(self.model_config, cache_config)
-        else:
-            self._slot_meta = cache_config._ssd_storage.check()
-        try:
-            client = attach_ssd_index_client(cache_config, label="RadixShmemCacheEngine-SSD",
-                                             timeout_s=5 if self._ssd_recovery else None)
-        except BaseException:
-            if self._ssd_lease and self._ssd_recovery is None:
-                self._ssd_lease.close()
-            raise
+        self._slot_meta = prepare_ssd_persistence(self.model_config, cache_config)
+        client = attach_ssd_index_client(cache_config, label="RadixShmemCacheEngine-SSD")
         engine = CacheEngineRadixShmem(
             client.name,
             tokens_per_block=cache_config.tokens_per_block,
@@ -524,12 +507,10 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
         )
         if self._slot_meta is not None:
             try:
-                engine._ssd_guard = cache_config._ssd_storage.bind_index(
-                    client, timeout=5 if self._ssd_recovery else 30)
+                engine._ssd_guard = cache_config._ssd_storage.bind_index(client, timeout=30)
+                self._ssd_index_id = client.info.index_id
             except BaseException:
                 engine.close()
-                if self._ssd_recovery is None:
-                    self._ssd_lease.close()
                 raise
         flexkv_logger.info(
             f"radixshmem SSD tier: index {engine.shm_name}, {engine.num_total_blocks} blocks, "
@@ -628,7 +609,7 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
             swa_aware: bool = False,
             block_hashes: Optional[np.ndarray] = None) \
                 -> Tuple[TransferOpGraph, np.ndarray, Callable, Dict, int]:
-        if self._segments.replaced() or (self._ssd_recovery and self._ssd_recovery.paused):
+        if self._segments.replaced():
             return self._empty_result(token_mask)
         req = self._prepare_request(token_ids, token_mask, slot_mapping, namespace,
                                    block_hashes=block_hashes)
@@ -657,8 +638,6 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
             return_mask[req.block_start_idx * tpb:
                         (req.block_start_idx + plan.num_gpu_blocks_to_transfer) * tpb] = True
 
-        if self._ssd_recovery is not None:
-            self._ssd_recovery.track(plan)
         handle = RadixPlanHandle(
             complete=partial(self._run_actions, plan.on_complete, "completion"),
             abort=partial(self._run_actions, plan.on_abort, "abort"),
@@ -682,7 +661,7 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
             namespace: Optional[List[str]] = None,
             block_hashes: Optional[np.ndarray] = None) \
                 -> Tuple[TransferOpGraph, np.ndarray, Callable, Dict, int]:
-        if self._segments.replaced() or (self._ssd_recovery and self._ssd_recovery.paused):
+        if self._segments.replaced():
             return self._empty_result(token_mask)
         req = self._prepare_request(token_ids, token_mask, slot_mapping, namespace,
                                    block_hashes=block_hashes)
@@ -701,8 +680,6 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
 
         tpb = self.tokens_per_block
         return_mask = np.zeros_like(token_mask, dtype=np.bool_)
-        if self._ssd_recovery is not None:
-            self._ssd_recovery.track(plan)
         mask_lo = (req.block_start_idx + plan.skipped_gpu_blocks) * tpb
         return_mask[mask_lo:mask_lo + plan.num_gpu_blocks_to_transfer * tpb] = True
 
@@ -837,6 +814,7 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
                 src_block_ids=match.local_slots[local_lo:local_hi],
                 dst_block_ids=full_slots[:local_blocks],
                 dp_client_id=dp_client_id,
+                ssd_index_id=self._ssd_index_id,
             )
         if remote_blocks > 0:
             op = TransferOp(
@@ -861,6 +839,7 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
                 dst_block_ids=self.swa_op_constructor.host_pages(swa_slots),
                 dp_client_id=dp_client_id,
                 pool_id=PoolId.SWA,
+                ssd_index_id=None if remote_swa else self._ssd_index_id,
                 src_block_node_ids=(np.full(len(src_pages), match.swa_rank, dtype=np.int64)
                                     if remote_swa else None),
             )
@@ -1251,6 +1230,8 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
                 assert swa_ops.d2h_id is not None
                 swa_d2h_id = swa_ops.d2h_id
                 swa_h2disk_id = swa_ops.h2disk_id
+                if swa_h2disk_id is not None:
+                    transfer_graph._op_map[swa_h2disk_id].ssd_index_id = self._ssd_index_id
                 finished_ops_ids.append(swa_d2h_id)
                 if ssd_peer >= 0 and ssd_swa_new is not None:
                     src_pages = self.swa_op_constructor.host_pages(swa_new)
@@ -1300,6 +1281,7 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
                         src_block_ids=src,
                         dst_block_ids=ssd_new,
                         dp_client_id=dp_client_id,
+                        ssd_index_id=self._ssd_index_id,
                     )
                 for op in h2disk_ops:
                     transfer_graph.add_dependency(op.op_id, op_d2h.op_id)
@@ -1320,81 +1302,62 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
                           parts: List[Tuple[Optional[np.ndarray], Any, str]],
                           writers: List[Optional[int]],
                           hold: Optional[_CpuSourceHold] = None) -> None:
-                """Publish FULL first because SWA insertion requires the FULL path."""
+                """Publish a tier after its writers succeed, FULL before SWA."""
+                active = [(slots, component, label) for slots, component, label in parts
+                          if slots is not None]
                 staged = [StagedRadixInsert(engine=engine, sequence_meta=sequence_meta,
                                             slots=slots, path_end=block_mask_end,
                                             label=label, component=component,
                                             unused_out=(None if hold is None else
                                                         hold.unused[component]))
-                          for slots, component, label in parts if slots is not None]
+                          for slots, component, label in active]
+                pending = {w for w in writers if w is not None}
+                settled = False
+                meta = self._slot_meta if engine is ssd_engine else None
+                if meta is not None:
+                    # Invalidate the old hashes before dispatching any layer or page.
+                    for slots, component, _ in active:
+                        for slot in slots:
+                            meta.invalidate(component, int(slot))
+
+                def _abort() -> None:
+                    nonlocal settled
+                    settled = True
+                    for ins in staged:
+                        ins.abort()
 
                 def _publish() -> None:
+                    nonlocal settled
+                    if settled:
+                        return
+                    settled = True
+                    if meta is not None:
+                        # Graph completion alone cannot confirm a missing SSD write.
+                        if pending or self._segments.replaced():
+                            _abort()
+                            return
+                        try:
+                            hashes = engine._hashes(sequence_meta, block_mask_end)
+                            for slots, component, _ in active:
+                                for slot, h in zip(slots, hashes[-len(slots):]):
+                                    meta.publish(component, int(slot), int(h))
+                        except Exception:
+                            _abort()
+                            raise
                     for ins in staged:
                         ins.publish()
                     if hold is not None:
                         hold.pin()
-                pending = {w for w in writers if w is not None}
-                if self._slot_meta is not None and engine is ssd_engine:
-                    meta = self._slot_meta
-                    # Invalidate before dispatch and publish only after all layers and pages succeed.
-                    for slots, component, _ in parts:
-                        if slots is not None:
-                            for slot in slots:
-                                meta.invalidate(component, int(slot))
-                    failed = settled = False
 
-                    def _abort() -> None:
-                        nonlocal settled
-                        settled = True
-                        for ins in staged:
-                            ins.abort()
-
-                    def _settle() -> None:
-                        nonlocal settled
-                        if settled:
-                            return
-                        if pending or failed or self._ssd_recovery.draining:
-                            _abort()
-                            return
-                        settled = True
-                        try:
-                            hashes = engine._hashes(sequence_meta, block_mask_end)
-                            for slots, component, _ in parts:
-                                if slots is not None:
-                                    for slot, h in zip(slots, hashes[-len(slots):]):
-                                        meta.publish(component, int(slot), int(h))
-                        except Exception:
-                            _abort()
-                            raise
+                def _on_write(op_id: int) -> None:
+                    pending.discard(op_id)
+                    if not pending:
                         _publish()
 
-                    def _ack(op_id, result) -> None:
-                        nonlocal failed
-                        if op_id not in pending:
-                            return
-                        if result is None or result.failed:
-                            failed = True
-                        elif result.block_results is not None:
-                            expected = transfer_graph._op_map[op_id].valid_block_num
-                            if len(result.block_results) != expected or not all(result.block_results):
-                                failed = True
-                        pending.remove(op_id)
-                        if not pending:
-                            _settle()
-
-                    for op_id in pending:
-                        op_callbacks[op_id] = CompletionAwareCallback(partial(_ack, op_id))
-                    on_complete.append(_settle)
-                    on_abort.append(_abort)
-                    return
-                for op_id in list(pending):
-                    def _on_write(op_id: int = op_id) -> None:
-                        pending.discard(op_id)
-                        if not pending:
-                            _publish()
-                    op_callbacks[op_id] = _on_write
+                for op_id in pending:
+                    op_callbacks[op_id] = partial(_on_write, op_id)
                 on_complete.append(_publish)
-                on_abort.extend(ins.abort for ins in staged)
+                on_abort.append(_abort)
 
             # CPU readable at its D2H(s); the SSD at its H2DISK(s).
             _arm_tier(cpu_engine,

@@ -1,11 +1,14 @@
+import fcntl
+import json
 import signal
 import subprocess
 import sys
 import time
 import uuid
 from contextlib import ExitStack, closing, contextmanager
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -16,11 +19,13 @@ rsm = pytest.importorskip("radixshmem")
 c_ext = pytest.importorskip("flexkv.c_ext")
 from flexkv.cache.radix_shmem_planner import RadixShmemCacheEngine
 from flexkv.common.block import SequenceMeta
-from flexkv.common.config import CacheConfig, GLOBAL_CONFIG_FROM_ENV as env, ModelConfig, SWAPoolConfig
+from flexkv.common.config import (CacheConfig, GLOBAL_CONFIG_FROM_ENV as env, LayerGroupSpec,
+                                  ModelConfig, SWAPoolConfig)
 from flexkv.common.pool import PoolId
 from flexkv.common.storage import KVCacheLayoutType
-from flexkv.common.transfer import CompletedOp, DeviceType, TransferType as T
+from flexkv.common.transfer import DeviceType, TransferType as T
 from flexkv.server import shm_radix_bootstrap as boot
+from flexkv.server.ssd_persistence import prepare
 from flexkv.storage.storage_engine import StorageEngine
 from flexkv.transfer.worker_op import WorkerTransferOp
 from flexkv.transfer.workers.cpu_ssd import CPUSSDDiskTransferWorker as Worker
@@ -87,11 +92,13 @@ def request(base=0):
 
 def test_staged_abort(cfg, tmp_path):
     with server(cfg), planner(cfg, tmp_path) as engine:
+        free = engine.ssd_cache_engine.num_free_blocks
         graph, _, handle, callbacks, _ = engine.put(1, *request(), 0)
         assert engine._slot_meta is not None
-        assert any(op.ssd_index_id for op in graph._op_map.values())
+        writes = [op for op in graph._op_map.values() if op.transfer_type == T.H2DISK]
+        assert writes and all(op.ssd_index_id == engine.ssd_cache_engine.client.info.index_id for op in writes)
         handle.abort()
-        assert engine._ssd_recovery.active == 0
+        assert engine.ssd_cache_engine.num_free_blocks == free
         assert engine.ssd_cache_engine.client.total_blocks() == 0
 
 
@@ -142,7 +149,7 @@ def put(engine, disk, base):
     assert len(writes) >= 2
     for op in reversed(writes):
         transfer(disk[op.pool_id], op)
-        callbacks[op.op_id](CompletedOp(graph.graph_id, op.op_id))
+        callbacks[op.op_id]()
     handle()
     assert engine.ssd_cache_engine.client.total_blocks() > 0
     return original
@@ -173,9 +180,12 @@ def test_native_roundtrip(cfg, tmp_path):
           workers(engine) as disk):
         assert [call.args[2] for call in ioctx.call_args_list] == [64, 64]
         read(engine, disk, 0, put(engine, disk, 0))
-        prior = engine._ssd_recovery.index_id
+        graph, _, handle, _, _ = engine.put(2, *request(200), 0)
+        queued = next(op for op in graph._op_map.values() if op.transfer_type == T.H2DISK)
+        handle.abort()
         engine.reset()
-        assert engine._ssd_recovery.index_id != prior
+        with pytest.raises(RuntimeError, match="Stale SSD allocation"):
+            transfer(disk[queued.pool_id], queued)
         with patch.object(env, "enable_layerwise_transfer", True):
             engine.cache_config.layer_granularity = 1
             payload = put(engine, disk, 100)
@@ -221,29 +231,25 @@ def checkpoint_ready(cfg):
     return result.checkpoint is not None and result.checkpoint.header.block_count == 12
 
 
-def test_server_restart(cfg, tmp_path):
+def test_server_restart_requires_new_planner(cfg, tmp_path):
     with ExitStack() as stack:
         with cli_server(cfg, tmp_path):
             engine = stack.enter_context(planner(cfg, tmp_path))
             disk = stack.enter_context(workers(engine))
             originals = seed(engine, disk)
             wait_for(lambda: checkpoint_ready(cfg))
-            old = engine.ssd_cache_engine
-            old_id = old.client.info.index_id
+            old_id = engine.ssd_cache_engine.client.info.index_id
             graph, _, handle, _, _ = engine.put(7, *request(200), 0)
             queued = next(op for op in graph._op_map.values() if op.transfer_type == T.H2DISK)
-        fresh = stack.enter_context(server(cfg))
-        wait_for(lambda: engine._ssd_recovery.draining)
-        assert old.client is not None and engine._ssd_recovery.active == 1
-        assert not engine.put(8, *request(300), 0)[1].any()
-        handle.abort()
-        wait_for(lambda: engine.ssd_cache_engine is not old)
-        assert old.client is None
-        assert fresh.describe().index_id.split(".")[0] != old_id.split(".")[0]
-        with pytest.raises(RuntimeError, match="Stale SSD allocation"):
-            transfer(disk[queued.pool_id], queued)
-        verify(engine, disk, originals)
-        read(engine, disk, 300, put(engine, disk, 300))
+        with server(cfg) as fresh:
+            with pytest.raises(RuntimeError, match="Stale SSD allocation"):
+                transfer(disk[queued.pool_id], queued)
+            handle.abort()
+            stack.close()  # Release the old index before configuring its replacement.
+            with planner(cfg, tmp_path) as engine, workers(engine) as disk:
+                assert fresh.describe().index_id.split(".")[0] != old_id.split(".")[0]
+                verify(engine, disk, originals)
+                read(engine, disk, 300, put(engine, disk, 300))
 
 
 def write_in_child(cfg, directory):
@@ -272,32 +278,42 @@ def test_client_restart(cfg, tmp_path, both):
             verify(engine, disk, originals)
 
 
-@pytest.mark.parametrize("result", ["partial", "short", "missing", "abort"])
-def test_incomplete_layer_writes(cfg, tmp_path, result):
-    with server(cfg), planner(cfg, tmp_path) as engine, patch.object(env, "enable_layerwise_transfer", True):
+@pytest.mark.parametrize("result", ["missing", "abort", "replaced", "meta_error", "success"])
+def test_layer_write_publication(cfg, tmp_path, result):
+    with (server(cfg), planner(cfg, tmp_path) as engine,
+          patch.object(env, "enable_layerwise_transfer", True),
+          patch.object(engine, "_slot_meta", wraps=engine._slot_meta) as meta):
         engine.cache_config.layer_granularity = 1
         graph, _, handle, callbacks, _ = engine.put(1, *request(), 0)
         writes = [op for op in graph._op_map.values() if op.transfer_type == T.H2DISK]
         assert len(writes) == 3  # two FULL layers, one multi-page SWA write
         slot = int(next(op for op in writes if op.pool_id == PoolId.FULL_KV).dst_block_ids[0])
         for op in writes[:-1]:
-            ack = CompletedOp(graph.graph_id, op.op_id)
-            callbacks[op.op_id](ack)
-            callbacks[op.op_id](ack)
-        assert engine._slot_meta.read(rsm.ComponentType.FULL, slot) == 0
+            callbacks[op.op_id]()
+            callbacks[op.op_id]()
+        meta.publish.assert_not_called()
         last = writes[-1].op_id
-        if result == "partial":
-            bitmap = (True,) * (writes[-1].valid_block_num - 1) + (False,)
-            callbacks[last](CompletedOp(graph.graph_id, last, block_results=bitmap))
-        elif result == "short":
-            callbacks[last](CompletedOp(graph.graph_id, last, block_results=(True,)))
+        if result == "replaced":
+            with patch.object(engine._segments, "replaced", return_value=cfg.name):
+                callbacks[last]()
+        elif result == "meta_error":
+            meta.publish.side_effect = OSError("slot metadata write failed")
+            callbacks[last]()
+        elif result == "success":
+            callbacks[last]()
         if result == "abort":
             handle.abort()
         else:
             handle()
-        callbacks[last](CompletedOp(graph.graph_id, last))
-        assert engine._slot_meta.read(rsm.ComponentType.FULL, slot) == 0
-        assert engine._ssd_recovery.active == engine.ssd_cache_engine.client.total_blocks() == 0
+        callbacks[last]()  # Late or duplicate completion cannot publish again.
+        if result == "success":
+            assert meta.publish.call_count == meta.invalidate.call_count
+            assert meta.read(rsm.ComponentType.FULL, slot) != 0
+            assert engine.ssd_cache_engine.client.total_blocks() > 0
+        else:
+            assert meta.publish.call_count == (1 if result == "meta_error" else 0)
+            assert meta.read(rsm.ComponentType.FULL, slot) == 0
+            assert engine.ssd_cache_engine.client.total_blocks() == 0
 
 
 def test_reused_swa_slots(cfg, tmp_path):
@@ -330,24 +346,24 @@ def test_disable_then_reenable(cfg, tmp_path):
         read(engine, disk, base, originals[base])
 
 
-def test_live_disable_waits_for_old_graph(cfg, tmp_path):
+def test_replaced_ssd_segment_disables_old_planner(cfg, tmp_path):
     with ExitStack() as stack:
         with cli_server(cfg, tmp_path):
             engine = stack.enter_context(planner(cfg, tmp_path))
-            old = engine.ssd_cache_engine
             handle = engine.put(9, *request(), 0)[2]
         fresh = stack.enter_context(server(replace(cfg, persist_dir="")))
-        wait_for(lambda: engine._ssd_recovery.draining)
         fresh.configure(boot.ssd_index_geometry(engine.cache_config))
         fresh.wait_ready(5)
+        wait_for(engine._segments.replaced)
+        handle.abort()
+        assert not engine.get(10, *request(), 0)[0].num_ops
+        assert not engine.put(11, *request(100), 0)[0].num_ops
         with closing(rsm.RadixClient(cfg.name)) as client:
             with pytest.raises(TimeoutError, match="not drained"):
                 engine.cache_config._ssd_storage.bind_index(client, timeout=0)
-        handle.abort()
-        wait_for(lambda: engine.ssd_cache_engine is not old)
-        assert not engine.ssd_cache_engine.client.info.persist_enabled
-        with workers(engine) as disk:
-            read(engine, disk, 0, put(engine, disk, 0))
+            engine.close_ssd()
+            with engine.cache_config._ssd_storage.bind_index(client, timeout=0):
+                pass
 
 
 def test_lost_ssd_file(cfg, tmp_path):
@@ -361,17 +377,30 @@ def test_lost_ssd_file(cfg, tmp_path):
         assert engine.ssd_cache_engine.client.total_blocks() == 0
 
 
-def test_worker_lease_blocks_storage_rebuild_after_restart(cfg, tmp_path):
-    with server(cfg), planner(cfg, tmp_path) as engine:
-        storage = engine.cache_config._ssd_storage
-        original = storage.identity()
-        lease = storage.worker_lease()
-    # A transfer worker can outlive both the planner and the old server.
-    with lease, server(cfg):
-        with pytest.raises(BlockingIOError), planner(cfg, tmp_path, head_size=64):
-            pass
-        assert storage.identity() == original
-        assert storage.check().storage_id == storage.storage_id
+def test_storage_rebuild_after_restart_with_old_worker(cfg, tmp_path):
+    with ExitStack() as stack:
+        with server(cfg), planner(cfg, tmp_path) as engine:
+            storage = engine.cache_config._ssd_storage
+            original = storage.identity()
+            disk = stack.enter_context(workers(engine))
+            graph, _, handle, _, _ = engine.put(1, *request(), 0)
+            queued = next(op for op in graph._op_map.values() if op.transfer_type == T.H2DISK)
+            handle.abort()
+        stack.enter_context(server(cfg))
+        # A worker holds the marker shared only while transferring data.
+        with open(storage.marker, "rb") as guard:
+            fcntl.flock(guard, fcntl.LOCK_SH)
+            with pytest.raises(BlockingIOError), planner(cfg, tmp_path, head_size=64):
+                pass
+            assert storage.identity() == original
+            assert storage.check().storage_id == storage.storage_id
+        # An idle worker no longer blocks rebuild, but cannot use its stale allocation.
+        fresh = stack.enter_context(planner(cfg, tmp_path, head_size=64))
+        assert fresh._slot_meta.storage_id != storage.storage_id
+        with pytest.raises(RuntimeError, match="Stale SSD allocation"):
+            transfer(disk[queued.pool_id], queued)
+        with pytest.raises(ValueError, match="SSD storage changed during attach"):
+            storage.bind_index(fresh.ssd_cache_engine.client, timeout=0)
 
 
 def test_missing_meta_still_requires_preparation_with_checkpoints_off(cfg, tmp_path):
@@ -381,6 +410,34 @@ def test_missing_meta_still_requires_preparation_with_checkpoints_off(cfg, tmp_p
     with server(replace(cfg, persist_dir="")), planner(cfg, tmp_path) as engine:
         assert engine._slot_meta.storage_id != storage.storage_id
         assert engine.ssd_cache_engine.client.total_blocks() == 0
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_prepare_reuses_marker_once_and_rechecks_on_attach(tmp_path, monkeypatch, legacy):
+    for tier in ("cpu_layout_type", "ssd_layout_type"):
+        monkeypatch.setattr(env, tier, KVCacheLayoutType.BLOCKFIRST)
+    model = ModelConfig(num_layers=2, dtype=torch.float16, layer_groups=[
+        LayerGroupSpec(1, 1, 8, [0]), LayerGroupSpec(1, 1, 4, [1], torch.uint8, compress_ratio=2)])
+    config = CacheConfig(enable_ssd=True, num_ssd_blocks=8, ssd_cache_dir=str(tmp_path))
+    path = tmp_path / "flexkv_rsm_ssd.json"
+    args = (model, config, SimpleNamespace(mode="waiting"), "test", str(path), 2, "xxh64-v1")
+    meta = prepare(*args)
+    marker = json.loads(path.read_text())
+    layout = marker["layout"][PoolId.FULL_KV.name]
+    assert "_kv_shape" not in layout[0]
+    if legacy:
+        layout[0] = asdict(config._ssd_storage.handles[PoolId.FULL_KV].kv_layout)
+        path.write_text(json.dumps(marker, default=str))
+
+    with patch("flexkv.server.ssd_persistence.open", wraps=open) as opened:
+        reused = prepare(*args)
+    assert reused.storage_id == meta.storage_id
+    assert sum(call.args[0] == str(path) for call in opened.call_args_list) == 1
+    # The same byte count can describe incompatible data. A fresh check must notice.
+    layout[0]["layer_groups"][0]["dtype"] = "torch.bfloat16"
+    path.write_text(json.dumps(marker, default=str))
+    with pytest.raises(ValueError, match="SSD storage changed"):
+        config._ssd_storage.check()
 
 
 def test_storage_layout(cfg, tmp_path):

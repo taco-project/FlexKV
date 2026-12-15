@@ -91,9 +91,10 @@ class CPUSSDDiskTransferWorker(TransferWorkerBase):
         self.ssd_files = ssd_files
         storage = getattr(cache_config, "_ssd_storage", None)
         self._ssd_storage = storage
-        if storage is not None and compressor and not isinstance(compressor, NullCompressionStrategy):
-            raise ValueError("SSD persistence requires durable compression metadata")
-        self._ssd_lease = storage.worker_lease() if storage is not None else None
+        if storage is not None:
+            if compressor and not isinstance(compressor, NullCompressionStrategy):
+                raise ValueError("SSD persistence requires durable compression metadata")
+            storage.check()
         self.num_blocks_per_file = num_blocks_per_file
         self.num_files = sum(len(file_list) for file_list in ssd_files.values())
 
@@ -384,11 +385,6 @@ class CPUSSDDiskTransferWorker(TransferWorkerBase):
             self._issue_ssd_transfer(
                 cpu_ids, ssd_ids, is_read, layer_id, layer_end, num_threads
             )
-
-    def shutdown(self):
-        super().shutdown()
-        if getattr(self, "_ssd_lease", None) is not None:
-            self._ssd_lease.close()
 
     def launch_transfer(self, transfer_op: WorkerTransferOp) -> bool:
         if self._ssd_storage is None and transfer_op.ssd_index_id is None:

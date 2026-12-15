@@ -116,8 +116,10 @@ only after every FULL layer and SWA page succeeds, before index insertion.
 Once provisioned, the files follow this protocol even while checkpointing is
 disabled. Re-enabling it restores only entries whose hashes still match.
 
-- During SSD server replacement, cache requests miss while FlexKV drains
-  old operations and reconnects. Coordinate CPU service restarts with clients.
+- Stop the node's FlexKV clients before restarting their CPU or SSD index
+  server, then start the clients again. FlexKV triggers SSD index recovery at
+  startup. If a running client detects a removed or replaced shared memory
+  segment, GETs miss and PUTs are skipped until that client restarts.
 - `storage_id` identifies the files and layout. `index_id` identifies a server
   instance and reset generation. Stop all users before replacing files or
   changing layouts. Never modify data in place or replace metadata separately.

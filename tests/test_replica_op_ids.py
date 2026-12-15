@@ -198,3 +198,30 @@ def test_completion_and_failure_cannot_cross_parent_replica_namespaces(
     assert len(engine._test_freed) == 2
     assert not engine.op_id_to_op
     assert not engine._child_id_to_child and not engine._child_to_parent_op_id
+
+
+@pytest.mark.parametrize("bitmap,success", [
+    (None, True), ((True, True), True), ((True, False), False), ((True,), False),
+])
+def test_persistent_ssd_only_reports_complete_writes(engine, bitmap, success):
+    graph = TransferOpGraph()
+    write = make_op(graph, TransferType.H2DISK, 2)
+    write.ssd_index_id = "ssd.1"
+
+    def submit(op):
+        result = op.op_id if bitmap is None else WorkerTransferResult(op.op_id, bitmap)
+        engine.finished_ops_queue.put((result, True, None))
+
+    engine._register_worker(PoolId.FULL_KV, TransferType.H2DISK, NS(submit_transfer=submit))
+    engine._running = True
+    engine._test_thread = threading.Thread(target=engine._scheduler_loop, daemon=True)
+    engine._test_thread.start()
+    engine.task_queue.put([graph])
+    first = engine.completed_queue.get(timeout=3)
+    if success:
+        assert first.op_id == write.op_id
+        assert engine.completed_queue.get(timeout=3).is_graph_completed()
+    else:
+        assert first.is_graph_failed()
+    assert engine._test_freed == [write.op_id]
+    assert engine.completed_queue.empty()

@@ -115,7 +115,7 @@ def prepare_ssd_persistence(model_config, cache_config):
     dirs = cache_config.ssd_cache_dir
     marker = os.path.abspath(ssd_marker_path(dirs)) if dirs else None
     if not getattr(info, "persist_enabled", False) and not (marker and has_persistent_storage(marker)):
-        return None, None
+        return None
     if not marker or info.data_plane or info.world_size > 1:
         raise ValueError("Persistent SSD storage needs a directory and a standalone index-only server")
     from flexkv.server.ssd_persistence import prepare
