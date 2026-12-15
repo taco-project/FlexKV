@@ -361,6 +361,28 @@ def test_lost_ssd_file(cfg, tmp_path):
         assert engine.ssd_cache_engine.client.total_blocks() == 0
 
 
+def test_worker_lease_blocks_storage_rebuild_after_restart(cfg, tmp_path):
+    with server(cfg), planner(cfg, tmp_path) as engine:
+        storage = engine.cache_config._ssd_storage
+        original = storage.identity()
+        lease = storage.worker_lease()
+    # A transfer worker can outlive both the planner and the old server.
+    with lease, server(cfg):
+        with pytest.raises(BlockingIOError), planner(cfg, tmp_path, head_size=64):
+            pass
+        assert storage.identity() == original
+        assert storage.check().storage_id == storage.storage_id
+
+
+def test_missing_meta_still_requires_preparation_with_checkpoints_off(cfg, tmp_path):
+    with server(cfg), planner(cfg, tmp_path) as engine:
+        storage = engine.cache_config._ssd_storage
+    Path(storage.meta_path).unlink()
+    with server(replace(cfg, persist_dir="")), planner(cfg, tmp_path) as engine:
+        assert engine._slot_meta.storage_id != storage.storage_id
+        assert engine.ssd_cache_engine.client.total_blocks() == 0
+
+
 def test_storage_layout(cfg, tmp_path):
     with server(cfg), planner(cfg, tmp_path) as engine, workers(engine) as disk:
         put(engine, disk, 0)

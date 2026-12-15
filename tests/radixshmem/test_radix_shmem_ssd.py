@@ -374,6 +374,17 @@ def test_ssd_index_is_kept_only_while_it_describes_the_shared_files(tmp_path):
             assert _hit(engine2.ssd_cache_engine, tok) == 0
 
 
+def test_legacy_claim_cannot_overwrite_a_new_persistent_marker(tmp_path):
+    with _engine() as (engine, _):
+        handle = _ssd_files(engine, tmp_path)
+        # Another client prepared persistent storage between allocation and claim.
+        marker = tmp_path / "flexkv_rsm_ssd.json"
+        marker.write_text('{"storage_id":"new"}')
+        with pytest.raises(RuntimeError, match="prepare_ssd_persistence"):
+            bootstrap.claim_ssd_files(engine.cache_config, {"full": handle})
+        assert marker.read_text() == '{"storage_id":"new"}'
+
+
 def test_shared_ssd_files_are_sized_from_the_configuration(tmp_path):
     from flexkv.common.storage import KVCacheLayout, KVCacheLayoutType
     from flexkv.storage.allocator import SSDAllocator

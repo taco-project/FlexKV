@@ -44,6 +44,12 @@ from flexkv.common.config import (GLOBAL_CONFIG_FROM_ENV, CacheConfig, LayerGrou
                                   ModelConfig, SWAPoolConfig)
 from flexkv.common.debug import flexkv_logger
 from flexkv.common.storage import KVCacheLayout, KVCacheLayoutType, StorageHandle
+from flexkv.storage.shared_ssd_files import (
+    SSD_FILE_PREFIX as SSD_FILE_PREFIX,
+    has_persistent_storage,
+    legacy_ssd_files_lock,
+    ssd_marker_path,
+)
 
 try:
     import radixshmem
@@ -56,8 +62,6 @@ _MAX_SLOT_ALIGN = 4096
 DEFAULT_SERVER_NAME = "/flexkv"
 READY_TIMEOUT_S = 600.0
 SSD_READY_TIMEOUT_S = float(os.getenv("FLEXKV_RADIXSHMEM_SSD_READY_TIMEOUT_S", "3600"))
-# Name of the SSD files every FlexKV of a node shares (the SWA pool adds "_swa").
-SSD_FILE_PREFIX = "flexkv_rsm_ssd"
 PREFETCH_TIMEOUT_MS = 5000
 PREFETCH_MAX_INFLIGHT = 128
 MAX_OUTSTANDING = 256
@@ -110,17 +114,8 @@ def prepare_ssd_persistence(model_config, cache_config):
     cache_config._ssd_storage = None
     dirs = cache_config.ssd_cache_dir
     marker = os.path.abspath(ssd_marker_path(dirs)) if dirs else None
-    if not getattr(info, "persist_enabled", False):
-        if not marker:
-            return None, None
-        if not os.path.exists(marker + ".meta"):
-            try:
-                with open(marker) as f:
-                    previous = json.load(f)
-                    if not isinstance(previous, dict) or not previous.get("storage_id"):
-                        return None, None
-            except (FileNotFoundError, ValueError):
-                return None, None
+    if not getattr(info, "persist_enabled", False) and not (marker and has_persistent_storage(marker)):
+        return None, None
     if not marker or info.data_plane or info.world_size > 1:
         raise ValueError("Persistent SSD storage needs a directory and a standalone index-only server")
     from flexkv.server.ssd_persistence import prepare
@@ -188,11 +183,6 @@ def attach_ssd_index_client(cache_config: CacheConfig,
     return client
 
 
-def ssd_marker_path(cache_dir) -> str:
-    first = cache_dir if isinstance(cache_dir, str) else cache_dir[0]
-    return os.path.join(first, f"{SSD_FILE_PREFIX}.json")
-
-
 def _ssd_files_entry(handle: StorageHandle) -> Dict[str, Any]:
     return {"files": {str(k): list(v) for k, v in handle.get_file_list().items()},
             "blocks_per_file": int(handle.num_blocks_per_file),
@@ -203,15 +193,13 @@ def _ssd_files_entry(handle: StorageHandle) -> Dict[str, Any]:
 def claim_ssd_files(cache_config: CacheConfig, handles: Dict[str, Optional[StorageHandle]],
                     label: str = "TransferManager-SSD") -> None:
     """Validate recovered storage by storage_id and legacy files by index_id and layout."""
-    from flexkv.storage.allocator import shared_ssd_files_lock
-
     storage = getattr(cache_config, "_ssd_storage", None)
     if storage is not None:
         storage.check()
         return
     layout = {kind: _ssd_files_entry(h) for kind, h in handles.items() if h is not None}
     path = ssd_marker_path(cache_config.ssd_cache_dir)
-    with shared_ssd_files_lock(path):
+    with legacy_ssd_files_lock(path):
         client = attach_ssd_index_client(cache_config, label=label)
         try:
             index_id = str(getattr(client.status(), "index_id", "") or "")

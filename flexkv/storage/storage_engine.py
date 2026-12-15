@@ -1,5 +1,4 @@
-from dataclasses import dataclass, replace
-from enum import Enum
+from dataclasses import replace
 from typing import Any, Dict, Optional, List, Tuple, Union
 
 import torch
@@ -17,6 +16,7 @@ from flexkv.common.memory_handle import TensorSharedHandle
 from flexkv.common.pool import PoolEndpoint, PoolId
 from flexkv.common.storage import AccessHandleType, StorageHandle, KVCacheLayout, KVCacheLayoutType
 from flexkv.common.transfer import DeviceType
+from flexkv.storage.shared_ssd_files import SSD_FILE_PREFIX, ssd_marker_path
 from flexkv.storage.allocator import (
     CPUAllocator,
     GPUAllocator,
@@ -76,6 +76,50 @@ def _pool_from_kwargs(kwargs: Dict[str, Any]) -> PoolId:
     return _resolve_pool(pool_id, is_swa)
 
 
+def _ssd_file_prefix(prefix: str, pool: PoolId) -> str:
+    # FULL keeps the original path. Each other pool needs its own files.
+    return prefix if pool is PoolId.FULL_KV else f"{prefix}_{pool.name.lower()}"
+
+
+def _ssd_layouts(model: ModelConfig, config: CacheConfig, layers: int,
+                 swa_groups: Optional[List[LayerGroupSpec]]) -> Dict[PoolId, Tuple[KVCacheLayout, torch.dtype]]:
+    """Use the same pool geometry for pre-Configure planning and transfer validation."""
+    layout_type = GLOBAL_CONFIG_FROM_ENV.ssd_layout_type
+    if not config.enable_cpu or layout_type != GLOBAL_CONFIG_FROM_ENV.cpu_layout_type:
+        raise ValueError("SSD requires a CPU tier with the same layout type")
+    opaque = is_multi_group(model.layer_groups, layers)
+    full = KVCacheLayout(
+        type=layout_type, num_layer=layers, num_block=config.num_ssd_blocks,
+        tokens_per_block=config.tokens_per_block, num_head=model.num_kv_heads_per_node,
+        head_size=model.head_size, kv_dim=model.kv_dim, num_kv_heads=model.num_kv_heads,
+        layer_groups=_resolve_layer_groups(model.layer_groups, model.dtype) if opaque else None,
+        tp_size=model.host_rank_copies,
+    )
+    layouts = {PoolId.FULL_KV: (full, torch.uint8 if opaque else model.dtype)}
+    swa = config.swa
+    if swa is not None and swa.enabled and swa.num_ssd_slots > 0:
+        layout = KVCacheLayout(
+            type=layout_type, num_layer=swa.num_swa_layers,
+            num_block=swa.num_ssd_slots * swa.pages_per_slot,
+            tokens_per_block=config.tokens_per_block, num_head=1,
+            head_size=swa.bytes_per_token_per_layer, kv_dim=1, num_kv_heads=1,
+            layer_groups=_resolve_layer_groups(swa_groups, torch.uint8),
+            tp_size=model.host_rank_copies,
+        )
+        layouts[PoolId.SWA] = (layout, torch.uint8)
+    return layouts
+
+
+def build_ssd_handles(model: ModelConfig, config: CacheConfig, layers: int) -> Dict[PoolId, StorageHandle]:
+    """Plan shared SSD files without allocating any storage or starting a StorageEngine."""
+    layouts = _ssd_layouts(model, config, layers, getattr(config.swa, "layer_groups", None))
+    return {
+        pool: SSDAllocator.plan(layout, dtype, config.ssd_cache_dir,
+                                _ssd_file_prefix(SSD_FILE_PREFIX, pool), GLOBAL_CONFIG_FROM_ENV.max_file_size_gb)
+        for pool, (layout, dtype) in layouts.items()
+    }
+
+
 class StorageEngine:
     def _cpu_allocator(self) -> type[CPUAllocator] | type[HugePageAllocator]:
         if self._cache_config.use_hugepage_cpu_buffer:
@@ -87,10 +131,8 @@ class StorageEngine:
                  cache_config: CacheConfig,
                  num_layers_per_pp_stage: int,
                  swa_layer_groups: Optional[List[LayerGroupSpec]] = None,
-                 radix_client: Any = None,
-                 plan_ssd: bool = False):
-        """Use radix_client for shared CPU pools or plan_ssd to compute layouts without allocation."""
-        self._plan_ssd = plan_ssd
+                 radix_client: Any = None):
+        """Use radix_client for shared CPU pools and reuse any prepared SSD handles."""
         self._radix_client = radix_client
         # One registry, keyed by the endpoint (pool + tier) plus device id.
         #
@@ -150,35 +192,28 @@ class StorageEngine:
             )
             if self._radix_client is not None:
                 self._attach_radix_pool(self._cpu_layout, buffer_dtype, is_swa=False)
-            elif not plan_ssd:
+            else:
                 self.allocate(
                     device_type=DeviceType.CPU,
                     layout=self._cpu_layout,
                     dtype=buffer_dtype,
                 )
 
-        if self._cache_config.enable_ssd:
-            if not GLOBAL_CONFIG_FROM_ENV.ssd_layout_type == self._cpu_layout.type:
-                raise ValueError(f"SSD layout type must be the same as CPU layout type: {self._cpu_layout.type}")
-            self._ssd_layout: Optional[KVCacheLayout] = KVCacheLayout(
-                type=GLOBAL_CONFIG_FROM_ENV.ssd_layout_type,
-                num_layer=num_layers_per_pp_stage,
-                num_block=self._cache_config.num_ssd_blocks,
-                tokens_per_block=self._cache_config.tokens_per_block,
-                num_head=self._model_config.num_kv_heads_per_node,
-                head_size=self._model_config.head_size,
-                kv_dim=self._model_config.kv_dim,
-                num_kv_heads=self._model_config.num_kv_heads,
-                layer_groups=host_layer_groups,
-                tp_size=self._model_config.host_rank_copies,
-            )
-            self.allocate(
-                device_type=DeviceType.SSD,
-                layout=self._ssd_layout,
-                dtype=buffer_dtype,
-                cache_dir=self._cache_config.ssd_cache_dir,
-                max_file_size_gb=GLOBAL_CONFIG_FROM_ENV.max_file_size_gb
-            )
+        self._swa_ssd_layout: Optional[KVCacheLayout] = None
+        if cache_config.enable_ssd:
+            layouts = _ssd_layouts(model_config, cache_config, num_layers_per_pp_stage, swa_layer_groups)
+            self._ssd_layout = layouts[PoolId.FULL_KV][0]
+            if PoolId.SWA in layouts:
+                self._swa_ssd_layout = layouts[PoolId.SWA][0]
+            for pool, (layout, dtype) in layouts.items():
+                self.allocate(
+                    device_type=DeviceType.SSD,
+                    layout=layout,
+                    dtype=dtype,
+                    pool_id=pool,
+                    cache_dir=cache_config.ssd_cache_dir,
+                    max_file_size_gb=GLOBAL_CONFIG_FROM_ENV.max_file_size_gb,
+                )
 
         if self._cache_config.enable_remote:
             if self._cache_config.use_mooncake_store_backend:
@@ -211,7 +246,6 @@ class StorageEngine:
 
         # SWA pool allocate
         self._swa_cpu_layout: Optional[KVCacheLayout] = None
-        self._swa_ssd_layout: Optional[KVCacheLayout] = None
         self._swa_remote_layout: Optional[KVCacheLayout] = None
         swa_cfg = getattr(self._cache_config, "swa", None)
         if swa_cfg is not None and swa_cfg.enabled:
@@ -232,7 +266,7 @@ class StorageEngine:
                 )
                 if self._radix_client is not None:
                     self._attach_radix_pool(self._swa_cpu_layout, torch.uint8, is_swa=True)
-                elif not plan_ssd:
+                else:
                     self.allocate(
                         device_type=DeviceType.CPU,
                         layout=self._swa_cpu_layout,
@@ -242,38 +276,6 @@ class StorageEngine:
                         pool_id=PoolId.SWA,
                         pin_memory=swa_cfg.pin_memory,
                     )
-
-
-            if self._cache_config.enable_ssd and swa_cfg.num_ssd_slots > 0:
-                if self._swa_cpu_layout is None:
-                    raise ValueError("SWA SSD tier requires the SWA CPU tier")
-                if not GLOBAL_CONFIG_FROM_ENV.ssd_layout_type == self._swa_cpu_layout.type:
-                    raise ValueError(
-                        f"SWA SSD layout type must match SWA CPU layout type: "
-                        f"{self._swa_cpu_layout.type}"
-                    )
-                self._swa_ssd_layout = KVCacheLayout(
-                    type=GLOBAL_CONFIG_FROM_ENV.ssd_layout_type,
-                    num_layer=swa_cfg.num_swa_layers,
-                    num_block=swa_cfg.num_ssd_slots * swa_cfg.pages_per_slot,
-                    tokens_per_block=swa_tokens_per_block,
-                    num_head=1,
-                    head_size=swa_cfg.bytes_per_token_per_layer,
-                    kv_dim=1,
-                    num_kv_heads=1,
-                    layer_groups=self._swa_layer_groups,
-                    tp_size=self._model_config.host_rank_copies,
-                )
-                self.allocate(
-                    device_type=DeviceType.SSD,
-                    layout=self._swa_ssd_layout,
-                    dtype=torch.uint8,
-                    device_id=0,
-                    raw_data=None,
-                    pool_id=PoolId.SWA,
-                    cache_dir=self._cache_config.ssd_cache_dir,
-                    max_file_size_gb=GLOBAL_CONFIG_FROM_ENV.max_file_size_gb,
-                )
 
             if self._cache_config.enable_remote and swa_cfg.num_remote_slots > 0:
                 if self._cache_config.use_mooncake_store_backend:
@@ -511,7 +513,7 @@ class StorageEngine:
             cache_dir = kwargs.get('cache_dir')
             max_file_size_gb = kwargs.get('max_file_size_gb', -1)
             prepared = getattr(self._cache_config, "_ssd_storage", None)
-            if prepared is not None and not self._plan_ssd:
+            if prepared is not None:
                 storage_handle = prepared.handles[pool_id]
                 if storage_handle.kv_layout != layout or storage_handle.dtype != dtype:
                     raise ValueError("Transfer layout differs from the configured SSD storage")
@@ -531,7 +533,6 @@ class StorageEngine:
                 if GLOBAL_CONFIG_FROM_ENV.enable_radixshmem and GLOBAL_CONFIG_FROM_ENV.radixshmem_ssd_server_name:
                     # Every FlexKV of the node maps the same files, which the SSD
                     # index outlives (see shm_radix_bootstrap.claim_ssd_files).
-                    from flexkv.server.shm_radix_bootstrap import SSD_FILE_PREFIX, ssd_marker_path
                     file_prefix = SSD_FILE_PREFIX
                     marker = ssd_marker_path(cache_dir)
                 else:
@@ -539,22 +540,13 @@ class StorageEngine:
                     hash_value = hashlib.md5(server_recv_port.encode()).hexdigest()
                     rand_suffix = f"{hash_value[:6]}"
                     file_prefix = f"flexkv_ssdcache_{rand_suffix}"
-                # Physically separate each non-default pool's SSD cache files
-                # from the main-KV ones: without this, both share the same
-                # prefix (server_recv_port is identical in-process) and
-                # overwrite each other on disk. FULL_KV keeps the bare prefix
-                # so existing cache files stay addressable; SWA still resolves
-                # to the "_swa" suffix it always had.
-                if pool_id is not PoolId.FULL_KV:
-                    file_prefix = f"{file_prefix}_{pool_id.name.lower()}"
                 storage_handle = SSDAllocator.allocate(
                     layout=layout,
                     dtype=dtype,
                     cache_dir=cache_dir,
-                    file_prefix=file_prefix,
+                    file_prefix=_ssd_file_prefix(file_prefix, pool_id),
                     max_file_size_gb=max_file_size_gb,
                     marker=marker,
-                    plan_only=self._plan_ssd,
                 )
         elif device_type == DeviceType.REMOTE:
             file_path = kwargs.get('file_path')

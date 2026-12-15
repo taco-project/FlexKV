@@ -10,9 +10,9 @@ import uuid
 from radixshmem.persist import SlotMetaWriter, create_slot_meta
 
 from flexkv.common.pool import PoolId
-from flexkv.common.transfer import DeviceType
-from flexkv.storage.allocator import SSDAllocator, shared_ssd_files_lock
-from flexkv.storage.storage_engine import StorageEngine
+from flexkv.storage.allocator import SSDAllocator
+from flexkv.storage.shared_ssd_files import shared_ssd_files_lock, ssd_files
+from flexkv.storage.storage_engine import build_ssd_handles
 
 
 @dataclasses.dataclass
@@ -29,11 +29,7 @@ class SSDStorage:
 
     def files(self):
         for handle in self.handles.values():
-            size = (handle.num_blocks_per_file * handle.kv_layout.get_elements_per_block()
-                    * handle.dtype.itemsize)
-            for paths in handle.get_file_list().values():
-                for path in paths:
-                    yield path, size
+            yield from ssd_files(handle)
 
     def identity(self):
         layout = {pool.name: [dataclasses.asdict(h.kv_layout), str(h.dtype), h.num_blocks_per_file]
@@ -98,11 +94,9 @@ class SSDStorage:
 
 def prepare(model, config, info, name, marker, layers, scheme):
     swa = config.swa
-    plan = StorageEngine(model, config, layers, getattr(swa, "layer_groups", None), plan_ssd=True)
-    handles = {p: plan.get_storage_handle(DeviceType.SSD, pool_id=p)
-               for p in (PoolId.FULL_KV, PoolId.SWA)
-               if plan.has_storage_handle(DeviceType.SSD, pool_id=p)}
+    handles = build_ssd_handles(model, config, layers)
     counts = (config.num_ssd_blocks, swa.num_ssd_slots if PoolId.SWA in handles else 0, 0)
+    SSDAllocator.ensure_directories(config.ssd_cache_dir)
     with shared_ssd_files_lock(marker):
         try:
             with open(marker) as f:
@@ -125,11 +119,12 @@ def prepare(model, config, info, name, marker, layers, scheme):
                 if info.mode != "waiting":
                     raise ValueError("Cannot change SSD storage under a configured index")
                 fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                SSDAllocator.check_capacity(*handles.values())
                 storage.storage_id = uuid.uuid4().hex
                 # Invalidate old slots before resizing any data file.
                 create_slot_meta(storage.meta_path, storage.storage_id, *counts)
-                for path, size in storage.files():
-                    SSDAllocator._create_file(path, size)
+                for handle in handles.values():
+                    SSDAllocator._materialize(handle)
                 tmp = f"{marker}.{os.getpid()}.tmp"
                 with open(tmp, "w") as f:
                     json.dump(storage.identity(), f)

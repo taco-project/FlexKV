@@ -3,10 +3,12 @@
 import pytest
 import torch
 
-from flexkv.common.config import CacheConfig, ModelConfig, SWAPoolConfig
+from flexkv.common.config import (GLOBAL_CONFIG_FROM_ENV, CacheConfig, LayerGroupSpec,
+                                  ModelConfig, SWAPoolConfig)
 from flexkv.common.pool import PoolId
+from flexkv.common.storage import KVCacheLayoutType
 from flexkv.common.transfer import DeviceType
-from flexkv.storage.storage_engine import StorageEngine, _resolve_pool
+from flexkv.storage.storage_engine import StorageEngine, _resolve_pool, build_ssd_handles
 
 pytestmark = pytest.mark.unit
 
@@ -50,6 +52,29 @@ def _swa_layout_by_device(allocations):
         for item in allocations
         if item["pool_id"] is PoolId.SWA
     }
+
+
+def test_shared_ssd_plan_handles_multiple_devices_and_swa_pages_without_io(monkeypatch, tmp_path):
+    for attr in ("cpu_layout_type", "ssd_layout_type"):
+        monkeypatch.setattr(GLOBAL_CONFIG_FROM_ENV, attr, KVCacheLayoutType.BLOCKFIRST)
+    monkeypatch.setattr(GLOBAL_CONFIG_FROM_ENV, "max_file_size_gb", -1)
+    model = _model_config()
+    model.layer_groups = [LayerGroupSpec(1, 1, 8, [0]), LayerGroupSpec(1, 1, 4, [1])]
+    dirs = [str(tmp_path / "ssd0"), str(tmp_path / "ssd1")]
+    config = CacheConfig(
+        enable_ssd=True, num_ssd_blocks=12, ssd_cache_dir=dirs,
+        swa=SWAPoolConfig(enabled=True, num_ssd_slots=4, pages_per_slot=2,
+                          num_swa_layers=1, bytes_per_token_per_layer=8),
+    )
+    handles = build_ssd_handles(model, config, 2)
+    full, swa = handles[PoolId.FULL_KV], handles[PoolId.SWA]
+    assert full.num_blocks_per_file == 6
+    assert swa.num_blocks_per_file == 4
+    assert full.get_file_list()[0] == [f"{dirs[0]}/flexkv_rsm_ssd_0_0.bin"]
+    assert swa.get_file_list()[1] == [f"{dirs[1]}/flexkv_rsm_ssd_swa_1_0.bin"]
+    assert full.kv_layout.layer_groups[0].dtype == model.dtype
+    assert model.layer_groups[0].dtype is None
+    assert not list(tmp_path.iterdir())
 
 
 def test_swa_storage_layout_uses_tier_specific_slot_counts(monkeypatch, tmp_path):

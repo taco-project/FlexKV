@@ -1,5 +1,4 @@
 import ctypes
-import fcntl
 import math
 import mmap
 import os
@@ -19,6 +18,7 @@ from flexkv.common.memory_handle import TensorSharedHandle
 from flexkv.common.storage import StorageHandle, AccessHandleType, KVCacheLayout, KVCacheLayoutType
 from flexkv.common.debug import flexkv_logger
 from flexkv.common import numa as flexkv_numa
+from flexkv.storage.shared_ssd_files import invalidate_changed_files, legacy_ssd_files_lock, ssd_files
 import contextlib
 
 
@@ -808,135 +808,94 @@ class HugePageAllocator(BaseStorageAllocator):
         )
 
 
-@contextlib.contextmanager
-def shared_ssd_files_lock(marker: Optional[str]):
-    """Serialize the FlexKVs of a node that create or claim the shared SSD files
-    whose marker is ``marker`` (no lock when None)."""
-    if marker is None:
-        yield
-        return
-    fd = os.open(f"{marker}.lock", os.O_RDWR | os.O_CREAT, 0o644)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        os.close(fd)
-
-
 class SSDAllocator(BaseStorageAllocator):
-    @classmethod
-    def allocate(cls,
-                 layout: KVCacheLayout,
-                 dtype: torch.dtype,
-                 **kwargs: Any) -> StorageHandle:
-        cache_dir = kwargs.get("cache_dir")
-        file_prefix = kwargs.get("file_prefix", "flexkv_ssd_cache")
-        cfg_max_file_size_gb = kwargs.get("max_file_size_gb", -1)
-        # Files every FlexKV of the node maps (radixshmem SSD tier): the path of
-        # the marker that says which SSD index describes them.
-        marker = kwargs.get("marker")
-        cfg_max_blocks_per_file = int(1e9)
-
-        if cache_dir is None:
+    @staticmethod
+    def ensure_directories(cache_dir: Union[str, List[str]]) -> List[str]:
+        if not cache_dir:
             raise ValueError("cache_dir is required for SSD allocator")
-        if isinstance(cache_dir, str):
-            cache_dir = [cache_dir]
-        for dir in cache_dir:
-            if not os.path.exists(dir):
-                os.makedirs(dir)
-            if not os.path.isdir(dir):
-                raise ValueError("cache_dir must be a directory")
+        dirs = [cache_dir] if isinstance(cache_dir, str) else cache_dir
+        for directory in dirs:
+            os.makedirs(directory, exist_ok=True)
+        return dirs
+
+    @classmethod
+    def allocate(cls, layout: KVCacheLayout, dtype: torch.dtype, *,
+                 cache_dir: Union[str, List[str]], file_prefix: str = "flexkv_ssd_cache",
+                 max_file_size_gb: float = -1, marker: Optional[str] = None) -> StorageHandle:
+        dirs = cls.ensure_directories(cache_dir)
+        with legacy_ssd_files_lock(marker):
+            # Private files may adapt to free space. All users of shared files
+            # must derive exactly the same layout, regardless of free space.
+            available = None
+            if marker is None:
+                available = cls.get_file_size_limit(dirs[0]) + cls._reusable_bytes(dirs[0], f"{file_prefix}_0_")
+            handle = cls.plan(layout, dtype, dirs, file_prefix, max_file_size_gb,
+                              available_bytes=available)
+            if marker is not None:
+                cls.check_capacity(handle)
+                invalidate_changed_files(marker, handle)
+            cls._materialize(handle)
+            return handle
+
+    @staticmethod
+    def plan(layout: KVCacheLayout, dtype: torch.dtype, cache_dir: Union[str, List[str]],
+             file_prefix: str, max_file_size_gb: float = -1, *,
+             available_bytes: Optional[int] = None) -> StorageHandle:
+        """Compute file paths and block placement without touching the filesystem."""
+        if not cache_dir:
+            raise ValueError("cache_dir is required for SSD allocator")
         if not isinstance(file_prefix, str):
             raise ValueError("file_prefix must be a string")
-
-        num_ssd_devices = len(cache_dir)
-        if layout.num_block % num_ssd_devices != 0:
+        dirs = [cache_dir] if isinstance(cache_dir, str) else cache_dir
+        if layout.num_block % len(dirs):
             raise ValueError(f"num_ssd_blocks ({layout.num_block}) must be a multiple of "
-                             f"num_ssd_devices ({num_ssd_devices})")
-
-        total_blocks_per_device = layout.num_block // num_ssd_devices
-        block_size = layout.get_elements_per_block() * dtype.itemsize
-
-        if cfg_max_file_size_gb != -1:
-            cfg_max_blocks_per_file = int(cfg_max_file_size_gb * 1024 * 1024 * 1024 // block_size)
-        else:
-            # when we don't set max_file_size_gb, we will create a file, size is exactly the required capacity
-            cfg_max_blocks_per_file = total_blocks_per_device
-
-        plan_only = kwargs.get("plan_only", False)
-        with shared_ssd_files_lock(marker):
-            if marker and not plan_only and os.path.exists(marker + ".meta"):
-                raise RuntimeError("Persistent SSD files must be prepared before Configure")
-            return cls._allocate_files(layout, dtype, cache_dir, file_prefix, block_size,
-                                       total_blocks_per_device, cfg_max_blocks_per_file, marker,
-                                       plan_only)
+                             f"num_ssd_devices ({len(dirs)})")
+        blocks_per_device = layout.num_block // len(dirs)
+        if blocks_per_device < 1:
+            raise ValueError("SSD storage requires at least one block per device")
+        block_bytes = layout.get_elements_per_block() * dtype.itemsize
+        blocks_per_file = blocks_per_device
+        if max_file_size_gb != -1:
+            blocks_per_file = min(blocks_per_file, int(max_file_size_gb * 1024**3 // block_bytes))
+        if available_bytes is not None:
+            blocks_per_file = min(blocks_per_file, available_bytes // block_bytes)
+        if blocks_per_file < 1:
+            raise RuntimeError(f"SSD file size limit cannot hold one {block_bytes}-byte block")
+        files_per_device = (blocks_per_device + blocks_per_file - 1) // blocks_per_file
+        files = {i: [os.path.join(directory, f"{file_prefix}_{i}_{j}.bin")
+                     for j in range(files_per_device)]
+                 for i, directory in enumerate(dirs)}
+        return StorageHandle(handle_type=AccessHandleType.FILE, data=files, kv_layout=layout,
+                             dtype=dtype, num_blocks_per_file=blocks_per_file)
 
     @classmethod
-    def _allocate_files(cls, layout: KVCacheLayout, dtype: torch.dtype, cache_dir: List[str],
-                        file_prefix: str, block_size: int, total_blocks_per_device: int,
-                        cfg_max_blocks_per_file: int, marker: Optional[str],
-                        plan_only: bool = False) -> StorageHandle:
-        num_ssd_devices = len(cache_dir)
-        # Files from a previous run are reused, so the space they hold counts as free.
-        free_bytes = cls.get_file_size_limit(cache_dir[0]) + cls._reusable_bytes(cache_dir[0], f"{file_prefix}_0_")
-        if marker is not None:
-            # Shared files are sized from the configuration alone, so every
-            # FlexKV of the node lays them out the same way.
-            num_blocks_per_file = min(cfg_max_blocks_per_file, total_blocks_per_device)
-            need = -(-total_blocks_per_device // max(1, num_blocks_per_file)) * num_blocks_per_file * block_size
-            if free_bytes < need:
-                raise RuntimeError(
-                    f"SSD directory {cache_dir[0]} has {free_bytes} bytes free (counting the "
-                    f"files it reuses), {need} needed")
-        else:
-            fsys_max_blocks_per_file = free_bytes // block_size
-            num_blocks_per_file = min(fsys_max_blocks_per_file, cfg_max_blocks_per_file, total_blocks_per_device)
-        if num_blocks_per_file < 1:
-            raise RuntimeError(
-                f"SSD directory {cache_dir[0]} has {free_bytes} bytes free, "
-                f"which cannot hold one {block_size}-byte block "
-                f"({total_blocks_per_device} blocks requested)"
-            )
+    def check_capacity(cls, *handles: StorageHandle) -> None:
+        """FULL, SWA and multiple cache directories can share one filesystem."""
+        extra_by_dir: Dict[str, int] = {}
+        for handle in handles:
+            for path, size in ssd_files(handle):
+                directory = os.path.dirname(path)
+                reserved = 0
+                with contextlib.suppress(FileNotFoundError):
+                    reserved = os.stat(path).st_blocks * 512
+                extra_by_dir[directory] = extra_by_dir.get(directory, 0) + max(0, size - reserved)
+        extra_by_device: Dict[int, int] = {}
+        for directory, extra in extra_by_dir.items():
+            device = os.stat(directory).st_dev
+            extra_by_device[device] = extra_by_device.get(device, 0) + extra
+            available = cls.get_file_size_limit(directory)
+            if available < extra_by_device[device]:
+                raise RuntimeError(f"SSD filesystem at {directory} has {available} bytes free, "
+                                   f"{extra_by_device[device]} additional bytes needed")
 
-        num_files_per_device = (total_blocks_per_device + num_blocks_per_file - 1) // num_blocks_per_file
-        real_file_size = num_blocks_per_file * block_size
-
-        ssd_files: Dict[int, List[str]] = {}
-        total_num_files = num_files_per_device * num_ssd_devices
-        real_total_size = total_num_files * real_file_size
-        flexkv_logger.info(f"SSD allocator creating {total_num_files} files in {cache_dir}, "
-                           f"each file {real_file_size/1024/1024/1024:.2f} GB, "
-                           f"total {real_total_size/1024/1024/1024:.2f} GB")
-        file_count = 0
-        changed = False
-        for i in range(num_ssd_devices):
-            ssd_files[i] = []
-            for j in range(num_files_per_device):
-                file_path = os.path.join(cache_dir[i], f"{file_prefix}_{i}_{j}.bin")
-                if not plan_only:
-                    changed |= cls._create_file(file_path, real_file_size)
-                ssd_files[i].append(file_path)
-                file_count += 1
-                if file_count % max(1, total_num_files // 10) == 0 or file_count == total_num_files:
-                    flexkv_logger.info(
-                        f"SSD allocator progress: {file_count}/{total_num_files} files created "
-                        f"({file_count * 100 // total_num_files}%)"
-                    )
-        flexkv_logger.info(
-            f"SSD allocator done: {total_num_files} files in {cache_dir}, "
-            f"each file has {real_file_size/1024/1024/1024:.2f} GB, total size {real_total_size/1024/1024/1024:.2f} GB"
-        )
-        if changed and marker is not None:
-            # What the SSD index names is no longer in these files.
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(marker)
-        return StorageHandle(
-            handle_type=AccessHandleType.FILE,
-            data=ssd_files,
-            kv_layout=layout,
-            dtype=dtype,
-            num_blocks_per_file=num_blocks_per_file,
-        )
+    @classmethod
+    def _materialize(cls, handle: StorageHandle) -> None:
+        """For shared files the caller must hold the lock and invalidate stale mappings first."""
+        count = sum(len(paths) for paths in handle.get_file_list().values())
+        for i, (path, size) in enumerate(ssd_files(handle), 1):
+            cls._create_file(path, size)
+            if i == count or i % max(1, count // 10) == 0:
+                flexkv_logger.info(f"SSD allocator prepared {i}/{count} files, {size} bytes each")
 
     @classmethod
     def _create_file(cls, file_path: str, total_size_per_file: int) -> bool:
