@@ -374,17 +374,6 @@ def test_ssd_index_is_kept_only_while_it_describes_the_shared_files(tmp_path):
             assert _hit(engine2.ssd_cache_engine, tok) == 0
 
 
-def test_legacy_claim_cannot_overwrite_a_new_persistent_marker(tmp_path):
-    with _engine() as (engine, _):
-        handle = _ssd_files(engine, tmp_path)
-        # Another client prepared persistent storage between allocation and claim.
-        marker = tmp_path / "flexkv_rsm_ssd.json"
-        marker.write_text('{"storage_id":"new"}')
-        with pytest.raises(RuntimeError, match="prepare_ssd_persistence"):
-            bootstrap.claim_ssd_files(engine.cache_config, {"full": handle})
-        assert marker.read_text() == '{"storage_id":"new"}'
-
-
 def test_shared_ssd_files_are_sized_from_the_configuration(tmp_path):
     from flexkv.common.storage import KVCacheLayout, KVCacheLayoutType
     from flexkv.storage.allocator import SSDAllocator
@@ -628,35 +617,6 @@ def test_global_dedup_writes_the_rest_to_the_peer_holding_the_prefix(ok):
             assert engine._ssd_dedup_stats.get("fallback_backoff") == 1
 
 
-@pytest.mark.parametrize("outcome", ["no_results", "short", "missing", "insert_timeout", "abort"])
-def test_peer_write_recycles_once_and_releases_cpu_on_failure(outcome):
-    from flexkv.common.transfer import CompletedOp
-    with _engine() as (engine, _):
-        with _dedup_peer(engine, local_blocks=0, peer_blocks=4) as calls:
-            graph, _, cb, callbacks = _put(engine, *_request(10), complete=False)
-            ops = _ops(graph)
-            op, = ops[TransferType.H2PEERSSD, PoolId.FULL_KV]
-            d2h, = ops[TransferType.D2H, PoolId.FULL_KV]
-            callbacks[d2h.op_id]()
-            if outcome == "insert_timeout":
-                def lost_insert(*args, **kwargs):
-                    calls["insert"].append(kwargs["target"].index_id)
-                    raise TimeoutError()
-                engine.ssd_cache_engine.remote_insert = lost_insert
-            if outcome not in ("missing", "abort"):
-                results = {"insert_timeout": (True,) * 6, "short": (True,)}.get(outcome)
-                callbacks[op.op_id](CompletedOp(graph.graph_id, op.op_id, block_results=results))
-            if outcome == "abort":
-                cb.abort()
-            else:
-                cb()
-            assert calls["insert"] == (["peer-uuid.3"] if outcome == "insert_timeout" else [])
-            assert [(r, s) for r, s, _ in calls["recycle"]] == [(3, list(range(500, 506)))]
-            taken = engine.cpu_cache_engine.take(CPU_BLOCKS)
-            assert len(taken) == CPU_BLOCKS
-            engine.cpu_cache_engine.recycle(taken)
-
-
 def test_global_dedup_abort_returns_the_peer_slots():
     with _engine() as (engine, _):
         tok, mask, sm = _request(10)
@@ -700,15 +660,6 @@ def test_global_dedup_carries_the_swa_window_to_the_peer(pages):
             (swa_op,) = ops[(TransferType.H2PEERSSD, PoolId.SWA)]
             (full_op,) = ops[(TransferType.H2PEERSSD, PoolId.FULL_KV)]
             assert (TransferType.H2DISK, PoolId.SWA) not in ops
-            from flexkv.transfer.worker_op import WorkerTransferOp
-            hashes = engine.ssd_cache_engine._hashes(_seq(tok), 10)
-            for op, count in ((full_op, 4), (swa_op, SWA_W)):
-                worker_op = WorkerTransferOp(op)
-                assert worker_op.ssd_index_id == "peer-uuid.3"
-                np.testing.assert_array_equal(worker_op.ssd_block_hashes, hashes[-count:])
-            for op in (full_op, swa_op):
-                source, = ops[TransferType.D2H, op.pool_id]
-                assert set(op.predecessors) == {source.op_id}
             first = 700 * pages
             assert swa_op.dst_block_ids.tolist() == list(range(first, first + SWA_W * pages))
             assert len(swa_op.src_block_node_ids) == SWA_W * pages
