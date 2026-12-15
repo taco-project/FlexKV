@@ -252,6 +252,95 @@ def _seed_ssd_resident_data(engine, num_seqs=6, churn=10):
     return seqs
 
 
+def test_oversized_put_preserves_cache_and_skips_ssd(global_engine, monkeypatch):
+    cpu = global_engine.cpu_cache_engine
+    ssd = global_engine.ssd_cache_engine
+    cached = _tokens(4, seed=1)
+    _run_put(global_engine, cached, request_id=1)
+
+    def unexpected_ssd_access(*args, **kwargs):
+        pytest.fail("A rejected CPU PUT must leave the SSD tier untouched")
+
+    with monkeypatch.context() as guard:
+        guard.setattr(ssd, "match", unexpected_ssd_access)
+        guard.setattr(ssd, "take", unexpected_ssd_access)
+        mask, _, ops, _ = _run_put(global_engine, _tokens(NUM_CPU + 1, seed=2),
+                                   request_id=2)
+
+    assert not mask.any()
+    assert not ops
+    for tier in (cpu, ssd):
+        assert tier.match(_seq(cached)).num_matched_blocks == 4
+        assert tier.mempool.num_used_blocks == 4
+
+
+def test_put_checks_required_ssd_capacity_before_cpu_eviction(global_engine):
+    cpu = global_engine.cpu_cache_engine
+    ssd = global_engine.ssd_cache_engine
+    cached = _tokens(4, seed=1)
+    _run_put(global_engine, cached, request_id=1)
+    # Reserve the rest of SSD for another transfer. The new request would
+    # fit on CPU after eviction, but cannot fit on SSD even after eviction.
+    reserved = ssd.take(ssd.mempool.num_free_blocks)
+    mask, _, ops, _ = _run_put(global_engine, _tokens(NUM_CPU, seed=2),
+                               request_id=2)
+    assert not mask.any()
+    assert not ops
+    ssd.recycle(reserved)
+    for tier in (cpu, ssd):
+        assert tier.match(_seq(cached)).num_matched_blocks == 4
+        assert tier.mempool.num_used_blocks == 4
+
+
+def test_put_cannot_count_pinned_protected_or_staged_blocks(global_engine):
+    cpu = global_engine.cpu_cache_engine
+    pinned = _tokens(4, seed=1)
+    prefix = _tokens(4, seed=2)
+    # The sibling can release its four private blocks. The two blocks in
+    # the shared parent must stay while the pending extension pins the branch.
+    evictable = np.concatenate([pinned[:2 * TPB], _tokens(4, seed=3)])
+    for request_id, tokens in enumerate((pinned, prefix, evictable)):
+        _run_put(global_engine, tokens, request_id)
+
+    # This pending extension pins four blocks and reserves four more off-tree.
+    extension = np.concatenate([pinned, _tokens(4, seed=4)])
+    _, pending, _, _ = _run_put(global_engine, extension, request_id=3,
+                                complete=False)
+    # The new PUT also protects its four-block prefix. Even evicting the
+    # remaining sequence would leave the request one block short.
+    suffix = _tokens(cpu.mempool.num_free_blocks + 4 + 1, seed=5)
+    request = np.concatenate([prefix, suffix])
+    mask, _, _, _ = _run_put(global_engine, request, request_id=4)
+    assert not mask.any()
+    assert cpu.match(_seq(evictable)).num_matched_blocks == 6
+    assert cpu.mempool.num_used_blocks == 16
+
+    pending.abort()
+    mask, _, _, _ = _run_put(global_engine, request, request_id=5)
+    assert mask[prefix.size:].all()
+    _assert_no_locks(cpu)
+
+
+def test_put_can_evict_internal_nodes_for_exact_fit(global_engine):
+    cpu = global_engine.cpu_cache_engine
+    prefix = _tokens(4, seed=1)
+    other = _tokens(2, seed=2)
+    _run_put(global_engine, prefix, request_id=1)
+    _run_put(global_engine, other, request_id=2)
+    _run_put(global_engine, np.concatenate([other, _tokens(2, seed=3)]),
+             request_id=3)
+
+    # Only four blocks are needed. Evicting the two-block leaf makes its
+    # parent evictable too. The larger proactive target is best effort.
+    cpu.evict_ratio = 0.5
+    request = np.concatenate([prefix, _tokens(NUM_CPU - 4, seed=4)])
+    mask, _, _, _ = _run_put(global_engine, request, request_id=4)
+    assert not mask[:prefix.size].any()
+    assert mask[prefix.size:].all()
+    assert cpu.match(_seq(request)).num_matched_blocks == NUM_CPU
+    assert cpu.match(_seq(other)).num_matched_blocks == 0
+
+
 def test_aborted_get_restores_cpu_pool(global_engine):
     engine = global_engine
     seqs = _seed_ssd_resident_data(engine)

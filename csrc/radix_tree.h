@@ -605,6 +605,7 @@ public:
     return total_blocks;
   }
 
+  bool can_evict(int num_blocks, CRadixNode *protected_node) const;
   virtual int evict(torch::Tensor &evicted_blocks, int num_evicted);
   virtual int evict(torch::Tensor &evicted_blocks,
                     torch::Tensor &evicted_block_hashes, int num_evicted);
