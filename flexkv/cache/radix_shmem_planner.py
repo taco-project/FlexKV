@@ -277,20 +277,19 @@ class _PeerSsdWrite:
         self._full = full_slots
         self._swa = swa_slots
         self._label = label
-        self._pending: Dict[int, int] = {}
+        self._pending: set = set()
         self._failed = False
         self._settled = False
 
-    def expect(self, writers: Dict[int, int]) -> None:
-        self._pending = writers
+    def expect(self, writers: List[int]) -> None:
+        self._pending = set(writers)
 
     def on_write(self, op_id: int, completed_op: Optional[CompletedOp] = None) -> None:
         if self._settled or op_id not in self._pending:
             return
-        expected = self._pending.pop(op_id)
+        self._pending.discard(op_id)
         results = getattr(completed_op, "block_results", None)
-        if (results is None or len(results) != expected or not all(results)
-                or getattr(completed_op, "failed", False)):
+        if results is None or not all(results):
             self._failed = True
         if not self._pending:
             self.settle()
@@ -1350,8 +1349,7 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
                     if op_id is not None:
                         op_callbacks[op_id] = CompletionAwareCallback(
                             partial(remote.on_write, op_id))
-                remote.expect({w: transfer_graph._op_map[w].valid_block_num
-                               for w in ssd_writers if w is not None})
+                remote.expect([w for w in ssd_writers if w is not None])
                 on_complete.append(remote.settle)
                 on_abort.append(remote.abort)
             if cpu_hold is not None:

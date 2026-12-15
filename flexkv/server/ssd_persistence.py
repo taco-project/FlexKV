@@ -133,8 +133,6 @@ class SSDWriter:
             lock_name = info.index_name if storage is not None else info.index_name + ".peer"
             self._lock = WriterLock(lock_name)
             now = self.validate(info.index_id)
-            if now.index_name != info.index_name or now.persist_enabled != info.persist_enabled:
-                raise RuntimeError("SSD index changed during worker startup")
             if storage is not None:
                 if now.persist_enabled and (now.geometry["storage_id"] != storage.storage_id
                                             or now.geometry["slot_meta_path"] != storage.meta_path):

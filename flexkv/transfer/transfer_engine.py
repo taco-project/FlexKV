@@ -1113,13 +1113,6 @@ class TransferEngine:
                                 else:
                                     op_id = payload
                                 self._op_worker.pop(op_id, None)
-                                if op_succeeded and block_results is not None:
-                                    # Persistent local SSD writes must complete in full.
-                                    parent_id = self._child_to_parent_op_id.get(op_id, op_id)
-                                    op = self.op_id_to_op[parent_id]
-                                    if (op.transfer_type == TransferType.H2DISK
-                                            and getattr(self.cache_config, "_ssd_storage", None) is not None):
-                                        op_succeeded = len(block_results) == op.valid_block_num and all(block_results)
                                 if not op_succeeded:
                                     # Keep trace state consistent even on failure.
                                     trace.dec_inflight()
@@ -1429,9 +1422,7 @@ class TransferEngine:
     ) -> None:
         """Accumulate per-worker outcomes; every participating worker must win."""
         if block_results is None:
-            if op.transfer_type != TransferType.H2PEERSSD:
-                return
-            block_results = (False,) * len(op.src_block_ids)
+            return
         normalized = tuple(bool(result) for result in block_results)
         if len(normalized) != len(op.src_block_ids):
             flexkv_logger.error(

@@ -145,7 +145,6 @@ def ssd_index_geometry(cache_config: CacheConfig) -> "radixshmem.Geometry":
 def attach_ssd_index_client(cache_config: CacheConfig,
                             *,
                             attach_index: bool = True,
-                            timeout_s: Optional[float] = None,
                             label: str = "radixshmem-ssd") -> "radixshmem.RadixClient":
     """Attach only if the index-only server matches this node's SSD layout."""
     name = radix_ssd_server_name()
@@ -153,7 +152,7 @@ def attach_ssd_index_client(cache_config: CacheConfig,
         raise ValueError(f"{label}: FLEXKV_RADIXSHMEM_SSD_SERVER_NAME is not set")
     geometry = ssd_index_geometry(cache_config)
     client = attach_radix_client(name, geometry=geometry, attach_index=attach_index,
-                                 timeout_s=timeout_s or SSD_READY_TIMEOUT_S, label=label)
+                                 timeout_s=SSD_READY_TIMEOUT_S, label=label)
     try:
         if getattr(cache_config, "_ssd_storage", None) is not None and client.info.persist_enabled:
             if (client.geometry["storage_id"] != geometry.storage_id

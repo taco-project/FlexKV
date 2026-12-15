@@ -898,8 +898,7 @@ class SSDAllocator(BaseStorageAllocator):
                 flexkv_logger.info(f"SSD allocator prepared {i}/{count} files, {size} bytes each")
 
     @classmethod
-    def _create_file(cls, file_path: str, total_size_per_file: int) -> bool:
-        """Returns whether the file was created or resized."""
+    def _create_file(cls, file_path: str, total_size_per_file: int) -> None:
         # Keep a file left by a previous run instead of truncating it: blocks already
         # written there are overwritten in place, while the first write into a hole (or
         # an unwritten extent) allocates under the inode lock and is serialized on ext4.
@@ -907,8 +906,7 @@ class SSDAllocator(BaseStorageAllocator):
         # them (see shm_radix_bootstrap.claim_ssd_files); otherwise the index starts empty.
         fd = os.open(file_path, os.O_RDWR | os.O_CREAT, 0o644)
         try:
-            changed = os.fstat(fd).st_size != total_size_per_file
-            if changed:
+            if os.fstat(fd).st_size != total_size_per_file:
                 os.ftruncate(fd, total_size_per_file)
             # Reserve the blocks up front (a no-op for ranges a reused file already
             # holds). Without fallocate support or enough space, stay sparse.
@@ -921,7 +919,6 @@ class SSDAllocator(BaseStorageAllocator):
             raise RuntimeError(f"Failed to initialize file: {e}") from e
         finally:
             os.close(fd)
-        return changed
 
     @staticmethod
     def _reusable_bytes(cache_dir: str, name_prefix: str) -> int:
