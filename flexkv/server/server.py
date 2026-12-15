@@ -586,6 +586,7 @@ class KVServer:
             namespace=req.namespace,
             swa_aware=req.swa_aware,
             **({"mamba_aware": True} if getattr(req, "mamba_aware", False) else {}),
+            **({"mamba_draft_only": True} if getattr(req, "mamba_draft_only", False) else {}),
             **({"count_only": True} if getattr(req, "count_only", False) else {}),
             **({"prepared_prefix": req.prepared_prefix}
                if getattr(req, "prepared_prefix", None) is not None else {}),
@@ -693,7 +694,7 @@ class KVServer:
         if coord is None:
             from flexkv.kvtask import PPStageMappingCoordinator
 
-            def _on_ready(task_id, full_map, mamba_map):
+            def _on_ready(task_id, full_map, mamba_map, draft_pages=None):
                 pp_summary = {
                     r: (
                         int(mamba_map[r][0]) if mamba_map is not None and len(mamba_map[r]) else None,
@@ -711,6 +712,7 @@ class KVServer:
                     mamba_slot_mappings=[mamba_map[0]] if mamba_map is not None else None,
                     pp_slot_mappings=[full_map],
                     pp_mamba_slot_mappings=[mamba_map] if mamba_map is not None else None,
+                    **({"mamba_draft_gpu_blocks": [draft_pages]} if draft_pages is not None else {}),
                     as_batch=False,
                     layerwise_transfer=False,
                 )
@@ -754,6 +756,8 @@ class KVServer:
                 mamba_slot_mapping=req.mamba_slot_mapping,
                 layerwise_transfer=req.layerwise_transfer,
                 counter_id=req.counter_id,
+                **({"mamba_draft_gpu_blocks": req.mamba_draft_gpu_blocks}
+                   if getattr(req, "mamba_draft_gpu_blocks", None) is not None else {}),
             )
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
@@ -793,6 +797,8 @@ class KVServer:
             mamba_slot_mapping=req.mamba_slot_mapping,
             failed=req.failed,
             error=req.error,
+            **({"mamba_draft_gpu_blocks": req.mamba_draft_gpu_blocks}
+               if getattr(req, "mamba_draft_gpu_blocks", None) is not None else {}),
         )
 
     def _handle_launch_task_request(self, req: LaunchTaskRequest) -> None:

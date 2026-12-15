@@ -308,3 +308,25 @@ def test_state_only_store_splits_exact_interior_boundary_without_reallocating_fu
     assert small.last_mamba_node.mamba_host_slot != large.last_mamba_node.mamba_host_slot
     assert cpu.match(sequence(6)).mamba_hit_blocks == 2
     assert cpu.mempool.num_used_blocks == 4 and cpu.mamba_pool.num_used == 2
+
+
+def test_ring_draft_only_lookup_pins_exact_checkpoint_without_target_rows():
+    cache = planner()
+    cache.cache_config.mamba.draft_tail_pages = 2
+    cache.cache_config.mamba.draft_ring = True
+    tokens = sequence(8).token_ids
+    stored = plan(cache, "put", tokens)
+    notify(stored, TransferType.D2H)
+    stored[2]()
+    miss = plan(cache, "get", tokens[:6], mask=np.zeros(6, dtype=bool), mamba_draft_only=True)
+    assert miss[0] is None
+    loaded = plan(cache, "get", tokens, mask=np.zeros(8, dtype=bool), mamba_draft_only=True)
+    graph, mask, finish, _, _ = loaded
+    assert not np.any(mask)
+    assert cache.cpu_cache_engine._evict_mamba_slots(1) == 0
+    graph.set_gpu_blocks(np.empty(0, dtype=np.int64), mamba_draft_gpu_blocks=np.array([15, 2]))
+    op, = graph._op_map.values()
+    assert op.pool_id == PoolId.MAMBA and op.src_block_ids.size == op.dst_block_ids.size == 0
+    assert op.mamba_draft_pages.tolist() == [[op.mamba_draft_only_slot, 0, 15], [op.mamba_draft_only_slot, 1, 2]]
+    finish()
+    assert cache.cpu_cache_engine._evict_mamba_slots(1) == 1

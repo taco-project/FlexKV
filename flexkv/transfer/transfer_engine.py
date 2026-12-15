@@ -108,7 +108,7 @@ def register_op_to_buffer(op: TransferOp, pin_buffer: SharedOpPool) -> None:
     Device type prefixes prevent hash collisions when different device types
     use the same block ID values (e.g., CPU block 0 vs SSD block 0).
     """
-    if op.transfer_type == TransferType.LAYERWISE:
+    if op.transfer_type == TransferType.LAYERWISE or (op.mamba_draft_pages is not None and not op.src_block_ids.size):
         return
     # Map TransferType to (src_device_type, dst_device_type) for hash prefix
     # This prevents hash collisions when different devices use the same block IDs
@@ -352,9 +352,7 @@ class TransferEngine:
             handle = self._mamba_cpu_handle if mamba else self._cpu_handle
             host = handle.kv_layout
             kwargs["stage_host_offset"] = sum(
-                g.num_layers * host.kv_dim * (host.tokens_per_block // g.compress_ratio)
-                * g.num_kv_heads * g.head_size * g.dtype.itemsize
-                for g in host.layer_groups[:stage_slice.start]
+                host.group_span(g) for g in host.layer_groups[:stage_slice.start]
             )
             groups = groups[stage_slice]
         if any(len(x) != len(groups) for x in [*devices, *device_layouts]):
@@ -468,6 +466,14 @@ class TransferEngine:
         if not getattr(self, "_has_mamba", False) or wk not in self._mamba_gpu_blocks_per_group:
             return {}
         mg = self._group_kwargs(wk, tp=True, mamba=True)
+        # Draft pages have independent GPU IDs. The graph restores them
+        # before the native layerwise worker can signal the first layer.
+        if any(g.tp_replicated for g in mg["layer_groups"]):
+            state = [i for i, g in enumerate(mg["layer_groups"]) if not g.tp_replicated]
+            if not state:
+                return {}
+            for name in ("layer_groups", "gpu_blocks_per_group", "gpu_layouts_per_group"):
+                mg[name] = [mg[name][i] for i in state]
         ssd = self._mamba_ssd_handle
         return dict(rank_sharded_state=True, sidecar_host_offset=mg.get("stage_host_offset", 0),
                     swa_cpu_blocks=self._mamba_cpu_handle.get_worker_tensor(),
@@ -580,8 +586,8 @@ class TransferEngine:
         self._worker_map: Dict[TransferType, Union[WorkerHandle, Dict[WorkerKey, WorkerHandle]]] = {}
 
         assert self._cpu_handle is not None
-        # When layerwise is on, SWA/state H2D is always fused into the LAYERWISE
-        # worker (no standalone swa_multi_layer switch).
+        # With layerwise on, Full/SWA/KDA restore uses LAYERWISE. An exact
+        # draft-only restore still needs whole-op completion.
         _enable_layerwise = GLOBAL_CONFIG_FROM_ENV.enable_layerwise_transfer
         # Use num_gpu_groups to support multi-instance mode
         # Use gpu_device_id from StorageHandle for correct CUDA device selection
@@ -1906,6 +1912,14 @@ class TransferEngine:
         """
         return [wk for wk in worker_map if wk.dp_client_id == dp_client_id]
 
+    def _mamba_draft_pages_for_worker(self, op: TransferOp, worker_key: WorkerKey) -> Optional[np.ndarray]:
+        pages = op.mamba_draft_pages
+        if pages is None or worker_key.pp_rank != self.model_config.pp_size - 1:
+            return None
+        if not getattr(getattr(self.cache_config, "mamba", None), "draft_tail_pages", 0):
+            raise ValueError("Mamba draft pages require a registered joint slot")
+        return pages
+
     def _assign_layerwise_op_to_workers(self, op: TransferOp) -> None:
         """Fan-out a LAYERWISE op symmetrically to every local PP-stage
         sibling worker matching ``op.dp_client_id``."""
@@ -2084,6 +2098,7 @@ class TransferEngine:
                     graph_id=op.graph_id,
                     transfer_type=op.transfer_type,
                     pool_id=op.pool_id,
+                    mamba_draft_pages=self._mamba_draft_pages_for_worker(op, wk),
                     src_block_ids=(op.pp_gpu_block_ids[wk.pp_rank] if op.pp_gpu_block_ids is not None
                                    and op.transfer_type in (TransferType.D2H, TransferType.D2DISK)
                                    else op.src_block_ids).copy(),

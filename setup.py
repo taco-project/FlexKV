@@ -528,8 +528,8 @@ if not debug:
         exclude=excluded_files,
         compiler_directives={
             "language_level": 3,
-            "boundscheck": False,
-            "wraparound": False,
+            "boundscheck": True,
+            "wraparound": True,
             "initializedcheck": False,
             "profile": True,
         },

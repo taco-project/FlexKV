@@ -88,6 +88,8 @@ class LayerGroupSpec:
     # Round-robin GPU layer ownership. CPU blocks still contain the complete
     # logical group; zero-row GPU placeholders are never cache data.
     layer_shard_size: int = 1
+    # A single host copy shared across ranks in a compact BLOCKFIRST block.
+    tp_replicated: bool = False
 
 
 @dataclass(frozen=True)
@@ -490,8 +492,7 @@ class ModelConfig:
         """Whole-model per-token KV footprint (bytes) across all layers/groups."""
         kv_dim = self.kv_dim
         if self.layer_groups:
-            # layer_groups store per-GPU num_kv_heads; multiply by tp_size
-            # to get full-model per-token size (matching CPU/SSD block sizing).
+            # The footprint counts a host copy per rank except for explicit replicas.
             # Each group may carry its own dtype (None = inherit ModelConfig.dtype),
             # so indexer-as-group (fp8/uint8) and main KV (bf16) sum correctly.
             # ``compress_ratio`` shrinks the per-token contribution. This
@@ -499,11 +500,11 @@ class ModelConfig:
             # allocation must use block_size_in_bytes_for_cache so division is
             # applied to tokens_per_block before rounding.
             return sum(
-                g.num_layers * g.num_kv_heads * g.head_size * kv_dim
-                * (g.dtype or self.dtype).itemsize
-                // g.compress_ratio
+                (1 if g.tp_replicated else self.tp_size)
+                * (g.num_layers * g.num_kv_heads * g.head_size * kv_dim
+                   * (g.dtype or self.dtype).itemsize // g.compress_ratio)
                 for g in self.layer_groups
-            ) * self.tp_size
+            )
         return self.num_layers * self.num_kv_heads * self.head_size * kv_dim * self.dtype.itemsize
 
     def __str__(self) -> str:
@@ -746,15 +747,22 @@ class MambaPoolConfig:
     pp_stage_group_counts: Optional[Tuple[int, ...]] = None
     num_ssd_slots: int = 0  # Zero derives the CPU state share of the SSD budget.
     num_remote_slots: int = 0  # PCFS only; Mooncake capacity is cluster-managed.
+    draft_tail_pages: int = 0  # Fixed tail window; zero keeps state-only checkpoints.
+    draft_tail_fingerprint: str = ""  # Draft layout and weight identity.
+    draft_ring: bool = False  # Draft GPU pages are request-local, not Full pages.
     # Preserve auto (zero) requests and the block_num REMOTE byte budget across
     # registration/recompute; resolved capacities must not become new inputs.
     _requested_slots: Optional[Tuple[int, int, int]] = field(default=None, init=False, repr=False)
     _remote_budget_bytes: Optional[int] = field(default=None, init=False, repr=False)
 
     def __post_init__(self):
-        for name in ("num_cpu_slots", "num_ssd_slots", "num_remote_slots"):
+        for name in ("num_cpu_slots", "num_ssd_slots", "num_remote_slots", "draft_tail_pages"):
             if type(getattr(self, name)) is not int or getattr(self, name) < 0:
                 raise ValueError(f"mamba.{name} must be a non-negative integer")
+        if not isinstance(self.draft_tail_fingerprint, str) or (
+            self.draft_tail_pages and not self.draft_tail_fingerprint
+        ):
+            raise ValueError("Mamba draft tail requires a non-empty fingerprint")
         if not self.rank_sharded:
             raise ValueError("Mamba checkpoints must be rank_sharded")
         if not 0 < self.evict_ratio <= 1:
@@ -1315,8 +1323,9 @@ def block_size_in_bytes_for_cache(
                     f"does not divide tokens_per_block="
                     f"{cache_config.tokens_per_block}"
                 )
-        return model_config.tp_size * sum(
-            group.num_layers
+        return sum(
+            (1 if getattr(group, "tp_replicated", False) else model_config.tp_size)
+            * group.num_layers
             * model_config.kv_dim
             * (cache_config.tokens_per_block // group.compress_ratio)
             * group.num_kv_heads
@@ -1348,8 +1357,17 @@ def configure_mamba_pool(
             or cache_config.enable_3rd_remote or cache_config.enable_kv_sharing
             or (cache_config.swa is not None and cache_config.swa.enabled)):
         raise ValueError("Mamba requires CPU staging without SWA/GDS/P2P/3rd_remote sharing")
-    if model_config.cp_size != 1 or model_config.nnodes != 1:
-        raise ValueError("Mamba currently requires CP=nnodes=1")
+    joint_cp = (
+        model_config.pp_size > 1 and model_config.tp_size == 1
+        and cache_config.mamba is not None and cache_config.mamba.draft_tail_pages > 0
+        and (cache_config.mamba.draft_ring
+             or (model_config.pp_size, model_config.cp_size) == (4, 2))
+        and bool(model_config.layer_groups)
+        and all(g.tp_replicated for g in model_config.layer_groups)
+        and GLOBAL_CONFIG_FROM_ENV.kv_shared_across_ranks_mode == "sharded"
+    )
+    if model_config.nnodes != 1 or (model_config.cp_size != 1 and not joint_cp):
+        raise ValueError("Mamba requires CP=nnodes=1 except single-node PP with a replicated joint draft tail")
     if pp_stage_group_counts is not None:
         counts_tuple = tuple(int(c) for c in pp_stage_group_counts)
         if (len(counts_tuple) != model_config.pp_size
@@ -1387,8 +1405,13 @@ def configure_mamba_pool(
             raise ValueError("Mamba state rows must be 8-byte aligned for native transfer")
     cfg = cache_config.mamba or MambaPoolConfig()
     cfg.__post_init__()
-    snapshot_bytes = model_config.tp_size * sum(
-        g.num_layers * g.num_kv_heads * g.head_size * g.dtype.itemsize for g in layer_groups)
+    # Tail K/V groups already describe one whole page per region, expanded for
+    # the window. Keep one copy of each; state retains one slice per TP rank.
+    snapshot_bytes = sum(
+        (1 if g.tp_replicated else model_config.effective_tp_size)
+        * g.num_layers * g.num_kv_heads * g.head_size * g.dtype.itemsize
+        for g in layer_groups
+    )
     budget = int(cache_config._user_cpu_cache_gb * 1024 ** 3)
     if budget <= 0:
         raise ValueError("Mamba requires a positive cpu_cache_gb budget")

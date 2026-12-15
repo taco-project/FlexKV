@@ -39,6 +39,8 @@ def build_layout_fingerprint(model_config: Any, cache_config: Any = None) -> str
         f"pp_g={getattr(model_config, 'pp_stage_group_counts', None)}",
     ]
     lgs = getattr(model_config, "layer_groups", None) or []
+    if any(getattr(g, "tp_replicated", False) for g in lgs):
+        parts.append(f"cp={model_config.cp_size},replicas={[g.tp_replicated for g in lgs]}")
     parts.append(
         "lg=" + ",".join(
             f"{g.num_layers}:{g.num_kv_heads}:{g.head_size}:{g.compress_ratio}:{g.dtype}:{g.layer_indices}"
@@ -50,6 +52,8 @@ def build_layout_fingerprint(model_config: Any, cache_config: Any = None) -> str
         mcfg = getattr(cache_config, "mamba", None)
         if mcfg is not None and getattr(mcfg, "enabled", False):
             mlgs = getattr(mcfg, "layer_groups", None) or []
+            if getattr(mcfg, "draft_tail_pages", 0):
+                parts.append(f"draft={mcfg.draft_tail_pages}:{mcfg.draft_tail_fingerprint}")
             parts.append(
                 f"mamba={getattr(mcfg, 'pp_stage_group_counts', None)}:"
                 + ",".join(

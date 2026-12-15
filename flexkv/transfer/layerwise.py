@@ -136,6 +136,16 @@ class LayerwiseTransferWorker(TransferWorkerBase):
         self.dtype = dtype # note this should be quantized data type (uint8 in multi-group)
         self.kv_dim = gpu_kv_layouts[0].kv_dim
         self.num_kv_heads = gpu_kv_layouts[0].num_kv_heads
+        self._mixed_rank_layout = bool(
+            self.num_kv_heads == 1 and gpu_layouts_per_group
+            and any(group[0].num_kv_heads > 1 for group in gpu_layouts_per_group)
+        )
+        if self._mixed_rank_layout and GLOBAL_CONFIG_FROM_ENV.kv_shared_across_ranks_mode == "all_write":
+            raise ValueError("Mixed private and shared layerwise groups require shared host rows")
+        if self._mixed_rank_layout or (layer_groups and any(g.tp_replicated for g in layer_groups)):
+            # Native H2D uses each group's rank stride in this mode. Shared
+            # regions have zero stride, including next to private draft rows.
+            self.num_kv_heads = max(2, self.num_kv_heads)
 
         self.num_gpus = len(self.gpu_blocks)
         self.tp_group_size = tp_group_size
@@ -524,7 +534,13 @@ class LayerwiseTransferWorker(TransferWorkerBase):
             group_h2d_cpu_kv_strides.append(kv_stride_bytes)
             group_h2d_cpu_layer_strides.append(layer_stride_bytes)
             group_cpu_block_strides.append(cpu_block_stride)
-            group_cpu_tp_strides.append(cpu_tp_stride)
+            group_stride, group_span = cpu_tp_stride, g.num_layers * layer_stride_bytes
+            if any(group.tp_replicated for group in (cpu_kv_layout.layer_groups or ())):
+                group_stride, group_span = cpu_kv_layout.group_region(g)
+            elif (not rank_sharded_state and getattr(self, "_mixed_rank_layout", False)
+                  and gpu_layouts_per_group[gi][0].num_kv_heads == 1):
+                group_stride = 0
+            group_cpu_tp_strides.append(group_stride)
 
             group_blocks_per_device = gpu_blocks_per_group[gi]
             group_layouts_per_device = gpu_layouts_per_group[gi]
@@ -549,7 +565,7 @@ class LayerwiseTransferWorker(TransferWorkerBase):
                 group_gpu_layer_strides.append(layout.get_layer_stride() * dtype_size_g)
                 group_gpu_chunk_sizes.append(layout.get_chunk_size() * dtype_size_g)
 
-            offset_bytes += g.num_layers * layer_stride_bytes
+            offset_bytes += group_span
 
         return dict(
             layer_members=layer_members,

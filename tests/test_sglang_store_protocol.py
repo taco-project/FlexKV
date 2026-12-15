@@ -17,6 +17,8 @@ from flexkv.integration.sglang.connector import FlexKVConnector
 from flexkv.common.request import KVResponseStatus
 from flexkv.common.type import MatchResultAccel
 
+pytestmark = pytest.mark.unit
+
 
 def test_device_prefix_agreement_avoids_collective_for_one_rank():
     connector = FlexKVConnector.__new__(FlexKVConnector)
@@ -563,6 +565,7 @@ def test_store_reset_waits_for_leader_drain_on_follower():
     assert connector._sync_ctx.scatter.call_args_list[1].kwargs == {
         "channel": FlexKVScatterChannel.STORE_RESET,
         "blocking": True,
+        "skip_pp": True,
     }
     assert connector._inflight_stores == {}
 

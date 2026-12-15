@@ -469,6 +469,7 @@ class KVDPClient:
         prepared_prefix=None,
         count_only=False,
         mamba_aware: bool = False,
+        mamba_draft_only: bool = False,
     ) -> Optional[Tuple[int, np.ndarray]]:
         req = GetMatchRequest(
             dp_client_id=self.dp_client_id,
@@ -481,12 +482,13 @@ class KVDPClient:
             prepared_prefix=prepared_prefix,
             count_only=count_only,
             mamba_aware=mamba_aware,
+            mamba_draft_only=mamba_draft_only,
         )
         response: Response = self._call_rpc(req, "get_match")
         if response.error_msg is not None:
             flexkv_logger.error(f"get_match failed, error_msg: {response.error_msg}")
             raise RuntimeError(f"get_match failed on server: {response.error_msg}")
-        return req.task_id, response.mask
+        return (response.task_id if mamba_draft_only else req.task_id), response.mask
 
     def launch_tasks(
         self,

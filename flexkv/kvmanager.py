@@ -230,6 +230,7 @@ class KVManager:
                   *,
                   count_only: bool = False,
                   mamba_aware: bool = False,
+                  mamba_draft_only: bool = False,
                   ) -> Tuple[int, Union[np.ndarray, int]]:
         """Match a prefix and build the load graph; return (task_id, mask).
 
@@ -249,6 +250,7 @@ class KVManager:
                 **({"mamba_aware": True} if mamba_aware else {}),
                 **({"count_only": True} if count_only else {}),
                 **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
+                **({"mamba_draft_only": True} if mamba_draft_only else {}),
             )
         else:
             prepared_seq = None
@@ -267,6 +269,8 @@ class KVManager:
                 if prepared_seq is not None:
                     prepared_prefix = None
             extra = {}
+            if mamba_draft_only:
+                extra["mamba_draft_only"] = True
             if prepared_prefix is not None:
                 extra['prepared_prefix'] = prepared_prefix
             if count_only:

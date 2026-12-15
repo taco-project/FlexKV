@@ -100,8 +100,8 @@ class KVCacheLayout:
                 #   head_size * dtype.itemsize
                 # bytes.  kv_dim and tokens_per_block are taken from the layout
                 # top level (uniform across groups in supported configs).
-                # layer_groups store per-GPU num_kv_heads (after TP split);
-                # tp_size multiplies so each block holds data for ALL TP ranks.
+                # Groups describe the per-GPU geometry. Explicit TP replicas
+                # occupy one host copy; other groups retain one slot per rank.
                 if any(g.dtype is None for g in self.layer_groups):
                     raise ValueError(
                         "Multi-group KVCacheLayout requires LayerGroupSpec.dtype "
@@ -119,8 +119,8 @@ class KVCacheLayout:
                             f"{self.tokens_per_block}. Choose a page_size that is a "
                             f"multiple of every group's compress_ratio."
                         )
-                bytes_per_block = self.tp_size * sum(
-                    g.num_layers * self.kv_dim *
+                bytes_per_block = sum(
+                    (1 if g.tp_replicated else self.tp_size) * g.num_layers * self.kv_dim *
                     (self.tokens_per_block // g.compress_ratio) *
                     g.num_kv_heads * g.head_size * g.dtype.itemsize
                     for g in self.layer_groups
@@ -247,6 +247,27 @@ class KVCacheLayout:
         else:
             raise ValueError(f"Invalid KVCacheLayoutType: {self.type}")
 
+    def group_span(self, group: LayerGroupSpec) -> int:
+        """Bytes to advance to the next group within this host layout."""
+        copies = 1
+        if not group.tp_replicated and any(g.tp_replicated for g in self.layer_groups or ()):
+            copies = self.tp_size
+        return (copies * group.num_layers * self.kv_dim * (self.tokens_per_block // group.compress_ratio)
+                * group.num_kv_heads * group.head_size * group.dtype.itemsize)
+
+    def group_region(self, group: LayerGroupSpec) -> tuple[int, int]:
+        """Return (rank stride, packed span) in bytes for a BLOCKFIRST group.
+
+        In a compact block each private group stores all ranks together. Shared
+        groups occupy one copy. Legacy blocks keep their rank-major layout.
+        """
+        span = self.group_span(group)
+        if group.tp_replicated:
+            return 0, span
+        if any(g.tp_replicated for g in self.layer_groups or ()):
+            return span // self.tp_size, span
+        return self.get_block_stride() // self.tp_size, span
+
     def get_group_strides(self) -> List[Dict[str, int]]:
         """Compute per-group stride info for multi-group BLOCKFIRST layout.
 
@@ -264,6 +285,8 @@ class KVCacheLayout:
             raise ValueError("get_group_strides() requires layer_groups to be set")
         if self.type != KVCacheLayoutType.BLOCKFIRST:
             raise ValueError("get_group_strides() only supports BLOCKFIRST layout")
+        if any(g.tp_replicated for g in self.layer_groups):
+            raise ValueError("Use group_region for byte offsets in compact TP layouts")
 
         result = []
         offset = 0

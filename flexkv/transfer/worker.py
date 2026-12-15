@@ -254,6 +254,37 @@ def _unregister_mooncake_regions(
     regions[:] = reversed(failed)
 
 
+def bind_draft_pages(pages, groups, host, cpu_destinations=None):
+    """Validate the page table before DMA and clear unused tails on store.
+
+    Each ordinal has adjacent K and V groups in a byte-packed checkpoint.
+    Never use KDA slot IDs to address the draft GPU ring.
+    """
+    if (not groups or len(groups) % 2 or not isinstance(pages, np.ndarray)
+            or pages.dtype != np.int64 or pages.ndim != 2 or pages.shape[1] != 3):
+        raise ValueError("Draft requires paired K/V groups and an int64 [N,3] mapping")
+    stride = groups[0]["cpu_block_stride"]
+    if (np.any(pages < 0) or np.any(pages[:, 0] >= host.numel() // stride)
+            or np.any(pages[:, 1] >= len(groups) // 2)
+            or np.any(pages[:, 2] >= min(g["draft_capacity"] for g in groups))):
+        raise ValueError("Draft slot, ordinal or GPU page outside registered storage")
+    if cpu_destinations is not None:
+        used = {slot: set() for slot in cpu_destinations.tolist()}
+        for slot, ordinal, _ in pages.tolist():
+            if slot not in used or ordinal in used[slot]:
+                raise ValueError("Unexpected or duplicate draft destination")
+            used[slot].add(ordinal)
+        rows = host.view(-1, stride)
+        if any(slot < 0 or slot >= len(rows) for slot in used):
+            raise ValueError("Invalid draft CPU destination")
+        for slot, live in used.items():
+            for i, group in enumerate(groups):
+                if i // 2 not in live:
+                    start = group["cpu_offset_bytes"]
+                    rows[slot, start:start + group["chunk_size"] * group["num_layers"]].zero_()
+    return {int(i): pages[pages[:, 1] == i] for i in np.unique(pages[:, 1])}
+
+
 def validate_state_buffers(buffers, group, layout):
     """Verify the byte-addressed snapshot ABI before exposing pointers to native workers."""
     if len(buffers) != group.num_layers or any(
@@ -1800,6 +1831,8 @@ class tpGPUCPUTransferWorker(TransferWorkerBase):
         )
 
         self.tp_group_transfer_groups: list = []
+        compact = any(g.tp_replicated for g in (cpu_kv_layout.layer_groups or ()))
+        draft_count = 0
         # Keep imported CUDA-IPC tensors alive for the worker's lifetime:
         # TPTransferThreadGroup below stores only their raw data_ptr()s, so if
         # the tensors were dropped PyTorch would release the IPC mapping and the
@@ -1873,6 +1906,20 @@ class tpGPUCPUTransferWorker(TransferWorkerBase):
                 cpu_kv_stride = num_cpu_blocks * chunk_elements * dtype_size_g
                 cpu_tp_stride = cpu_block_stride // self.tp_group_size
 
+            if compact:
+                cpu_tp_stride, group_span = cpu_kv_layout.group_region(g)
+            draft_ordinal = None
+            if g.tp_replicated:
+                if (self.kv_shared_across_ranks_mode != "sharded"
+                        or self.num_gpus != cpu_kv_layout.tp_size
+                        or any(size != cpu_kv_stride for size in gpu_chunk_sizes)
+                        or cpu_kv_stride % (8 * self.num_gpus)
+                        or any(layout.num_kv_heads != 1 for layout in group_gpu_layouts)):
+                    raise ValueError("Compact replicas require aligned shared rows across all ranks")
+                if self._rank_sharded_state:
+                    draft_ordinal = draft_count // 2
+                    draft_count += 1
+
             # CPU tensor offset for this group (cpu_tensor is uint8 in multi-group)
             cpu_blocks_ptr = self.cpu_tensor.view(-1)[cpu_offset_bytes:].data_ptr()
 
@@ -1880,6 +1927,10 @@ class tpGPUCPUTransferWorker(TransferWorkerBase):
             # Recurrent state is rank-private even when a group advertises one head.
             addressing_heads = (max(2, self.num_kv_heads) if getattr(self, "_rank_sharded_state", False)
                                 else g.num_kv_heads)
+            if g.tp_replicated:
+                addressing_heads = 1
+            elif compact or any(layout.num_kv_heads > 1 for layout in group_gpu_layouts):
+                addressing_heads = max(2, addressing_heads)
             tp_thread_group = TPTransferThreadGroup(
                 self.num_gpus,
                 gpu_block_ptrs_flat,
@@ -1902,6 +1953,8 @@ class tpGPUCPUTransferWorker(TransferWorkerBase):
 
             self.tp_group_transfer_groups.append({
                 'tp_thread_group': tp_thread_group,
+                'draft_ordinal': draft_ordinal,
+                'draft_capacity': min(layout.num_block for layout in group_gpu_layouts),
                 'layer_sharded': getattr(g, 'layer_shard_size', 1) > 1,
                 'cpu_kv_stride': cpu_kv_stride,
                 'cpu_layer_stride': cpu_layer_stride,
@@ -1915,7 +1968,9 @@ class tpGPUCPUTransferWorker(TransferWorkerBase):
             })
 
             # Advance CPU byte offset for next group
-            if cpu_layout_type == KVCacheLayoutType.BLOCKFIRST:
+            if compact:
+                cpu_offset_bytes += group_span
+            elif cpu_layout_type == KVCacheLayoutType.BLOCKFIRST:
                 cpu_offset_bytes += g.num_layers * kv_dim * chunk_elements * dtype_size_g
             else:
                 cpu_offset_bytes += (
@@ -2001,14 +2056,35 @@ class tpGPUCPUTransferWorker(TransferWorkerBase):
 
         assert len(gpu_block_id_list) == len(cpu_block_id_list)
 
-        if len(gpu_block_id_list) == 0:
+        draft_pages = kwargs.get("mamba_draft_pages")
+        if len(gpu_block_id_list) == 0 and draft_pages is None:
             return
 
         if self.tp_group_transfer_groups is not None:
-            # Multi-group transfer: one call per group
+            drafts = [gp for gp in self.tp_group_transfer_groups if gp.get("draft_ordinal") is not None]
+            by_ordinal = {}
+            if draft_pages is not None:
+                validated = bind_draft_pages(
+                    draft_pages, drafts, self.cpu_tensor,
+                    cpu_block_id_list if transfer_type == TransferType.D2H else None)
+                for ordinal, rows in validated.items():
+                    by_ordinal[ordinal] = (
+                        torch.from_numpy(rows[:, 2].copy()).pin_memory(),
+                        torch.from_numpy(rows[:, 0].copy()).pin_memory(),
+                    )
+            elif drafts and transfer_type == TransferType.D2H:
+                raise ValueError("Joint checkpoint store requires draft GPU pages")
             for gp in self.tp_group_transfer_groups:
-                g_gpu = gpu_block_id_list
-                g_cpu = cpu_block_id_list
+                ordinal = gp.get("draft_ordinal")
+                if ordinal is not None:
+                    if ordinal not in by_ordinal:
+                        continue
+                    g_gpu, g_cpu = by_ordinal[ordinal]
+                elif len(gpu_block_id_list):
+                    g_gpu = gpu_block_id_list
+                    g_cpu = cpu_block_id_list
+                else:
+                    continue
 
                 gp['tp_thread_group'].tp_group_transfer(
                     g_gpu,
@@ -2055,12 +2131,17 @@ class tpGPUCPUTransferWorker(TransferWorkerBase):
                 src_block_ids,
                 dst_block_ids,
                 transfer_op.transfer_type,
+                mamba_draft_pages=getattr(transfer_op, "mamba_draft_pages", None),
             )
             end_time = time.time()
 
             transfer_size = 0
             for gp in self.tp_group_transfer_groups:
-                transfer_size += gp['chunk_size'] * gp['num_layers'] * transfer_op.valid_block_num * self.kv_dim
+                count = transfer_op.valid_block_num
+                if gp.get("draft_ordinal") is not None:
+                    pages = transfer_op.mamba_draft_pages
+                    count = 0 if pages is None else np.count_nonzero(pages[:, 1] == gp["draft_ordinal"])
+                transfer_size += gp['chunk_size'] * gp['num_layers'] * count * self.kv_dim
 
             self._log_transfer_performance(
                 transfer_op,

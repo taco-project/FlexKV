@@ -1240,7 +1240,9 @@ def _wire_layerwise_ranks(n_ranks: int = 3):
     scatter_log = []
 
     def make_scatter(rank: int):
-        def scatter(value, *, channel, blocking=False):
+        def scatter(value, *, channel, blocking=False, skip_pp=False):
+            if channel in (FlexKVScatterChannel.RESET, FlexKVScatterChannel.STORE_RESET):
+                assert skip_pp
             if rank == 0:
                 shared_payload[0] = value
                 shared_channel[0] = channel

@@ -42,11 +42,12 @@ class EmbeddedStageRelay:
         self._thread.start()
         self._ready.result(timeout=10)
 
-    def _launch_store(self, task_id, full, states):
+    def _launch_store(self, task_id, full, states, draft_pages=None):
         self.engine.launch_tasks(
             task_ids=[task_id], slot_mappings=[full[0]], pp_slot_mappings=[full],
             mamba_slot_mappings=[states[0]] if states is not None else None,
             pp_mamba_slot_mappings=[states] if states is not None else None,
+            **({"mamba_draft_gpu_blocks": [draft_pages]} if draft_pages is not None else {}),
             layerwise_transfer=False, as_batch=False)
 
     @staticmethod
@@ -71,11 +72,14 @@ class EmbeddedStageRelay:
             raise ValueError("PP request belongs to a different embedded connector")
         if isinstance(req, ReportPPStageMappingRequest):
             self._coordinator.report(req.task_id, req.pp_rank, req.slot_mapping,
-                                     req.mamba_slot_mapping, failed=req.failed, error=req.error)
+                                     req.mamba_slot_mapping, failed=req.failed, error=req.error,
+                                     mamba_draft_gpu_blocks=getattr(req, "mamba_draft_gpu_blocks", None))
         elif isinstance(req, LaunchPPStageLoadRequest):
             tid = self.engine.launch_pp_stage_load(
                 req.task_id, req.pp_rank, req.slot_mapping, req.mamba_slot_mapping,
-                layerwise_transfer=req.layerwise_transfer, counter_id=req.counter_id)
+                layerwise_transfer=req.layerwise_transfer, counter_id=req.counter_id,
+                **({"mamba_draft_gpu_blocks": req.mamba_draft_gpu_blocks}
+                   if getattr(req, "mamba_draft_gpu_blocks", None) is not None else {}))
             self._reply(ctx, req, task_id=tid)
         elif isinstance(req, CancelPPStageLoadRequest):
             self.engine.cancel_pp_stage_load(req.task_id, req.pp_rank, reason=req.reason)

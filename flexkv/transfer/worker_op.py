@@ -33,9 +33,11 @@ class WorkerTransferOp:
     src_block_node_ids: Optional[np.ndarray]
     mooncake_store_block_hashes: Optional[np.ndarray] = None
     mooncake_store_swa_block_hashes: Optional[list] = None
+    mamba_draft_pages: Optional[np.ndarray] = None
     prof_submitted_ns: int = 0
 
     def __init__(self, transfer_op: TransferOp):
+        self.mamba_draft_pages = getattr(transfer_op, "mamba_draft_pages", None)
         self.transfer_op_id = transfer_op.op_id
         self.transfer_graph_id = transfer_op.graph_id
         self.transfer_type = transfer_op.transfer_type
