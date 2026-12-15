@@ -439,11 +439,7 @@ class CacheEngineRadixShmem:
     def remote_insert(self, rank: int, sequence_meta: SequenceMeta, path_end: int,
                       full_slots: np.ndarray,
                       swa_slots: Optional[np.ndarray] = None, *, target: Any) -> int:
-        """Publish blocks `[path_end - len(full_slots), path_end)` (and the
-        SWA window ending at `path_end`) in peer `rank`'s tree, which must
-        hold `[0, path_end - len(full_slots))`. The peer keeps what it holds
-        already and recycles the surplus. Returns the FULL blocks landed;
-        raises when the request did not reach the peer (slots stay allocated)."""
+        """Publish the FULL suffix and optional SWA window on the peer and return the FULL count landed."""
         hashes = self._hashes(sequence_meta, int(path_end))
         start = int(path_end) - len(full_slots)
         runs = []

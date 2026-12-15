@@ -628,8 +628,8 @@ def test_global_dedup_writes_the_rest_to_the_peer_holding_the_prefix(ok):
             assert engine._ssd_dedup_stats.get("fallback_backoff") == 1
 
 
-@pytest.mark.parametrize("outcome", ["timeout", "missing", "insert_timeout"])
-def test_peer_write_never_recycles_on_lost_reply(outcome):
+@pytest.mark.parametrize("outcome", ["no_results", "short", "missing", "insert_timeout", "abort"])
+def test_peer_write_recycles_once_and_releases_cpu_on_failure(outcome):
     from flexkv.common.transfer import CompletedOp
     with _engine() as (engine, _):
         with _dedup_peer(engine, local_blocks=0, peer_blocks=4) as calls:
@@ -643,13 +643,18 @@ def test_peer_write_never_recycles_on_lost_reply(outcome):
                     calls["insert"].append(kwargs["target"].index_id)
                     raise TimeoutError()
                 engine.ssd_cache_engine.remote_insert = lost_insert
-            if outcome != "missing":
-                results = (True,) * 6 if outcome == "insert_timeout" else None
+            if outcome not in ("missing", "abort"):
+                results = {"insert_timeout": (True,) * 6, "short": (True,)}.get(outcome)
                 callbacks[op.op_id](CompletedOp(graph.graph_id, op.op_id, block_results=results))
-            cb()
+            if outcome == "abort":
+                cb.abort()
+            else:
+                cb()
             assert calls["insert"] == (["peer-uuid.3"] if outcome == "insert_timeout" else [])
-            assert not calls["recycle"]
-            assert bool(engine._uncertain_peer_sources) == (outcome != "insert_timeout")
+            assert [(r, s) for r, s, _ in calls["recycle"]] == [(3, list(range(500, 506)))]
+            taken = engine.cpu_cache_engine.take(CPU_BLOCKS)
+            assert len(taken) == CPU_BLOCKS
+            engine.cpu_cache_engine.recycle(taken)
 
 
 def test_global_dedup_abort_returns_the_peer_slots():
@@ -701,8 +706,9 @@ def test_global_dedup_carries_the_swa_window_to_the_peer(pages):
                 worker_op = WorkerTransferOp(op)
                 assert worker_op.ssd_index_id == "peer-uuid.3"
                 np.testing.assert_array_equal(worker_op.ssd_block_hashes, hashes[-count:])
-            sources = {op.op_id for op in graph._op_map.values() if op.transfer_type == TransferType.D2H}
-            assert sources.issubset(swa_op.predecessors) and sources.issubset(full_op.predecessors)
+            for op in (full_op, swa_op):
+                source, = ops[TransferType.D2H, op.pool_id]
+                assert set(op.predecessors) == {source.op_id}
             first = 700 * pages
             assert swa_op.dst_block_ids.tolist() == list(range(first, first + SWA_W * pages))
             assert len(swa_op.src_block_node_ids) == SWA_W * pages

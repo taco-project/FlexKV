@@ -93,10 +93,9 @@ def request(base=0):
 def test_staged_abort(cfg, tmp_path):
     with server(cfg), planner(cfg, tmp_path) as engine:
         free = engine.ssd_cache_engine.num_free_blocks
-        graph, _, handle, callbacks, _ = engine.put(1, *request(), 0)
+        _, _, handle, _, _ = engine.put(1, *request(), 0)
         assert engine._slot_meta is not None
-        writes = [op for op in graph._op_map.values() if op.transfer_type == T.H2DISK]
-        assert writes and all(op.ssd_index_id == engine.ssd_cache_engine.client.info.index_id for op in writes)
+        assert engine.ssd_cache_engine.num_free_blocks < free
         handle.abort()
         assert engine.ssd_cache_engine.num_free_blocks == free
         assert engine.ssd_cache_engine.client.total_blocks() == 0
@@ -127,11 +126,14 @@ def workers(engine):
 
 
 def transfer(worker, op):
+    assert op.ssd_index_id is None
     n = op.valid_block_num
     worker.op_buffer_tensor[0, :n].copy_(torch.from_numpy(op.src_block_ids))
     worker.op_buffer_tensor[1, :n].copy_(torch.from_numpy(op.dst_block_ids))
     op.src_slot_id, op.dst_slot_id = 0, 1
-    assert worker.launch_transfer(WorkerTransferOp(op))
+    with patch.object(worker._ssd_writer.client, "status") as status:
+        assert worker.launch_transfer(WorkerTransferOp(op))
+        status.assert_not_called()
 
 
 def put(engine, disk, base):
@@ -180,12 +182,8 @@ def test_native_roundtrip(cfg, tmp_path):
           workers(engine) as disk):
         assert [call.args[2] for call in ioctx.call_args_list] == [64, 64]
         read(engine, disk, 0, put(engine, disk, 0))
-        graph, _, handle, _, _ = engine.put(2, *request(200), 0)
-        queued = next(op for op in graph._op_map.values() if op.transfer_type == T.H2DISK)
-        handle.abort()
         engine.reset()
-        with pytest.raises(RuntimeError, match="Stale SSD allocation"):
-            transfer(disk[queued.pool_id], queued)
+        assert engine.ssd_cache_engine.client.total_blocks() == 0
         with patch.object(env, "enable_layerwise_transfer", True):
             engine.cache_config.layer_granularity = 1
             payload = put(engine, disk, 100)
@@ -239,13 +237,15 @@ def test_server_restart_requires_new_planner(cfg, tmp_path):
             originals = seed(engine, disk)
             wait_for(lambda: checkpoint_ready(cfg))
             old_id = engine.ssd_cache_engine.client.info.index_id
-            graph, _, handle, _, _ = engine.put(7, *request(200), 0)
-            queued = next(op for op in graph._op_map.values() if op.transfer_type == T.H2DISK)
+            geometry = boot.ssd_index_geometry(engine.cache_config)
+            handle = engine.put(7, *request(200), 0)[2]
         with server(cfg) as fresh:
-            with pytest.raises(RuntimeError, match="Stale SSD allocation"):
-                transfer(disk[queued.pool_id], queued)
+            fresh.configure(geometry)
+            with pytest.raises(TimeoutError):
+                fresh.wait_ready(0.1)
             handle.abort()
-            stack.close()  # Release the old index before configuring its replacement.
+            stack.close()
+            assert fresh.wait_ready(5).mode == "ready"
             with planner(cfg, tmp_path) as engine, workers(engine) as disk:
                 assert fresh.describe().index_id.split(".")[0] != old_id.split(".")[0]
                 verify(engine, disk, originals)
@@ -423,13 +423,10 @@ def test_planner_and_workers_leave_marker_unlocked(cfg, tmp_path):
 def test_storage_rebuild_after_worker_shutdown(cfg, tmp_path):
     with server(cfg), planner(cfg, tmp_path) as engine, workers(engine):
         storage = engine.cache_config._ssd_storage
-        graph, _, handle, _, _ = engine.put(1, *request(), 0)
-        queued = next(op for op in graph._op_map.values() if op.transfer_type == T.H2DISK)
-        handle.abort()
     with server(cfg), planner(cfg, tmp_path, head_size=64) as fresh:
         assert fresh._slot_meta.storage_id != storage.storage_id
-        with workers(fresh) as new_disk, pytest.raises(RuntimeError, match="Stale SSD allocation"):
-            transfer(new_disk[queued.pool_id], queued)
+        with pytest.raises(RuntimeError, match="Wrong SSD storage"):
+            SSDWriter(cfg.name, storage)
         with pytest.raises(ValueError, match="SSD storage changed during attach"):
             storage.check_attachment(fresh.ssd_cache_engine.client)
 

@@ -205,7 +205,6 @@ class _CpuSourceHold:
         self._mask = COMPONENT_MASK_FULL | (COMPONENT_MASK_SWA if swa else 0)
         self.unused: Dict[Any, List[np.ndarray]] = {COMPONENT_FULL: [], COMPONENT_SWA: []}
         self._pin: Optional[ShmRadixMatch] = None
-        self.started = self.uncertain = False
         self._pending: set = set()
         self._released = False
 
@@ -213,7 +212,6 @@ class _CpuSourceHold:
         self._pending = set(writers)
 
     def pin(self) -> None:
-        self.started = True
         if self._released or self._pin is not None:
             return
         try:
@@ -228,7 +226,7 @@ class _CpuSourceHold:
             self.release()
 
     def release(self) -> None:
-        if self._released or self.uncertain:
+        if self._released:
             return
         self._released = True
         pin, self._pin = self._pin, None
@@ -264,19 +262,18 @@ def _chain_writer_done(prev: Optional[Callable], hold: _CpuSourceHold, op_id: in
 
 
 class _PeerSsdWrite:
-    """Publish successful peer SSD writes and recycle slots only on confirmed failure."""
+    """Publish successful peer SSD writes and recycle slots on failure or abort."""
 
     def __init__(self, owner: "RadixShmemCacheEngine", engine: CacheEngineRadixShmem,
                  rank: int, sequence_meta: SequenceMeta, path_end: int,
                  full_slots: np.ndarray, swa_slots: Optional[np.ndarray], label: str,
-                 target: Any, hold: _CpuSourceHold):
+                 target: Any):
         self._owner = owner
         self._engine = engine
         self._rank = rank
         self._sequence_meta = sequence_meta
         self._path_end = path_end
         self._target = target
-        self._hold = hold
         self._full = full_slots
         self._swa = swa_slots
         self._label = label
@@ -292,9 +289,8 @@ class _PeerSsdWrite:
             return
         expected = self._pending.pop(op_id)
         results = getattr(completed_op, "block_results", None)
-        if results is None or getattr(completed_op, "failed", False) or len(results) != expected:
-            self._hold.uncertain = True
-        elif not all(results):
+        if (results is None or len(results) != expected or not all(results)
+                or getattr(completed_op, "failed", False)):
             self._failed = True
         if not self._pending:
             self.settle()
@@ -303,15 +299,7 @@ class _PeerSsdWrite:
         if self._settled:
             return
         self._settled = True
-        if self._pending or self._hold.uncertain:
-            # A lost acknowledgement does not end the peer's reads or writes.
-            self._hold.uncertain = True
-            self._owner._uncertain_peer_sources.append(self._hold)
-            self._owner._ssd_dedup_count("remote_write_unconfirmed")
-            self._owner._ssd_dedup_peer_down(self._rank)
-            flexkv_logger.error(f"Unconfirmed SSD write to rank {self._rank}, retaining source and target slots")
-            return
-        if self._failed:
+        if self._pending or self._failed:
             self._owner._ssd_dedup_count("remote_write_failed")
             self._owner._ssd_dedup_peer_down(self._rank)
             flexkv_logger.warning(
@@ -326,16 +314,13 @@ class _PeerSsdWrite:
             flexkv_logger.error(f"radixshmem {self._label}: publish on SSD rank "
                                 f"{self._rank} failed: {e!r}")
             self._owner._ssd_dedup_count("remote_publish_failed")
-            # A lost insert reply may already have published or recycled the slots.
             self._owner._ssd_dedup_peer_down(self._rank)
+            self._recycle()
             return
         self._owner._ssd_dedup_count("remote_landed_blocks", landed)
 
     def abort(self) -> None:
         if self._settled:
-            return
-        if self._hold.uncertain or self._hold.started:
-            self.settle()
             return
         self._settled = True
         self._recycle()
@@ -439,10 +424,9 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
         self._ssd_dedup_backoff_s = GLOBAL_CONFIG_FROM_ENV.ssd_dedup_peer_backoff_s
         self._ssd_dedup_down: Dict[int, float] = {}  # peer rank -> monotonic end of its backoff
         self._ssd_dedup_stats: Dict[str, int] = {}
-        self._uncertain_peer_sources: List[_CpuSourceHold] = []
         self._ssd_dedup_logged = time.monotonic()
         self._ssd_dedup_rng = np.random.default_rng()
-        self._slot_meta = self._ssd_index_id = None
+        self._slot_meta = None
         super().__init__(cache_config, model_config, redis_meta, event_collector)
         ssd = getattr(self, "ssd_cache_engine", None)
         self._segments = _AttachedSegments(
@@ -452,16 +436,13 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
     def reset(self) -> None:
         # KVTaskManager drains transfers before resetting the shared pools.
         super().reset()
-        if self._slot_meta is not None:
-            client = self.ssd_cache_engine.client
-            if client.index_changed():
-                raise RuntimeError("SSD index changed during reset, restart FlexKV")
-            self._ssd_index_id = client.info.index_id
+        if self._slot_meta is not None and self.ssd_cache_engine.client.index_changed():
+            raise RuntimeError("SSD index changed during reset, restart FlexKV")
 
     def close_ssd(self):
         if self._slot_meta is not None:
             self.ssd_cache_engine.close()
-            self._slot_meta = self._ssd_index_id = None
+            self._slot_meta = None
 
     def _build_cpu_cache_engine(self,
                                 cache_config: CacheConfig,
@@ -503,7 +484,6 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
         if self._slot_meta is not None:
             try:
                 cache_config._ssd_storage.check_attachment(client)
-                self._ssd_index_id = client.info.index_id
             except BaseException:
                 engine.close()
                 raise
@@ -809,7 +789,6 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
                 src_block_ids=match.local_slots[local_lo:local_hi],
                 dst_block_ids=full_slots[:local_blocks],
                 dp_client_id=dp_client_id,
-                ssd_index_id=self._ssd_index_id,
             )
         if remote_blocks > 0:
             op = TransferOp(
@@ -834,7 +813,6 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
                 dst_block_ids=self.swa_op_constructor.host_pages(swa_slots),
                 dp_client_id=dp_client_id,
                 pool_id=PoolId.SWA,
-                ssd_index_id=None if remote_swa else self._ssd_index_id,
                 src_block_node_ids=(np.full(len(src_pages), match.swa_rank, dtype=np.int64)
                                     if remote_swa else None),
             )
@@ -1225,8 +1203,6 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
                 assert swa_ops.d2h_id is not None
                 swa_d2h_id = swa_ops.d2h_id
                 swa_h2disk_id = swa_ops.h2disk_id
-                if swa_h2disk_id is not None:
-                    transfer_graph._op_map[swa_h2disk_id].ssd_index_id = self._ssd_index_id
                 finished_ops_ids.append(swa_d2h_id)
                 if ssd_peer >= 0 and ssd_swa_new is not None:
                     src_pages = self.swa_op_constructor.host_pages(swa_new)
@@ -1265,10 +1241,6 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
                     )
                     transfer_graph.add_transfer_op(op)
                     h2disk_ops = [op]
-                    if swa_h2disk_id is not None:
-                        # Both source pools must be pinned before either peer write can outlive a failure.
-                        transfer_graph.add_dependency(op.op_id, swa_d2h_id)
-                        transfer_graph.add_dependency(swa_h2disk_id, op_d2h.op_id)
                 else:
                     h2disk_ops = self._make_sliced_host_ops(
                         transfer_graph,
@@ -1276,7 +1248,6 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
                         src_block_ids=src,
                         dst_block_ids=ssd_new,
                         dp_client_id=dp_client_id,
-                        ssd_index_id=self._ssd_index_id,
                     )
                 for op in h2disk_ops:
                     transfer_graph.add_dependency(op.op_id, op_d2h.op_id)
@@ -1367,7 +1338,7 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
             elif ssd_new is not None:
                 remote = _PeerSsdWrite(self, ssd_engine, ssd_peer, sequence_meta,
                                        block_mask_end, ssd_new, ssd_swa_new,
-                                       label=f"PUT {request_id}", target=peer_target, hold=cpu_hold)
+                                       label=f"PUT {request_id}", target=peer_target)
                 for op_id in ssd_writers:
                     if op_id is not None:
                         op_callbacks[op_id] = CompletionAwareCallback(

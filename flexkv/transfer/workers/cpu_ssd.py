@@ -401,10 +401,6 @@ class CPUSSDDiskTransferWorker(TransferWorkerBase):
             self._ssd_writer = None
 
     def launch_transfer(self, transfer_op: WorkerTransferOp) -> bool:
-        if self._ssd_storage is not None or transfer_op.ssd_index_id is not None:
-            if self._ssd_writer is None or not transfer_op.ssd_index_id:
-                raise RuntimeError("Missing SSD allocation identity")
-            self._ssd_writer.validate(transfer_op.ssd_index_id)
         if self._backend is not None:
             return self._run_backend(transfer_op)
         src_block_ids, dst_block_ids = self.get_transfer_block_ids(transfer_op)

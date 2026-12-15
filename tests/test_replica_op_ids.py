@@ -200,13 +200,15 @@ def test_completion_and_failure_cannot_cross_parent_replica_namespaces(
     assert not engine._child_id_to_child and not engine._child_to_parent_op_id
 
 
-@pytest.mark.parametrize("bitmap,success", [
-    (None, True), ((True, True), True), ((True, False), False), ((True,), False),
+@pytest.mark.parametrize("persistent,bitmap,success", [
+    (True, None, True), (True, (True, True), True), (True, (True, False), False),
+    (True, (True,), False), (False, (True, False), True),
 ])
-def test_persistent_ssd_only_reports_complete_writes(engine, bitmap, success):
+def test_persistent_ssd_only_reports_complete_writes(engine, persistent, bitmap, success):
     graph = TransferOpGraph()
     write = make_op(graph, TransferType.H2DISK, 2)
-    write.ssd_index_id = "ssd.1"
+    if persistent:
+        engine.cache_config._ssd_storage = object()
 
     def submit(op):
         result = op.op_id if bitmap is None else WorkerTransferResult(op.op_id, bitmap)

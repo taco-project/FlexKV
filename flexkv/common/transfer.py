@@ -248,7 +248,7 @@ class TransferOp:
     # those blocks instead of planning a second SSD read.
     io_skipped: bool = False
     span_gate: Tuple[Tuple[int, int], ...] = ()
-    ssd_index_id: Optional[str] = None  # Includes the reset generation.
+    ssd_index_id: Optional[str] = None  # Target index and reset generation for H2PEERSSD.
     ssd_block_hashes: Optional[np.ndarray] = None  # One per logical slot, including multi-page SWA.
     # Filled by the scheduler as partial-capable worker completions arrive.
     block_results: Optional[Tuple[bool, ...]] = field(default=None, init=False)
@@ -816,13 +816,6 @@ def _merge_span_by_user(
     return merged_list
 
 
-def _ssd_index_id(ops: List[TransferOp]) -> Optional[str]:
-    index_id = ops[0].ssd_index_id
-    if any(op.ssd_index_id != index_id for op in ops):
-        raise ValueError("Cannot merge operations from different SSD indexes")
-    return index_id
-
-
 def _merge_ops(ops: List[TransferOp], transfer_type: TransferType,
                graph: TransferOpGraph,
                callbacks: List[Tuple[TransferOp, Callable]],
@@ -880,7 +873,6 @@ def _merge_ops(ops: List[TransferOp], transfer_type: TransferType,
         dp_client_id=ops[0].dp_client_id,
         src_is_staged=any(getattr(op, "src_is_staged", False) for op in ops),
         mooncake_store_block_hashes=merged_kv_hashes,
-        ssd_index_id=_ssd_index_id(ops),
         layer_id=int(getattr(ops[0], "layer_id", 0) or 0),
         layer_granularity=int(getattr(ops[0], "layer_granularity", -1) or -1),
         io_skipped=all(skipped) if skipped else False,
@@ -937,7 +929,6 @@ def _merge_swa_ops(ops: List[TransferOp], transfer_type: TransferType,
         dp_client_id=ops[0].dp_client_id,
         pool_id=PoolId.SWA,
         mooncake_store_swa_block_hashes=merged_swa_hashes,
-        ssd_index_id=_ssd_index_id(ops),
     )
     _attach_merged_callbacks(
         merged_op, ops, callbacks, op_callback_dict)

@@ -14,7 +14,7 @@ from test_ssd_persistence import cfg, env, planner, server, rsm
 from flexkv.common.pool import PoolId
 from flexkv.transfer.workers.peer_ssd import PeerSSDReadWorker
 from flexkv.transfer.workers.peer_ssd_nixl import (
-    NixlRemoteSSDReader, NixlSSDEndpoint, UnconfirmedWrite, _TransferFailed, ssd_block_location,
+    NixlRemoteSSDReader, NixlSSDEndpoint, _TransferFailed, ssd_block_location,
 )
 
 
@@ -134,39 +134,39 @@ def test_peer_write_drains_after_error_under_writer_lock(cfg, tmp_path):
 
 
 @pytest.mark.parametrize("reply", [None, (True,)])
-def test_missing_peer_results_survive_completion_merge(reply):
+def test_missing_peer_results_fail_completion_merge(reply):
     from flexkv.common.transfer import TransferType
     from flexkv.transfer.transfer_engine import TransferEngine
 
-    op = SimpleNamespace(transfer_type=TransferType.H2PEERSSD, src_block_ids=[1, 2], block_results=None)
+    op = SimpleNamespace(op_id=10, transfer_type=TransferType.H2PEERSSD, src_block_ids=[1, 2], block_results=None)
     TransferEngine._merge_block_results(op, reply)
     TransferEngine._merge_block_results(op, (True, True))
-    assert op.block_results == ()
+    assert op.block_results == (False, False)
 
 
-def test_sent_request_without_ack_is_uncertain():
+def test_peer_write_timeout_clears_waiter():
     ep = object.__new__(NixlSSDEndpoint)
     ep._cpu_ptr, ep.block_bytes, ep.contact = 0, 64, ("localhost", 123)
     ep._waiters, ep._lock = {}, threading.Lock()
     ep.agent = SimpleNamespace(send_notif=lambda *_: None)
     ep.drop = lambda *_: None
-    with pytest.raises(UnconfirmedWrite):
+    with pytest.raises(TimeoutError):
         ep.write("B", [0], [2], timeout_s=0, index_id="b.0", pool="full", hashes=[123])
     assert not ep._waiters
 
 
-def test_uncertain_write_is_not_a_negative_ack():
+def test_peer_write_timeout_fails_all_pages():
     w = object.__new__(PeerSSDReadWorker)
     w.pool_id = PoolId.FULL_KV
-    w.get_transfer_block_ids = lambda op: (torch.tensor([1]), torch.tensor([2]))
+    w.get_transfer_block_ids = lambda op: (torch.tensor([1, 2]), torch.tensor([3, 4]))
 
     def timeout(*args):
-        raise UnconfirmedWrite("timeout")
+        raise TimeoutError("timeout")
 
     w._reader = SimpleNamespace(write_bound=timeout)
-    op = SimpleNamespace(transfer_op_id=10, src_block_node_ids=[3], ssd_index_id="b.0",
-                         ssd_block_hashes=[123])
-    assert w._launch_write(op).block_results is None
+    op = SimpleNamespace(transfer_op_id=10, src_block_node_ids=[3, 3], ssd_index_id="b.0",
+                         ssd_block_hashes=[123, 456])
+    assert w._launch_write(op).block_results == (False, False)
 
 
 @pytest.mark.parametrize("pool", [PoolId.FULL_KV, PoolId.SWA])

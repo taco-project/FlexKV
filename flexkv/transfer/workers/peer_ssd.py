@@ -232,7 +232,7 @@ class PeerSSDReadWorker(CPUSSDDiskTransferWorker):
                             layer_id=0, layer_granularity=-1)
 
     def _launch_write(self, transfer_op: WorkerTransferOp) -> WorkerTransferResult:
-        """Return per-page results or None when the write may still be running."""
+        """Report a failed peer write as a failure for every page."""
         src, dst = self.get_transfer_block_ids(transfer_op)
         ranks = transfer_op.src_block_node_ids
         n = len(src)
@@ -256,8 +256,6 @@ class PeerSSDReadWorker(CPUSSDDiskTransferWorker):
             flexkv_logger.warning(
                 f"[peer-ssd] H2PEERSSD of {n} blocks failed: {e!r}",
                 exc_info=not (getattr(e, "quiet", False) or isinstance(e, TimeoutError)))
-            if getattr(e, "uncertain", False):
-                return WorkerTransferResult(transfer_op.transfer_op_id)
             return WorkerTransferResult(transfer_op.transfer_op_id, (False,) * n)
         self._log_transfer_performance(
             transfer_op, int(self.block_stride_in_bytes) * transfer_op.valid_block_num,

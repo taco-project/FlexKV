@@ -70,10 +70,6 @@ class _TransferFailed(RuntimeError):
     """NIXL returned a terminal error and released the handle."""
 
 
-class UnconfirmedWrite(TimeoutError):
-    uncertain = quiet = True
-
-
 class PeerTimeout(TimeoutError):
     """A peer that did not answer in time (stalled, restarting): an expected
     miss like PeerUnavailable, logged without a stack trace."""
@@ -396,7 +392,7 @@ class NixlSSDEndpoint:
     def write(self, peer: str, src_blocks: Sequence[int], dst_blocks: Sequence[int],
               timeout_s: float, write_window_s: Optional[float] = None, *,
               index_id: str = "", pool: str = "", hashes: Sequence[int] = ()) -> None:
-        """UnconfirmedWrite means neither the source nor destination can be reused."""
+        """Ask the peer to write the source blocks to its SSD and wait for a reply."""
         fields = dict(index_id=index_id, pool=pool, hashes=[int(h) for h in hashes])
         self._request(peer, "W", src_blocks, dst_blocks, timeout_s, write_window_s, fields)
 
@@ -431,10 +427,6 @@ class NixlSSDEndpoint:
                 raise TimeoutError(
                     f"[peer-ssd-nixl] {peer} did not answer a {len(src_blocks)}-block "
                     f"{'read' if op == 'R' else 'write'} in {timeout_s:.0f}s")
-        except Exception as e:
-            if op == "W":
-                raise UnconfirmedWrite(str(e)) from e
-            raise
         finally:
             with self._lock:
                 self._waiters.pop(rid, None)
