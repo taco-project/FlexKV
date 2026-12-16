@@ -222,6 +222,18 @@ def _run_put(engine, tokens, request_id, complete=True):
     return mask_out, callback, op_callbacks, graph
 
 
+@pytest.fixture(params=INDEX_ACCEL_MODES)
+def tiered_engine(request, tmp_path, monkeypatch):
+    monkeypatch.setattr(GLOBAL_CONFIG_FROM_ENV, "index_accel", request.param)
+    config = CacheConfig(tokens_per_block=TPB, enable_cpu=True, enable_ssd=True,
+                         num_cpu_blocks=16, num_ssd_blocks=4, num_remote_blocks=4,
+                         ssd_cache_dir=str(tmp_path / "ssd"))
+    # Use the ordinary block-addressed REMOTE engine without an external store.
+    config.enable_remote = True
+    return GlobalCacheEngine(config, ModelConfig(num_layers=2, num_kv_heads=2,
+                                                 head_size=8, tp_size=1))
+
+
 def _run_get(engine, tokens, request_id):
     mask = np.ones_like(tokens, dtype=bool)
     slot_mapping = np.arange(tokens.size, dtype=np.int64)
@@ -250,6 +262,45 @@ def _seed_ssd_resident_data(engine, num_seqs=6, churn=10):
         _run_put(engine, _tokens(TPB // 2, seed=500 + i), request_id)
         request_id += 1
     return seqs
+
+
+@pytest.mark.parametrize("with_remote", [False, True])
+def test_full_cpu_hit_skips_lower_tier_matches(tiered_engine, with_remote, monkeypatch):
+    tiered_engine.cache_config.enable_remote = with_remote
+    tokens = _tokens(4, seed=1)
+    cpu = tiered_engine.cpu_cache_engine
+    cpu.insert(_seq(tokens), cpu.take(4))
+
+    def unexpected_match(*args, **kwargs):
+        pytest.fail("A full CPU hit must not consult SSD or ordinary REMOTE")
+
+    monkeypatch.setattr(tiered_engine.ssd_cache_engine, "match", unexpected_match)
+    monkeypatch.setattr(tiered_engine.remote_cache_engine, "match", unexpected_match)
+    mask, _, ops, _ = _run_put(tiered_engine, tokens, request_id=1)
+    assert not mask.any()
+    assert not ops
+
+
+@pytest.mark.parametrize("blocked", [DeviceType.SSD, DeviceType.REMOTE])
+def test_put_skips_only_the_infeasible_optional_tier(tiered_engine, blocked):
+    tier = tiered_engine.cache_engines[blocked]
+    cached = _seq(_tokens(2, seed=1))
+    tier.insert(cached, tier.take(2))
+    # Even evicting both cached blocks would leave the PUT one block short.
+    reserved = tier.take(1)
+    tokens = _tokens(4, seed=2)
+    mask, _, _, graph = _run_put(tiered_engine, tokens, request_id=1)
+    tier.recycle(reserved)
+
+    assert mask.all()
+    assert tier.match(cached).num_matched_blocks == 2
+    assert tier.mempool.num_used_blocks == 2
+    assert tiered_engine.cpu_cache_engine.match(_seq(tokens)).num_matched_blocks == 4
+    for device, op in ((DeviceType.SSD, TransferType.H2DISK),
+                       (DeviceType.REMOTE, TransferType.H2REMOTE)):
+        assert (_op_id_of(graph, op) is None) == (device == blocked)
+        matched = tiered_engine.cache_engines[device].match(_seq(tokens))
+        assert matched.num_matched_blocks == (0 if device == blocked else 4)
 
 
 def test_oversized_put_preserves_cache_and_skips_ssd(global_engine, monkeypatch):

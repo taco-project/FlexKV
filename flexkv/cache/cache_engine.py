@@ -2252,7 +2252,8 @@ class GlobalCacheEngine:
         return engine.match(sequence_meta)
 
     @staticmethod
-    def _put_fits(request_id: int, engine, required: int, protected_node) -> bool:
+    def _put_fits(request_id: int, engine, required: int, protected_node,
+                  *, optional: bool = False) -> bool:
         # PUT holds the cache tree lock through planning. Check the actual
         # shortfall, independent of the allocator's best-effort eviction target.
         pool = engine.mempool
@@ -2262,9 +2263,10 @@ class GlobalCacheEngine:
         index = engine.local_index if isinstance(engine, HierarchyLRCacheEngine) else engine.index
         if required <= pool.num_total_blocks and index.can_evict(missing, protected_node):
             return True
-        flexkv_logger.warning(
-            f"PUT request {request_id} FAILED: insufficient {engine.device_type.name} capacity "
-            f"(required={required}, free={pool.num_free_blocks}, total={pool.num_total_blocks})")
+        if not optional:
+            flexkv_logger.warning(
+                f"PUT request {request_id} FAILED: insufficient {engine.device_type.name} capacity "
+                f"(required={required}, free={pool.num_free_blocks}, total={pool.num_total_blocks})")
         return False
 
     def _put_impl_with_remote(self,
@@ -2306,6 +2308,9 @@ class GlobalCacheEngine:
             :cpu_matched_result.num_matched_blocks][block_mask_start:block_mask_end]
         num_skipped_blocks = len(cpu_matched_blocks)
         fragment12_num_blocks = len(gpu_block_ids) - num_skipped_blocks
+        # Mooncake can still need an upload from an already cached CPU prefix.
+        if fragment12_num_blocks == 0 and not self.use_mooncake_store_backend:
+            return self._empty_put_return(request_id)
         if not self._put_fits(request_id, self.cpu_cache_engine, fragment12_num_blocks,
                               cpu_matched_result.last_node):
             return self._empty_put_return(request_id)
@@ -2322,8 +2327,6 @@ class GlobalCacheEngine:
         remote_matched_result = self._match_put_tier(self.remote_cache_engine, sequence_meta)
         remote_matched_blocks = remote_matched_result.physical_blocks[
             :remote_matched_result.num_matched_blocks][block_mask_start:block_mask_end]
-        if fragment12_num_blocks == 0 and not self.use_mooncake_store_backend:
-            return self._empty_put_return(request_id)
 
         # NOTE: to avoid full kv repeating write in mooncake store.
         if self.use_mooncake_store_backend:
@@ -2334,6 +2337,17 @@ class GlobalCacheEngine:
         else:
             remote_put_hit_blocks = len(remote_matched_blocks)
             fragment3_num_blocks = len(gpu_block_ids) - len(remote_matched_blocks)
+
+        # These writes are best effort. Skip only the tier that cannot fit,
+        # before take() can evict any of its existing blocks.
+        if fragment2_num_blocks > 0 and not self._put_fits(
+                request_id, self.ssd_cache_engine, fragment2_num_blocks,
+                ssd_matched_result.last_node, optional=True):
+            fragment2_num_blocks = 0
+        if (fragment3_num_blocks > 0 and not self.use_mooncake_store_backend
+                and not self._put_fits(request_id, self.remote_cache_engine, fragment3_num_blocks,
+                                       remote_matched_result.last_node, optional=True)):
+            fragment3_num_blocks = 0
 
         if (fragment12_num_blocks == 0
                 and fragment2_num_blocks == 0
@@ -2660,6 +2674,8 @@ class GlobalCacheEngine:
             :cpu_matched_result.num_matched_blocks][block_mask_start:block_mask_end]
         num_skipped_blocks = len(cpu_matched_blocks)
         fragment12_num_blocks = len(gpu_block_ids) - num_skipped_blocks
+        if fragment12_num_blocks == 0:
+            return self._empty_put_return(request_id)
         if not self._put_fits(request_id, self.cpu_cache_engine, fragment12_num_blocks,
                               cpu_matched_result.last_node):
             return self._empty_put_return(request_id)
@@ -2673,8 +2689,6 @@ class GlobalCacheEngine:
         if not enable_ssd:
             fragment2_num_blocks = 0
 
-        if fragment12_num_blocks == 0:
-            return self._empty_put_return(request_id)
         if enable_ssd and not self._put_fits(
                 request_id, self.ssd_cache_engine, fragment2_num_blocks, ssd_matched_result.last_node):
             return self._empty_put_return(request_id)
