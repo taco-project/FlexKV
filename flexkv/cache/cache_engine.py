@@ -166,6 +166,9 @@ class DeferredRelease:
     swa_slots: List[Tuple[object, int]] = field(default_factory=list)
     swa_mounts: List[Tuple[object, "DeferredCacheInsert", object]] = field(
         default_factory=list)
+    # Run once when the graph drains or is aborted (e.g. drop the plan's
+    # in-flight SSD write registration).
+    finalizers: List[Callable[[], None]] = field(default_factory=list)
 
     def recycle(self, engine: object, block_ids: np.ndarray) -> None:
         self.blocks.append((engine, np.asarray(block_ids, dtype=np.int64)))
@@ -189,6 +192,8 @@ class DeferredRelease:
             if len(block_ids) > 0:
                 engine.recycle(block_ids)
         self.blocks.clear()
+        while self.finalizers:
+            self.finalizers.pop()()
 
 
 @dataclass
@@ -997,6 +1002,14 @@ class GlobalCacheEngine:
         self.hit_reward_seconds = GLOBAL_CONFIG_FROM_ENV.hit_reward_seconds
         self.eviction_policy = GLOBAL_CONFIG_FROM_ENV.eviction_policy
         self.protected_threshold = GLOBAL_CONFIG_FROM_ENV.slru_protected_threshold
+
+        # SSD blocks whose H2DISK is still running, keyed by block hash. They are
+        # mounted only after the write completes, so a later PUT of the same
+        # prefix would otherwise see an SSD miss and write the prefix again.
+        self._ssd_inflight: Dict[int, int] = {}
+        self._ssd_inflight_blocks = 0
+        self._ssd_inflight_dedup = GLOBAL_CONFIG_FROM_ENV.ssd_inflight_dedup
+        self._ssd_max_inflight_blocks = GLOBAL_CONFIG_FROM_ENV.ssd_max_inflight_blocks
 
         # Initialize metrics collector for cache engine monitoring (before creating CacheEngines)
         self._metrics_collector = get_global_collector()
@@ -2307,7 +2320,9 @@ class GlobalCacheEngine:
         if fragment12_num_blocks == 0 and not self.use_mooncake_store_backend:
             return self._empty_put_return(request_id)
         fragment2_num_blocks = len(gpu_block_ids) - len(ssd_matched_blocks)
-        if not enable_ssd:
+        if not enable_ssd or not self._admit_ssd_put(
+                sequence_meta, block_mask_start + len(ssd_matched_blocks),
+                fragment2_num_blocks):
             fragment2_num_blocks = 0
 
         # NOTE: to avoid full kv repeating write in mooncake store.
@@ -2553,6 +2568,9 @@ class GlobalCacheEngine:
                  swa_ops.h2disk_id if ssd_swa_slot >= 0 else None],
                 tier_commits, deferred_inserts, deferred_release,
                 op_callback_dict, self._commit_tier_on_write)
+            self._track_ssd_inflight(
+                sequence_meta, block_mask_start + len(ssd_matched_blocks),
+                requested_end, deferred_release)
         if put_to_remote and not self.use_mooncake_store_backend:
             # Mooncake-store is key-addressed: the worker writes the keys and
             # there is no local remote index to mount.
@@ -2663,7 +2681,9 @@ class GlobalCacheEngine:
         if fragment12_num_blocks == 0:
             return self._empty_put_return(request_id)
         fragment2_num_blocks = len(gpu_block_ids) - len(ssd_matched_blocks)
-        if not enable_ssd:
+        if not enable_ssd or not self._admit_ssd_put(
+                sequence_meta, block_mask_start + len(ssd_matched_blocks),
+                fragment2_num_blocks):
             fragment2_num_blocks = 0
 
         fragment12_gpu_blocks = gpu_block_ids[num_skipped_blocks:]
@@ -2674,7 +2694,7 @@ class GlobalCacheEngine:
             strict=False
         )
 
-        if enable_ssd:
+        if enable_ssd and fragment2_num_blocks > 0:
             fragment2_ssd_blocks = self.ssd_cache_engine.take(
                 num_required_blocks=fragment2_num_blocks,
                 protected_node = ssd_matched_result.last_node,
@@ -2819,6 +2839,9 @@ class GlobalCacheEngine:
                  swa_ops.h2disk_id if ssd_swa_slot >= 0 else None],
                 tier_commits, deferred_inserts, deferred_release,
                 op_callback_dict, self._commit_tier_on_write)
+            self._track_ssd_inflight(
+                sequence_meta, block_mask_start + len(ssd_matched_blocks),
+                requested_end, deferred_release)
         elif ssd_swa_slot >= 0:
             self.ssd_cache_engine._free_swa_slot(ssd_swa_slot)
             ssd_swa_slot = -1
@@ -2844,6 +2867,46 @@ class GlobalCacheEngine:
             tier_commits=tier_commits,
             deferred_release=deferred_release,
         )
+
+    def _admit_ssd_put(self, sequence_meta: SequenceMeta,
+                       first_block: int, num_blocks: int) -> bool:
+        """Whether this PUT should write ``num_blocks`` new blocks to SSD.
+
+        Skipped when its first SSD-missing block is still being written by an
+        earlier PUT (that write would be thrown away when it lands on a prefix
+        the earlier PUT has meanwhile mounted), or when too many SSD blocks are
+        already in flight. The CPU copy is written either way; a later PUT of
+        the same prefix writes the SSD suffix once the earlier write is mounted.
+        """
+        if num_blocks <= 0:
+            return True
+        if (self._ssd_inflight_dedup and self._ssd_inflight
+                and int(sequence_meta.block_hashes[first_block]) in self._ssd_inflight):
+            return False
+        return not (self._ssd_max_inflight_blocks > 0
+                    and self._ssd_inflight_blocks > 0
+                    and self._ssd_inflight_blocks + num_blocks
+                    > self._ssd_max_inflight_blocks)
+
+    def _track_ssd_inflight(self, sequence_meta: SequenceMeta, start: int,
+                            end: int, release: DeferredRelease) -> None:
+        """Register blocks [start, end) as in flight until the graph drains."""
+        hashes = [int(h) for h in sequence_meta.block_hashes[start:end]]
+        if not hashes:
+            return
+        inflight = self._ssd_inflight
+        for h in hashes:
+            inflight[h] = inflight.get(h, 0) + 1
+        self._ssd_inflight_blocks += len(hashes)
+
+        def _untrack() -> None:
+            for h in hashes:
+                n = inflight.pop(h) - 1
+                if n > 0:
+                    inflight[h] = n
+            self._ssd_inflight_blocks -= len(hashes)
+
+        release.finalizers.append(_untrack)
 
     @staticmethod
     def _matched_boundary_node(current_match, matched_blocks: int):
