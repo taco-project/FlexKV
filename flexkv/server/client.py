@@ -305,7 +305,11 @@ class KVDPClient:
         if response.status is not None:
             for k, v in response.status.items():
                 if v.status != KVResponseStatus.SUCCESS:
-                    flexkv_logger.error(f"wait task {k} failed: {v.status}")
+                    if wait_timeout <= 0 and v.status == KVResponseStatus.TIMEOUT:
+                        # A non-blocking poll (timeout 0) found the task still running: not a failure.
+                        flexkv_logger.debug(f"wait task {k} still pending (non-blocking poll)")
+                    else:
+                        flexkv_logger.error(f"wait task {k} failed: {v.status}")
             return response.status
         else:
             flexkv_logger.error(f"wait tasks: {wait_task_ids} in dp_client_id={self.dp_client_id} failed.")
