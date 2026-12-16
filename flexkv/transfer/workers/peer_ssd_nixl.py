@@ -658,7 +658,7 @@ class NixlSSDEndpoint:
                 if not progressed:
                     time.sleep(_IDLE_SLEEP_S)
         finally:
-            # Even on an error, finish every submitted operation before answering or reusing staging.
+            # Drain pending I/O before replying or reusing staging buffers.
             for pending in (nets, disks):
                 while pending:
                     try:
@@ -771,11 +771,10 @@ class NixlRemoteSSDReader:
                 yield
                 return
             kind = ComponentType.SWA if self._pool == "swa" else ComponentType.FULL
-            for slot in slots:
-                meta.invalidate(kind, slot)
+            slot_ids = np.asarray(slots, dtype=np.int64)
+            meta.invalidate_batch(kind, slot_ids)
             yield
-            for slot, h in zip(slots, hashes):
-                meta.publish(kind, slot, h)
+            meta.publish_batch(kind, slot_ids, np.asarray(hashes, dtype=np.uint64))
 
     def _peer(self, rank: int, writing: bool = False) -> Tuple[str, str, int]:
         if rank not in self._node_names:

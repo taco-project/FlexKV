@@ -439,7 +439,7 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
         with self.cache_config._ssd_storage.reset_lock(exclusive=True):
             if client.index_changed():
                 raise RuntimeError("SSD index changed before reset, restart FlexKV")
-            # An older checkpoint may still reference these slots even with checkpointing off.
+            # Old checkpoints can still reference these slots.
             self._slot_meta.invalidate_all()
             super().reset()
             if client.index_changed():
@@ -1262,10 +1262,7 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
             on_abort: List[Action] = []
             op_callbacks: Dict[int, Action] = {}
             ssd_writers = [op.op_id for op in h2disk_ops] + [swa_h2disk_id]
-            # The SSD writes read the new CPU slots after the CPU tier has
-            # published them: keep them readable until the writes are done
-            # (a concurrent PUT may have published the same blocks first, and
-            # an unpinned slot could be evicted and reused).
+            # Prevent CPU slot reuse until all SSD writes finish.
             cpu_hold = _CpuSourceHold(cpu_engine, sequence_meta, block_mask_end,
                                       swa=swa_new is not None) \
                 if ssd_new is not None else None
@@ -1287,10 +1284,9 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
                 settled = False
                 meta = self._slot_meta if engine is ssd_engine else None
                 if meta is not None:
-                    # Invalidate the old hashes before dispatching any layer or page.
+                    # Old checkpoints must miss partially overwritten slots.
                     for slots, component, _ in active:
-                        for slot in slots:
-                            meta.invalidate(component, int(slot))
+                        meta.invalidate_batch(component, slots)
 
                 def _abort() -> None:
                     nonlocal settled
@@ -1304,15 +1300,14 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
                         return
                     settled = True
                     if meta is not None:
-                        # Graph completion alone cannot confirm a missing SSD write.
+                        # A graph may finish without every write callback.
                         if pending or self._segments.replaced():
                             _abort()
                             return
                         try:
                             hashes = engine._hashes(sequence_meta, block_mask_end)
                             for slots, component, _ in active:
-                                for slot, h in zip(slots, hashes[-len(slots):]):
-                                    meta.publish(component, int(slot), int(h))
+                                meta.publish_batch(component, slots, hashes[-len(slots):])
                         except Exception:
                             _abort()
                             raise

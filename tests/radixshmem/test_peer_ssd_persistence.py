@@ -68,13 +68,19 @@ def test_reset_rejects_inflight_peer_write(cfg, tmp_path):
         with (patch.object(env, "peer_ssd_manifest_dir", str(tmp_path)),
               patch.object(NixlRemoteSSDReader, "_start", lambda self: self._ready.set()),
               closing(NixlRemoteSSDReader(worker, PoolId.FULL_KV)) as peer):
-            req = dict(pool="full", dst=[2], hashes=[17], index_id=peer._client.info.index_id)
+            req = dict(pool="full", dst=[5, 6, 2], hashes=[17, 18, 2**64 - 1], index_id=peer._client.info.index_id)
+            meta = engine._slot_meta
+            kind = rsm.ComponentType.FULL
             with peer._guard_write(req):
                 with pytest.raises(RuntimeError, match="SSD reset busy"):
                     engine.reset()
-            assert engine._slot_meta.read(rsm.ComponentType.FULL, 2) == 17
+            assert [meta.read(kind, i) for i in req["dst"]] == req["hashes"]
+            with pytest.raises(OSError, match="transfer failed"):
+                with peer._guard_write(dict(req, dst=[5, 6], hashes=[22, 23])):
+                    raise OSError("transfer failed")
+            assert [meta.read(kind, i) for i in req["dst"]] == [0, 0, 2**64 - 1]
             engine.reset()
-            assert engine._slot_meta.read(rsm.ComponentType.FULL, 2) == 0
+            assert meta.read(kind, 2) == 0
             with pytest.raises(RuntimeError, match="Stale"):
                 with peer._guard_write(req):
                     pytest.fail("pre-reset allocation admitted")
