@@ -130,6 +130,8 @@ reserved-byte, pinned-byte and result-TTL limits must be positive. An explicit
 FlexKV policy takes precedence over SGLang's prefetch policy. If none is
 specified, the connector reads `hicache_storage_prefetch_policy` from SGLang.
 
+The SGLang `timeout` policy defaults to `fallback_on_timeout: true`. On deadline, the request can use the committed prefix and resume while a detached remote read drains. Its destination blocks remain reserved until completion. Set the option to `false` to wait for the drain before resuming.
+
 | Policy | Behavior in SGLang |
 | --- | --- |
 | `wait_complete` | Uses the original whole-task `prefetch_async` path and disables the chunk runtime. |

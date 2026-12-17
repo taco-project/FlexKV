@@ -278,6 +278,8 @@ class FlexKVConnector:
                 "policy",
                 getattr(server_args, "hicache_storage_prefetch_policy", "wait_complete"),
             )
+            if opts["policy"] == "timeout":
+                opts.setdefault("fallback_on_timeout", True)
             self._chunked_prefetch_options = PrefetchOptions(**opts)
             self._chunked_prefetch_options.validate()
             self.cache_config.prefetch_options = opts
@@ -1903,7 +1905,7 @@ class FlexKVConnector:
             # Do not let any rank compute with a stale/incomplete prefix.
             raise RuntimeError("FlexKV prefetch progress failed: " + payload["error"])
         snapshot = payload["snapshot"]
-        if not snapshot.terminal:
+        if not (snapshot.terminal or getattr(snapshot, "fallback", False)):
             return False
         self._prefetch_sessions.pop(rid)
         self._prefetch_result_sessions[rid] = handle
