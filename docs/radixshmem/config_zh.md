@@ -102,53 +102,33 @@ server 可晚于引擎启动，FlexKV 在 `READY_TIMEOUT_S`（600 s）内重试�
 
 ### SSD 索引持久化
 
-每个节点保留上面的 CPU 服务，另启一个 SSD 索引服务。给推理引擎配置固定的 `ssd_cache_dir` 和正数 `ssd_cache_gb`。同一节点的服务和客户端共享 `/dev/shm` 和 SSD 路径。单机启动示例如下。
+保留每个节点的 CPU 服务，另启一个 SSD 索引服务。`--persist-dir` 保存索引快照，KV 数据仍存放在 `ssd_cache_dir`。
 
 ```bash
-# 在推理引擎环境设置
+# 推理引擎环境
 export FLEXKV_RADIXSHMEM_SSD_SERVER_NAME=/flexkv_ssd
 
-# 在单独进程启动 SSD 索引服务
+# 独立进程，省略 --data-bytes
 radix-server --name /flexkv_ssd --persist-dir /mnt/ssd/index
 ```
 
-FlexKV 在首次 Configure 前读取服务的持久化设置。它在第一个 SSD 目录维护 `flexkv_rsm_ssd.json`、相邻的 `.meta` 和用于串行化文件初始化的 `.lock`。每次写之前先将目标 slot 的 meta 置零，等所有 FULL 层和 SWA 页写成功后，发布前缀块 hash，再插入索引。关闭持久化后，已经启用过的文件仍按这个顺序写。再次启用时，只恢复 checkpoint 与 meta 匹配的条目。没有 checkpoint 且从未启用过的目录沿用原来的流程。
+在 FlexKV 配置中固定 `ssd_cache_dir`，关闭 SSD 压缩，并确保 `ssd_cache_gb > cpu_cache_gb > 0`。
+同一节点的服务和客户端须共享 `/dev/shm` 和 SSD 路径。
 
-- 重启 CPU 或 SSD 索引服务时，先停止本节点上使用它的 FlexKV 进程，再启动服务和客户端。FlexKV 启动时会触发 SSD 索引恢复。运行中的 FlexKV 检测到共享内存被删除或替换后，会将 GET 视为未命中并跳过 PUT，直到 FlexKV 重启。
-- SSD Worker 在启动时获取共享的 `WriterLock`，退出时等 I/O 结束后释放。索引恢复会等待所有旧 Worker 释放锁，包括空闲的 Worker。文件重建发生在 Configure 之前，修改布局或重建文件前必须先停掉所有使用者并排空 I/O。
-- 换权重前，暂停所有客户端的请求并排空本地和跨机 I/O，在各节点执行 `reset_cache()`。只要目录已启用过持久化，FlexKV 就会先调用 `SlotMetaWriter.invalidate_all()` 原地清零所有池的 meta，再清空索引。即使暂时关闭 checkpoint，旧快照也无法恢复这些条目。请同步升级 radixshmem 扩展。
-- 如果仍有 NIXL 写入，重置会报忙。清零失败时，部分 meta 可能已经清零。请保持请求暂停，排查后重试，等所有节点成功后再恢复服务。单独调用 `RadixClient.reset()` 只会清空索引。
-- `storage_id` 标识一组 SSD 文件及其布局，`index_id` 标识一次索引实例和重置代数。禁止在外部原地改写数据或单独替换 meta。
-- 一个 SSD 目录只供同一版权重使用。同形状换权重时使用新目录。保留 `FLEXKV_HASH_SCHEME` 原有含义，外部传入的块 hash 必须跨重启稳定。
-- 第一次启用前先停掉所有旧客户端并排空写入。SSD 读写沿用 `FLEXKV_IOURING_ENTRIES` 和 `FLEXKV_IOURING_FLAGS`。如果写 worker 被强杀，文件锁释放后内核仍可能完成已提交的 io_uring 写。复用同一存储前需确认旧 I/O 已结束。
-- 持久化要求 SSD 数据无压缩。同一次系统启动期间，进程重启可以恢复缓存。FlexKV 在 `flexkv_rsm_ssd.json` 中记录 Linux 的 `boot_id`。机器重启后（包括正常重启），或首次升级遇到缺少 `boot_id` 的旧文件时，FlexKV 会更换 `storage_id`、重建 meta 并从空索引开始，避免旧 hash 指向已被覆盖的数据。若无法从 `/proc/sys/kernel/random/boot_id` 读取有效值，FlexKV 会停止初始化该缓存。
+**进程重启后**，FlexKV 自动恢复本地快照中与 SSD 槽位元数据匹配的条目。保持模型权重、布局和块哈希不变。
+**主机重启**或旧缓存缺少 `boot_id` 时，FlexKV 从空索引启动。
+
+变更服务或重置缓存前，先暂停请求，等本地和跨机 I/O 以及对端排队的写入、索引插入和槽位回收全部完成。
+
+- **首次启用、重启服务或调整布局前**，停止本节点所有 FlexKV 客户端。之后先启动服务，再启动客户端。请勿单独替换数据或元数据文件。
+- **更换权重前**，在每个节点执行 `reset_cache()`。若失败，保持请求暂停，重试至所有节点成功。即使权重形状相同，也要换用新的 `ssd_cache_dir`。
 
 #### 两节点 SSD 索引集群
 
-每个节点独立保存 SSD 数据、Slot Meta 和 checkpoint，恢复本地索引后重新注册路由。各节点的 checkpoint 不构成全局快照。两端使用相同的模型、布局和哈希方案，SSD 的 `--cluster-id` 与 CPU 集群分开。
+按[部署指南第 4 节](cpu_ssd_pool_pd_zh.md#4-部署)配置集群，仅给各节点的 SSD 服务加 `--persist-dir`。两端使用相同的权重、布局和哈希方案，各自恢复本地索引。
 
-在两台机器上分别用以下命令启动 SSD 索引服务，省略 `--data-bytes`。假设 etcd 和 Redis Cluster 已就绪。节点 B 将 `nodeA` 和 `10.0.0.11` 换成 `nodeB` 和 `10.0.0.12`。
-
-```bash
-export RADIXSHMEM_REDIS_ADDRS=10.0.0.1:7001,10.0.0.1:7002,10.0.0.1:7003
-radix-server --name /flexkv_ssd --persist-dir /mnt/ssd/index \
-    --expected-min-nodes 2 --registry etcd://10.0.0.1:2379 --cluster-id kv_ssd \
-    --node-name nodeA --rpc-address 10.0.0.11 --rpc-port 24611
-```
-
-两端推理引擎统一使用 NIXL，共享端点目录。将 IP 改为对端能访问的本机地址。
-
-```bash
-export FLEXKV_RADIXSHMEM_SSD_SERVER_NAME=/flexkv_ssd
-export FLEXKV_PEER_SSD_MANIFEST_DIR=/shared/flexkv-manifests
-export FLEXKV_REMOTE_SSD_READER=flexkv.transfer.workers.peer_ssd_nixl:make_reader
-export FLEXKV_NIXL_SSD_IP=10.0.0.11
-export FLEXKV_SSD_WRITE_MODE=global_dedup
-```
-
-启动两端 FlexKV，由各自的客户端提交 SSD 布局。等两个索引都进入 READY 且各池 NIXL 端点就绪后再接收请求。重启前停止向相关节点发起新请求，排空本地和跨机 I/O。
-
-持久化模式下，`global_dedup` 要求传输后端支持 `write_bound`，由目标节点校验索引并更新 Slot Meta。默认共享文件后端只支持跨机读，要求两端能访问对方的 SSD 文件，并保留 `FLEXKV_SSD_WRITE_MODE=local`。
+- 默认共享文件后端只支持跨机读。确保两端能访问对方的 SSD 文件，保留 `FLEXKV_SSD_WRITE_MODE=local`。
+- `global_dedup` 需要支持 `write_bound` 的后端。使用 NIXL 时，两端写入协议版本须一致。等两端索引和所有 NIXL 端点就绪后再接收请求。
 
 ### 4.3 多机（一个集群）
 

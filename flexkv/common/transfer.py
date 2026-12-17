@@ -248,7 +248,6 @@ class TransferOp:
     # those blocks instead of planning a second SSD read.
     io_skipped: bool = False
     span_gate: Tuple[Tuple[int, int], ...] = ()
-    ssd_index_id: Optional[str] = None  # Target index and reset generation for H2PEERSSD.
     ssd_block_hashes: Optional[np.ndarray] = None  # One per logical slot, including multi-page SWA.
     # Filled by the scheduler as partial-capable worker completions arrive.
     block_results: Optional[Tuple[bool, ...]] = field(default=None, init=False)

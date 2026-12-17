@@ -251,8 +251,7 @@ class PeerSSDReadWorker(CPUSSDDiskTransferWorker):
                 raise RuntimeError(f"H2PEERSSD op spans ranks {peers}")
             write_bound = getattr(self._reader, "write_bound", None)
             if write_bound is not None:
-                write_bound(int(peers[0]), self.pool_id, src, dst,
-                            transfer_op.ssd_index_id, transfer_op.ssd_block_hashes)
+                write_bound(int(peers[0]), self.pool_id, src, dst, transfer_op.ssd_block_hashes)
             elif self._ssd_storage is None:
                 self._reader.write(int(peers[0]), self.pool_id, src, dst)
             else:

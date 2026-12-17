@@ -98,101 +98,47 @@ ready. It may start after the engine; FlexKV retries within `READY_TIMEOUT_S`.
 
 ### Persistent SSD index
 
-Keep the CPU service above on each node. Set a stable `ssd_cache_dir` and a
-positive `ssd_cache_gb` in the engine. Processes on the same node must share
-the SSD paths and `/dev/shm` mount. For a single node, run the following.
+Keep the CPU service on each node and start a separate SSD index service.
+`--persist-dir` stores index checkpoints. KV data stays in `ssd_cache_dir`.
 
 ```bash
+# Engine environment
 export FLEXKV_RADIXSHMEM_SSD_SERVER_NAME=/flexkv_ssd
 
-# Start the separate SSD index service in another process.
+# Separate process, without --data-bytes
 radix-server --name /flexkv_ssd --persist-dir /mnt/ssd/index
 ```
 
-FlexKV reads the server setting before Configure and maintains
-`flexkv_rsm_ssd.json` and its `.meta` file in the first SSD directory.
-The adjacent `.lock` file serializes storage initialization.
-FlexKV invalidates each destination before dispatch and publishes prefix hashes
-only after every FULL layer and SWA page succeeds, before index insertion.
-Once provisioned, the files follow this protocol even while checkpointing is
-disabled. Re-enabling it restores only entries whose hashes still match.
+In FlexKV, use a fixed `ssd_cache_dir`, disable SSD compression and set
+`ssd_cache_gb > cpu_cache_gb > 0`. Services and clients on the same node
+must share `/dev/shm` and the SSD paths.
 
-- Stop the node's FlexKV clients before restarting their CPU or SSD index
-  server, then start the clients again. FlexKV triggers SSD index recovery at
-  startup. If a running client detects a removed or replaced shared memory
-  segment, GETs miss and PUTs are skipped until that client restarts.
-- SSD workers acquire a shared `WriterLock` at startup and release it at
-  shutdown after I/O drains. Index recovery waits for all old workers to
-  release this lock, including idle workers. File rebuilding happens before
-  Configure, so stop all users and drain I/O before replacing files or
-  changing layouts.
-- Before changing weights, pause requests on all clients, drain local and peer
-  I/O, and run `reset_cache()` on every node. For directories that have used
-  persistence, FlexKV clears slot metadata in every pool in place before
-  resetting the index. This prevents an old checkpoint from restoring those
-  entries even if checkpointing is temporarily disabled. Upgrade the radixshmem
-  extension to one that provides `SlotMetaWriter.invalidate_all()`.
-- Reset reports busy if an incoming NIXL write is in progress. An I/O error
-  can leave the metadata partially cleared. Keep requests paused, resolve the
-  error and retry until all nodes succeed. Calling `RadixClient.reset()` alone
-  clears only the index.
-- `storage_id` identifies the files and layout. `index_id` identifies a server
-  instance and reset generation. Never modify data in place or replace
-  metadata separately.
-- Dedicate the directory to one set of model weights. Use a fresh directory for
-  new weights even if shapes match. `FLEXKV_HASH_SCHEME` keeps its existing
-  meaning. Caller-supplied block hashes must remain stable across restarts.
-- Stop legacy clients and drain writes before first use. SSD reads and writes
-  retain `FLEXKV_IOURING_ENTRIES` and `FLEXKV_IOURING_FLAGS`. If a writer dies,
-  submitted io_uring writes can outlive its file lock. Confirm that these
-  operations have finished before reusing the same storage.
-- Persistence requires uncompressed SSD data. Process restarts can recover the
-  cache within the same Linux boot. FlexKV records the kernel `boot_id` in
-  `flexkv_rsm_ssd.json`. After any host reboot, including a clean reboot, or
-  when upgrading a marker without a boot ID, FlexKV assigns a new `storage_id`,
-  rebuilds slot metadata, and starts with an empty index. This prevents stale
-  hashes from matching overwritten data. Cache initialization fails if FlexKV
-  cannot read a valid ID from `/proc/sys/kernel/random/boot_id`.
+**After a process restart**, FlexKV automatically restores local checkpoint
+entries that match the SSD slot metadata. Keep weights, layout and block
+hashes stable. **After a host reboot**, or if an older cache lacks a
+`boot_id`, FlexKV starts with an empty index.
+
+Before service changes or cache resets, pause requests. Wait for local and
+peer I/O, queued peer writes, index inserts and slot recycling to finish.
+
+- **Before enabling persistence, restarting a server or changing layouts**,
+  stop all local FlexKV clients. Start the server before the clients.
+  Never replace data or metadata files independently.
+- **Before changing weights**, run `reset_cache()` on every node. On failure,
+  keep requests paused and retry until all nodes succeed. Use a new
+  `ssd_cache_dir` even if the weight shapes match.
 
 #### Two-node SSD index cluster
 
-Each node keeps its own SSD data, slot metadata and checkpoints. It restores
-its local index and registers its routes again. Checkpoints do not form a global
-snapshot. Use the same model, layout and hash scheme on both nodes and a
-separate `--cluster-id` for the SSD tier.
+Follow [section 4 of the deployment guide](cpu_ssd_pool_pd.md#4-deployment)
+and add `--persist-dir` only to each node's SSD server. Use the same weights,
+layout and hash scheme on both nodes. Each node restores its own index.
 
-With etcd and Redis Cluster running, start an index-only SSD server on each
-node. Omit `--data-bytes`. On node B, replace `nodeA` and `10.0.0.11` with
-`nodeB` and `10.0.0.12`.
-
-```bash
-export RADIXSHMEM_REDIS_ADDRS=10.0.0.1:7001,10.0.0.1:7002,10.0.0.1:7003
-radix-server --name /flexkv_ssd --persist-dir /mnt/ssd/index \
-    --expected-min-nodes 2 --registry etcd://10.0.0.1:2379 --cluster-id kv_ssd \
-    --node-name nodeA --rpc-address 10.0.0.11 --rpc-port 24611
-```
-
-Configure both engines to use NIXL and a shared endpoint directory. Set the
-IP on each node to its own peer-reachable address.
-
-```bash
-export FLEXKV_RADIXSHMEM_SSD_SERVER_NAME=/flexkv_ssd
-export FLEXKV_PEER_SSD_MANIFEST_DIR=/shared/flexkv-manifests
-export FLEXKV_REMOTE_SSD_READER=flexkv.transfer.workers.peer_ssd_nixl:make_reader
-export FLEXKV_NIXL_SSD_IP=10.0.0.11
-export FLEXKV_SSD_WRITE_MODE=global_dedup
-```
-
-Start FlexKV on both nodes so each client supplies its local SSD layout.
-Wait for both indexes to report READY and all NIXL pool endpoints to come up
-before serving traffic. Before restarting a node, stop new requests to it and
-drain local and peer I/O.
-
-Persistent `global_dedup` requires a backend with `write_bound` so the target
-can validate its index and update slot metadata. The default shared-file
-reader supports only peer reads with persistence. Keep
-`FLEXKV_SSD_WRITE_MODE=local` and make each node's SSD files visible to its peer
-when using that reader.
+- The default shared-file backend supports peer reads only. Make each node's
+  SSD files visible to its peer and keep `FLEXKV_SSD_WRITE_MODE=local`.
+- `global_dedup` requires a backend with `write_bound`. With NIXL, use the same
+  write protocol version on both nodes. Wait for both indexes and all NIXL
+  endpoints to be ready before serving requests.
 
 ### Multi-node cluster
 

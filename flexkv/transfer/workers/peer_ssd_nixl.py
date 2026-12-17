@@ -46,6 +46,7 @@ from flexkv.transfer import nixlutil
 from flexkv.transfer.nixlutil import file_path_for_ssd_block, require_nixl
 
 _REQ, _OK, _ERR = b"RQ", b"OK", b"ER"
+_WRITE_VERSION = 3
 _IDLE_SLEEP_S = 50e-6
 _DIRECT_IO_ALIGN = 4096
 _NOT_READY_LOG_EVERY_S = 30.0
@@ -391,9 +392,9 @@ class NixlSSDEndpoint:
 
     def write(self, peer: str, src_blocks: Sequence[int], dst_blocks: Sequence[int],
               timeout_s: float, write_window_s: Optional[float] = None, *,
-              index_id: str = "", pool: str = "", hashes: Sequence[int] = ()) -> None:
+              pool: str = "", hashes: Sequence[int] = ()) -> None:
         """Ask the peer to write the source blocks to its SSD and wait for a reply."""
-        fields = dict(index_id=index_id, pool=pool, hashes=[int(h) for h in hashes])
+        fields = dict(write_version=_WRITE_VERSION, pool=pool, hashes=[int(h) for h in hashes])
         self._request(peer, "W", src_blocks, dst_blocks, timeout_s, write_window_s, fields)
 
     def _request(self, peer: str, op: str, src_blocks: Sequence[int], dst_blocks: Sequence[int],
@@ -606,9 +607,11 @@ class NixlSSDEndpoint:
             raise TimeoutError("write request expired before it was served")
         files = [self.ssd_location(b) for b in dst]
         if self._write_guard is None:
-            if req.get("index_id"):
-                raise ValueError("Endpoint cannot validate SSD allocations")
+            if req.get("pool") or req.get("hashes"):
+                raise ValueError("Endpoint cannot update SSD slot metadata")
             return self._write_chunks(sender, req, staging, files)
+        if req.get("write_version") != _WRITE_VERSION:
+            raise ValueError("Incompatible SSD write protocol")
         with self._write_guard(req):
             self._write_chunks(sender, req, staging, files)
 
@@ -729,7 +732,8 @@ class NixlRemoteSSDReader:
             path = os.path.join(self._dir, f"{self.node}.nixl-{self._pool}"
                                 f"{f'.{rank}' if rank else ''}.json")
             with open(f"{path}.tmp", "w") as f:
-                json.dump({"agent": self.endpoint.name, "ip": _default_ip(), "port": port, "write_version": 2}, f)
+                json.dump({"agent": self.endpoint.name, "ip": _default_ip(), "port": port,
+                           "write_version": _WRITE_VERSION}, f)
             os.replace(f"{path}.tmp", path)
             flexkv_logger.info(f"[peer-ssd-nixl] {self.endpoint.name} serving after "
                                f"{time.monotonic() - t0:.1f}s; contact {path}")
@@ -751,10 +755,9 @@ class NixlRemoteSSDReader:
 
         pages = self._worker.ssd_pages_per_slot
         dst, hashes = req["dst"], req.get("hashes", [])
-        if (req.get("pool") != self._pool or not req.get("index_id")
-                or pages <= 0 or not dst or len(hashes) * pages != len(dst)
+        if (req.get("pool") != self._pool or pages <= 0 or not dst or len(hashes) * pages != len(dst)
                 or any(type(h) is not int or not 0 < h < 2**64 for h in hashes)):
-            raise ValueError("Invalid SSD pool, allocation or prefix hashes")
+            raise ValueError("Invalid SSD pool, pages or prefix hashes")
         slots = [b // pages for b in dst[::pages]]
         if (len(set(slots)) != len(slots)
                 or any(b != slots[i // pages] * pages + i % pages for i, b in enumerate(dst))):
@@ -762,8 +765,7 @@ class NixlRemoteSSDReader:
         storage = self._worker._ssd_storage
         guard = storage.reset_lock(exclusive=False) if storage is not None else contextlib.nullcontext()
         with guard:
-            info = self._writer.validate(req["index_id"])
-            count = info.geometry["pools"][self._pool]["num_slots"]
+            count = self._client.info.geometry["pools"][self._pool]["num_slots"]
             if any(slot < 0 or slot >= count for slot in slots):
                 raise ValueError("SSD slot outside the index pool")
             meta = self._writer.meta
@@ -794,7 +796,7 @@ class NixlRemoteSSDReader:
                     c = json.load(f)
             except (FileNotFoundError, ValueError):
                 continue
-            if writing and c.get("write_version") != 2:
+            if writing and c.get("write_version") != _WRITE_VERSION:
                 continue
             contacts.append((c["agent"], c["ip"], int(c["port"])))
         if not contacts:
@@ -812,13 +814,13 @@ class NixlRemoteSSDReader:
             self.endpoint.read(agent, src_ssd_blocks.tolist(), dst_cpu_blocks.tolist(), self._timeout)
 
     def write_bound(self, peer_rank: int, pool_id: PoolId, src_cpu_blocks: torch.Tensor,
-                    dst_ssd_blocks: torch.Tensor, index_id: str, hashes: Sequence[int]) -> None:
-        if not index_id or hashes is None or pool_id is not self._worker.pool_id:
-            raise ValueError("Missing SSD allocation identity or wrong pool")
+                    dst_ssd_blocks: torch.Tensor, hashes: Sequence[int]) -> None:
+        if hashes is None or pool_id is not self._worker.pool_id:
+            raise ValueError("Missing SSD block hashes or wrong pool")
         agent, _, _ = self._ready_peer(int(peer_rank), writing=True)
         with _peer_errors_expected(agent):
             self.endpoint.write(agent, src_cpu_blocks.tolist(), dst_ssd_blocks.tolist(), self._timeout,
-                                index_id=index_id, pool=self._pool, hashes=hashes)
+                                pool=self._pool, hashes=hashes)
 
     def _ready_peer(self, peer_rank: int, writing: bool = False) -> Tuple[str, str, int]:
         if not self._ready.is_set():

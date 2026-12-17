@@ -10,17 +10,14 @@ import numpy as np
 import pytest
 import torch
 
-from test_ssd_persistence import cfg, check_read, env, planner, put, server, rsm, workers
+from test_ssd_persistence import cfg, check_read, env, planner, put, server, rsm, slot_hashes, workers
 from flexkv.common.pool import PoolId
 from flexkv.transfer.workers.peer_ssd_nixl import NixlRemoteSSDReader, NixlSSDEndpoint, ssd_block_location
 
 
 @pytest.mark.parametrize("pool", [PoolId.FULL_KV, PoolId.SWA])
-def test_nixl_peer_write_after_restart(cfg, tmp_path, pool):
+def test_nixl_peer_write_updates_slot_meta(cfg, tmp_path, pool):
     pytest.importorskip("nixl._api")
-    with server(cfg), planner(cfg, tmp_path) as engine:
-        old_id = engine.ssd_cache_engine.client.info.index_id
-
     with server(cfg), planner(cfg, tmp_path) as engine, workers(engine) as disk:
         worker = disk[pool]
         worker.pool_id = pool
@@ -46,14 +43,15 @@ def test_nixl_peer_write_after_restart(cfg, tmp_path, pool):
             source.connect(target.name, "127.0.0.1", port, 10)
             src, dst = torch.arange(pages), torch.arange(2 * pages, 3 * pages)
             h = (1 << 64) - 12
-            peer.write_bound(1, pool, src, dst, peer._client.info.index_id, [h])
-            assert engine._slot_meta.read(kind, 2) == h
+            peer.write_bound(1, pool, src, dst, [h])
+            assert slot_hashes(engine, kind)[2] == h
 
             expected = data.tobytes()
             data.fill(0)
-            with pytest.raises(RuntimeError, match="Stale"):
-                peer.write_bound(1, pool, src, dst, old_id, [100])
-            assert engine._slot_meta.read(kind, 2) == h
+            with pytest.raises(RuntimeError, match="Incompatible SSD write protocol"):
+                source._request(target.name, "W", src.tolist(), dst.tolist(), 10, None,
+                                dict(write_version=2, pool=peer._pool, hashes=[100]))
+            assert slot_hashes(engine, kind)[2] == h
             for i, page in enumerate(dst.tolist()):
                 path, offset = ssd_block_location(worker.ssd_files, page, size)
                 with open(path, "rb") as f:
@@ -68,22 +66,18 @@ def test_reset_rejects_inflight_peer_write(cfg, tmp_path):
         with (patch.object(env, "peer_ssd_manifest_dir", str(tmp_path)),
               patch.object(NixlRemoteSSDReader, "_start", lambda self: self._ready.set()),
               closing(NixlRemoteSSDReader(worker, PoolId.FULL_KV)) as peer):
-            req = dict(pool="full", dst=[5, 6, 2], hashes=[17, 18, 2**64 - 1], index_id=peer._client.info.index_id)
-            meta = engine._slot_meta
+            req = dict(pool="full", dst=[5, 6, 2], hashes=[17, 18, 2**64 - 1])
             kind = rsm.ComponentType.FULL
             with peer._guard_write(req):
                 with pytest.raises(RuntimeError, match="SSD reset busy"):
                     engine.reset()
-            assert [meta.read(kind, i) for i in req["dst"]] == req["hashes"]
+            assert slot_hashes(engine, kind)[req["dst"]].tolist() == req["hashes"]
             with pytest.raises(OSError, match="transfer failed"):
                 with peer._guard_write(dict(req, dst=[5, 6], hashes=[22, 23])):
                     raise OSError("transfer failed")
-            assert [meta.read(kind, i) for i in req["dst"]] == [0, 0, 2**64 - 1]
+            assert slot_hashes(engine, kind)[req["dst"]].tolist() == [0, 0, 2**64 - 1]
             engine.reset()
-            assert meta.read(kind, 2) == 0
-            with pytest.raises(RuntimeError, match="Stale"):
-                with peer._guard_write(req):
-                    pytest.fail("pre-reset allocation admitted")
+            assert slot_hashes(engine, kind)[2] == 0
 
 
 @contextmanager

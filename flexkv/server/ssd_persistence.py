@@ -107,7 +107,6 @@ class SSDStorage:
         return self._open_meta()
 
     def _open_meta(self):
-        os.stat(self.meta_path)  # Preserve FileNotFoundError before the native open.
         meta = SlotMetaWriter(self.meta_path)
         if meta.storage_id != self.storage_id:
             raise ValueError("SSD marker and slot meta identify different storage")
@@ -128,11 +127,12 @@ class SSDWriter:
                 raise RuntimeError("SSD index is not ready for writes")
             if info.persist_enabled and storage is None:
                 raise RuntimeError("Missing persistent SSD storage")
-            self._uuid = info.index_id.partition(".")[0]
             # A peer without persistent storage uses the cluster's peer lock.
             lock_name = info.index_name if storage is not None else info.index_name + ".peer"
             self._lock = WriterLock(lock_name)
-            now = self.validate(info.index_id)
+            now = self.client.status()
+            if now.mode != "ready" or now.data_plane or now.index_id != info.index_id:
+                raise RuntimeError("SSD index changed while acquiring the writer lock")
             if storage is not None:
                 if now.persist_enabled and (now.geometry["storage_id"] != storage.storage_id
                                             or now.geometry["slot_meta_path"] != storage.meta_path):
@@ -141,15 +141,6 @@ class SSDWriter:
         except BaseException:
             self.close()
             raise
-
-    def validate(self, index_id: str):
-        # A reset changes the generation within the same instance. A worker
-        # must never follow a replacement server, even if given its new ID.
-        info = self.client.status()
-        if (info.mode != "ready" or info.data_plane or info.index_id != index_id
-                or info.index_id.partition(".")[0] != self._uuid):
-            raise RuntimeError("Stale SSD allocation")
-        return info
 
     def close(self) -> None:
         self.meta = self._lock = None

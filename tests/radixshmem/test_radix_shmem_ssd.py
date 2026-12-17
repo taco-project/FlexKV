@@ -545,17 +545,15 @@ def _dedup_peer(engine, local_blocks: int, peer_blocks: int, peer: int = 3,
     def _take(rank, n_full, n_swa=0):
         calls["take"].append((rank, n_full, n_swa))
         if not take_ok:
-            return None, None, None, "allocate error MEMPOOL_FULL"
+            return None, None, "allocate error MEMPOOL_FULL"
         return (np.arange(500, 500 + n_full, dtype=np.int64),
-                np.arange(700, 700 + n_swa, dtype=np.int64) if n_swa else None, SimpleNamespace(index_id="peer-uuid.3"), "")
+                np.arange(700, 700 + n_swa, dtype=np.int64) if n_swa else None, "")
 
-    def _insert(rank, seq, path_end, full, swa=None, *, target):
-        assert target.index_id == "peer-uuid.3"
+    def _insert(rank, seq, path_end, full, swa=None):
         calls["insert"].append((rank, path_end, full.tolist(), None if swa is None else swa.tolist()))
         return len(full)
 
-    def _recycle(rank, slots, component=None, *, target):
-        assert target.index_id == "peer-uuid.3"
+    def _recycle(rank, slots, component=None):
         calls["recycle"].append((rank, list(slots), component))
         return True
     ssd.match, ssd.remote_take = _match, _take        # type: ignore[method-assign]

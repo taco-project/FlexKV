@@ -1,5 +1,6 @@
 import json
 import signal
+import struct
 import subprocess
 import sys
 import time
@@ -48,6 +49,14 @@ def cfg(tmp_path):
 
 def server(config):
     return closing(rsm.RadixServer(config).start())
+
+
+def slot_hashes(engine, kind):
+    data = Path(engine.cache_config._ssd_storage.meta_path).read_bytes()
+    assert struct.unpack_from("<8sII", data) == (b"RSSLMETA", 1, 4096)
+    count, offset = struct.unpack_from("<QQ", data, 280 + 16 * int(kind))
+    assert count == engine._slot_meta.num_slots[int(kind)]
+    return np.frombuffer(data, dtype="<u8", count=count, offset=offset)
 
 
 @contextmanager
@@ -244,12 +253,12 @@ def test_reset_disallows_restore_from_old_checkpoint(cfg, tmp_path, checkpointin
 
     active = cfg if checkpointing else replace(cfg, persist_dir="")
     with server(active), planner(active, tmp_path) as engine, workers(engine):
-        meta = storage.check()
+        storage.check()
         assert engine.ssd_cache_engine.client.total_blocks() == (6 if checkpointing else 0)
         engine.reset()
         assert engine.ssd_cache_engine.client.total_blocks() == 0
-        for kind, count in zip((rsm.ComponentType.FULL, rsm.ComponentType.SWA), meta.num_slots):
-            assert all(meta.read(kind, slot) == 0 for slot in range(count))
+        for kind in (rsm.ComponentType.FULL, rsm.ComponentType.SWA):
+            assert not slot_hashes(engine, kind).any()
 
     # Reproduce a crash before replacement without racing the checkpoint thread.
     if checkpointing:
@@ -310,8 +319,8 @@ def test_reboot_discards_stale_slot_hashes(cfg, tmp_path, monkeypatch, checkpoin
         assert meta.storage_id != old.storage_id
         assert json.loads(marker.read_text())["boot_id"] == boot_file.read_text()
         assert engine.ssd_cache_engine.client.total_blocks() == 0
-        for kind, count in zip((rsm.ComponentType.FULL, rsm.ComponentType.SWA), meta.num_slots):
-            assert all(meta.read(kind, i) == 0 for i in range(count))
+        for kind in (rsm.ComponentType.FULL, rsm.ComponentType.SWA):
+            assert not slot_hashes(engine, kind).any()
         original = put(engine, disk, 100)
     with server(cfg), planner(cfg, tmp_path) as engine, workers(engine) as disk:
         assert engine._slot_meta.storage_id == meta.storage_id

@@ -266,14 +266,12 @@ class _PeerSsdWrite:
 
     def __init__(self, owner: "RadixShmemCacheEngine", engine: CacheEngineRadixShmem,
                  rank: int, sequence_meta: SequenceMeta, path_end: int,
-                 full_slots: np.ndarray, swa_slots: Optional[np.ndarray], label: str,
-                 target: Any):
+                 full_slots: np.ndarray, swa_slots: Optional[np.ndarray], label: str):
         self._owner = owner
         self._engine = engine
         self._rank = rank
         self._sequence_meta = sequence_meta
         self._path_end = path_end
-        self._target = target
         self._full = full_slots
         self._swa = swa_slots
         self._label = label
@@ -308,7 +306,7 @@ class _PeerSsdWrite:
             return
         try:
             landed = self._engine.remote_insert(self._rank, self._sequence_meta,
-                                                self._path_end, self._full, self._swa, target=self._target)
+                                                self._path_end, self._full, self._swa)
         except Exception as e:  # noqa: BLE001
             flexkv_logger.error(f"radixshmem {self._label}: publish on SSD rank "
                                 f"{self._rank} failed: {e!r}")
@@ -325,9 +323,9 @@ class _PeerSsdWrite:
         self._recycle()
 
     def _recycle(self) -> None:
-        self._engine.remote_recycle(self._rank, self._full, COMPONENT_FULL, target=self._target)
+        self._engine.remote_recycle(self._rank, self._full, COMPONENT_FULL)
         if self._swa is not None:
-            self._engine.remote_recycle(self._rank, self._swa, COMPONENT_SWA, target=self._target)
+            self._engine.remote_recycle(self._rank, self._swa, COMPONENT_SWA)
 
 
 def _check_cache_config(cache_config: CacheConfig) -> None:
@@ -526,7 +524,7 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
 
     def _ssd_dedup_target(self, request_id: int, ssd_engine: CacheEngineRadixShmem,
                           match: ShmRadixMatch, end: int, num_swa: int
-                          ) -> Tuple[int, int, Optional[np.ndarray], Optional[np.ndarray], Any]:
+                          ) -> Tuple[int, int, Optional[np.ndarray], Optional[np.ndarray]]:
         """Place the SSD part of a PUT from a cluster-wide match.
 
         A peer holding the whole ``[0, end)`` -> nothing to write. A peer
@@ -534,27 +532,27 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
         goes to that peer (its slots are allocated here); the peer's tree is
         the only one that can take it, the insert being positional. Otherwise,
         or when the peer cannot take it, this node writes from its own run.
-        Returns (ssd_tot, peer rank or -1, peer FULL slots, peer SWA slots, target)."""
+        Returns (ssd_tot, peer rank or -1, peer FULL slots, peer SWA slots)."""
         local = min(match.num_local_blocks, end)
         hit = min(match.num_matched_blocks, end)
         peer = match.remote_rank
         self._ssd_dedup_count("puts")
         if peer < 0 or hit <= local:
             self._ssd_dedup_count("puts_local")
-            return local, -1, None, None, None
+            return local, -1, None, None
         if hit >= end:
             self._ssd_dedup_count("puts_skipped")
             self._ssd_dedup_count("blocks_skipped", end - local)
             flexkv_logger.info(
                 "[FlexKV-IO] operation=put act=ssd_dedup_skip flexkv_task_id=%d "
                 "local=%d peer=%d peer_end=%d", request_id, local, peer, hit)
-            return end, -1, None, None, None
+            return end, -1, None, None
         now = time.monotonic()
         if self._ssd_dedup_down.get(peer, 0.0) > now:
             self._ssd_dedup_count("fallback_backoff")
-            return local, -1, None, None, None
+            return local, -1, None, None
         num_swa = num_swa if ssd_engine.swa_enabled else 0
-        full, swa, target, why = ssd_engine.remote_take(peer, end - hit, num_swa)
+        full, swa, why = ssd_engine.remote_take(peer, end - hit, num_swa)
         if full is None:
             self._ssd_dedup_count("fallback_alloc")
             if "status" in why or "raised" in why:  # unreachable: write around it a while
@@ -562,11 +560,11 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
             flexkv_logger.warning(
                 f"radixshmem PUT {request_id}: SSD rank {peer} cannot take "
                 f"[{hit}, {end}) ({why}); writing [{local}, {end}) locally")
-            return local, -1, None, None, None
+            return local, -1, None, None
         self._ssd_dedup_count("puts_remote")
         self._ssd_dedup_count("blocks_skipped", hit - local)
         self._ssd_dedup_count("blocks_remote", end - hit)
-        return hit, peer, full, swa, target
+        return hit, peer, full, swa
 
     def _update_mempool_metrics(self) -> None:
         if self._metrics_collector is None:
@@ -1130,7 +1128,6 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
         ssd_new: Optional[np.ndarray] = None
         ssd_swa_new: Optional[np.ndarray] = None
         ssd_peer = -1
-        peer_target = None
         try:
             if self.swa_op_constructor.enabled and use_swa:
                 k = min(block_mask_end, self.cache_config.swa.window_blocks)
@@ -1154,7 +1151,7 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
                 ssd_match = ssd_engine.match(sequence_meta, local_only=not dedup)
                 ssd_tot = min(ssd_match.num_local_blocks, block_mask_end)
                 if dedup:
-                    ssd_tot, ssd_peer, ssd_new, ssd_swa_new, peer_target = self._ssd_dedup_target(
+                    ssd_tot, ssd_peer, ssd_new, ssd_swa_new = self._ssd_dedup_target(
                         request_id, ssd_engine, ssd_match, block_mask_end,
                         len(swa_new) if swa_new is not None else 0)
                 num_ssd_new = block_mask_end - ssd_tot
@@ -1220,7 +1217,6 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
                         dp_client_id=dp_client_id,
                         pool_id=PoolId.SWA,
                         src_block_node_ids=np.full(len(src_pages), ssd_peer, dtype=np.int64),
-                        ssd_index_id=peer_target.index_id,
                         ssd_block_hashes=peer_hashes[-len(ssd_swa_new):].copy(),
                     )
                     transfer_graph.add_transfer_op(op)
@@ -1242,7 +1238,6 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
                         dst_block_ids=ssd_new,
                         dp_client_id=dp_client_id,
                         src_block_node_ids=np.full(len(src), ssd_peer, dtype=np.int64),
-                        ssd_index_id=peer_target.index_id,
                         ssd_block_hashes=peer_hashes[-len(ssd_new):].copy(),
                     )
                     transfer_graph.add_transfer_op(op)
@@ -1339,7 +1334,7 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
             elif ssd_new is not None:
                 remote = _PeerSsdWrite(self, ssd_engine, ssd_peer, sequence_meta,
                                        block_mask_end, ssd_new, ssd_swa_new,
-                                       label=f"PUT {request_id}", target=peer_target)
+                                       label=f"PUT {request_id}")
                 for op_id in ssd_writers:
                     if op_id is not None:
                         op_callbacks[op_id] = CompletionAwareCallback(
@@ -1389,7 +1384,7 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
                     continue
                 try:
                     if eng is ssd_engine and ssd_peer >= 0:
-                        eng.remote_recycle(ssd_peer, slots, comp, target=peer_target)
+                        eng.remote_recycle(ssd_peer, slots, comp)
                         continue
                     eng.recycle(slots, component=comp)
                 except Exception as e:  # noqa: BLE001 - report, keep unwinding
