@@ -24,7 +24,7 @@ radixshmem repository's README, API documentation and `radix-server --help`.
 | `FLEXKV_CPU_LAYOUT` | `BLOCKFIRST` | Must be `BLOCKFIRST`: one SlotStore slot is one contiguous CPU block. |
 | `FLEXKV_INSTANCE_NUM` / `FLEXKV_INSTANCE_ID` | `1` / `0` | Identify engines sharing a server on one node. |
 
-This mode supplies only the CPU tier. Disable `enable_ssd`, `enable_remote`,
+The SSD tier needs a separate index-only server. Disable `enable_remote`,
 `enable_p2p_cpu` and `enable_p2p_ssd`, and keep each replica (a set of TP/PP
 ranks) on one node or use node-local DP: for a replica spanning nodes only the
 master node's radix-server indexes a block, and a peer pull lands there alone.
@@ -96,6 +96,50 @@ export FLEXKV_CPU_LAYOUT=BLOCKFIRST
 The server waits for a client's geometry and creates its regions before becoming
 ready. It may start after the engine; FlexKV retries within `READY_TIMEOUT_S`.
 
+### Persistent SSD index
+
+Keep the CPU service on each node and start a separate SSD index service.
+`--persist-dir` stores index checkpoints. KV data stays in `ssd_cache_dir`.
+
+```bash
+# Engine environment
+export FLEXKV_RADIXSHMEM_SSD_SERVER_NAME=/flexkv_ssd
+
+# Separate process, without --data-bytes
+radix-server --name /flexkv_ssd --persist-dir /mnt/ssd/index
+```
+
+In FlexKV, use a fixed `ssd_cache_dir`, disable SSD compression and set
+`ssd_cache_gb > cpu_cache_gb > 0`. Services and clients on the same node
+must share `/dev/shm` and the SSD paths.
+
+**After a process restart**, FlexKV automatically restores local checkpoint
+entries that match the SSD slot metadata. Keep weights, layout and block
+hashes stable. **After a host reboot**, or if an older cache lacks a
+`boot_id`, FlexKV starts with an empty index.
+
+Before service changes or cache resets, pause requests. Wait for local and
+peer I/O, queued peer writes, index inserts and slot recycling to finish.
+
+- **Before enabling persistence, restarting a server or changing layouts**,
+  stop all local FlexKV clients. Start the server before the clients.
+  Never replace data or metadata files independently.
+- **Before changing weights**, run `reset_cache()` on every node. On failure,
+  keep requests paused and retry until all nodes succeed. Use a new
+  `ssd_cache_dir` even if the weight shapes match.
+
+#### Two-node SSD index cluster
+
+Follow [section 4 of the deployment guide](cpu_ssd_pool_pd.md#4-deployment)
+and add `--persist-dir` only to each node's SSD server. Use the same weights,
+layout and hash scheme on both nodes. Each node restores its own index.
+
+- The default shared-file backend supports peer reads only. Make each node's
+  SSD files visible to its peer and keep `FLEXKV_SSD_WRITE_MODE=local`.
+- `global_dedup` requires a backend with `write_bound`. With NIXL, use the same
+  write protocol version on both nodes. Wait for both indexes and all NIXL
+  endpoints to be ready before serving requests.
+
 ### Multi-node cluster
 
 For four nodes coordinated by etcd, run the following on each node with its own
@@ -145,7 +189,7 @@ supported; deployment must avoid this combination.
 ## Errors
 
 The server name must start with `/` and contain no whitespace. KVManager rejects
-SSD, remote and FlexKV P2P combinations and a replica spanning nodes. Geometry
+remote and FlexKV P2P combinations and a replica spanning nodes. Geometry
 construction rejects a non-BLOCKFIRST CPU layout and an enabled SWA window
 smaller than one block.
 Attach reports unreachable or not-ready servers after the 600-second budget;

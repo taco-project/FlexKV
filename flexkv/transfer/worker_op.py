@@ -26,6 +26,7 @@ class WorkerTransferOp:
     src_block_ids: np.ndarray
     dst_block_ids: np.ndarray
     src_block_node_ids: Optional[np.ndarray]
+    ssd_block_hashes: Optional[np.ndarray] = None
     mooncake_store_block_hashes: Optional[np.ndarray] = None
     mooncake_store_swa_block_hashes: Optional[list] = None
     # Which KV pool this op's block ids index. Not a different kind of
@@ -53,6 +54,7 @@ class WorkerTransferOp:
         self.src_block_node_ids = transfer_op.src_block_node_ids
         self.mooncake_store_block_hashes = transfer_op.mooncake_store_block_hashes
         self.mooncake_store_swa_block_hashes = transfer_op.mooncake_store_swa_block_hashes
+        self.ssd_block_hashes = getattr(transfer_op, "ssd_block_hashes", None)
         self.pool_id = getattr(transfer_op, "pool_id", PoolId.FULL_KV)
         self.layer_id = int(getattr(transfer_op, "layer_id", 0) or 0)
         self.layer_granularity = int(
