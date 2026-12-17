@@ -211,11 +211,13 @@ class DecodeL3Reader:
         store_config,
         settings=PullSettings(),
         *,
+        layout_version: str = "",
         client_factory=MooncakeStoreClient,
     ):
         if not namespace or store_config.global_segment_size != 0:
             raise ValueError("Decode pull requires a versioned layout and zero-segment client")
         self.layout, self.namespace, self.settings = layout, namespace, settings
+        self.layout_version = layout_version
         # Old unqualified/raw objects cannot establish their weight generation.
         # A compatible layout must have been published under this same suffix.
         aliases = settings.compatible_namespaces
@@ -603,6 +605,7 @@ class DecodeL3Reader:
         *,
         extra_key=None,
         cache_salt=None,
+        scope=None,
         suffix_tokens=0,
         mm_candidate_tokens=0,
         decode_load=0.0,
@@ -664,10 +667,10 @@ class DecodeL3Reader:
                 executor=executor,
             )
             self.attempts[key] = job
-            job.future = executor.submit(self._prefetch, key, job, token_snapshot, extra_key, cache_salt)
+            job.future = executor.submit(self._prefetch, key, job, token_snapshot, extra_key, cache_salt, scope)
             return True
 
-    def _prefetch(self, key, job, token_snapshot, extra_key, salt):
+    def _prefetch(self, key, job, token_snapshot, extra_key, salt, scope):
         size = self.layout.size
         end = job.target_end
         observed_end = None
@@ -680,7 +683,13 @@ class DecodeL3Reader:
                 if time.monotonic() >= job.deadline:
                     raise TimeoutError("Store prefetch expired")
                 # Each namespace has its own cumulative hash from token zero.
-                hashes = gen_hashes(token_snapshot, PAGE, namespace_hasher(cache_namespace(namespace, extra_key, salt)))
+                # A caller-supplied scope is already encoded, without the model namespace.
+                components = (
+                    cache_namespace(namespace, extra_key, salt)
+                    if scope is None
+                    else [namespace, *scope]
+                )
+                hashes = gen_hashes(token_snapshot, PAGE, namespace_hasher(components))
                 namespace_start = job.ready
                 while job.ready < end:
                     start = job.ready
@@ -701,7 +710,7 @@ class DecodeL3Reader:
                         if job.stop:
                             return
                         job.in_store = True
-                    keys = build_keys_batch(hashes[start:stop], PoolKind.KV)
+                    keys = build_keys_batch(hashes[start:stop], PoolKind.KV, layout_version=self.layout_version)
                     ptrs = [base + (i - job.start) * size for i in range(start, stop)]
                     started = time.monotonic()
                     if hasattr(type(self.client), "batch_get_with_errors"):

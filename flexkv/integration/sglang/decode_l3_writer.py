@@ -1,4 +1,4 @@
-"""Write sealed DSV4.1 Flash decode pages without taking over the resident radix."""
+"""Write sealed decode pages and optional snapshots without taking over the resident radix."""
 
 from __future__ import annotations
 
@@ -31,6 +31,7 @@ from flexkv.external.mooncake_store_utils import (
 from .direct_l3_publisher import _DaemonProbeWorker
 from .dsv41_decode_l3_common import (
     PAGE,
+    STATE_ROWS,
     PageLayout,
     _draft_plan,
     full_cache_identity,
@@ -199,6 +200,8 @@ class DecodeL3Writer:
     strict: bool = False
     enabled: bool = True
     export_swa: bool = True
+    tail_kind: PoolKind = PoolKind.SWA
+    layout_version: str = ""
     backfill_prompt: bool = True
     sliding_window_size: int = DEFAULT_SWA_WINDOW
     pages_per_step: int = 0
@@ -216,28 +219,19 @@ class DecodeL3Writer:
     _consecutive_probe_failures: int = 0
     _probe_cooldown_until: float = 0.0
 
-    def __init__(self, scheduler, *, envs, resolved_dtype, strip_thinking_cache, rank, ib_device, gpu_id=None):
+    def _configure_dsv(self, scheduler, envs, resolved_dtype, settings):
         args = scheduler.server_args
         if (
-            scheduler.disaggregation_mode.value not in ("decode", "null")
-            or getattr(scheduler, "is_hybrid_ssm", False)
+            getattr(scheduler, "is_hybrid_ssm", False)
             or args.pp_size != 1
             or args.attn_cp_size != 1
             or not args.enable_dp_attention
             or args.tp_size != args.dp_size
-            or scheduler.page_size != PAGE
         ):
             raise ValueError("Decode L3 needs PP1, CP1 and one attention owner per request")
-        if strip_thinking_cache:
-            raise ValueError("Decode L3 cannot export reasoning when strip_thinking_cache is enabled")
-        self.table = scheduler.req_to_token_pool.req_to_token
-        self.allocator = scheduler.token_to_kv_pool_allocator
-        self.device = self.table.device
-        self.forward = scheduler.forward_stream
         raw_window = getattr(scheduler, "sliding_window_size", None)
         self.sliding_window_size = int(raw_window) if raw_window and raw_window > 0 else DEFAULT_SWA_WINDOW
         target = scheduler.tp_worker.model_runner.token_to_kv_pool
-        store_cfg, settings = _load_store_config_and_settings(rank if gpu_id is None else gpu_id, ib_device)
         peer = settings.get("decode_l3_prefill_peer")
 
         # Release Prefill runs with `--enable-encoder-swa-bounded-replay`, which
@@ -260,7 +254,6 @@ class DecodeL3Writer:
             self.full_layout_fingerprint = plan.fingerprint
             self.full = PageLayout(plan.full_groups)
             self.swa = PageLayout(plan.swa_groups)
-            swa_bytes = self.swa.size
         else:
             expected_dtype = peer.get("resolved_kv_cache_dtype", "fp8_e4m3") if peer else "fp8_e4m3"
             if resolved_dtype != expected_dtype:
@@ -279,15 +272,8 @@ class DecodeL3Writer:
                 )
             self.full = PageLayout.full(full_groups)
             self.swa = None
-            swa_bytes = 0
 
-        # Allow the final slot of a cold 64K (256-page) prompt + 1 decode page
-        # (257 pages total across 16 slots) to pack `FULL_BATCH + 1` FULL pages
-        # plus optional SWA without dropping the newly sealed decode tail page.
-        self.capacity = TAIL_PACK_MAX_FULL * self.full.size + swa_bytes
         self.slots = envs.SGLANG_DSV41_DECODE_L3_SLOTS.get()
-        if self.slots < 1:
-            raise ValueError("Decode L3 needs at least one buffer slot")
         requested_gpu_slots = envs.SGLANG_DSV41_DECODE_L3_GPU_STAGING_SLOTS.get()
         self.gpu_slots = max(1, min(self.slots, requested_gpu_slots))
         self.max_retries = max(0, envs.SGLANG_DSV41_DECODE_L3_MAX_RETRIES.get())
@@ -295,6 +281,61 @@ class DecodeL3Writer:
         self.finish_wait_s = max(0, envs.SGLANG_DSV41_DECODE_L3_FINISH_WAIT_MS.get()) / 1000.0
         self.backfill_prompt = envs.SGLANG_DSV41_DECODE_L3_BACKFILL_PROMPT.get()
         self.pages_per_step = max(0, envs.SGLANG_DSV41_DECODE_L3_PAGES_PER_STEP.get())
+        self.audit = envs.SGLANG_DSV41_DECODE_L3_AUDIT_DIR.get()
+        self.block_on_backpressure = bool(self.audit) or envs.SGLANG_DSV41_DECODE_L3_BLOCK_ON_BACKPRESSURE.get()
+
+    def __init__(
+        self, scheduler, envs, *,
+        full: PageLayout | None = None, state: PageLayout | None = None,
+        namespace: str | None = None, layout_version: str | None = None,
+        slots: int | None = None, pages_per_step: int | None = None,
+        resolved_dtype=None, strip_thinking_cache=None, rank=0, ib_device=None, gpu_id=None,
+        audit_dir=None,
+    ):
+        if scheduler.disaggregation_mode.value not in ("decode", "null") or scheduler.page_size != PAGE:
+            raise ValueError(f"Decode L3 requires decode mode and {PAGE}-token pages")
+        if strip_thinking_cache is None:
+            strip_thinking_cache = getattr(scheduler.server_args, "strip_thinking_cache", False)
+        if strip_thinking_cache:
+            raise ValueError("Decode L3 cannot export reasoning when strip_thinking_cache is enabled")
+        self.table = scheduler.req_to_token_pool.req_to_token
+        self.allocator = scheduler.token_to_kv_pool_allocator
+        self.device = self.table.device
+        self.forward = scheduler.forward_stream
+        if state is not None:
+            # SGLang has verified the attention owner, PD registration and peer layout.
+            # Reuse the SWA tail slot and its lifetime/ack protocol for the joint object.
+            if (
+                full is None or full.row_limits or len(state.row_limits) != STATE_ROWS
+                or full.ptrs.device != self.device or state.ptrs.device != self.device
+                or not isinstance(namespace, str) or not namespace or not isinstance(layout_version, str)
+                or type(slots) is not int or type(pages_per_step) is not int
+            ):
+                raise ValueError("Invalid bound FULL/STATE layouts or Decode L3 settings")
+            self.full, self.swa = full, state
+            self.tail_kind = PoolKind.MAMBA
+            self.export_swa = self.backfill_prompt = False
+            self.cache_format_namespace = namespace
+            self.layout_version = layout_version
+            self.full_layout_fingerprint = None
+            self.slots, self.gpu_slots = slots, min(slots, 2)
+            self.pages_per_step = max(0, pages_per_step)
+            self.audit = audit_dir
+            if gpu_id is None:
+                gpu_id = self.device.index
+            if ib_device is None:
+                ib_device = getattr(scheduler.server_args, "disaggregation_ib_device", None)
+        elif any(v is not None for v in (full, namespace, layout_version, slots, pages_per_step)):
+            raise ValueError("Bound Decode L3 writer requires a joint STATE layout")
+        store_cfg, settings = _load_store_config_and_settings(rank if gpu_id is None else gpu_id, ib_device)
+        if state is None:
+            self._configure_dsv(scheduler, envs, resolved_dtype, settings)
+
+        # Allow a final cold-prompt batch plus one sealed decode page and one tail.
+        swa_bytes = self.swa.size if self.swa is not None else 0
+        self.capacity = TAIL_PACK_MAX_FULL * self.full.size + swa_bytes
+        if self.slots < 1:
+            raise ValueError("Decode L3 needs at least one buffer slot")
         self.breaker_threshold = _parse_env_int(
             "FLEXKV_DECODE_L3_WRITER_BREAKER_THRESHOLD", DEFAULT_BREAKER_THRESHOLD, minimum=0
         )
@@ -308,10 +349,8 @@ class DecodeL3Writer:
         self._consecutive_probe_failures = 0
         self._probe_cooldown_until = 0.0
 
-        self.audit = envs.SGLANG_DSV41_DECODE_L3_AUDIT_DIR.get()
         self.audit_remaining = 2 if self.audit else 0
         self.strict = bool(self.audit)
-        self.block_on_backpressure = self.strict or envs.SGLANG_DSV41_DECODE_L3_BLOCK_ON_BACKPRESSURE.get()
         if self.audit:
             audit_dir = Path(self.audit)
             audit_dir.mkdir(exist_ok=True, parents=True)
@@ -357,11 +396,11 @@ class DecodeL3Writer:
             self.thread = threading.Thread(target=self._write, daemon=True, name="decode-flexkv-l3")
             self.thread.start()
             logger.info(
-                "Decode L3 active: format=%s full_fp=%s export_swa=%s backfill_prompt=%s full=%d swa=%d "
+                "Decode L3 active: format=%s full_fp=%s tail_kind=%s backfill_prompt=%s full=%d tail=%d "
                 "host_slots=%d gpu_slots=%d pinned_MiB=%.2f gpu_MiB=%.2f",
                 self.cache_format_namespace or "<raw-full-only>",
                 self.full_layout_fingerprint,
-                self.export_swa,
+                self.tail_kind.value if self.swa is not None else None,
                 self.backfill_prompt,
                 self.full.size,
                 swa_bytes,
@@ -414,6 +453,8 @@ class DecodeL3Writer:
             dummy_row = torch.zeros(1, dtype=torch.int64, device=self.device)
             self.full.gather(dummy_row, self.gpu[0, : self.full.size], dummy_valid)
             if self.swa is not None:
+                if self.tail_kind == PoolKind.MAMBA:
+                    dummy_row = torch.zeros((1, STATE_ROWS), dtype=torch.int64, device=self.device)
                 self.swa.gather(dummy_row, self.gpu[0, : self.swa.size], dummy_valid)
         self.gather_stream.synchronize()
 
@@ -854,6 +895,22 @@ class DecodeL3Writer:
             tail = self.allocator.translate_swa_indices_for_transfer(last_page) // PAGE
         return rows, tail
 
+    def _state_indices(self, state_rows, pages):
+        """Reject malformed live IDs before padding only the missing window suffix."""
+        from flexkv.kvtask import validate_mamba_draft_gpu_blocks
+
+        count = min(pages, STATE_ROWS - 1)
+        if (
+            not isinstance(state_rows, (tuple, list)) or len(state_rows) != count + 1
+            or any(not isinstance(v, (int, np.integer)) or isinstance(v, bool) for v in state_rows)
+            or any(not 0 < v < limit for v, limit in zip(state_rows, self.swa.row_limits))
+        ):
+            raise ValueError("Invalid Mamba slot or draft page")
+        rows = np.zeros((1, STATE_ROWS), dtype=np.int64)
+        rows[0, : count + 1] = state_rows
+        validate_mamba_draft_gpu_blocks(rows[0, 1 : count + 1], expected=count)
+        return rows
+
     def _emit_range(
         self,
         req,
@@ -863,10 +920,11 @@ class DecodeL3Writer:
         *,
         allow_swa_at_end: bool,
         req_finished: bool,
+        state_rows=None,
     ) -> None:
         export_swa = (
             allow_swa_at_end
-            and getattr(self, "export_swa", True)
+            and (state_rows is not None or self.export_swa)
             and (getattr(self, "swa", None) is not None or not hasattr(self, "free"))
         )
         swa_window = getattr(self, "sliding_window_size", DEFAULT_SWA_WINDOW)
@@ -897,7 +955,7 @@ class DecodeL3Writer:
                 end = min(end, start + self._remaining_pages)
 
             swa = export_swa and (end == target_end)
-            if swa and end * PAGE - swa_window < req.kv.swa_evicted_seqlen:
+            if swa and state_rows is None and end * PAGE - swa_window < req.kv.swa_evicted_seqlen:
                 if self.strict:
                     raise RuntimeError("Decode L3 checkpoint missed the live SWA window")
                 swa = False
@@ -936,7 +994,9 @@ class DecodeL3Writer:
 
             if has_pool:
                 try:
-                    rows, tail = self._translate_pages_now(req.kv.req_pool_idx, start, end, swa)
+                    rows, tail = self._translate_pages_now(req.kv.req_pool_idx, start, end, swa and state_rows is None)
+                    if swa and state_rows is not None:
+                        tail = torch.from_numpy(state_rows).to(self.device, non_blocking=True)
                 except Exception as exc:
                     if slot is not None:
                         self.free.put(slot)
@@ -1014,7 +1074,11 @@ class DecodeL3Writer:
         req._decode_l3_mm_cache = (key, ok)
         return ok
 
-    def checkpoint(self, req):
+    def checkpoint(
+        self, req, *, end: int | None = None, state_rows: tuple[int, ...] | None = None,
+        namespace: list[str] | None = None,
+    ):
+        """Capture a sealed prefix. Joint snapshots require an exact token boundary and live row IDs."""
         if self.error is not None:
             if self.strict:
                 raise RuntimeError(f"Decode L3 write failed: {self.error}")
@@ -1058,6 +1122,14 @@ class DecodeL3Writer:
             prompt + visible_output,
             prompt + len(req.output_ids) - 1,
         )
+        joint = self.tail_kind == PoolKind.MAMBA
+        if joint:
+            # A snapshot cannot be moved to an earlier boundary by truncating the prefix.
+            if not isinstance(end, (int, np.integer)) or not 0 < end <= length or int(end) % PAGE:
+                return
+            length = int(end)
+        elif end is not None or state_rows is not None or namespace is not None:
+            raise ValueError("External checkpoints require a joint STATE layout")
         complete = length // PAGE
         prompt_pages = prompt // PAGE
         backfill_prompt = self.backfill_prompt
@@ -1080,7 +1152,22 @@ class DecodeL3Writer:
                 pass
             else:
                 return
-        if (
+        if joint:
+            if namespace is not None and (
+                not isinstance(namespace, list) or not all(isinstance(v, str) for v in namespace)
+            ):
+                return
+            namespace = [self.cache_format_namespace, *(namespace or ())]
+            if prefix is not None and prefix.namespace != namespace:
+                req._decode_l3_recording = False
+                return
+            try:
+                state_rows = self._state_indices(state_rows, complete)
+            except ValueError:
+                with self.lock:
+                    self.stats["invalid_state_skips"] += 1
+                return
+        elif (
             req.skip_radix_cache_insert
             or req.input_embeds is not None
             or not self._is_multimodal_compatible(req)
@@ -1091,7 +1178,8 @@ class DecodeL3Writer:
         ):
             return
         if prefix is None:
-            namespace = cache_namespace(self.cache_format_namespace, req.extra_key, req.cache_salt)
+            if not joint:
+                namespace = cache_namespace(self.cache_format_namespace, req.extra_key, req.cache_salt)
             if not backfill_prompt:
                 # Prefill owns these pages. Seed their hash on the worker, with
                 # an eager snapshot only for sessions that can edit the prompt.
@@ -1170,6 +1258,7 @@ class DecodeL3Writer:
             complete,
             allow_swa_at_end=True,
             req_finished=req_finished,
+            **({"state_rows": state_rows} if joint else {}),
         )
         if not backfill_prompt:
             req._decode_l3_next_len = (prefix.pages + 1) * PAGE + 1
@@ -1535,13 +1624,13 @@ class DecodeL3Writer:
                         item_base = base + item.full_off
                         full_objs = []
                         for i, h in enumerate(hashes):
-                            key = build_key(h, PoolKind.KV)
+                            key = build_key(h, PoolKind.KV, layout_version=self.layout_version)
                             obj = (key, item_base + i * self.full.size, self.full.size)
                             full.setdefault(key, obj)
                             full_objs.append(obj)
                         swa_obj = None
                         if item.swa and swa_size > 0 and item.swa_off >= 0 and len(hashes) > 0:
-                            key = build_key(hashes[len(hashes) - 1], PoolKind.SWA)
+                            key = build_key(hashes[-1], self.tail_kind, layout_version=self.layout_version)
                             swa_obj = (key, base + item.swa_off, swa_size)
                             swa.setdefault(key, swa_obj)
                         receipts.append((state, full_objs, swa_obj, item.expected, job.enqueued))
@@ -1564,13 +1653,13 @@ class DecodeL3Writer:
                     hashes = gen_hashes(np.frombuffer(job.tokens, dtype=np.int64), PAGE, hasher)
                     full_objs = []
                     for i, h in enumerate(hashes):
-                        key = build_key(h, PoolKind.KV)
+                        key = build_key(h, PoolKind.KV, layout_version=self.layout_version)
                         obj = (key, base + i * self.full.size, self.full.size)
                         full.setdefault(key, obj)
                         full_objs.append(obj)
                     swa_obj = None
                     if job.swa and swa_size > 0 and len(hashes) > 0:
-                        key = build_key(hashes[len(hashes) - 1], PoolKind.SWA)
+                        key = build_key(hashes[-1], self.tail_kind, layout_version=self.layout_version)
                         swa_obj = (key, base + len(hashes) * self.full.size, swa_size)
                         swa.setdefault(key, swa_obj)
                     receipts.append((state, full_objs, swa_obj, job.expected, job.enqueued))
@@ -1623,7 +1712,7 @@ class DecodeL3Writer:
                                 )
             with self.lock:
                 self.stats["full_pages"] += total_full
-                self.stats["swa_pages"] += total_swa
+                self.stats["state_pages" if self.tail_kind == PoolKind.MAMBA else "swa_pages"] += total_swa
                 self.stats["ack_bytes"] += total_bytes
                 self.stats["max_ack_ms"] = max(self.stats["max_ack_ms"], max_ack)
                 self.stats["store_batches"] += 1

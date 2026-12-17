@@ -60,6 +60,45 @@ def _extract_logical_pool_dtype(pool) -> str | None:
     return None
 
 
+def mamba_cache_settings(args, *, include_paths=False):
+    """Resolve the same Mamba plan inputs on both peers, without placement or capacity."""
+    resolved = {}
+    for _, overrides in getattr(args, "_resolved_overrides", None) or ():
+        resolved.update(overrides)
+    fields = (
+        "dtype", "quantization", "kv_cache_dtype", "mamba_ssm_dtype", "context_length",
+        "json_model_override_args", "speculative_algorithm", "speculative_draft_model_quantization",
+        "speculative_draft_kv_cache_dtype", "speculative_draft_window_size", "speculative_draft_sink_size",
+        "speculative_num_draft_tokens", "speculative_dflash_block_size", "_speculative_draft_quantization_explicitly_set",
+    )
+    if include_paths:
+        fields += ("model_path", "speculative_draft_model_path")
+    settings = {key: resolved.get(key, getattr(args, key, None)) for key in fields}
+    block_size = settings.pop("speculative_dflash_block_size")
+    settings["speculative_num_draft_tokens"] = settings["speculative_num_draft_tokens"] or block_size
+    overrides = settings["json_model_override_args"] or {}
+    settings["json_model_override_args"] = json.loads(overrides) if isinstance(overrides, str) else overrides
+    for key in ("dtype", "kv_cache_dtype", "mamba_ssm_dtype", "speculative_draft_kv_cache_dtype"):
+        settings[key] = _normalize_pool_dtype(settings[key])
+    if not settings["speculative_draft_kv_cache_dtype"]:
+        settings["speculative_draft_kv_cache_dtype"] = settings["kv_cache_dtype"]
+    return settings
+
+
+def page_format(pool, buffer):
+    """Describe one native token/page row before flattening it for transfer."""
+    return dict(shape=list(buffer.shape[1:]), dtype=str(buffer.dtype),
+                layout=str(getattr(pool, "kv_layout", getattr(pool, "kv_cache_layout", None))),
+                kv_dtype=_extract_logical_pool_dtype(pool),
+                fp8=getattr(pool, "dsa_kv_cache_store_fp8", False),
+                kv_lora_rank=getattr(pool, "kv_lora_rank", None),
+                qk_rope_head_dim=getattr(pool, "qk_rope_head_dim", None),
+                index_kpool=getattr(pool, "index_kpool", 1),
+                index_compress=getattr(pool, "index_kpool_compress", False),
+                index_head_dim=getattr(pool, "index_head_dim", None),
+                quant_block_size=getattr(pool, "quant_block_size", None))
+
+
 def _signature(group):
     sample = group["buffers"][0]
     return (
@@ -199,6 +238,7 @@ class DraftCachePlan:
     draft_layer_start: int = -1
     mamba_draft_tail_pages: int = 0
     mamba_draft_ring: bool = False
+    weight_digests: tuple[str | None, str | None] | None = None
 
 
 def is_draft_ring(pool):
@@ -347,8 +387,10 @@ def build_draft_cache_plan(*, target_pool, draft_pools, target_layers, page_size
                 entry["tp_replicated"] = True
             description[label].append(entry)
     fingerprint = hashlib.sha256(json.dumps(description, sort_keys=True).encode()).hexdigest()
+    identity = description["identity"]
     return DraftCachePlan(full, swa, target_layers, tail, modes, fingerprint, first_draft_layer,
-                          mamba_draft_tail_pages, ring)
+                          mamba_draft_tail_pages, ring,
+                          (identity.get("weights_digest"), identity.get("draft_weights_digest")))
 
 
 def standard_target_groups(pool, page_size, target_layers, indexer_group=None, *, target_layer_ids=None):

@@ -6145,7 +6145,7 @@ class FlexKVConnector:
 
     def _build_local_draft_cache_plan(self, server_args, indexer_group):
         from flexkv.integration.sglang.draft_cache import (
-            build_draft_cache_plan, standard_target_groups,
+            build_draft_cache_plan, mamba_cache_settings, standard_target_groups,
         )
 
         pp_draft = self._pp_mamba_draft_cache
@@ -6195,6 +6195,7 @@ class FlexKVConnector:
                     "kv_cache_dtype", "speculative_draft_kv_cache_dtype",
                     "tp_size", "pp_size", "dp_size", "attn_dp_size", "attn_cp_size",
                     "dcp_size", "nnodes", "enable_dp_attention", "speculative_draft_tp_size")},
+                **(mamba_cache_settings(server_args, include_paths=True) if pp_draft and window else {}),
             },
         )
 
@@ -6601,10 +6602,39 @@ class FlexKVConnector:
             pp_draft = getattr(self, "_pp_mamba_draft_cache", False)
             local = (full_specs, specs, stage_layers)
             if pp_draft:
+                from flexkv.integration.sglang.draft_cache import page_format
+
+                # Only metadata missing from the flattened specs travels with the
+                # existing PP collective. Never retain the gathered plans/buffers.
+                full_formats = []
+                if indexer_group is not None:
+                    full_formats = [("kv", page_format(full_pool, kv_caches[0]), 0),
+                                    ("indexer", page_format(full_pool, indexer_group.buffers[0]), 0)]
+                state_formats = []
+                for group in self._mamba_state_groups:
+                    buf = group["buffers"][0]
+                    fmt = dict(shape=list(buf.shape[1:]), dtype=str(buf.dtype))
+                    if group["name"].startswith("conv"):
+                        dims = getattr(getattr(self._kvcache, "mamba_pool", None), "conv_shard_groups", None)
+                        fmt["conv_groups"] = list(dims) if dims is not None else None
+                    state_formats.append((group["name"], fmt, 0))
+                if tail_pages:
+                    draft = self._draft_kv_pools[0]
+                    tail_formats = []
+                    for group in tail_groups:
+                        part = group["name"].rsplit("_", 1)[-1]
+                        fmt = page_format(draft, getattr(draft, part + "_buffer")[0])
+                        fmt["window"] = getattr(draft, "flexkv_draft_window_tokens",
+                                                getattr(getattr(draft, "draft_ring_meta", None), "window_size", 0))
+                        tail_formats.append((group["name"], fmt))
+                    state_formats.extend((name, fmt, page + 1) for page in range(tail_pages)
+                                         for name, fmt in tail_formats)
                 # Draft layers extend the tail stage's layer-id range.
                 draft_layers = draft_plan.transfer_layers - stage_layers if draft_plan is not None else 0
                 local += (draft_plan.fingerprint if draft_plan is not None else None, draft_layers, tail_pages,
-                          bool(draft_plan is not None and draft_plan.mamba_draft_ring))
+                          bool(draft_plan is not None and draft_plan.mamba_draft_ring),
+                          draft_plan.weight_digests if draft_plan is not None else None,
+                          full_formats, state_formats)
             gathered = self._sync_ctx.all_gather_pp(local)
             all_full_specs = [g for stage in gathered for g in stage[0]]
             full_pp_counts = tuple(len(stage[0]) for stage in gathered)
@@ -6662,6 +6692,8 @@ class FlexKVConnector:
 
                 layout = build_layout_fingerprint(model_config, self.cache_config)
                 self.cache_format_namespace = f"sglang-pp-draft-cache-v1:{layout}:{tail_fingerprint}"
+                self.weight_digests = gathered[-1][7]
+                self._pp_group_formats = [stage[8:] for stage in gathered]
         else:
             model_config = replace(self.model_config, layer_groups=full_specs)
             model_config.freeze()
@@ -6673,6 +6705,37 @@ class FlexKVConnector:
         self._mamba_draft_tail_pages = tail_pages
         self._mamba_registration = dict(mamba_layer_groups=specs, mamba_gpu_layouts=layouts,
                                         mamba_handles_per_group=handles)
+
+    def registered_mamba_layout(self):
+        """Ordered byte regions of the registered PP FULL and joint snapshot objects."""
+        model, cache = self.model_config, self.cache_config
+        if (not self._pp_mamba_draft_cache or not cache.mamba.draft_tail_pages
+                or GLOBAL_CONFIG_FROM_ENV.cpu_layout_type != KVCacheLayoutType.BLOCKFIRST):
+            raise ValueError("Expected a BLOCKFIRST PP Mamba registration with a draft tail")
+
+        def regions(config, tokens, kind):
+            layout = KVCacheLayout(type=KVCacheLayoutType.BLOCKFIRST, num_layer=model.num_layers,
+                                   num_block=1, tokens_per_block=tokens, num_head=1, head_size=1,
+                                   kv_dim=1, layer_groups=config.layer_groups, tp_size=model.effective_tp_size)
+            groups = []
+            offset = base = 0
+            for stage, formats in enumerate(self._pp_group_formats):
+                for spec, (name, fmt, row) in zip(config.pp_stage_layer_groups(stage), formats[kind], strict=True):
+                    stride, span = layout.group_region(spec)
+                    width = (stride or span) // spec.num_layers
+                    groups.append(dict(name=name, layers=[base + i for i in spec.layer_indices],
+                                       format=fmt, row=row, offset=offset, width=width, rank_stride=stride))
+                    offset += span
+                base += model.pp_stage_num_layers_of(stage)
+            if offset != layout.get_block_stride():
+                raise ValueError("Expected compact PP group regions")
+            return groups, offset
+
+        full, size = regions(model, cache.tokens_per_block, 0)
+        state, snapshot = regions(cache.mamba, 1, 1)
+        if snapshot != cache.mamba.snapshot_bytes:
+            raise ValueError("Inconsistent Mamba snapshot size")
+        return full, size, state, snapshot
 
     def _mamba_slot_mapping(self, state_slot, *, required=False):
         if state_slot is None:

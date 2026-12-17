@@ -1,4 +1,4 @@
-"""Shared Flash-1017 BLOCKFIRST layout, cache identity and Store configuration."""
+"""Shared BLOCKFIRST layout, cache identity and Store configuration."""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ from .weights_identity import CanonicalModelIdentityError, resolve_canonical_mod
 logger = logging.getLogger(__name__)
 
 PAGE = 256
+STATE_ROWS = 1 + 8  # Mamba slot followed by the chronological draft window.
 TILE_BYTES = 8192
 MM_PAD_SHIFT_VALUE = 1_000_000
 MM_PAD_MAX_VALUE = MM_PAD_SHIFT_VALUE + (1 << 30) - 1
@@ -130,38 +131,73 @@ class PageEntry:
     base: int
     offset: int
     width: int
+    row_index: int = 0
+    src_offset: int = 0
 
 
 class PageLayout:
-    """A FlexKV BLOCKFIRST object contains one physical page from each layer in group order."""
+    """BLOCKFIRST rows, or gather-only slices selected by a vector of row IDs."""
 
     def __init__(self, groups):
-        self.buffers = [buf.view(torch.uint8) for group in groups for buf in group["buffers"]]
-        if not self.buffers:
+        entries = []
+        offset = 0
+        for group in groups:
+            layers = group.get("layer_ids", range(len(group["buffers"])))
+            for layer, buf in zip(layers, group["buffers"], strict=True):
+                buf = buf.view(torch.uint8)
+                if buf.ndim != 2 or not buf.is_contiguous():
+                    raise ValueError("Expected contiguous physical page rows")
+                width = int(buf.shape[1])
+                entries.append(
+                    PageEntry(group.get("name", "page"), group.get("ratio", 1), layer,
+                              buf, buf.data_ptr(), offset, width)
+                )
+                offset += width
+        self._bind(entries)
+
+    @classmethod
+    def from_segments(cls, segments: list[tuple[torch.Tensor, int, int, int, int]]) -> PageLayout:
+        """Bind ordered (buffer, index column, source byte, destination byte, width) slices."""
+        entries = []
+        limits = [None] * STATE_ROWS
+        offset = 0
+        for buf, col, src, dst, width in segments:
+            if (
+                not isinstance(buf, torch.Tensor)
+                or buf.dtype != torch.uint8 or buf.ndim != 2 or not buf.is_contiguous()
+                or not all(type(v) is int for v in (col, src, dst, width))
+                or not 0 <= col < STATE_ROWS or dst != offset or width <= 0
+                or src < 0 or src + width > buf.shape[1] or len(buf) <= 1
+            ):
+                raise ValueError("Invalid STATE segment or non-contiguous destination")
+            entries.append(PageEntry("state", 1, len(entries), buf, buf.data_ptr() + src, dst, width, col, src))
+            limits[col] = min(limits[col] or len(buf), len(buf))
+            offset += width
+        if None in limits:
+            raise ValueError("STATE requires a Mamba slot and all draft window columns")
+        layout = cls.__new__(cls)
+        layout._bind(entries, tuple(limits))
+        return layout
+
+    def _bind(self, entries, row_limits=()):
+        if not entries:
             raise ValueError("Expected at least one physical page buffer")
-        capacities = []
-        tile_entries = []
-        labels = [
-            (g.get("name", "page"), g.get("ratio", 1), layer)
-            for g in groups
-            for layer in g.get("layer_ids", range(len(g["buffers"])))
-        ]
-        self.entries = []
-        self.offsets = []
-        self.size = 0
-        for part_idx, buf in enumerate(self.buffers):
-            if buf.ndim != 2 or not buf.is_contiguous():
-                raise ValueError("Expected contiguous physical page rows")
-            self.offsets.append(self.size)
-            width = int(buf.shape[1])
-            self.entries.append(PageEntry(*labels[part_idx], buf, buf.data_ptr(), self.size, width))
-            capacities.append(int(buf.shape[0]))
-            num_tiles = (width + TILE_BYTES - 1) // TILE_BYTES
-            for t in range(num_tiles):
-                tile_entries.append((part_idx, t * TILE_BYTES, width, self.size))
-            self.size += width
+        self.entries = entries
+        self.buffers = [e.buffer for e in entries]
+        self.offsets = [e.offset for e in entries]
+        self.size = entries[-1].offset + entries[-1].width
+        self.row_limits = row_limits
+        # For STATE each index addresses every slice in its column; use their minimum capacity.
+        capacities = row_limits or [len(b) for b in self.buffers]
         device = self.buffers[0].device
-        self.ptrs = torch.tensor([b.data_ptr() for b in self.buffers], dtype=torch.uint64, device=device)
+        tile_entries = []
+        for part, entry in enumerate(entries):
+            if entry.buffer.device != device:
+                raise ValueError("Expected all page buffers on the same device")
+            extra = (entry.row_index, entry.buffer.shape[1]) if row_limits else ()
+            for start in range(0, entry.width, TILE_BYTES):
+                tile_entries.append((part, start, entry.width, entry.offset, *extra))
+        self.ptrs = torch.tensor([e.base for e in entries], dtype=torch.uint64, device=device)
         self.capacities = torch.tensor(capacities, device=device, dtype=torch.int64)
         self.tile_map = torch.tensor(tile_entries, device=device, dtype=torch.int64)
         self.capacity = min(capacities)
@@ -185,18 +221,33 @@ class PageLayout:
         return layout
 
     def gather(self, rows, dst, page_valid=None):
-        num_pages = int(rows.numel())
+        if self.row_limits and (
+            rows.ndim != 2 or rows.shape[1] != len(self.row_limits)
+            or rows.dtype != torch.int64 or not rows.is_contiguous()
+            or rows.device != self.ptrs.device or dst.device != rows.device
+            or dst.dtype != torch.uint8 or not dst.is_contiguous() or dst.numel() < len(rows) * self.size
+            or (page_valid is not None and (
+                page_valid.device != rows.device or not page_valid.is_contiguous() or page_valid.numel() < len(rows)
+            ))
+        ):
+            raise ValueError("Invalid STATE index matrix or gather destination")
+        num_pages = len(rows) if self.row_limits else int(rows.numel())
         if num_pages == 0 or self.total_tiles == 0:
             return
         has_valid = page_valid is not None
         if dst.device.type == "cpu":
-            good = (rows > 0) & (rows < self.capacity)
+            if self.row_limits:
+                good = (rows[:, 0] > 0) & ((rows >= 0) & (rows < self.capacities)).all(dim=1)
+            else:
+                good = (rows > 0) & (rows < self.capacity)
             output = dst.view(-1)[: num_pages * self.size].view(num_pages, self.size)
-            for buf, offset in zip(self.buffers, self.offsets, strict=True):
-                valid = (rows > 0) & (rows < len(buf))
-                part = output[:, offset : offset + buf.shape[1]]
+            for e in self.entries:
+                ids = rows[:, e.row_index] if self.row_limits else rows
+                limit = self.row_limits[e.row_index] if self.row_limits else len(e.buffer)
+                valid = (ids > 0) & (ids < limit)
+                part = output[:, e.offset : e.offset + e.width]
                 part.zero_()
-                part[valid] = buf[rows[valid].long()]
+                part[valid] = e.buffer[ids[valid].long(), e.src_offset : e.src_offset + e.width]
             if has_valid:
                 page_valid[:num_pages].copy_(good)
             return
@@ -213,14 +264,23 @@ class PageLayout:
             self.size,
             TILE_BYTES,
             has_valid,
+            len(self.row_limits),
         )
 
     def reference(self, rows):
         # Accuracy-only reference. Independent Torch indexing and host assembly.
-        return [
-            hashlib.sha256(b"".join(b[row].cpu().numpy().tobytes() for b in self.buffers)).hexdigest()
-            for row in rows.cpu().tolist()
-        ]
+        digests = []
+        for row in rows.cpu().tolist():
+            digest = hashlib.sha256()
+            for e in self.entries:
+                index = row[e.row_index] if self.row_limits else row
+                limit = self.row_limits[e.row_index] if self.row_limits else len(e.buffer)
+                if 0 < index < limit:
+                    digest.update(e.buffer[index, e.src_offset : e.src_offset + e.width].cpu().numpy().tobytes())
+                else:
+                    digest.update(bytes(e.width))
+            digests.append(digest.hexdigest())
+        return digests
 
 
 def _target_full_groups(target):

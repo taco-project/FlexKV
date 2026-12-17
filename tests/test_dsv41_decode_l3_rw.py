@@ -1670,6 +1670,47 @@ def test_weight_fingerprint_ignores_memo_from_old_sampling_scheme(tmp_path, monk
     assert _shard_digest(shard) == _sha256(shard)
 
 
+def test_weight_digest_uses_open_inode_and_rejects_replacement(tmp_path, monkeypatch):
+    from pathlib import Path
+    from flexkv.integration.sglang import weights_identity as identity
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    shard = tmp_path / "part.bin"
+    shard.write_bytes(b"old")
+    stale = shard.stat()
+    shard.write_bytes(b"current")
+    expected = identity._sha256(shard)
+    original_open, original_stat = Path.open, Path.stat
+    opened = False
+
+    def open_file(path, *args, **kw):
+        nonlocal opened
+        opened |= path == shard
+        return original_open(path, *args, **kw)
+
+    def stat(path, *args, **kw):
+        if path == shard and not opened:
+            return stale
+        return original_stat(path, *args, **kw)
+
+    monkeypatch.setattr(Path, "open", open_file)
+    monkeypatch.setattr(Path, "stat", stat)
+    assert identity._shard_digest(shard) == expected
+
+    original_hash = identity._hash_source
+
+    def replace_during_read(*args):
+        other = tmp_path / "other.bin"
+        other.write_bytes(b"changed")
+        other.replace(shard)
+        return original_hash(*args)
+
+    shard.write_bytes(b"force a new digest")
+    monkeypatch.setattr(identity, "_hash_source", replace_during_read)
+    with pytest.raises(RuntimeError, match="changed during fingerprinting"):
+        identity._shard_digest(shard)
+
+
 @pytest.mark.parametrize("native", [True, False])
 def test_ce_self_test_uses_pitched_scratch_and_untimed_event(monkeypatch, native):
     from unittest.mock import Mock
