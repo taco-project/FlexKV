@@ -1,6 +1,5 @@
-from typing import Optional, List, Tuple
+from typing import Any, List, Optional, Tuple
 
-from typing import Optional, Any
 from flexkv.cache.redis_meta import RedisMetaChannel as _PyRedisMetaChannel
 import torch
 
@@ -33,7 +32,8 @@ class DistributedRadixTree:
                 "Rebuild FlexKV with FLEXKV_ENABLE_P2P=1 and install Redis dependencies (e.g. libhiredis-dev)."
             )
         self._c = _CDistributedRadixTree(int(tokens_per_block), int(max_num_blocks), int(node_id),
-                                         int(refresh_batch_size), int(rebuild_interval_ms), int(idle_sleep_ms), int(lease_renew_ms), int(hit_reward_seconds))
+                                         int(refresh_batch_size), int(rebuild_interval_ms),
+                                         int(idle_sleep_ms), int(lease_renew_ms), int(hit_reward_seconds))
         self._started = False
 
     def __del__(self) -> None:
@@ -250,6 +250,10 @@ class LocalRadixTree:
             physical_block_ids, block_hashes, int(num_blocks), int(num_insert_blocks),
             node, int(num_matched_blocks), int(last_node_matched_length)
         )
+
+    def can_evict(self, num_blocks: int, protected_node: Optional["CRadixNode"] = None) -> bool:
+        # Structural capacity only. The distributed eviction path also handles leases.
+        return self._c.can_evict(num_blocks, protected_node)
 
     def evict(self, evicted_blocks: torch.Tensor, num_evicted: int) -> int:
         """Evict blocks from the LocalRadixTree.

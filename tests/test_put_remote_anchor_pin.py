@@ -84,6 +84,21 @@ def engine(request, monkeypatch):
     return GlobalCacheEngine(cache_config, model_config)
 
 
+def test_remote_put_preserves_cpu_cache_when_request_cannot_fit(engine):
+    cpu = engine.cpu_cache_engine
+    cached = _seq(_tokens(2, seed=1))
+    cpu.insert(cached, cpu.take(2))
+    tokens = _tokens(cpu.mempool.num_total_blocks + 1, seed=2)
+
+    _, mask, _, callbacks, _ = engine.put(
+        request_id=1, token_ids=tokens, token_mask=np.ones_like(tokens, dtype=bool),
+        slot_mapping=np.arange(tokens.size, dtype=np.int64), dp_client_id=0)
+
+    assert not mask.any()
+    assert not callbacks
+    assert cpu.match(cached).num_matched_blocks == 2
+
+
 def test_remote_prefix_survives_a_concurrent_allocation_during_put(engine):
     remote = engine.remote_cache_engine
     full = _tokens(4, seed=7)

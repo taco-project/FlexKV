@@ -2244,6 +2244,31 @@ class GlobalCacheEngine:
 
         return transfer_graph, return_mask, callback, op_callback_dict, task_end_op_id
 
+    @staticmethod
+    def _match_put_tier(engine, sequence_meta: SequenceMeta):
+        # A PUT needs a local insert anchor, even when GET can use a peer.
+        if isinstance(engine, HierarchyLRCacheEngine):
+            return engine.match_local(sequence_meta)
+        return engine.match(sequence_meta)
+
+    @staticmethod
+    def _put_fits(request_id: int, engine, required: int, protected_node,
+                  *, optional: bool = False) -> bool:
+        # PUT holds the cache tree lock through planning. Check the actual
+        # shortfall, independent of the allocator's best-effort eviction target.
+        pool = engine.mempool
+        missing = required - pool.num_free_blocks
+        if missing <= 0:
+            return True
+        index = engine.local_index if isinstance(engine, HierarchyLRCacheEngine) else engine.index
+        if required <= pool.num_total_blocks and index.can_evict(missing, protected_node):
+            return True
+        if not optional:
+            flexkv_logger.warning(
+                f"PUT request {request_id} FAILED: insufficient {engine.device_type.name} capacity "
+                f"(required={required}, free={pool.num_free_blocks}, total={pool.num_total_blocks})")
+        return False
+
     def _put_impl_with_remote(self,
             request_id: int,
             sequence_meta: SequenceMeta,
@@ -2278,37 +2303,30 @@ class GlobalCacheEngine:
         assert self.cpu_cache_engine is not None
         assert self.remote_cache_engine is not None
 
-        if self.index_accel:
-            cpu_matched_result, ssd_matched_result, remote_matched_result = self.match_cpu_ssd_remote_accel(
-                sequence_meta, temp_cache_strategy=temp_cache_strategy, is_get=False)
-        else:
-            cpu_matched_result, ssd_matched_result, remote_matched_result = self.match_cpu_ssd_remote(
-                sequence_meta, temp_cache_strategy=temp_cache_strategy)
-        # PUT sources must be addresses in this process's registered host
-        # buffers. A hierarchical match may select a peer node, which is a
-        # valid GET source but cannot back local H2DISK/H2REMOTE writes -- and
-        # a peer node is not a valid local insert anchor either.
-        match_cpu_local = getattr(self.cpu_cache_engine, "match_local", None)
-        if callable(match_cpu_local):
-            cpu_matched_result = match_cpu_local(sequence_meta)
-        if enable_ssd:
-            match_ssd_local = getattr(self.ssd_cache_engine, "match_local", None)
-            if callable(match_ssd_local):
-                ssd_matched_result = match_ssd_local(sequence_meta)
+        cpu_matched_result = self._match_put_tier(self.cpu_cache_engine, sequence_meta)
         cpu_matched_blocks = cpu_matched_result.physical_blocks[
             :cpu_matched_result.num_matched_blocks][block_mask_start:block_mask_end]
-        ssd_matched_blocks = ssd_matched_result.physical_blocks[
-            :ssd_matched_result.num_matched_blocks][block_mask_start:block_mask_end]
-        remote_matched_blocks = remote_matched_result.physical_blocks[
-            :remote_matched_result.num_matched_blocks][block_mask_start:block_mask_end]
-
         num_skipped_blocks = len(cpu_matched_blocks)
         fragment12_num_blocks = len(gpu_block_ids) - num_skipped_blocks
+        # Mooncake can still need an upload from an already cached CPU prefix.
         if fragment12_num_blocks == 0 and not self.use_mooncake_store_backend:
             return self._empty_put_return(request_id)
+        if not self._put_fits(request_id, self.cpu_cache_engine, fragment12_num_blocks,
+                              cpu_matched_result.last_node):
+            return self._empty_put_return(request_id)
+
+        ssd_matched_result = MatchResult()
+        if enable_ssd:
+            ssd_matched_result = self._match_put_tier(self.ssd_cache_engine, sequence_meta)
+        ssd_matched_blocks = ssd_matched_result.physical_blocks[
+            :ssd_matched_result.num_matched_blocks][block_mask_start:block_mask_end]
         fragment2_num_blocks = len(gpu_block_ids) - len(ssd_matched_blocks)
         if not enable_ssd:
             fragment2_num_blocks = 0
+
+        remote_matched_result = self._match_put_tier(self.remote_cache_engine, sequence_meta)
+        remote_matched_blocks = remote_matched_result.physical_blocks[
+            :remote_matched_result.num_matched_blocks][block_mask_start:block_mask_end]
 
         # NOTE: to avoid full kv repeating write in mooncake store.
         if self.use_mooncake_store_backend:
@@ -2319,6 +2337,17 @@ class GlobalCacheEngine:
         else:
             remote_put_hit_blocks = len(remote_matched_blocks)
             fragment3_num_blocks = len(gpu_block_ids) - len(remote_matched_blocks)
+
+        # These writes are best effort. Skip only the tier that cannot fit,
+        # before take() can evict any of its existing blocks.
+        if fragment2_num_blocks > 0 and not self._put_fits(
+                request_id, self.ssd_cache_engine, fragment2_num_blocks,
+                ssd_matched_result.last_node, optional=True):
+            fragment2_num_blocks = 0
+        if (fragment3_num_blocks > 0 and not self.use_mooncake_store_backend
+                and not self._put_fits(request_id, self.remote_cache_engine, fragment3_num_blocks,
+                                       remote_matched_result.last_node, optional=True)):
+            fragment3_num_blocks = 0
 
         if (fragment12_num_blocks == 0
                 and fragment2_num_blocks == 0
@@ -2640,59 +2669,58 @@ class GlobalCacheEngine:
         assert enable_cpu
         assert self.cpu_cache_engine is not None
 
-        if self.index_accel:
-            cpu_matched_result, ssd_matched_result = self.match_cpu_ssd_accel(sequence_meta,
-                                                                            temp_cache_strategy=temp_cache_strategy,
-                                                                            is_put=True)
-        else:
-            cpu_matched_result, ssd_matched_result = self.match_cpu_ssd(sequence_meta,
-                                                                      temp_cache_strategy=temp_cache_strategy,
-                                                                      is_put=True)
+        cpu_matched_result = self._match_put_tier(self.cpu_cache_engine, sequence_meta)
         cpu_matched_blocks = cpu_matched_result.physical_blocks[
             :cpu_matched_result.num_matched_blocks][block_mask_start:block_mask_end]
-        ssd_matched_blocks = ssd_matched_result.physical_blocks[
-            :ssd_matched_result.num_matched_blocks][block_mask_start:block_mask_end]
-
-        #if len(cpu_matched_blocks) > len(ssd_matched_blocks):
-        #    print(f"[PUT_LOCAL] CPU matched blocks are greater than SSD matched blocks, skipping")
-        #    return self._empty_put_return(request_id)
-
-
         num_skipped_blocks = len(cpu_matched_blocks)
         fragment12_num_blocks = len(gpu_block_ids) - num_skipped_blocks
         if fragment12_num_blocks == 0:
             return self._empty_put_return(request_id)
+        if not self._put_fits(request_id, self.cpu_cache_engine, fragment12_num_blocks,
+                              cpu_matched_result.last_node):
+            return self._empty_put_return(request_id)
+
+        ssd_matched_result = MatchResult()
+        if enable_ssd:
+            ssd_matched_result = self._match_put_tier(self.ssd_cache_engine, sequence_meta)
+        ssd_matched_blocks = ssd_matched_result.physical_blocks[
+            :ssd_matched_result.num_matched_blocks][block_mask_start:block_mask_end]
         fragment2_num_blocks = len(gpu_block_ids) - len(ssd_matched_blocks)
         if not enable_ssd:
             fragment2_num_blocks = 0
 
-        fragment12_gpu_blocks = gpu_block_ids[num_skipped_blocks:]
+        if enable_ssd and not self._put_fits(
+                request_id, self.ssd_cache_engine, fragment2_num_blocks, ssd_matched_result.last_node):
+            return self._empty_put_return(request_id)
 
+        fragment12_gpu_blocks = gpu_block_ids[num_skipped_blocks:]
         fragment12_cpu_blocks = self.cpu_cache_engine.take(
             num_required_blocks=fragment12_num_blocks,
-            protected_node = cpu_matched_result.last_node,
+            protected_node=cpu_matched_result.last_node,
             strict=False
         )
-
-        if enable_ssd:
-            fragment2_ssd_blocks = self.ssd_cache_engine.take(
-                num_required_blocks=fragment2_num_blocks,
-                protected_node = ssd_matched_result.last_node,
-                strict=False
-            )
-        else:
-            fragment2_ssd_blocks = np.array([], dtype=np.int64)
-
-        if len(fragment12_cpu_blocks) < fragment12_num_blocks or \
-            len(fragment2_ssd_blocks) < fragment2_num_blocks:
+        # Distributed leases can still prevent an otherwise feasible allocation.
+        if len(fragment12_cpu_blocks) < fragment12_num_blocks:
             flexkv_logger.warning(
                 f"PUT request {request_id} FAILED: "
-                f"CPU={len(fragment12_cpu_blocks)}/{fragment12_num_blocks}, "
-                f"SSD={len(fragment2_ssd_blocks)}/{fragment2_num_blocks}")
+                f"CPU={len(fragment12_cpu_blocks)}/{fragment12_num_blocks}")
             self.cpu_cache_engine.recycle(fragment12_cpu_blocks)
-            if enable_ssd:
-                self.ssd_cache_engine.recycle(fragment2_ssd_blocks)
             return self._empty_put_return(request_id)
+
+        fragment2_ssd_blocks = np.array([], dtype=np.int64)
+        if fragment2_num_blocks > 0:
+            fragment2_ssd_blocks = self.ssd_cache_engine.take(
+                num_required_blocks=fragment2_num_blocks,
+                protected_node=ssd_matched_result.last_node,
+                strict=False
+            )
+            if len(fragment2_ssd_blocks) < fragment2_num_blocks:
+                flexkv_logger.warning(
+                    f"PUT request {request_id} FAILED: "
+                    f"SSD={len(fragment2_ssd_blocks)}/{fragment2_num_blocks}")
+                self.cpu_cache_engine.recycle(fragment12_cpu_blocks)
+                self.ssd_cache_engine.recycle(fragment2_ssd_blocks)
+                return self._empty_put_return(request_id)
 
         cpu_swa_slot = -1
         ssd_swa_slot = -1

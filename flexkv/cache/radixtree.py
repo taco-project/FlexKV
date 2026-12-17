@@ -562,6 +562,25 @@ class RadixTreeIndex:
                 "radix insert conflict: target child already exists; "
                 "rematch before retrying")
 
+    def can_evict(self, num_blocks: int, protected_node: Optional[RadixNode] = None) -> bool:
+        # Mirror leaf removal without changing the tree. Count a parent only
+        # after all its children, including any pinned descendants, can go.
+        removed_children: Dict[int, int] = {}
+        for node in self.leaf_nodes.values():
+            while node is not protected_node and not node.in_use():
+                num_blocks -= node.size()
+                if num_blocks <= 0:
+                    return True
+                parent = node.parent
+                if parent is None or parent.is_root():
+                    break
+                key = id(parent)
+                removed_children[key] = removed_children.get(key, 0) + 1
+                if removed_children[key] < parent.num_children():
+                    break
+                node = parent
+        return num_blocks <= 0
+
     def evict(self, num_evicted: int) -> Tuple[np.ndarray, np.ndarray]:
         candidates = []
         for node in self.leaf_nodes.values():

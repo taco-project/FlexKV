@@ -222,6 +222,18 @@ def _run_put(engine, tokens, request_id, complete=True):
     return mask_out, callback, op_callbacks, graph
 
 
+@pytest.fixture(params=INDEX_ACCEL_MODES)
+def tiered_engine(request, tmp_path, monkeypatch):
+    monkeypatch.setattr(GLOBAL_CONFIG_FROM_ENV, "index_accel", request.param)
+    config = CacheConfig(tokens_per_block=TPB, enable_cpu=True, enable_ssd=True,
+                         num_cpu_blocks=16, num_ssd_blocks=4, num_remote_blocks=4,
+                         ssd_cache_dir=str(tmp_path / "ssd"))
+    # Use the ordinary block-addressed REMOTE engine without an external store.
+    config.enable_remote = True
+    return GlobalCacheEngine(config, ModelConfig(num_layers=2, num_kv_heads=2,
+                                                 head_size=8, tp_size=1))
+
+
 def _run_get(engine, tokens, request_id):
     mask = np.ones_like(tokens, dtype=bool)
     slot_mapping = np.arange(tokens.size, dtype=np.int64)
@@ -250,6 +262,134 @@ def _seed_ssd_resident_data(engine, num_seqs=6, churn=10):
         _run_put(engine, _tokens(TPB // 2, seed=500 + i), request_id)
         request_id += 1
     return seqs
+
+
+@pytest.mark.parametrize("with_remote", [False, True])
+def test_full_cpu_hit_skips_lower_tier_matches(tiered_engine, with_remote, monkeypatch):
+    tiered_engine.cache_config.enable_remote = with_remote
+    tokens = _tokens(4, seed=1)
+    cpu = tiered_engine.cpu_cache_engine
+    cpu.insert(_seq(tokens), cpu.take(4))
+
+    def unexpected_match(*args, **kwargs):
+        pytest.fail("A full CPU hit must not consult SSD or ordinary REMOTE")
+
+    monkeypatch.setattr(tiered_engine.ssd_cache_engine, "match", unexpected_match)
+    monkeypatch.setattr(tiered_engine.remote_cache_engine, "match", unexpected_match)
+    mask, _, ops, _ = _run_put(tiered_engine, tokens, request_id=1)
+    assert not mask.any()
+    assert not ops
+
+
+@pytest.mark.parametrize("blocked", [DeviceType.SSD, DeviceType.REMOTE])
+def test_put_skips_only_the_infeasible_optional_tier(tiered_engine, blocked):
+    tier = tiered_engine.cache_engines[blocked]
+    cached = _seq(_tokens(2, seed=1))
+    tier.insert(cached, tier.take(2))
+    # Even evicting both cached blocks would leave the PUT one block short.
+    reserved = tier.take(1)
+    tokens = _tokens(4, seed=2)
+    mask, _, _, graph = _run_put(tiered_engine, tokens, request_id=1)
+    tier.recycle(reserved)
+
+    assert mask.all()
+    assert tier.match(cached).num_matched_blocks == 2
+    assert tier.mempool.num_used_blocks == 2
+    assert tiered_engine.cpu_cache_engine.match(_seq(tokens)).num_matched_blocks == 4
+    for device, op in ((DeviceType.SSD, TransferType.H2DISK),
+                       (DeviceType.REMOTE, TransferType.H2REMOTE)):
+        assert (_op_id_of(graph, op) is None) == (device == blocked)
+        matched = tiered_engine.cache_engines[device].match(_seq(tokens))
+        assert matched.num_matched_blocks == (0 if device == blocked else 4)
+
+
+def test_oversized_put_preserves_cache_and_skips_ssd(global_engine, monkeypatch):
+    cpu = global_engine.cpu_cache_engine
+    ssd = global_engine.ssd_cache_engine
+    cached = _tokens(4, seed=1)
+    _run_put(global_engine, cached, request_id=1)
+
+    def unexpected_ssd_access(*args, **kwargs):
+        pytest.fail("A rejected CPU PUT must leave the SSD tier untouched")
+
+    with monkeypatch.context() as guard:
+        guard.setattr(ssd, "match", unexpected_ssd_access)
+        guard.setattr(ssd, "take", unexpected_ssd_access)
+        mask, _, ops, _ = _run_put(global_engine, _tokens(NUM_CPU + 1, seed=2),
+                                   request_id=2)
+
+    assert not mask.any()
+    assert not ops
+    for tier in (cpu, ssd):
+        assert tier.match(_seq(cached)).num_matched_blocks == 4
+        assert tier.mempool.num_used_blocks == 4
+
+
+def test_put_checks_required_ssd_capacity_before_cpu_eviction(global_engine):
+    cpu = global_engine.cpu_cache_engine
+    ssd = global_engine.ssd_cache_engine
+    cached = _tokens(4, seed=1)
+    _run_put(global_engine, cached, request_id=1)
+    # Reserve the rest of SSD for another transfer. The new request would
+    # fit on CPU after eviction, but cannot fit on SSD even after eviction.
+    reserved = ssd.take(ssd.mempool.num_free_blocks)
+    mask, _, ops, _ = _run_put(global_engine, _tokens(NUM_CPU, seed=2),
+                               request_id=2)
+    assert not mask.any()
+    assert not ops
+    ssd.recycle(reserved)
+    for tier in (cpu, ssd):
+        assert tier.match(_seq(cached)).num_matched_blocks == 4
+        assert tier.mempool.num_used_blocks == 4
+
+
+def test_put_cannot_count_pinned_protected_or_staged_blocks(global_engine):
+    cpu = global_engine.cpu_cache_engine
+    pinned = _tokens(4, seed=1)
+    prefix = _tokens(4, seed=2)
+    # The sibling can release its four private blocks. The two blocks in
+    # the shared parent must stay while the pending extension pins the branch.
+    evictable = np.concatenate([pinned[:2 * TPB], _tokens(4, seed=3)])
+    for request_id, tokens in enumerate((pinned, prefix, evictable)):
+        _run_put(global_engine, tokens, request_id)
+
+    # This pending extension pins four blocks and reserves four more off-tree.
+    extension = np.concatenate([pinned, _tokens(4, seed=4)])
+    _, pending, _, _ = _run_put(global_engine, extension, request_id=3,
+                                complete=False)
+    # The new PUT also protects its four-block prefix. Even evicting the
+    # remaining sequence would leave the request one block short.
+    suffix = _tokens(cpu.mempool.num_free_blocks + 4 + 1, seed=5)
+    request = np.concatenate([prefix, suffix])
+    mask, _, _, _ = _run_put(global_engine, request, request_id=4)
+    assert not mask.any()
+    assert cpu.match(_seq(evictable)).num_matched_blocks == 6
+    assert cpu.mempool.num_used_blocks == 16
+
+    pending.abort()
+    mask, _, _, _ = _run_put(global_engine, request, request_id=5)
+    assert mask[prefix.size:].all()
+    _assert_no_locks(cpu)
+
+
+def test_put_can_evict_internal_nodes_for_exact_fit(global_engine):
+    cpu = global_engine.cpu_cache_engine
+    prefix = _tokens(4, seed=1)
+    other = _tokens(2, seed=2)
+    _run_put(global_engine, prefix, request_id=1)
+    _run_put(global_engine, other, request_id=2)
+    _run_put(global_engine, np.concatenate([other, _tokens(2, seed=3)]),
+             request_id=3)
+
+    # Only four blocks are needed. Evicting the two-block leaf makes its
+    # parent evictable too. The larger proactive target is best effort.
+    cpu.evict_ratio = 0.5
+    request = np.concatenate([prefix, _tokens(NUM_CPU - 4, seed=4)])
+    mask, _, _, _ = _run_put(global_engine, request, request_id=4)
+    assert not mask[:prefix.size].any()
+    assert mask[prefix.size:].all()
+    assert cpu.match(_seq(request)).num_matched_blocks == NUM_CPU
+    assert cpu.match(_seq(other)).num_matched_blocks == 0
 
 
 def test_aborted_get_restores_cpu_pool(global_engine):

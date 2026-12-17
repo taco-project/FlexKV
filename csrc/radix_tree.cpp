@@ -5,6 +5,7 @@
 #include <optional>
 #include <torch/extension.h>
 #include <type_traits>
+#include <unordered_map>
 
 #include "cache_utils.h"
 #include "monitoring/metrics_manager.h"
@@ -428,6 +429,26 @@ CRadixNode *CRadixTreeIndex::cascade_delete_tombstone_leaves(
     }
   }
   return parent;
+}
+
+bool CRadixTreeIndex::can_evict(int num_blocks,
+                                CRadixNode *protected_node) const {
+  // Simulate leaf removal without changing the tree. An internal node becomes
+  // reclaimable only after every child, so a pinned subtree protects its path.
+  std::unordered_map<CRadixNode *, int> removed_children;
+  for (auto *node : leaf_list) {
+    while (node != root && node != protected_node && !node->in_use()) {
+      num_blocks -= node->size();
+      if (num_blocks <= 0) {
+        return true;
+      }
+      node = node->get_parent();
+      if (node == root || ++removed_children[node] < node->get_num_children()) {
+        break;
+      }
+    }
+  }
+  return num_blocks <= 0;
 }
 
 int CRadixTreeIndex::evict(torch::Tensor &evicted_blocks, int num_evicted) {
