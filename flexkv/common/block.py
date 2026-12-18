@@ -21,14 +21,19 @@ def _get_namespace_hash_key(namespace: Optional[List[str]]) -> Optional[np.ndarr
     if not namespace or len(namespace) == 0:
         return None
 
-    # Length-prefix every component so that no component's content can stand
-    # in for a boundary: ["a\x00b"] and ["a", "b"] must not hash alike.
+    # Prefix the component count and length-prefix every component so neither
+    # component contents nor leading token ids can stand in for a boundary:
+    # ["a\x00b"] vs ["a", "b"], and (["a", "b"], T) vs (["a"], enc("b") + T).
     namespace_bytes = b"".join(
         len(part).to_bytes(4, "little") + part
         for part in (str(component).encode("utf-8") for component in namespace))
     namespace_array = np.frombuffer(namespace_bytes, dtype=np.uint8).astype(np.int64)
-    # Namespace bytes and token ids share one hash stream; see _stream_prefix.
-    return np.concatenate([_NAMESPACE_MARKER, namespace_array])
+    # Namespace header + bytes and token ids share one hash stream; see _stream_prefix.
+    return np.concatenate([
+        _NAMESPACE_MARKER,
+        np.array([len(namespace)], dtype=np.int64),
+        namespace_array,
+    ])
 
 
 def _stream_prefix(token_ids: np.ndarray,

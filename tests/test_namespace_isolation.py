@@ -248,6 +248,28 @@ def test_negative_leading_token_cannot_reach_a_namespace():
     assert hash_token(spoof_tokens, None) != hash_token(victim_tokens, namespace)
 
 
+def test_shorter_namespace_cannot_absorb_extra_component_from_tokens():
+    """A request with a prefix of another namespace must not reproduce its
+    hash stream by placing the missing component's encoded bytes in token_ids."""
+    from flexkv.common.block import hash_token
+    tokens_per_block = 16
+    extra = b"salt:tenantB"
+    encoded = len(extra).to_bytes(4, "little") + extra
+    assert len(encoded) % tokens_per_block == 0
+    victim_tokens = np.arange(1000, 1064, dtype=np.int64)
+    spoof_tokens = np.concatenate([
+        np.frombuffer(encoded, dtype=np.uint8).astype(np.int64), victim_tokens])
+
+    assert (hash_token(spoof_tokens, ["lora:sql"])
+            != hash_token(victim_tokens, ["lora:sql", "salt:tenantB"]))
+
+    victim = SequenceMeta(victim_tokens, tokens_per_block,
+                          ["lora:sql", "salt:tenantB"]).block_hashes
+    spoof = SequenceMeta(spoof_tokens, tokens_per_block, ["lora:sql"]).block_hashes
+    skip = len(encoded) // tokens_per_block
+    assert not np.array_equal(spoof[skip:], victim)
+
+
 def test_non_negative_unscoped_hashes_are_unchanged():
     tokens = np.arange(1, 9, dtype=np.int64)
     meta = SequenceMeta(tokens, 4, None)
