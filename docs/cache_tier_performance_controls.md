@@ -101,6 +101,19 @@ FIFO reaping applies to both framing modes. It bounds
 retained sends using normal `Work.wait()` and propagates errors, avoiding short
 timeout probes that can abort the shared Gloo transport.
 
+## Decode L3 pull cost model
+
+Serving adapters can import `DecodeL3CostModel` and `DecodeL3CostSettings`
+from `flexkv.integration.sglang.decode_l3_cost_model`. Instantiate one
+model per reader. Set the KV page size and P/D bandwidth, and report
+Store wave completion, wall-clock H2D time, and the number of pages the
+request actually adopted. The model estimates whether the pull is likely
+to save P/D transfer time, chooses a probe or read wave size, and limits
+waiting using the request's ready prefix and current Decode load.
+
+The adapter owns I/O, serialization, and resource lifetimes. Adopting the
+cost model requires the serving stack's Decode L3 reader and P/D contract.
+
 ## Validation
 
 ```sh
