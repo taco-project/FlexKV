@@ -334,24 +334,55 @@ class TransferPlanHandle:
     cancel racing a completion cannot double-unlock.
     """
 
-    __slots__ = ("_complete", "_abort", "_consumed")
+    __slots__ = ("_complete", "_abort", "_consumed", "_refs", "_owner_done", "_outcome")
 
     def __init__(self, complete: Callable[[], None], abort: Callable[[], None]):
         self._complete = complete
         self._abort = abort
         self._consumed = False
+        self._refs = 1
+        self._owner_done = False
+        self._outcome: Optional[str] = None
+
+    def acquire(self) -> None:
+        if self._consumed:
+            return
+        self._refs += 1
+
+    def release(self) -> None:
+        if self._consumed:
+            return
+        self._refs -= 1
+        if self._refs <= 0:
+            self._finalize()
+
+    def _finalize(self) -> None:
+        if self._consumed:
+            return
+        self._consumed = True
+        if self._outcome == "abort":
+            self._abort()
+        else:
+            self._complete()
 
     def __call__(self) -> None:
-        if self._consumed:
+        if self._consumed or self._owner_done:
             return
-        self._consumed = True
-        self._complete()
+        self._owner_done = True
+        if self._outcome is None:
+            self._outcome = "complete"
+        self.release()
 
     def abort(self) -> None:
-        if self._consumed:
+        if self._consumed or self._owner_done:
             return
-        self._consumed = True
-        self._abort()
+        self._owner_done = True
+        self._outcome = "abort"
+        self.release()
+
+    @property
+    def consumed(self) -> bool:
+        return self._consumed
 
     @property
     def keywords(self) -> Dict:
