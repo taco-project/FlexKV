@@ -18,19 +18,19 @@
 #include <torch/extension.h>
 
 #include <chrono>
+#include <type_traits>
 
-#include "monitoring/metrics_manager.h"
-#include "transfer.cuh"
 #include "ce_trace.h"
 #include "ce_transfer.h"
 #include "logging.h"
+#include "monitoring/metrics_manager.h"
+#include "sm_host_mapping.cuh"
+#include "transfer.cuh"
 
 namespace flexkv {
 
-#define FLOAT4_PTR(ptr) reinterpret_cast<float4 *>(ptr)
-
+constexpr int kTransferBlockSize = 1024;
 constexpr int kFloat4AlignBytes = 16;
-constexpr int kInt64AlignBytes = 8;
 
 static bool use_float4_kernel_path(int64_t chunk_size_in_bytes,
                                    int64_t gpu_startoff_inside_chunks,
@@ -40,21 +40,76 @@ static bool use_float4_kernel_path(int64_t chunk_size_in_bytes,
          (cpu_startoff_inside_chunks % kFloat4AlignBytes == 0);
 }
 
-// 8-byte (int64) copy path for kv_shared_across_ranks D2H (num_kv_heads==1) where per-TP shard offsets are
-// 8-aligned but not 16-aligned (e.g. DSv4 bytes_per_page_padded=37440, TP=8).
-template <BackendType Type>
-__global__ void transfer_kv_blocks_kernel_8b(
-    int num_blocks, int start_layer_id, int num_layers, int64_t *gpu_block_ids,
-    GTensorHandler gpu_handler, int64_t gpu_startoff_inside_chunks,
-    int64_t *cpu_block_ids, int64_t *cpu_ptr, int64_t cpu_kv_stride,
-    int64_t cpu_layer_stride, int64_t cpu_block_stride,
-    int64_t cpu_startoff_inside_chunks, int64_t copy_size,
-    int kv_dim,
-    bool is_host_to_device) {
+__device__ inline int block_id_at(const int64_t *ids, int pos) {
+  return ids[pos];
+}
+
+__device__ inline int block_id_at(const SMHostPointer &ids, int pos) {
+  return *ids.at(pos);
+}
+
+// Direct mappings use only raw pointers in the kernel. Both overloads take
+// offsets and lengths in int64_t words, including for vectorized copies.
+template <typename T>
+__device__ __forceinline__ void
+copy_kv_row(int64_t *cpu_ptr, int64_t cpu_offset, int64_t *gpu_ptr,
+            int64_t words, bool is_host_to_device) {
+  T *cpu = reinterpret_cast<T *>(cpu_ptr + cpu_offset);
+  T *gpu = reinterpret_cast<T *>(gpu_ptr);
+  T *src = is_host_to_device ? cpu : gpu;
+  T *dst = is_host_to_device ? gpu : cpu;
+  const int64_t count = words / (sizeof(T) / sizeof(int64_t));
+  for (int64_t idx = threadIdx.x % 32; idx < count; idx += 32) {
+    T element;
+    if constexpr (std::is_same_v<T, float4>) {
+      asm volatile("ld.global.nc.v4.f32 {%0,%1,%2,%3},[%4];"
+                   : "=f"(element.x), "=f"(element.y), "=f"(element.z),
+                     "=f"(element.w)
+                   : "l"(&src[idx])
+                   : "memory");
+      asm volatile("st.global.cg.v4.f32 [%0],{%1,%2,%3,%4};" ::"l"(&dst[idx]),
+                   "f"(element.x), "f"(element.y), "f"(element.z),
+                   "f"(element.w)
+                   : "memory");
+    } else {
+      asm volatile("ld.global.nc.u64 %0, [%1];"
+                   : "=l"(element)
+                   : "l"(&src[idx])
+                   : "memory");
+      asm volatile("st.global.cg.u64 [%0], %1;" ::"l"(&dst[idx]), "l"(element)
+                   : "memory");
+    }
+  }
+}
+
+template <typename T>
+__device__ __forceinline__ void
+copy_kv_row(const SMHostPointer &cpu_ptr, int64_t cpu_offset, int64_t *gpu_ptr,
+            int64_t words, bool is_host_to_device) {
+  // Resolve each contiguous span once per warp iteration, outside the lane
+  // loop. A KV row can straddle multiple independent registrations.
+  while (words > 0) {
+    const int64_t span = cpu_ptr.contiguous_words(cpu_offset, words);
+    copy_kv_row<T>(cpu_ptr.at(cpu_offset), 0, gpu_ptr, span, is_host_to_device);
+    cpu_offset += span;
+    gpu_ptr += span;
+    words -= span;
+  }
+}
+
+// 8-byte copies also handle per-TP shard offsets that are not 16-aligned.
+template <BackendType Type, typename HostPtr>
+__global__ void __launch_bounds__(kTransferBlockSize)
+    transfer_kv_blocks_kernel_8b(
+        int num_blocks, int start_layer_id, int num_layers,
+        HostPtr gpu_block_ids, GTensorHandler gpu_handler,
+        int64_t gpu_startoff_inside_chunks, HostPtr cpu_block_ids,
+        HostPtr cpu_ptr, int64_t cpu_kv_stride, int64_t cpu_layer_stride,
+        int64_t cpu_block_stride, int64_t cpu_startoff_inside_chunks,
+        int64_t copy_size, int kv_dim, bool is_host_to_device) {
   int num_chunks = num_layers * kv_dim * num_blocks;
 
   int warp_id = threadIdx.x / 32;
-  int lane_id = threadIdx.x % 32;
   int warps_per_block = blockDim.x / 32;
   int total_warps = gridDim.x * warps_per_block;
 
@@ -62,45 +117,30 @@ __global__ void transfer_kv_blocks_kernel_8b(
        chunk_idx < num_chunks; chunk_idx += total_warps) {
     int layer_idx = start_layer_id + chunk_idx / (num_blocks * kv_dim);
     int kv_idx = (chunk_idx % (num_blocks * kv_dim)) / num_blocks;
-    int gpu_block_idx = gpu_block_ids[chunk_idx % num_blocks];
-    int cpu_block_idx = cpu_block_ids[chunk_idx % num_blocks];
+    int block_pos = chunk_idx % num_blocks;
+    int gpu_block_idx = block_id_at(gpu_block_ids, block_pos);
+    int cpu_block_idx = block_id_at(cpu_block_ids, block_pos);
 
-    int64_t *cpu_chunk_ptr =
-        cpu_ptr + layer_idx * cpu_layer_stride + kv_idx * cpu_kv_stride +
-        cpu_block_idx * cpu_block_stride + cpu_startoff_inside_chunks;
+    int64_t cpu_offset = layer_idx * cpu_layer_stride + kv_idx * cpu_kv_stride +
+                         cpu_block_idx * cpu_block_stride +
+                         cpu_startoff_inside_chunks;
 
     int64_t *gpu_ptr =
         ptr_at<Type>(gpu_handler, layer_idx, kv_idx, gpu_block_idx);
-    int64_t *gpu_chunk_ptr =
-        reinterpret_cast<int64_t *>(gpu_ptr) + gpu_startoff_inside_chunks;
-
-    int64_t *src_chunk_ptr = is_host_to_device ? cpu_chunk_ptr : gpu_chunk_ptr;
-    int64_t *dst_chunk_ptr = is_host_to_device ? gpu_chunk_ptr : cpu_chunk_ptr;
-
-    // Use explicit PTX ld/st (same as float4 path) so D2H can write pinned host
-    // memory from device; plain C++ stores may fault on unmapped host pointers.
-    for (int64_t idx = lane_id; idx < copy_size; idx += 32) {
-      int64_t element;
-      asm volatile("ld.global.nc.u64 %0, [%1];"
-                   : "=l"(element)
-                   : "l"(&src_chunk_ptr[idx])
-                   : "memory");
-      asm volatile("st.global.cg.u64 [%0], %1;"
-                   :: "l"(&dst_chunk_ptr[idx]), "l"(element)
-                   : "memory");
-    }
+    copy_kv_row<int64_t>(cpu_ptr, cpu_offset,
+                         gpu_ptr + gpu_startoff_inside_chunks, copy_size,
+                         is_host_to_device);
   }
 }
 
 // Templated CUDA kernel - backend type determined at compile time
-template <BackendType Type>
-__global__ void transfer_kv_blocks_kernel(
-    int num_blocks, int start_layer_id, int num_layers, int64_t *gpu_block_ids,
+template <BackendType Type, typename HostPtr>
+__global__ void __launch_bounds__(kTransferBlockSize) transfer_kv_blocks_kernel(
+    int num_blocks, int start_layer_id, int num_layers, HostPtr gpu_block_ids,
     GTensorHandler gpu_handler, int64_t gpu_startoff_inside_chunks,
-    int64_t *cpu_block_ids, int64_t *cpu_ptr, int64_t cpu_kv_stride,
+    HostPtr cpu_block_ids, HostPtr cpu_ptr, int64_t cpu_kv_stride,
     int64_t cpu_layer_stride, int64_t cpu_block_stride,
-    int64_t cpu_startoff_inside_chunks, int64_t copy_size,
-    int kv_dim,
+    int64_t cpu_startoff_inside_chunks, int64_t copy_size, int kv_dim,
     bool is_host_to_device) {
   // Fold kv_dim into an inner loop so each warp iteration processes all KV
   // slots of one (layer, block). For non-MLA this halves the outer iteration
@@ -108,10 +148,8 @@ __global__ void transfer_kv_blocks_kernel(
   // cpu_base compute) over 2x the useful work per warp step. For MLA
   // (kv_dim=1) it is equivalent to the original code.
   int num_chunks = num_layers * num_blocks;
-  int64_t copy_size_in_float4 = copy_size * sizeof(int64_t) / sizeof(float4);
 
   int warp_id = threadIdx.x / 32;
-  int lane_id = threadIdx.x % 32;
   int warps_per_block = blockDim.x / 32;
   int total_warps = gridDim.x * warps_per_block;
 
@@ -119,41 +157,20 @@ __global__ void transfer_kv_blocks_kernel(
        chunk_idx < num_chunks; chunk_idx += total_warps) {
     int layer_idx = start_layer_id + chunk_idx / num_blocks;
     int block_pos = chunk_idx % num_blocks;
-    int gpu_block_idx = gpu_block_ids[block_pos];
-    int cpu_block_idx = cpu_block_ids[block_pos];
+    int gpu_block_idx = block_id_at(gpu_block_ids, block_pos);
+    int cpu_block_idx = block_id_at(cpu_block_ids, block_pos);
 
-    int64_t *cpu_base = cpu_ptr + layer_idx * cpu_layer_stride +
-                        cpu_block_idx * cpu_block_stride +
-                        cpu_startoff_inside_chunks;
+    int64_t cpu_base = layer_idx * cpu_layer_stride +
+                       cpu_block_idx * cpu_block_stride +
+                       cpu_startoff_inside_chunks;
 
 #pragma unroll
     for (int kv_idx = 0; kv_idx < kv_dim; kv_idx++) {
-      int64_t *cpu_chunk_ptr = cpu_base + kv_idx * cpu_kv_stride;
-
-      // Use template specialization to compute gpu pointer
       int64_t *gpu_ptr =
           ptr_at<Type>(gpu_handler, layer_idx, kv_idx, gpu_block_idx);
-      int64_t *gpu_chunk_ptr =
-          reinterpret_cast<int64_t *>(gpu_ptr) + gpu_startoff_inside_chunks;
-
-      int64_t *src_chunk_ptr =
-          is_host_to_device ? cpu_chunk_ptr : gpu_chunk_ptr;
-      int64_t *dst_chunk_ptr =
-          is_host_to_device ? gpu_chunk_ptr : cpu_chunk_ptr;
-
-      for (int64_t idx = lane_id; idx < copy_size_in_float4; idx += 32) {
-        float4 element;
-        asm volatile("ld.global.nc.v4.f32 {%0,%1,%2,%3},[%4];"
-                     : "=f"(element.x), "=f"(element.y), "=f"(element.z),
-                       "=f"(element.w)
-                     : "l"(&FLOAT4_PTR(src_chunk_ptr)[idx])
-                     : "memory");
-        asm volatile("st.global.cg.v4.f32 [%0],{%1,%2,%3,%4};" ::"l"(
-                         &FLOAT4_PTR(dst_chunk_ptr)[idx]),
-                     "f"(element.x), "f"(element.y), "f"(element.z),
-                     "f"(element.w)
-                     : "memory");
-      }
+      copy_kv_row<float4>(cpu_ptr, cpu_base + kv_idx * cpu_kv_stride,
+                          gpu_ptr + gpu_startoff_inside_chunks, copy_size,
+                          is_host_to_device);
     }
   }
 }
@@ -174,9 +191,6 @@ void transfer_kv_blocks(
     int64_t gpu_block_stride_in_bytes, bool sync,
     const CETransferConfig &ce_config, bool enable_trace) {
 
-  int block_size = 1024;
-  int block_count = transfer_num_cta;
-
   int64_t *cpu_ptr_int64 = reinterpret_cast<int64_t *>(cpu_ptr);
   int64_t cpu_kv_stride_int64 = cpu_kv_stride_in_bytes / sizeof(int64_t);
   int64_t cpu_block_stride_int64 = cpu_block_stride_in_bytes / sizeof(int64_t);
@@ -186,9 +200,6 @@ void transfer_kv_blocks(
   int64_t gpu_startoff_inside_chunks_int64 =
       gpu_startoff_inside_chunks / sizeof(int64_t);
   int64_t chunk_size_in_int64 = chunk_size_in_bytes / sizeof(int64_t);
-
-  dim3 blockDim(block_size);
-  dim3 gridDim(block_count);
 
   // Capture after rank-sharing/region geometry has been resolved. This one
   // hook also covers direct bindings and legacy TP thread groups.
@@ -295,28 +306,44 @@ void transfer_kv_blocks(
       }
     }  // end else (path_opt_enabled)
   } else {
+    const auto host =
+        resolve_sm_host_pointers(gpu_block_ids, cpu_block_ids, cpu_ptr_int64);
     record(CEPath::PER_BLOCK, nullptr);
-    // Custom kernel transfer. Choose the float4 (16B) vs int64 (8B) copy path
-    // based on alignment; the 8b path handles kv_shared_across_ranks D2H (num_kv_heads==1) where per-TP
-    // shard offsets are 8-aligned but not 16-aligned (e.g. DSv4).
-    const bool float4_path = use_float4_kernel_path(
-        chunk_size_in_bytes, gpu_startoff_inside_chunks,
-        cpu_startoff_inside_chunks);
-
-    if (float4_path) {
-      transfer_kv_blocks_kernel<Type><<<gridDim, blockDim, 0, stream>>>(
-          num_blocks, start_layer_id, num_layers, gpu_block_ids,
-          gpu_tensor_handler, gpu_startoff_inside_chunks_int64, cpu_block_ids,
-          cpu_ptr_int64, cpu_kv_stride_int64, cpu_layer_stride_int64,
-          cpu_block_stride_int64, cpu_startoff_inside_chunks_int64,
-          chunk_size_in_int64, kv_dim, is_host_to_device);
+    // Each row and each registration boundary must preserve vector alignment.
+    const bool float4_path =
+        host.cpu_ptr.aligned_for_float4() &&
+        use_float4_kernel_path(chunk_size_in_bytes, gpu_startoff_inside_chunks,
+                               cpu_startoff_inside_chunks) &&
+        (cpu_kv_stride_int64 | cpu_layer_stride_int64 | cpu_block_stride_int64 |
+         gpu_tensor_handler.gpu_kv_stride |
+         gpu_tensor_handler.gpu_layer_stride |
+         gpu_tensor_handler.gpu_block_stride) %
+                2 ==
+            0;
+    dim3 blockDim(kTransferBlockSize);
+    dim3 gridDim(transfer_num_cta);
+    auto launch = [&](auto gpu_ids, auto cpu_ids, auto pool) {
+      if (float4_path) {
+        transfer_kv_blocks_kernel<Type><<<gridDim, blockDim, 0, stream>>>(
+            num_blocks, start_layer_id, num_layers, gpu_ids, gpu_tensor_handler,
+            gpu_startoff_inside_chunks_int64, cpu_ids, pool,
+            cpu_kv_stride_int64, cpu_layer_stride_int64, cpu_block_stride_int64,
+            cpu_startoff_inside_chunks_int64, chunk_size_in_int64, kv_dim,
+            is_host_to_device);
+      } else {
+        transfer_kv_blocks_kernel_8b<Type><<<gridDim, blockDim, 0, stream>>>(
+            num_blocks, start_layer_id, num_layers, gpu_ids, gpu_tensor_handler,
+            gpu_startoff_inside_chunks_int64, cpu_ids, pool,
+            cpu_kv_stride_int64, cpu_layer_stride_int64, cpu_block_stride_int64,
+            cpu_startoff_inside_chunks_int64, chunk_size_in_int64, kv_dim,
+            is_host_to_device);
+      }
+    };
+    if (host.chunked()) {
+      launch(host.gpu_block_ids, host.cpu_block_ids, host.cpu_ptr);
     } else {
-      transfer_kv_blocks_kernel_8b<Type><<<gridDim, blockDim, 0, stream>>>(
-          num_blocks, start_layer_id, num_layers, gpu_block_ids,
-          gpu_tensor_handler, gpu_startoff_inside_chunks_int64, cpu_block_ids,
-          cpu_ptr_int64, cpu_kv_stride_int64, cpu_layer_stride_int64,
-          cpu_block_stride_int64, cpu_startoff_inside_chunks_int64,
-          chunk_size_in_int64, kv_dim, is_host_to_device);
+      launch(host.gpu_block_ids.direct, host.cpu_block_ids.direct,
+             host.cpu_ptr.direct);
     }
   }
   if (sync) {

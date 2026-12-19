@@ -6,6 +6,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -20,8 +21,14 @@ struct HostRegistration {
   size_t chunk_bytes;
 };
 
-inline std::map<uintptr_t, HostRegistration> &host_registrations() {
-  static std::map<uintptr_t, HostRegistration> ranges;
+// Device mappings belong to one registration, even if its address is reused.
+struct SMHostMapping;
+struct HostRegistrationEntry : HostRegistration {
+  std::map<int, std::shared_ptr<SMHostMapping>> sm_mappings;
+};
+
+inline auto &host_registrations() {
+  static std::map<uintptr_t, HostRegistrationEntry> ranges;
   return ranges;
 }
 
@@ -41,23 +48,31 @@ inline void register_host_region(uintptr_t base, size_t bytes,
       (next != ranges.begin() &&
        std::prev(next)->second.base + std::prev(next)->second.bytes > base))
     throw std::invalid_argument("overlapping host registration ranges");
-  ranges.emplace(base, HostRegistration{base, bytes, chunk_bytes});
+  ranges.emplace(base, HostRegistrationEntry{{base, bytes, chunk_bytes}, {}});
 }
 
 inline void unregister_host_region(uintptr_t base) {
-  std::lock_guard<std::mutex> lock(host_registrations_mutex());
-  host_registrations().erase(base);
+  // Workers drain their streams before unregistering. Release any pinned
+  // tables outside the registry lock.
+  std::unique_lock<std::mutex> lock(host_registrations_mutex());
+  auto removed = host_registrations().extract(base);
+  lock.unlock();
+}
+
+inline HostRegistrationEntry *find_host_registration_locked(uintptr_t ptr) {
+  auto &ranges = host_registrations();
+  auto next = ranges.upper_bound(ptr);
+  if (next == ranges.begin())
+    return nullptr;
+  auto &range = std::prev(next)->second;
+  return ptr - range.base < range.bytes ? &range : nullptr;
 }
 
 inline std::optional<HostRegistration> find_host_registration(uintptr_t ptr) {
   std::lock_guard<std::mutex> lock(host_registrations_mutex());
-  const auto &ranges = host_registrations();
-  auto next = ranges.upper_bound(ptr);
-  if (next == ranges.begin())
-    return std::nullopt;
-  const auto &range = std::prev(next)->second;
-  return ptr - range.base < range.bytes ? std::optional<HostRegistration>(range)
-                                        : std::nullopt;
+  if (auto *range = find_host_registration_locked(ptr))
+    return *range;
+  return std::nullopt;
 }
 
 struct HostCopySlice {

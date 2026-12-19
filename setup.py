@@ -326,6 +326,7 @@ cpp_sources = [
 
 hpp_sources = [
     "csrc/host_registration.h",
+    "csrc/sm_host_mapping.cuh",
     "csrc/host_dma.h",
     "csrc/cuda_stream_lifetime.h",
     "csrc/logging.h",
