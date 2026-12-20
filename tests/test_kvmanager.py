@@ -496,7 +496,7 @@ def test_kvmanager(
             token_ids, block_ids, dp_client_id = request_pairs[random.randint(0, num_requests - 1)]
             slot_mapping = block_ids_2_slot_mapping(block_ids, tokens_per_block)
 
-            request_id, return_mask = kvmanager.get_match(
+            request_id, _ = kvmanager.get_match(
                 token_ids=token_ids,
                 token_mask=None,
                 namespace=namespace,
@@ -527,8 +527,9 @@ def test_kvmanager(
         assert kvresponse.status == KVResponseStatus.SUCCESS, \
             f"Batched get task {batch_id} failed with status {kvresponse.status}"
         for mask in kvresponse.return_mask:
-            batched_cache_hit += return_mask.sum().item()
-            batched_cache_miss += len(return_mask) - return_mask.sum().item()
+            hits = mask.sum().item()
+            batched_cache_hit += hits
+            batched_cache_miss += len(mask) - hits
             print(f"Task {batch_id}: cache_hit={batched_cache_hit}, cache_miss={batched_cache_miss}")
 
         # GPU KV cache verification for batched get
