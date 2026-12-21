@@ -179,11 +179,11 @@ flowchart TB
 
 | 路径 | 代码入口 | 相关验证 |
 | --- | --- | --- |
-| 准入后合并 | [`connector.py`](../flexkv/integration/sglang/connector.py) 的 prepare/flush，配套 SGLang scheduler hook | [`test_sglang_layerwise_batch.py`](../tests/test_sglang_layerwise_batch.py)，SGLang CPU/mock 准入与回收测试 |
-| CE 拷贝 | [`host_dma.h`](../csrc/host_dma.h)、[`ce_transfer.cu`](../csrc/ce_transfer.cu) | CPU 分区规划器与 metadata 测试；[`CUDA 字节与逐层完成测试`](../tests/test_ce_chunked_registration_cuda.py) |
+| 准入后合并 | [`connector.py`](../flexkv/integration/sglang/connector.py) 的 prepare/flush，配套 SGLang scheduler hook | [`test_sglang_layerwise_batch.py`](../tests/unit/integration/test_sglang_layerwise_batch.py)，SGLang CPU/mock 准入与回收测试 |
+| CE 拷贝 | [`host_dma.h`](../csrc/host_dma.h)、[`ce_transfer.cu`](../csrc/ce_transfer.cu) | CPU 分区规划器与 metadata 测试；[`CUDA 字节与逐层完成测试`](../tests/gpu/test_transfer_kernels.py) |
 | 并行 Get 与会话预算 | [`mooncake_store_utils.py`](../flexkv/external/mooncake_store_utils.py)、[`coordinator.py`](../flexkv/prefetch/coordinator.py) | 受控 SDK 调用、信用等待、取消与 shutdown 排空测试 |
 | 控制通信 | [`comm.py`](../flexkv/integration/sglang/comm.py) | CPU/mock 回归及真实四 rank Gloo 内容比较 |
-| 失败排空 | [`device_thread_pool.cpp`](../csrc/device_thread_pool.cpp) | [`CPU 模拟 CUDA 故障注入`](../tests/test_host_dma_failure_drain.py)，不等同于真实设备故障恢复验收 |
+| 失败排空 | [`device_thread_pool.cpp`](../csrc/device_thread_pool.cpp) | [`CPU 模拟 CUDA 故障注入`](../tests/unit/transfer/test_host_dma_failure_drain.py)，不等同于真实设备故障恢复验收 |
 
 配置默认值、预算公式和复现命令见 [English guide](cache_tier_performance_controls.md)。
 传输字节、CPU/mock 生命周期、模型输出一致性、跨机性能和持续容量分别验证。

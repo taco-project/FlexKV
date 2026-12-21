@@ -31,7 +31,7 @@ from flexkv.transfer.region_batch import (
 # of the notify path has to be that consumer, or ``LayerNotifier`` no-ops and
 # the numbers below measure the transfer with notification switched off.
 sys.path.insert(0, os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tests"))
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tests", "_support"))
 from eventfd_probe import Fds  # noqa: E402
 
 DTYPE = torch.float16

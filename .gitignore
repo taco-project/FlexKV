@@ -88,6 +88,7 @@ ssd_cache*/
 .misc/
 .claude/
 *cache*/
+!tests/unit/cache/
 benchmarks/nvcomp_benchmarks/inputs
 benchmarks/nvcomp_benchmarks/runs
 uv.lock

@@ -104,8 +104,8 @@ timeout probes that can abort the shared Gloo transport.
 ## Validation
 
 ```sh
-pytest tests/test_mooncake_bounded_io.py tests/test_mooncake_parallel_get.py tests/prefetch/test_coordinator.py tests/prefetch/test_prefix_admission.py
-torchrun --standalone --nproc-per-node=4 tests/run_control_framing_distributed.py
+pytest tests/unit/integration/test_mooncake_client.py tests/unit/prefetch/test_prefetch_coordinator.py tests/unit/prefetch/test_prefetch_planner.py
+torchrun --standalone --nproc-per-node=4 scripts/test_tools/run_control_framing_distributed.py
 ```
 
 The SDK tests use controlled thread functions. The distributed test uses real
@@ -165,8 +165,8 @@ The companion SGLang integration enables this protocol with
 immediate launch when the connector lacks the batching API.
 
 ```sh
-pytest tests/test_sglang_layerwise_batch.py tests/test_sglang_comm_async_reap.py
-torchrun --standalone --nproc-per-node=4 tests/run_gloo_async_reap_distributed.py
+pytest tests/unit/integration/test_sglang_layerwise_batch.py tests/unit/integration/test_sglang_connector.py::test_async_send_reaper_drains_fifo_above_the_watermark
+torchrun --standalone --nproc-per-node=4 scripts/test_tools/run_gloo_async_reap_distributed.py
 ```
 
 ## CE copies with chunked host registration
@@ -250,8 +250,8 @@ launch acknowledgement retains ownership. These are completion and lifetime
 protections, not automatic request recovery or steady-state speedups.
 
 ```sh
-pytest tests/test_host_registration_metadata.py tests/test_host_registration_plan.py
-pytest tests/test_ce_chunked_registration_cuda.py
+pytest tests/unit/transfer/test_host_buffer_registration.py tests/unit/transfer/test_host_registration_plan.py
+pytest tests/gpu/test_transfer_kernels.py -k hugepage
 ```
 
 The planner properties and mocked registration lifecycle run on CPU. The last

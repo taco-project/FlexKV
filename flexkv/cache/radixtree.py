@@ -32,7 +32,7 @@ Core invariants (enforced here):
 
 This module is the non-accel mirror; DSv4 uses the C++ CRadixTreeIndex. Kept
 method-for-method equivalent so the pure-Python path can be unit-tested without
-torch/GPU (see tests/test_swa_node_mount.py).
+torch/GPU (see tests/unit/cache/test_cache_swa_tree.py).
 """
 import heapq
 import time

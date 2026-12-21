@@ -38,8 +38,8 @@ payload。leader 只序列化一次用于 fan-out。一个 rank 组中不能混�
 ## 验证
 
 ```sh
-pytest tests/test_mooncake_bounded_io.py tests/test_mooncake_parallel_get.py tests/prefetch/test_coordinator.py tests/prefetch/test_prefix_admission.py
-torchrun --standalone --nproc-per-node=4 tests/run_control_framing_distributed.py
+pytest tests/unit/integration/test_mooncake_client.py tests/unit/prefetch/test_prefetch_coordinator.py tests/unit/prefetch/test_prefetch_planner.py
+torchrun --standalone --nproc-per-node=4 scripts/test_tools/run_control_framing_distributed.py
 ```
 
 SDK 测试使用受控线程函数；分布式测试使用真实四 rank CPU Gloo，检查旧格式、

@@ -313,10 +313,10 @@ LayerwiseTransferOp
 
 ### 9.3 时序正确性
 
-FlexKV 单测 `tests/test_swa_state_sidecars.py` 覆盖：
+FlexKV 单测 `tests/unit/integration/test_sglang_kv_layout.py` 覆盖：
 
-- SWA KV 和两组 state 是否打包进同一个 byte-flat Host block；
-- layerwise main-KV 是否等待 heterogeneous SWA/state H2D 完成。
+- 有 paged SWA 时两组 c4 state 是否注册为 state group（`test_c4_state_sidecars_are_registered_with_paged_swa`）；
+- layerwise GET 是否把 heterogeneous SWA/state H2D 融进同一个 LAYERWISE op（`test_layerwise_get_fuses_swa_state_h2d_into_the_layerwise_op`）。
 
 最终仍需运行 CP8 的 R1 fresh → flush → R2 restore 精度复现，确认 R2 答案与 fresh 一致。
 
@@ -334,4 +334,4 @@ FlexKV 单测 `tests/test_swa_state_sidecars.py` 覆盖：
 | FlexKV | `flexkv/transfer/workers/` | GPU/CPU、SSD、Remote 实际搬运 |
 | FlexKV | `flexkv/common/transfer.py` | layerwise transfer graph 依赖 |
 | FlexKV | `flexkv/kvtask.py` | 根据 `swa.multi_group` 选择 layerwise 路径 |
-| FlexKV | `tests/test_swa_state_sidecars.py` | block layout 和 restore 时序单测 |
+| FlexKV | `tests/unit/integration/test_sglang_kv_layout.py` | state group 注册和 restore 时序单测 |
