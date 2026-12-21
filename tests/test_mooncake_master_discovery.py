@@ -1,6 +1,7 @@
 """Master discovery for check_server; etcd and the master are mocked."""
 
 import base64
+import threading
 
 import pytest
 
@@ -157,7 +158,7 @@ def test_check_server_waits_for_election_and_follows_leader_change(etcd, monkeyp
     def get(url, timeout=None):
         probed.append(url)
         if "10.0.0.5" in url:
-            raise ConnectionError("old leader gone")
+            raise mc.requests.ConnectionError("old leader gone")
         return FakeResponse(text="segment")
 
     monkeypatch.setattr(mc.requests, "get", get)
@@ -175,3 +176,44 @@ def test_check_server_times_out(etcd, monkeypatch):
     monkeypatch.setattr(mc, "SETUP_TIMEOUT", 0)
     with pytest.raises(ValueError, match="timeout"):
         client("etcd://h:2379").check_server()
+
+
+def test_check_server_ignores_http_errors_and_empty_segments(monkeypatch):
+    responses = iter([
+        FakeResponse(text="unavailable", error=mc.requests.HTTPError("503")),
+        FakeResponse(text="  "),
+        FakeResponse(text="segment"),
+    ])
+    monkeypatch.setattr(mc.requests, "get", lambda *args, **kwargs: next(responses))
+    monkeypatch.setattr(mc.time, "sleep", lambda _: None)
+    client("10.0.0.1:50051", global_segment_size=0).check_server()
+    assert next(responses, None) is None
+
+
+def test_blocked_readiness_probe_respects_deadline_and_keeps_its_slot(monkeypatch):
+    entered = threading.Event()
+    release = threading.Event()
+    slots = threading.BoundedSemaphore(1)
+    attempts = []
+
+    def stalled_request(*args, **kwargs):
+        attempts.append(True)
+        entered.set()
+        release.wait(timeout=5)
+        return FakeResponse(text="segment")
+
+    monkeypatch.setattr(mc, "_readiness_probe_slots", slots)
+    monkeypatch.setattr(mc, "SETUP_TIMEOUT", 0.2)
+    monkeypatch.setattr(mc.requests, "get", stalled_request)
+    instance = client("10.0.0.1:50051", global_segment_size=0)
+    try:
+        with pytest.raises(ValueError, match="timeout"):
+            instance.check_server()
+        assert entered.is_set()
+        with pytest.raises(ValueError, match="timeout"):
+            instance.check_server()
+        assert attempts == [True]
+    finally:
+        release.set()
+        assert slots.acquire(timeout=2)
+        slots.release()
