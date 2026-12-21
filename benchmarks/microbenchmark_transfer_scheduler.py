@@ -32,9 +32,6 @@ class FullSweepScheduler:
     """The pre-change scheduler, kept here so `--baseline` can print a
     before/after table from one run instead of asking you to check out the
     previous revision.
-
-    `tests/test_transfer_scheduler_incremental.py` keeps its own copy, where it
-    serves as the equivalence oracle; keep the two in step.
     """
 
     def __init__(self) -> None:

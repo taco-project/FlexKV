@@ -63,28 +63,9 @@ jobs:
       - name: Run CPU unit tests
         shell: bash
         run: |
-          mapfile -t unit_test_files < <(
-            python - <<'PY'
-          import os
-          from pathlib import Path
-
-          tests_dir = Path(os.environ["GITHUB_WORKSPACE"]) / "tests"
-          marker = "pytestmark = pytest.mark.unit"
-          for path in sorted(tests_dir.rglob("test_*.py")):
-              if marker in path.read_text():
-                  print(path)
-          PY
-          )
-
-          if [ "${#unit_test_files[@]}" -eq 0 ]; then
-            echo "No unit test files found."
-            exit 1
-          fi
-
-          echo "Running ${#unit_test_files[@]} CPU unit test files against the built wheel."
           cd "$RUNNER_TEMP"
           # Keep pytest's configured pythonpath from shadowing the installed wheel.
-          timeout 10m python -m pytest -q --maxfail=1 -o pythonpath= "${unit_test_files[@]}"
+          timeout 10m python -m pytest -q --maxfail=1 -o pythonpath= "$GITHUB_WORKSPACE/tests/unit"
 
       - name: Get Date and Time
         if: github.event_name == 'push'

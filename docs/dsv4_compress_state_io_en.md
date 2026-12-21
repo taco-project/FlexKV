@@ -105,8 +105,8 @@ sidecar registration.
 Check the `FlexKV-DSv4-State` preparation and group-registration logs and verify
 that host bytes per block match the sum of the three groups. Compare page-level
 checksums of both score buffers before GPU PUT, in the host block after D2H, and
-after GPU H2D restore. `tests/test_swa_state_sidecars.py` exercises byte-flat
-packing and layerwise dependency behavior. A CP8 fresh → flush → restore model
+after GPU H2D restore. `tests/unit/integration/test_sglang_kv_layout.py` covers
+state-sidecar group registration and the layerwise fusion of SWA/state H2D. A CP8 fresh → flush → restore model
 accuracy run is still needed for the deployed revisions; unit tests alone do
 not establish model-output correctness.
 
