@@ -383,6 +383,7 @@ def _make_manager(engine) -> KVTaskManager:
     manager.cache_engine = engine
     manager.tasks = {}
     manager.graph_to_task = {}
+    manager._inherited_dependants = {}
     return manager
 
 

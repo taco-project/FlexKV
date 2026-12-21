@@ -34,6 +34,7 @@ def engine_with_task(status=TaskStatus.RUNNING, kind=TaskType.GET, request_retur
     task.prefetch_key = 19
     engine.tasks = {7: task}
     engine._terminal_tasks = OrderedDict()
+    engine._inherited_dependants = {}
     engine.prefetch_tasks = {19: 7}
     engine.graph_to_task = {13: 7}
     engine.uncompleted_ops = {}

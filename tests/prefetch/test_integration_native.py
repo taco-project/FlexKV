@@ -135,6 +135,7 @@ def engine():
     e.tasks = {}
     e._terminal_tasks = OrderedDict()
     e.graph_to_task = {}
+    e._inherited_dependants = {}
     e._update_tasks = lambda timeout=0: None
     e._wait_impl = lambda *args, **kwargs: {}  # a legacy request remains running
     e._prefetch_options = PrefetchOptions()

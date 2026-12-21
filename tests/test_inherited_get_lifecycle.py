@@ -11,15 +11,17 @@ Covers:
 """
 
 import queue
+import threading
+from collections import OrderedDict
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import numpy as np
 
-from flexkv.cache.cache_engine import TransferPlanHandle
+from flexkv.cache.cache_engine import GlobalCacheEngine, TransferPlanHandle
 from flexkv.common.transfer import DeviceType, TransferOp, TransferType
-from flexkv.kvtask import KVTask, KVTaskEngine, TaskStatus, TaskType
+from flexkv.kvtask import KVTask, KVTaskEngine, KVTaskManager, TaskStatus, TaskType
 from flexkv.transfer.transfer_engine import TransferEngine
 
 
@@ -189,6 +191,7 @@ def test_inflight_prefetch_skips_cancelled_and_inherited_get_pins_handle():
     eng.prefetch_tasks = {}
     eng.graph_to_task = {}
     eng._gen_prefetch_key = lambda token_ids, namespace=None: "k"
+    eng._inherited_dependants = {}
     eng._log_task_created = lambda task: None
 
     events = []
@@ -275,7 +278,7 @@ def test_inflight_prefetch_skips_unlaunched_ready_prefetch():
     assert eng._inflight_prefetch_task(prefetch.token_ids) is None
 
 
-def test_deferred_handle_does_not_zero_published_remote_blocks():
+def test_deferred_handle_clamps_until_commit():
     pending = SimpleNamespace(
         device_type=DeviceType.CPU,
         publish_result=SimpleNamespace(published_remote_blocks=None, failed=False),
@@ -288,8 +291,106 @@ def test_deferred_handle_does_not_zero_published_remote_blocks():
     h()
     assert not h.consumed
     task = SimpleNamespace(callback=h)
-    # While handle is still deferred (pinned by an inherited GET), do not report 0.
-    assert KVTaskEngine._prefetch_published_remote_blocks(task) is None
+    # An unconsumed handle means the deferred insert has not published yet:
+    # its unknown/not-yet-run publish_result must clamp the mask to zero.
+    assert KVTaskEngine._prefetch_published_remote_blocks(task) == 0
     h.release()
     assert h.consumed
     assert KVTaskEngine._prefetch_published_remote_blocks(task) == 0
+
+def test_plan_handle_precommit_runs_at_owner_completion():
+    events = []
+    h = TransferPlanHandle(
+        complete=lambda: events.append("complete"),
+        abort=lambda: events.append("abort"),
+        precommit=lambda: events.append("precommit"),
+    )
+    h.acquire()
+    h()
+    assert events == ["precommit"]
+    assert not h.consumed
+    h.release()
+    assert events == ["precommit", "complete"]
+    assert h.consumed
+
+
+def test_fail_task_only_eagerly_fails_unlaunched_dependants():
+    manager = KVTaskManager.__new__(KVTaskManager)
+    manager.tasks = {}
+    manager.graph_to_task = {}
+    manager._terminal_tasks = OrderedDict()
+    manager._inherited_dependants = {}
+    manager._log_task_terminal = lambda task, status: None
+
+    def make_task(task_id, kind, status, graph_id):
+        return KVTask(
+            task_id=task_id,
+            task_type=kind,
+            task_end_op_id=1,
+            task_end_op_finished=False,
+            status=status,
+            token_ids=np.zeros(1, dtype=np.int64),
+            slot_mapping=np.zeros(1, dtype=np.int64),
+            token_mask=None,
+            graph=SimpleNamespace(graph_id=graph_id, num_ops=1),
+            return_mask=np.ones(1, dtype=np.bool_),
+            callback=None,
+            op_callback_dict={},
+        )
+
+    prefetch = make_task(1, TaskType.PREFETCH, TaskStatus.RUNNING, 100)
+    running_get = make_task(2, TaskType.GET, TaskStatus.RUNNING, 200)
+    ready_get = make_task(3, TaskType.GET, TaskStatus.READY, 300)
+    manager.tasks = {1: prefetch, 2: running_get, 3: ready_get}
+    manager.graph_to_task = {100: 1, 200: 2, 300: 3}
+    manager._inherited_dependants = {1: [2, 3]}
+
+    manager._fail_task(1)
+
+    # In-flight DMA owns its lifecycle; TransferEngine drains and fails it.
+    assert running_get.status == TaskStatus.RUNNING
+    assert 2 in manager.tasks
+    # No graph was launched, so its plan can be rolled back immediately.
+    assert ready_get.status == TaskStatus.FAILED
+    assert prefetch.status == TaskStatus.FAILED
+
+def test_precommit_publishes_remote_blocks_before_release():
+    pending = SimpleNamespace(
+        device_type=DeviceType.CPU,
+        publish_result=SimpleNamespace(published_remote_blocks=None, failed=False),
+    )
+
+    def precommit(deferred_inserts=None):
+        deferred_inserts[0].publish_result.published_remote_blocks = 5
+
+    h = TransferPlanHandle(
+        complete=lambda: None,
+        abort=lambda: None,
+        precommit=partial(precommit, deferred_inserts=[pending]),
+    )
+    h.acquire()
+    h()
+    task = SimpleNamespace(callback=h)
+    assert KVTaskEngine._prefetch_published_remote_blocks(task) == 5
+    assert not h.consumed
+    h.release()
+
+def test_prefetch_early_commit_pins_new_node_until_release():
+    engine = GlobalCacheEngine.__new__(GlobalCacheEngine)
+    engine._cache_tree_lock = threading.RLock()
+    cpu_engine = MagicMock()
+    engine.cache_engines = {DeviceType.CPU: cpu_engine}
+    engine._commit_deferred_insert = MagicMock(return_value="cpu-node")
+    pending = SimpleNamespace(device_type=DeviceType.CPU)
+    deferred_release = MagicMock()
+    state = {"deferred_release": deferred_release, "locked_nodes": []}
+
+    engine._prefetch_commit_plan([pending], state)
+    engine._commit_deferred_insert.assert_called_once_with(
+        pending, release=deferred_release)
+    cpu_engine.lock_node.assert_called_once_with("cpu-node")
+    assert state["locked_nodes"] == [(cpu_engine, "cpu-node")]
+
+    engine._release_prefetch_plan(state, {}, None)
+    deferred_release.flush.assert_called_once()
+    cpu_engine.unlock.assert_called_once_with("cpu-node")

@@ -18,6 +18,7 @@ import queue
 import threading
 import time
 import multiprocessing as mp
+from collections import OrderedDict
 import selectors
 import os
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
@@ -110,6 +111,25 @@ def _te_bounded_cuda_sync(device_ids: List[int], timeout_s: float) -> bool:
     """
     return synchronize_cuda_devices(device_ids, timeout_s, name="flexkv-te")
 
+_FAILED_GATE_HISTORY = 4096
+
+
+def _remember_failed_gate(engine: "TransferEngine", graph_id: int) -> None:
+    """Remember a failed gate graph, keeping only recent history.
+
+    Late-arriving skip-io ops still need to discover their gate failed, but a
+    long-running server must not retain every graph id forever.
+    """
+    failed = getattr(engine, "_failed_gate_graph_ids", None)
+    if not isinstance(failed, OrderedDict):
+        failed = OrderedDict()
+        engine._failed_gate_graph_ids = failed
+    failed[graph_id] = None
+    failed.move_to_end(graph_id)
+    while len(failed) > _FAILED_GATE_HISTORY:
+        failed.popitem(last=False)
+
+
 def _gates_failed(engine: "TransferEngine", op: TransferOp) -> bool:
     failed_gates = getattr(engine, "_failed_gate_graph_ids", None)
     if not failed_gates:
@@ -121,13 +141,11 @@ def _gates_failed(engine: "TransferEngine", op: TransferOp) -> bool:
 def _fail_graph_and_parked_dependants(
     engine: "TransferEngine", root_graph_id: int
 ) -> None:
-    if not hasattr(engine, "_failed_gate_graph_ids"):
-        engine._failed_gate_graph_ids = set()
     parked = getattr(engine, "_parked_skip_io", None)
     pending = [root_graph_id]
     while pending:
         gid = pending.pop()
-        engine._failed_gate_graph_ids.add(gid)
+        _remember_failed_gate(engine, gid)
         engine._failed_graph_ids.add(gid)
         engine.scheduler.fail_graph(gid)
         if not parked:
@@ -288,7 +306,7 @@ class TransferEngine:
         self._respawns_left = 8
         # GET inherit: skip-io DISK2H waits for prefetch DISK2H (graph_id, op_id).
         self._completed_op_keys: Set[Tuple[int, int]] = set()
-        self._failed_gate_graph_ids: Set[int] = set()
+        self._failed_gate_graph_ids: "OrderedDict[int, None]" = OrderedDict()
         self._parked_skip_io: Dict[int, TransferOp] = {}
 
     # ---- multi-group worker kwargs -------------------------------------------
