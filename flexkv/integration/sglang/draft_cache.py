@@ -60,29 +60,11 @@ def _extract_logical_pool_dtype(pool) -> str | None:
     return None
 
 
-def mamba_cache_settings(args, *, include_paths=False):
-    """Resolve the same Mamba plan inputs on both peers, without placement or capacity."""
-    resolved = {}
-    for _, overrides in getattr(args, "_resolved_overrides", None) or ():
-        resolved.update(overrides)
-    fields = (
-        "dtype", "quantization", "kv_cache_dtype", "mamba_ssm_dtype", "context_length",
-        "json_model_override_args", "speculative_algorithm", "speculative_draft_model_quantization",
-        "speculative_draft_kv_cache_dtype", "speculative_draft_window_size", "speculative_draft_sink_size",
-        "speculative_num_draft_tokens", "speculative_dflash_block_size", "_speculative_draft_quantization_explicitly_set",
-    )
-    if include_paths:
-        fields += ("model_path", "speculative_draft_model_path")
-    settings = {key: resolved.get(key, getattr(args, key, None)) for key in fields}
-    block_size = settings.pop("speculative_dflash_block_size")
-    settings["speculative_num_draft_tokens"] = settings["speculative_num_draft_tokens"] or block_size
-    overrides = settings["json_model_override_args"] or {}
-    settings["json_model_override_args"] = json.loads(overrides) if isinstance(overrides, str) else overrides
-    for key in ("dtype", "kv_cache_dtype", "mamba_ssm_dtype", "speculative_draft_kv_cache_dtype"):
-        settings[key] = _normalize_pool_dtype(settings[key])
-    if not settings["speculative_draft_kv_cache_dtype"]:
-        settings["speculative_draft_kv_cache_dtype"] = settings["kv_cache_dtype"]
-    return settings
+def _index_format(pool):
+    return dict(index_kpool=getattr(pool, "index_kpool", 1),
+                index_compress=getattr(pool, "index_kpool_compress", False),
+                index_head_dim=getattr(pool, "index_head_dim", None),
+                quant_block_size=getattr(pool, "quant_block_size", None))
 
 
 def page_format(pool, buffer):
@@ -93,10 +75,13 @@ def page_format(pool, buffer):
                 fp8=getattr(pool, "dsa_kv_cache_store_fp8", False),
                 kv_lora_rank=getattr(pool, "kv_lora_rank", None),
                 qk_rope_head_dim=getattr(pool, "qk_rope_head_dim", None),
-                index_kpool=getattr(pool, "index_kpool", 1),
-                index_compress=getattr(pool, "index_kpool_compress", False),
-                index_head_dim=getattr(pool, "index_head_dim", None),
-                quant_block_size=getattr(pool, "quant_block_size", None))
+                **_index_format(pool))
+
+
+def mamba_group_name(group):
+    """Stable PD identifier, independent of the local display name."""
+    component, index = group["component"], group["group_index"]
+    return f"draft{index}_{component}" if component in ("k", "v") else f"{component}{index}"
 
 
 def _signature(group):
@@ -220,8 +205,16 @@ def _full_draft_members(pool, index, layers, page_size, *, share_tp_replicas):
             if len(buffers) != count:
                 raise ValueError("Draft KV layer count mismatch")
             rows = _mha_page_rows(pool, buffers, page_size, f"draft {part.upper()}")
-            members.append(_group(f"draft{index}_{part}", rows, layers, page_size,
-                                  rank_private=not replicated, tp_replicated=replicated))
+            group = _group(f"draft{index}_{part}", rows, layers, page_size,
+                           rank_private=not replicated, tp_replicated=replicated)
+            if group is not None and (replicated or is_draft_ring(pool)):
+                if any(b.shape != buffers[0].shape for b in buffers):
+                    raise ValueError("Non-uniform draft physical rows")
+                window = getattr(pool, "flexkv_draft_window_tokens",
+                                 getattr(getattr(pool, "draft_ring_meta", None), "window_size", 0))
+                group.update(component=part, group_index=index,
+                             page_format=dict(page_format(pool, buffers[0]), window=window))
+            members.append(group)
         return members
     raise NotImplementedError("FlexKV draft caches require MLA, DSA, MHA or DeepSeek split pools")
 
@@ -367,6 +360,8 @@ def build_draft_cache_plan(*, target_pool, draft_pools, target_layers, page_size
         pool_dtype = _extract_logical_pool_dtype(p)
         if pool_dtype is not None:
             fmt["kv_dtype"] = pool_dtype
+        if not is_dsv4 and mamba_draft_tail_pages and p is target_pool:
+            fmt.update(_index_format(p))
         physical_formats.append(fmt)
     description["physical_formats"] = physical_formats
     for label, groups in [("full", full), ("swa", swa)]:

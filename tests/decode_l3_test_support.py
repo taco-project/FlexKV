@@ -4,6 +4,7 @@ import ctypes
 import json
 import sys
 import time
+from array import array
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -44,6 +45,35 @@ def until(fn):
     while not fn():
         assert time.monotonic() < deadline
         time.sleep(0.001)
+
+
+def staged_page(slot, prefix):
+    from flexkv.integration.sglang.decode_l3_writer import _StagedCapture
+    from flexkv.integration.sglang.dsv41_decode_l3_common import PAGE
+
+    return _StagedCapture(prefix, torch.tensor([1]), None, 1, array("q", range(PAGE)), slot)
+
+
+def chunk_transfer(writer, capture):
+    """Plan one DSV capture with the same offsets and validity indices as the GPU path."""
+    from flexkv.integration.sglang import decode_l3_writer as writer_module
+
+    tail_size = writer.tail.layout.size if writer.tail is not None else 0
+    items, size = writer_module._plan_chunk([capture], writer.full.size, tail_size)
+    assert size == capture.count * writer.full.size + (tail_size if capture.tail_rows is not None else 0)
+    return writer_module.ChunkTransfer(capture.slot, items, writer_module.time.monotonic())
+
+
+def gather_and_publish(writer, captures, *, copy_done):
+    """Replace CUDA submission with CPU gather, including the per-page validity bytes."""
+    (capture,) = captures
+    job = chunk_transfer(writer, capture)
+    dst, valid = writer.host[job.slot], writer.valid_pages[job.slot]
+    n = capture.count
+    writer.full.gather(capture.rows, dst, valid[:n])
+    if capture.tail_rows is not None:
+        writer.tail.layout.gather(capture.tail_rows, dst[n * writer.full.size :], valid[n : n + 1])
+    writer._publish([job])
 
 
 @pytest.fixture
@@ -124,7 +154,7 @@ def cpu_writer(monkeypatch, tmp_path):
         writer.host_storage = torch.full((writer.capacity,), 37, dtype=torch.uint8)
         writer.gpu_storage = torch.empty_like(writer.host_storage)
         writer.host = writer.host_storage.view(1, -1)
-        writer.valid = torch.ones((1, 1), dtype=torch.bool)
+        writer.valid_pages = torch.ones((1, 1), dtype=torch.uint8)
         writer.events = [Mock()]
 
     monkeypatch.setattr(torch.cuda, "Stream", Mock())

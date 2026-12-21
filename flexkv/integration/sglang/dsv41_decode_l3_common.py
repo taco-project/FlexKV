@@ -156,17 +156,21 @@ class PageLayout:
         self._bind(entries)
 
     @classmethod
-    def from_segments(cls, segments: list[tuple[torch.Tensor, int, int, int, int]]) -> PageLayout:
+    def from_segments(
+        cls, segments: list[tuple[torch.Tensor, int, int, int, int]], *, num_index_columns: int
+    ) -> PageLayout:
         """Bind ordered (buffer, index column, source byte, destination byte, width) slices."""
+        if type(num_index_columns) is not int or num_index_columns <= 0:
+            raise ValueError("Expected a positive integer number of index columns")
         entries = []
-        limits = [None] * STATE_ROWS
+        limits = [None] * num_index_columns
         offset = 0
         for buf, col, src, dst, width in segments:
             if (
                 not isinstance(buf, torch.Tensor)
                 or buf.dtype != torch.uint8 or buf.ndim != 2 or not buf.is_contiguous()
                 or not all(type(v) is int for v in (col, src, dst, width))
-                or not 0 <= col < STATE_ROWS or dst != offset or width <= 0
+                or not 0 <= col < num_index_columns or dst != offset or width <= 0
                 or src < 0 or src + width > buf.shape[1] or len(buf) <= 1
             ):
                 raise ValueError("Invalid STATE segment or non-contiguous destination")
@@ -174,7 +178,7 @@ class PageLayout:
             limits[col] = min(limits[col] or len(buf), len(buf))
             offset += width
         if None in limits:
-            raise ValueError("STATE requires a Mamba slot and all draft window columns")
+            raise ValueError("Segments must cover every index column")
         layout = cls.__new__(cls)
         layout._bind(entries, tuple(limits))
         return layout
@@ -545,6 +549,14 @@ def _load_store_config_and_settings(rank=0, disaggregation_ib_device=None) -> tu
         master_metrics_port=metrics_port,
     )
     return store_cfg, {}
+
+
+def join_namespace(model_namespace, scope):
+    """Append an already encoded request scope, without a second encoding."""
+    components = [model_namespace] if model_namespace is not None else []
+    if scope is not None:
+        components.extend(scope)
+    return components
 
 
 def cache_namespace(cache_format, extra_key=None, cache_salt=None):

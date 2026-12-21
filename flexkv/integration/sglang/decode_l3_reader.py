@@ -11,7 +11,8 @@ import tempfile
 import threading
 import time
 from collections import Counter, deque
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -23,7 +24,7 @@ from flexkv.external.mooncake_store_keys import PoolKind, build_key, build_keys_
 from flexkv.external.mooncake_store_utils import MooncakeStoreClient, MooncakeStoreConfig
 
 from .decode_l3_cost_model import DecodeL3CostModel
-from .dsv41_decode_l3_common import PAGE, PageLayout, cache_namespace, namespace_hasher
+from .dsv41_decode_l3_common import PAGE, PageLayout, cache_namespace, join_namespace, namespace_hasher
 from .dsv41_decode_l3_scatter import PageScatter, _HostEvent
 
 logger = logging.getLogger(__name__)
@@ -212,7 +213,7 @@ class DecodeL3Reader:
         settings=PullSettings(),
         *,
         layout_version: str = "",
-        client_factory=MooncakeStoreClient,
+        client_factory=None,
     ):
         if not namespace or store_config.global_segment_size != 0:
             raise ValueError("Decode pull requires a versioned layout and zero-segment client")
@@ -314,12 +315,22 @@ class DecodeL3Reader:
         self.get_workers = ThreadPoolExecutor(1, thread_name_prefix="decode-l3-get", initializer=self._bind_worker)
         self.copy_worker = ThreadPoolExecutor(1, thread_name_prefix="decode-l3-h2d", initializer=self._bind_worker)
         try:
-            # First-touch on the NIC-local worker; never change scheduler affinity.
-            self.host, self.client = self.get_workers.submit(
-                self._register_arena, client_factory, store_config
-            ).result()
+            # First-touch on a NIC-local daemon. Python joins executor workers at
+            # exit even if their caller has abandoned a wedged SDK registration.
+            registration = Future()
+
+            def register():
+                try:
+                    self._bind_worker()
+                    registration.set_result(self._register_arena(client_factory, store_config))
+                except BaseException as exc:
+                    registration.set_exception(exc)
+
+            threading.Thread(target=register, name="decode-l3-register", daemon=True).start()
+            self.host, self.client = registration.result()
             try:
                 # Initialize thread affinity and device context before the first admission.
+                self.get_workers.submit(lambda: None).result()
                 self.copy_worker.submit(lambda: None).result()
             except BaseException:
                 self.client.shutdown_get_workers()
@@ -361,7 +372,11 @@ class DecodeL3Reader:
             )
         elif hasattr(store_config, "get_concurrency") and not store_config.get_concurrency:
             store_config = replace(store_config, get_concurrency=self.settings.get_concurrency)
-        client = client_factory(store_config)
+        client = (
+            MooncakeStoreClient(store_config, read_only=True)
+            if client_factory is None
+            else client_factory(store_config)
+        )
         try:
             client.register_buffer(host)
         except BaseException:
@@ -610,6 +625,14 @@ class DecodeL3Reader:
         mm_candidate_tokens=0,
         decode_load=0.0,
     ):
+        if scope is not None:
+            if extra_key is not None or cache_salt:
+                raise ValueError("Explicit scope cannot be combined with extra_key or cache_salt")
+            if isinstance(scope, (str, bytes, bytearray)) or not isinstance(scope, Sequence):
+                raise ValueError("Expected a sequence of strings for scope")
+            scope = tuple(scope)
+            if not all(isinstance(part, str) for part in scope):
+                raise ValueError("Expected a sequence of strings for scope")
         key = (room, attempt_id)
         with self.condition:
             if not self.accepting():
@@ -677,7 +700,7 @@ class DecodeL3Reader:
         search_completed = False
         base = self._slot_host(job.slot).data_ptr()
         try:
-            for namespace in self.namespaces:
+            for model_namespace in self.namespaces:
                 if job.stop:
                     return
                 if time.monotonic() >= job.deadline:
@@ -685,9 +708,9 @@ class DecodeL3Reader:
                 # Each namespace has its own cumulative hash from token zero.
                 # A caller-supplied scope is already encoded, without the model namespace.
                 components = (
-                    cache_namespace(namespace, extra_key, salt)
+                    cache_namespace(model_namespace, extra_key, salt)
                     if scope is None
-                    else [namespace, *scope]
+                    else join_namespace(model_namespace, scope)
                 )
                 hashes = gen_hashes(token_snapshot, PAGE, namespace_hasher(components))
                 namespace_start = job.ready

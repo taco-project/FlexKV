@@ -43,7 +43,7 @@ from dataclasses import dataclass, fields, replace
 from itertools import count
 from threading import Lock, Thread
 from types import MappingProxyType
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
 from weakref import WeakValueDictionary
 
 import numpy as np
@@ -268,6 +268,20 @@ class _IndexerBufferGroup:
     logical_layer_count: int
 
 
+class PPStageRegistration(NamedTuple):
+    """Metadata only, in PP rank order; only the last stage owns a draft."""
+    full_specs: list[LayerGroupSpec]
+    state_specs: list[LayerGroupSpec]
+    stage_layers: int
+    fingerprint: str | None = None
+    draft_layers: int = 0
+    tail_pages: int = 0
+    draft_ring: bool = False
+    weight_digests: tuple[str | None, str | None] | None = None
+    full_formats: tuple = ()
+    state_formats: tuple = ()
+
+
 def _status_value(response: Any) -> str:
     status = getattr(response, "status", None)
     value = getattr(status, "value", status)
@@ -454,8 +468,10 @@ class FlexKVConnector:
         attention_layer_ids: Optional[List[int]] = None,
         draft_kv_pools: Tuple[Any, ...] = (),
         pp_mamba_draft_cache: bool = False,
+        mamba_identity_settings: Optional[Dict[str, Any]] = None,
     ) -> None:
         self._pp_mamba_draft_cache = pp_mamba_draft_cache
+        self.mamba_identity_settings = mamba_identity_settings
         self.page_size = int(page_size)
         self._mamba_state_groups = list(state_groups or ())
         self._attention_layer_ids = attention_layer_ids
@@ -6145,7 +6161,7 @@ class FlexKVConnector:
 
     def _build_local_draft_cache_plan(self, server_args, indexer_group):
         from flexkv.integration.sglang.draft_cache import (
-            build_draft_cache_plan, mamba_cache_settings, standard_target_groups,
+            build_draft_cache_plan, standard_target_groups,
         )
 
         pp_draft = self._pp_mamba_draft_cache
@@ -6195,7 +6211,7 @@ class FlexKVConnector:
                     "kv_cache_dtype", "speculative_draft_kv_cache_dtype",
                     "tp_size", "pp_size", "dp_size", "attn_dp_size", "attn_cp_size",
                     "dcp_size", "nnodes", "enable_dp_attention", "speculative_draft_tp_size")},
-                **(mamba_cache_settings(server_args, include_paths=True) if pp_draft and window else {}),
+                **((getattr(self, "mamba_identity_settings", None) or {}) if pp_draft and window else {}),
             },
         )
 
@@ -6548,11 +6564,14 @@ class FlexKVConnector:
         state_slots = None
         names = set()
         full_device = sample.device
+        from flexkv.integration.sglang.draft_cache import mamba_group_name, page_format
+
         for group in self._mamba_state_groups:
             buffers, layer_ids = list(group["buffers"]), list(group["layer_ids"])
-            if not buffers or len(buffers) != len(layer_ids) or group["name"] in names:
+            name = mamba_group_name(group) if "component" in group else group["name"]
+            if not buffers or len(buffers) != len(layer_ids) or name in names:
                 raise ValueError("Mamba groups need unique names and one buffer per layer")
-            names.add(group["name"])
+            names.add(name)
             start = stage_offset
             stop = start + self.rank_info.num_layers_per_pp_stage
             if len(set(layer_ids)) != len(layer_ids) or any(i < start or i >= stop for i in layer_ids):
@@ -6602,8 +6621,6 @@ class FlexKVConnector:
             pp_draft = getattr(self, "_pp_mamba_draft_cache", False)
             local = (full_specs, specs, stage_layers)
             if pp_draft:
-                from flexkv.integration.sglang.draft_cache import page_format
-
                 # Only metadata missing from the flattened specs travels with the
                 # existing PP collective. Never retain the gathered plans/buffers.
                 full_formats = []
@@ -6612,57 +6629,53 @@ class FlexKVConnector:
                                     ("indexer", page_format(full_pool, indexer_group.buffers[0]), 0)]
                 state_formats = []
                 for group in self._mamba_state_groups:
-                    buf = group["buffers"][0]
-                    fmt = dict(shape=list(buf.shape[1:]), dtype=str(buf.dtype))
-                    if group["name"].startswith("conv"):
-                        dims = getattr(getattr(self._kvcache, "mamba_pool", None), "conv_shard_groups", None)
-                        fmt["conv_groups"] = list(dims) if dims is not None else None
-                    state_formats.append((group["name"], fmt, 0))
-                if tail_pages:
-                    draft = self._draft_kv_pools[0]
-                    tail_formats = []
-                    for group in tail_groups:
-                        part = group["name"].rsplit("_", 1)[-1]
-                        fmt = page_format(draft, getattr(draft, part + "_buffer")[0])
-                        fmt["window"] = getattr(draft, "flexkv_draft_window_tokens",
-                                                getattr(getattr(draft, "draft_ring_meta", None), "window_size", 0))
-                        tail_formats.append((group["name"], fmt))
-                    state_formats.extend((name, fmt, page + 1) for page in range(tail_pages)
-                                         for name, fmt in tail_formats)
+                    if "component" in group:
+                        state_formats.append((mamba_group_name(group), group["page_format"], 0))
+                    else:
+                        # Plain PP draft callers do not supply GLM binding metadata.
+                        buf = group["buffers"][0]
+                        state_formats.append((group["name"], dict(shape=list(buf.shape[1:]), dtype=str(buf.dtype)), 0))
+                state_formats.extend((mamba_group_name(group), group["page_format"], page + 1)
+                                     for page in range(tail_pages) for group in tail_groups)
                 # Draft layers extend the tail stage's layer-id range.
-                draft_layers = draft_plan.transfer_layers - stage_layers if draft_plan is not None else 0
-                local += (draft_plan.fingerprint if draft_plan is not None else None, draft_layers, tail_pages,
-                          bool(draft_plan is not None and draft_plan.mamba_draft_ring),
-                          draft_plan.weight_digests if draft_plan is not None else None,
-                          full_formats, state_formats)
+                local = PPStageRegistration(
+                    full_specs=full_specs, state_specs=specs, stage_layers=stage_layers,
+                    fingerprint=draft_plan.fingerprint if draft_plan is not None else None,
+                    draft_layers=draft_plan.transfer_layers - stage_layers if draft_plan is not None else 0,
+                    tail_pages=tail_pages, draft_ring=bool(draft_plan and draft_plan.mamba_draft_ring),
+                    weight_digests=draft_plan.weight_digests if draft_plan is not None else None,
+                    full_formats=tuple(full_formats), state_formats=tuple(state_formats),
+                )
             gathered = self._sync_ctx.all_gather_pp(local)
-            all_full_specs = [g for stage in gathered for g in stage[0]]
-            full_pp_counts = tuple(len(stage[0]) for stage in gathered)
-            full_pp_layers = tuple(int(stage[2]) for stage in gathered)
-            all_mamba_specs = [g for stage in gathered for g in stage[1]]
-            mamba_pp_counts = tuple(len(stage[1]) for stage in gathered)
+            if not pp_draft:
+                gathered = [PPStageRegistration(*stage) for stage in gathered]
+            all_full_specs = [g for stage in gathered for g in stage.full_specs]
+            full_pp_counts = tuple(len(stage.full_specs) for stage in gathered)
+            full_pp_layers = tuple(stage.stage_layers for stage in gathered)
+            all_mamba_specs = [g for stage in gathered for g in stage.state_specs]
+            mamba_pp_counts = tuple(len(stage.state_specs) for stage in gathered)
             model_layers = self.model_config.num_layers
             if pp_draft:
-                fingerprints = [stage[3] for stage in gathered]
-                tail_fingerprint = fingerprints[-1]
-                tail_draft_layers = int(gathered[-1][4])
-                if (not tail_fingerprint or any(fingerprints[:-1])
-                        or any(int(stage[4]) for stage in gathered[:-1]) or tail_draft_layers <= 0
+                tail = gathered[-1]
+                tail_fingerprint = tail.fingerprint
+                tail_draft_layers = tail.draft_layers
+                if (not tail_fingerprint or tail_draft_layers <= 0
+                        or any(stage.fingerprint or stage.draft_layers for stage in gathered[:-1])
                         or (draft_plan is not None and draft_plan.fingerprint != tail_fingerprint)):
                     raise RuntimeError("PP Mamba draft layout must agree with the tail stage")
                 full_pp_layers = (*full_pp_layers[:-1], full_pp_layers[-1] + tail_draft_layers)
                 model_layers += tail_draft_layers
-                agreed_tail_pages = gathered[-1][5]
-                if require_tail and not self._supports_mamba_draft_tail(ring=gathered[-1][6]):
+                agreed_tail_pages = tail.tail_pages
+                if require_tail and not self._supports_mamba_draft_tail(ring=tail.draft_ring):
                     raise ValueError("Mamba draft tail requires PP4 and two ranks with sharded draft replicas, "
                                      "or a compatible replicated DFlash2 Ring layout")
-                if any(stage[5] for stage in gathered[:-1]) or (require_tail and not agreed_tail_pages):
+                if any(stage.tail_pages for stage in gathered[:-1]) or (require_tail and not agreed_tail_pages):
                     raise ValueError("Mamba draft tail requires page-aligned sliding DFlash2 TP replicas")
                 if agreed_tail_pages:
                     mamba = self.cache_config.mamba or MambaPoolConfig()
                     mamba.draft_tail_pages = agreed_tail_pages
                     mamba.draft_tail_fingerprint = tail_fingerprint
-                    mamba.draft_ring = gathered[-1][6]
+                    mamba.draft_ring = tail.draft_ring
                     self.cache_config.mamba = mamba
             model_config = replace(
                 self.model_config,
@@ -6692,8 +6705,9 @@ class FlexKVConnector:
 
                 layout = build_layout_fingerprint(model_config, self.cache_config)
                 self.cache_format_namespace = f"sglang-pp-draft-cache-v1:{layout}:{tail_fingerprint}"
-                self.weight_digests = gathered[-1][7]
-                self._pp_group_formats = [stage[8:] for stage in gathered]
+                self.weight_digests = tail.weight_digests
+                self._pp_full_formats = [stage.full_formats for stage in gathered]
+                self._pp_state_formats = [stage.state_formats for stage in gathered]
         else:
             model_config = replace(self.model_config, layer_groups=full_specs)
             model_config.freeze()
@@ -6713,14 +6727,14 @@ class FlexKVConnector:
                 or GLOBAL_CONFIG_FROM_ENV.cpu_layout_type != KVCacheLayoutType.BLOCKFIRST):
             raise ValueError("Expected a BLOCKFIRST PP Mamba registration with a draft tail")
 
-        def regions(config, tokens, kind):
+        def regions(config, tokens, stage_formats):
             layout = KVCacheLayout(type=KVCacheLayoutType.BLOCKFIRST, num_layer=model.num_layers,
                                    num_block=1, tokens_per_block=tokens, num_head=1, head_size=1,
                                    kv_dim=1, layer_groups=config.layer_groups, tp_size=model.effective_tp_size)
             groups = []
             offset = base = 0
-            for stage, formats in enumerate(self._pp_group_formats):
-                for spec, (name, fmt, row) in zip(config.pp_stage_layer_groups(stage), formats[kind], strict=True):
+            for stage, formats in enumerate(stage_formats):
+                for spec, (name, fmt, row) in zip(config.pp_stage_layer_groups(stage), formats, strict=True):
                     stride, span = layout.group_region(spec)
                     width = (stride or span) // spec.num_layers
                     groups.append(dict(name=name, layers=[base + i for i in spec.layer_indices],
@@ -6731,8 +6745,8 @@ class FlexKVConnector:
                 raise ValueError("Expected compact PP group regions")
             return groups, offset
 
-        full, size = regions(model, cache.tokens_per_block, 0)
-        state, snapshot = regions(cache.mamba, 1, 1)
+        full, size = regions(model, cache.tokens_per_block, self._pp_full_formats)
+        state, snapshot = regions(cache.mamba, 1, self._pp_state_formats)
         if snapshot != cache.mamba.snapshot_bytes:
             raise ValueError("Inconsistent Mamba snapshot size")
         return full, size, state, snapshot

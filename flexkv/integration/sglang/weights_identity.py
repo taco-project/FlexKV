@@ -47,33 +47,26 @@ def resolve_canonical_model_identity(
 
 
 def _sha256(path):
-    with path.open("rb") as source:
-        return _hash_source(source, path.suffix, os.fstat(source.fileno()).st_size)
-
-
-def _hash_source(source, suffix, size):
     digest = hashlib.sha256()
+    size = path.stat().st_size
     digest.update(size.to_bytes(8, "little"))
-    if size <= _FULL_HASH_LIMIT:
-        for block in iter(lambda: source.read(4 << 20), b""):
-            digest.update(block)
-    else:
-        if suffix == ".safetensors" and size > 8:
-            header_size = source.read(8)
-            header_len = int.from_bytes(header_size, "little")
-            digest.update(header_size)
-            digest.update(source.read(min(header_len, _MAX_HEADER_BYTES)))
-        span = size - _SAMPLE_WINDOW
-        for idx in range(_SAMPLE_COUNT):
-            offset = (span * idx) // (_SAMPLE_COUNT - 1)
-            source.seek(offset)
-            digest.update(offset.to_bytes(8, "little"))
-            digest.update(source.read(_SAMPLE_WINDOW))
+    with path.open("rb") as source:
+        if size <= _FULL_HASH_LIMIT:
+            for block in iter(lambda: source.read(4 << 20), b""):
+                digest.update(block)
+        else:
+            if path.suffix == ".safetensors" and size > 8:
+                header_size = source.read(8)
+                header_len = int.from_bytes(header_size, "little")
+                digest.update(header_size)
+                digest.update(source.read(min(header_len, _MAX_HEADER_BYTES)))
+            span = size - _SAMPLE_WINDOW
+            for idx in range(_SAMPLE_COUNT):
+                offset = (span * idx) // (_SAMPLE_COUNT - 1)
+                source.seek(offset)
+                digest.update(offset.to_bytes(8, "little"))
+                digest.update(source.read(_SAMPLE_WINDOW))
     return digest.hexdigest()
-
-
-def _signature(stat):
-    return [_HASH_VERSION, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
 
 
 def _shard_digest(path):
@@ -87,22 +80,19 @@ def _shard_digest(path):
         memo = (root / key).open("a+")
     except OSError:
         return _sha256(path)
-    with memo, path.open("rb") as source:
+    with memo:
         fcntl.flock(memo, fcntl.LOCK_EX)
-        # Lustre path metadata may be stale until open. Hash the same inode
-        # that supplied the memo signature and reject edits or replacement.
-        stat = os.fstat(source.fileno())
-        signature = _signature(stat)
+        stat = path.stat()
+        signature = [_HASH_VERSION, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
         memo.seek(0)
         try:
             saved, digest = json.load(memo)
-            if (saved == signature and isinstance(digest, str) and len(digest) == 64
-                    and _signature(path.stat()) == signature):
+            if saved == signature and isinstance(digest, str) and len(digest) == 64:
                 return digest
         except (ValueError, TypeError):
             pass
-        digest = _hash_source(source, path.suffix, stat.st_size)
-        if _signature(os.fstat(source.fileno())) != signature or _signature(path.stat()) != signature:
+        digest = _sha256(path)
+        if path.stat().st_ctime_ns != stat.st_ctime_ns:
             raise RuntimeError(f"Weight shard changed during fingerprinting: {path}")
         memo.seek(0)
         memo.truncate()

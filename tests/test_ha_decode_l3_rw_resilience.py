@@ -32,7 +32,7 @@ from flexkv.integration.sglang import (
 )
 from flexkv.integration.sglang import decode_l3_reader as reader_module
 from flexkv.integration.sglang import decode_l3_writer as writer_module
-from flexkv.integration.sglang.decode_l3_writer import Prefix, Transfer
+from flexkv.integration.sglang.decode_l3_writer import Prefix, Tail
 from flexkv.integration.sglang.dsv41_decode_l3_common import (
     PAGE,
     _target_full_groups,
@@ -40,7 +40,7 @@ from flexkv.integration.sglang.dsv41_decode_l3_common import (
     full_cache_identity,
 )
 
-from tests.decode_l3_test_support import pool, until
+from tests.decode_l3_test_support import chunk_transfer, gather_and_publish, pool, staged_page, until
 
 pytestmark = pytest.mark.unit
 
@@ -726,6 +726,32 @@ def _make_fake_req(prompt_pages: int, output_tokens: int):
     )
 
 
+def _enqueue_page(writer, slot, prefix):
+    writer.pending.put(chunk_transfer(writer, staged_page(slot, prefix)))
+
+
+def test_writer_partial_full_ack_breaks_prefix_and_skips_swa(mooncake_sdk, cpu_writer, monkeypatch):
+    writer = cpu_writer()
+    try:
+        writer.tail = Tail(PoolKind.SWA, PageLayout([{"buffers": [torch.ones((3, 16), dtype=torch.uint8)]}]))
+        writer.valid_pages = torch.zeros((1, 3), dtype=torch.uint8)
+        put = Mock(return_value=[True, False])
+        monkeypatch.setattr(writer, "_batch_put", put)
+        prefix = Prefix(["model"])
+        capture = writer_module._StagedCapture(
+            prefix, torch.tensor([1, 2]), torch.tensor([2]), 2, array("q", range(2 * PAGE)), writer.free.get_nowait()
+        )
+        gather_and_publish(writer, [capture], copy_done=None)
+
+        put.assert_called_once()
+        assert put.call_args.args[2] == [writer.full.size, writer.full.size]
+        assert prefix.broken
+        assert writer.stats["full_pages"] == 1 and writer.stats["swa_pages"] == 0
+        assert writer.free.get_nowait() == capture.slot and writer.free.empty()
+    finally:
+        writer.close()
+
+
 def test_writer_circuit_breaker_pauses_capture_preserves_active_req_and_recovers(monkeypatch):
     now = [100.0]
     monkeypatch.setattr(writer_module, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=lambda s: None))
@@ -738,7 +764,6 @@ def test_writer_circuit_breaker_pauses_capture_preserves_active_req_and_recovers
     writer.error = None
     writer.strict = False
     writer.backfill_prompt = False
-    writer.export_swa = False
     writer.max_retries = 0
     writer.breaker_threshold = 3
     writer.breaker_cooldown_s = 10.0
@@ -747,13 +772,13 @@ def test_writer_circuit_breaker_pauses_capture_preserves_active_req_and_recovers
     writer.cache_format_namespace = "test-ns"
     writer.client = store
     writer.full = layout
-    writer.swa = None
+    writer.tail = None
     writer.lock = threading.Lock()
     writer.stats = Counter()
     writer.free = queue.Queue()
     writer.free.put(0)
     writer.host = torch.empty((1, 8 * layout.size), dtype=torch.uint8)
-    writer.valid = torch.ones((1, 1), dtype=torch.bool)
+    writer.valid_pages = torch.zeros((1, 8), dtype=torch.uint8)
     writer.table = torch.arange(PAGE, 10 * PAGE).view(1, -1)
     writer.allocator = SimpleNamespace(translate_kv_indices_for_transfer=lambda rows: rows)
 
@@ -762,8 +787,7 @@ def test_writer_circuit_breaker_pauses_capture_preserves_active_req_and_recovers
     def sync_flush(captures, *, copy_done):
         (item,) = captures
         emitted_ranges.append((item.start, item.start + item.count))
-        writer.full.gather(item.rows, writer.host[item.slot])
-        writer._publish([Transfer(item.slot, item.prefix, item.tokens, item.count, False, None, now[0])])
+        gather_and_publish(writer, captures, copy_done=copy_done)
 
     writer._flush_staged_captures = sync_flush
 
@@ -832,7 +856,7 @@ def test_writer_transient_error_in_write_thread_trips_cooldown_without_exiting(
 
         prefix1 = Prefix(["model"])
         slot1 = writer.free.get_nowait()
-        writer.pending.put(Transfer(slot1, prefix1, array("q", range(PAGE)), 1, False, None, time.monotonic()))
+        _enqueue_page(writer, slot1, prefix1)
 
         until(lambda: writer.stats.get("transient_write_errors", 0) == 1)
         # Writer thread MUST stay alive, error stays None, set_enabled(True) MUST NOT be blocked!
@@ -850,7 +874,7 @@ def test_writer_transient_error_in_write_thread_trips_cooldown_without_exiting(
         until(lambda: not writer.snapshot()["breaker_open"])
         prefix2 = Prefix(["model"])
         slot2 = writer.free.get_nowait()
-        writer.pending.put(Transfer(slot2, prefix2, array("q", range(PAGE)), 1, False, None, time.monotonic()))
+        _enqueue_page(writer, slot2, prefix2)
         until(lambda: len(store.data) == 1)
         assert not prefix2.broken
         assert writer.thread.is_alive()
@@ -877,9 +901,9 @@ def test_writer_coalesces_receipts_arriving_during_first_gpu_fence(mooncake_sdk,
     monkeypatch.setattr(writer, "_publish", publish)
     try:
         assert writer.free.get_nowait() == 0
-        writer.pending.put(Transfer(0, Prefix(["first"]), array("q", range(PAGE)), 1, False, None, 0.0))
+        _enqueue_page(writer, 0, Prefix(["first"]))
         assert waiting.wait(3)
-        writer.pending.put(Transfer(1, Prefix(["second"]), array("q", range(PAGE)), 1, False, None, 0.0))
+        _enqueue_page(writer, 1, Prefix(["second"]))
         first_ready.set()
         assert published.wait(3)
     finally:
@@ -916,15 +940,12 @@ def test_writer_holds_entire_batch_until_failed_gpu_fence_is_drained(
     monkeypatch.setattr(writer, "_publish", publish)
     prefixes = [Prefix([str(i)]) for i in range(3)]
 
-    def enqueue(slot):
-        writer.pending.put(Transfer(slot, prefixes[slot], array("q", range(PAGE)), 1, False, None, 0.0))
-
     try:
         assert writer.free.get_nowait() == 0
-        enqueue(0)
+        _enqueue_page(writer, 0, prefixes[0])
         assert first_waiting.wait(3)
-        enqueue(1)
-        enqueue(2)
+        _enqueue_page(writer, 1, prefixes[1])
+        _enqueue_page(writer, 2, prefixes[2])
         first_ready.set()
         assert drain_waiting.wait(3)
         assert writer.free.empty()
@@ -935,6 +956,7 @@ def test_writer_holds_entire_batch_until_failed_gpu_fence_is_drained(
             until(lambda: writer.stats["transient_write_errors"] == 1)
             assert writer.thread.is_alive()
             assert {writer.free.get_nowait() for _ in range(3)} == {0, 1, 2}
+            assert writer.free.empty()
         else:
             writer.thread.join(timeout=3)
             assert not writer.thread.is_alive()
@@ -962,7 +984,7 @@ def test_writer_probe_timeout_backoff_prevents_backfill_put_storm(monkeypatch):
     writer.error = None
     writer.strict = False
     writer.backfill_prompt = True
-    writer.export_swa = False
+    writer.tail = None
     writer.cache_format_namespace = "probe-ns"
     writer.probe_timeout_s = 0.01
     writer.probe_timeout_threshold = 3
@@ -988,7 +1010,7 @@ def test_writer_probe_timeout_backoff_prevents_backfill_put_storm(monkeypatch):
 
     emitted = []
 
-    def record_emit(req, prefix, prompt, target_end, *, allow_swa_at_end, req_finished):
+    def record_emit(req, prefix, prompt, target_end, **kwargs):
         emitted.append((prefix.pages, target_end))
         prefix.pages = target_end
 
@@ -1125,7 +1147,7 @@ def test_writer_strict_mode_still_fails_on_write_error_and_releases_sync_slot(
         writer.events[0].synchronize.side_effect = [RuntimeError("transient event sync error"), None]
         prefix1 = Prefix(["model"])
         slot1 = writer.free.get_nowait()
-        writer.pending.put(Transfer(slot1, prefix1, array("q", range(PAGE)), 1, False, None, time.monotonic()))
+        _enqueue_page(writer, slot1, prefix1)
         until(lambda: writer.stats.get("transient_write_errors", 0) == 1)
         assert writer.thread.is_alive()
         assert writer.error is None
@@ -1140,9 +1162,7 @@ def test_writer_strict_mode_still_fails_on_write_error_and_releases_sync_slot(
         strict_writer.strict = True
         strict_writer.events[0].synchronize.side_effect = RuntimeError("strict sync failure")
         slot = strict_writer.free.get_nowait()
-        strict_writer.pending.put(
-            Transfer(slot, Prefix(["model"]), array("q", range(PAGE)), 1, False, None, time.monotonic())
-        )
+        _enqueue_page(strict_writer, slot, Prefix(["model"]))
         strict_writer.thread.join(timeout=3)
         assert not strict_writer.thread.is_alive()
         assert strict_writer.error == "strict sync failure"
@@ -1295,7 +1315,8 @@ def test_partial_gather_failure_drains_submitted_stream(monkeypatch, coalesced, 
     writer.gpu_d2h_done = [Mock()]
     writer.gather_targets = [(torch.empty(4, dtype=torch.uint8), torch.empty(4, dtype=torch.bool))]
     writer.full = SimpleNamespace(size=1, gather=Mock())
-    writer.swa = SimpleNamespace(size=1, gather=Mock(side_effect=RuntimeError("SWA enqueue failed")))
+    swa = SimpleNamespace(size=1, gather=Mock(side_effect=RuntimeError("SWA enqueue failed")))
+    writer.tail = Tail(PoolKind.SWA, swa)
     writer.audit_remaining = 0
     scheduler_stream = Mock()
     monkeypatch.setattr(torch.cuda, "current_stream", lambda _: scheduler_stream)
@@ -1303,14 +1324,16 @@ def test_partial_gather_failure_drains_submitted_stream(monkeypatch, coalesced, 
     monkeypatch.setattr(writer_module, "_undrained_writers", set())
     count = 2 if coalesced else 1
     captures = [
-        writer_module._StagedCapture(Prefix(["ns"]), Mock(), Mock(), 1, True, array("q"), 0)
-        for _ in range(count)
+        writer_module._StagedCapture(
+            Prefix(["ns"]), Mock(), Mock(), 1, array("q", range(PAGE)), 0 if i == 0 else None
+        )
+        for i in range(count)
     ]
     full_rows, swa_rows = Mock(), Mock()
     if coalesced:
         monkeypatch.setattr(torch, "cat", Mock(side_effect=[full_rows, swa_rows]))
     else:
-        full_rows, swa_rows = captures[0].rows, captures[0].tail
+        full_rows, swa_rows = captures[0].rows, captures[0].tail_rows
 
     if drain_fails:
         with pytest.raises(RuntimeError, match="gather stream could not be drained"):
@@ -1318,7 +1341,7 @@ def test_partial_gather_failure_drains_submitted_stream(monkeypatch, coalesced, 
     else:
         writer._flush_staged_captures(captures)
     writer.full.gather.assert_called_once()
-    writer.swa.gather.assert_called_once()
+    writer.tail.layout.gather.assert_called_once()
     writer.gather_stream.synchronize.assert_called_once()
     scheduler_stream.synchronize.assert_not_called()
     full_rows.record_stream.assert_called_with(writer.gather_stream)
@@ -1368,7 +1391,7 @@ def test_inline_gather_drain_failure_retains_staging_until_inline_stream_is_idle
     writer.gpu_d2h_done = [Mock()]
     writer.gather_targets = [(torch.empty(1, dtype=torch.uint8), torch.empty(1, dtype=torch.bool))]
     writer.full = SimpleNamespace(size=1, gather=Mock(side_effect=RuntimeError("FULL enqueue failed")))
-    writer.swa = None
+    writer.tail = None
     writer._next_gpu_slot = lambda: 0
     writer._capture_lock = threading.RLock()
     writer._stop_event = threading.Event()
@@ -1379,7 +1402,7 @@ def test_inline_gather_drain_failure_retains_staging_until_inline_stream_is_idle
     scheduler_stream.synchronize.side_effect = RuntimeError("stream drain failed")
     monkeypatch.setattr(torch.cuda, "current_stream", lambda _: scheduler_stream)
     monkeypatch.setattr(writer_module, "_undrained_writers", set())
-    capture = writer_module._StagedCapture(Prefix(["ns"]), Mock(), None, 1, False, array("q"), 0)
+    capture = writer_module._StagedCapture(Prefix(["ns"]), Mock(), None, 1, array("q", range(PAGE)), 0)
 
     with pytest.raises(RuntimeError, match="gather stream could not be drained"):
         writer._flush_staged_captures([capture], copy_done=Mock())

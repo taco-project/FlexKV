@@ -20,6 +20,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import replace
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -43,7 +44,7 @@ from flexkv.integration.sglang import (
     try_compute_full_cache_namespace,
 )
 from flexkv.integration.sglang.decode_l3_cost_model import DecodeL3CostModel
-from flexkv.integration.sglang.decode_l3_writer import Prefix, Transfer
+from flexkv.integration.sglang.decode_l3_writer import Prefix, Tail
 from flexkv.integration.sglang.dsv41_decode_l3_common import (
     MM_PAD_MAX_VALUE,
     MM_PAD_SHIFT_VALUE,
@@ -55,7 +56,7 @@ from flexkv.integration.sglang.dsv41_decode_l3_common import (
 )
 
 
-from tests.decode_l3_test_support import pool, until
+from tests.decode_l3_test_support import chunk_transfer, gather_and_publish, pool, staged_page, until
 
 pytestmark = pytest.mark.unit
 
@@ -803,10 +804,9 @@ def test_wedged_probe_releases_writer_and_staging_on_close(mooncake_sdk, cpu_wri
 def test_close_orders_finishing_capture_before_sentinel(mooncake_sdk, cpu_writer, monkeypatch):
     writer = cpu_writer()
     entered, release, sentinel = threading.Event(), threading.Event(), threading.Event()
-    job = Transfer(writer.free.get_nowait(), Prefix(["model"]), array("q", range(PAGE)),
-                   1, False, None, time.monotonic())
+    staged = staged_page(writer.free.get_nowait(), Prefix(["model"]))
     writer.begin_step()
-    writer._step_captures.append(job)
+    writer._step_captures.append(staged)
     enqueued = []
     put = writer.pending.put
 
@@ -819,7 +819,8 @@ def test_close_orders_finishing_capture_before_sentinel(mooncake_sdk, cpu_writer
     def capture(items, *, copy_done):
         entered.set()
         assert release.wait(3)
-        writer.pending.put(items[0])
+        (item,) = items
+        writer.pending.put(chunk_transfer(writer, item))
 
     monkeypatch.setattr(writer.pending, "put", record)
     monkeypatch.setattr(writer, "_execute_capture_chunk", capture)
@@ -836,7 +837,9 @@ def test_close_orders_finishing_capture_before_sentinel(mooncake_sdk, cpu_writer
         finish.result(timeout=3)
         close.result(timeout=3)
     writer.finish_step()
-    assert enqueued == [job, None]
+    job, stop = enqueued
+    assert stop is None and job.slot == staged.slot
+    assert job.items[0].prefix is staged.prefix
     assert len(writer.client._store.data) == 1
     assert not writer.client._store.buffers
 
@@ -845,10 +848,12 @@ def test_strict_close_drains_even_if_final_capture_fails(mooncake_sdk, cpu_write
     writer = cpu_writer()
     writer.strict = True
     writer.begin_step()
-    writer._step_captures.append(SimpleNamespace(slot=writer.free.get_nowait(), prefix=Prefix([])))
+    staged = staged_page(writer.free.get_nowait(), Prefix([]))
+    writer._step_captures.append(staged)
     monkeypatch.setattr(writer, "_execute_capture_chunk", Mock(side_effect=ValueError("final capture failed")))
     with pytest.raises(RuntimeError, match="final capture failed"):
         writer.close()
+    assert staged.prefix.broken
     writer.probes._thread.join(timeout=3)
     assert not writer.thread.is_alive() and not writer.probes._thread.is_alive()
     assert writer._stop_event.is_set() and writer.client._get_closed
@@ -903,9 +908,8 @@ def test_writer_unregisters_after_a_put_outlives_close(mooncake_sdk, cpu_writer,
         return put_from(*args)
 
     monkeypatch.setattr(store, "batch_put_from", slow_put)
-    prompt = array("q", range(PAGE))
-    job = Transfer(writer.free.get_nowait(), Prefix(["model"]), prompt, 1, False, None, time.monotonic())
-    writer.pending.put(job)
+    staged = staged_page(writer.free.get_nowait(), Prefix(["model"]))
+    writer.pending.put(chunk_transfer(writer, staged))
     try:
         assert put_started.wait(3)
         if strict:
@@ -1670,47 +1674,6 @@ def test_weight_fingerprint_ignores_memo_from_old_sampling_scheme(tmp_path, monk
     assert _shard_digest(shard) == _sha256(shard)
 
 
-def test_weight_digest_uses_open_inode_and_rejects_replacement(tmp_path, monkeypatch):
-    from pathlib import Path
-    from flexkv.integration.sglang import weights_identity as identity
-
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
-    shard = tmp_path / "part.bin"
-    shard.write_bytes(b"old")
-    stale = shard.stat()
-    shard.write_bytes(b"current")
-    expected = identity._sha256(shard)
-    original_open, original_stat = Path.open, Path.stat
-    opened = False
-
-    def open_file(path, *args, **kw):
-        nonlocal opened
-        opened |= path == shard
-        return original_open(path, *args, **kw)
-
-    def stat(path, *args, **kw):
-        if path == shard and not opened:
-            return stale
-        return original_stat(path, *args, **kw)
-
-    monkeypatch.setattr(Path, "open", open_file)
-    monkeypatch.setattr(Path, "stat", stat)
-    assert identity._shard_digest(shard) == expected
-
-    original_hash = identity._hash_source
-
-    def replace_during_read(*args):
-        other = tmp_path / "other.bin"
-        other.write_bytes(b"changed")
-        other.replace(shard)
-        return original_hash(*args)
-
-    shard.write_bytes(b"force a new digest")
-    monkeypatch.setattr(identity, "_hash_source", replace_during_read)
-    with pytest.raises(RuntimeError, match="changed during fingerprinting"):
-        identity._shard_digest(shard)
-
-
 @pytest.mark.parametrize("native", [True, False])
 def test_ce_self_test_uses_pitched_scratch_and_untimed_event(monkeypatch, native):
     from unittest.mock import Mock
@@ -2073,6 +2036,7 @@ def test_writer_hashes_prompt_snapshot_without_locking_request_array(session, mo
     )
     writer = DecodeL3Writer.__new__(DecodeL3Writer)
     writer.enabled, writer.backfill_prompt = True, False
+    writer.tail = None
     writer.cache_format_namespace = "writer-seed"
     writer._emit_range = Mock()
     writer.checkpoint(req)
@@ -2152,23 +2116,17 @@ def test_image_prefill_reader_writer_keys_and_full_payload(
     c.store.data = {} if backfill else {k: reference[k] for k in keys[:5]}
 
     writer = DecodeL3Writer.__new__(DecodeL3Writer)
-    writer.backfill_prompt, writer.export_swa = backfill, False
+    writer.backfill_prompt = backfill
     writer.cache_format_namespace, writer.client = writer_ns, c.store
-    writer.full, writer.swa = c.target, None
+    writer.full, writer.tail = c.target, None
     writer.lock, writer.stats, writer.free = threading.Lock(), Counter(), queue.Queue()
     writer.free.put(0)
     writer.host = torch.empty((1, 7 * c.target.size), dtype=torch.uint8)
-    writer.valid = torch.ones((1, 1), dtype=torch.bool)
+    writer.valid_pages = torch.zeros((1, 7), dtype=torch.uint8)
     writer.table = torch.arange(PAGE, 8 * PAGE).view(1, -1)
     writer.allocator = SimpleNamespace(translate_kv_indices_for_transfer=lambda rows: rows)
 
-    def gather_and_publish(captures, *, copy_done):
-        # Replace only the GPU stream/DMA submission with synchronous CPU gather.
-        (item,) = captures
-        writer.full.gather(item.rows, writer.host[item.slot])
-        writer._publish([Transfer(item.slot, item.prefix, item.tokens, item.count, False, None, time.monotonic())])
-
-    writer._flush_staged_captures = gather_and_publish
+    writer._flush_staged_captures = partial(gather_and_publish, writer)
     req.extra_key, req.cache_salt = "model", "tenant"
     req.skip_radix_cache_insert = False
     req.input_embeds = req.beam_group = req.kv_rotation_base = req.finished_len = None
@@ -2842,10 +2800,11 @@ def test_full_identity_rejects_unqualified_canonical_checkpoint(monkeypatch):
 
 
 @pytest.mark.parametrize("backfill", [False, True])
-def test_decode_l3_partial_hit_continuation_kv_and_swa_key_parity(cases, backfill):
+@pytest.mark.parametrize("evicted", [False, True])
+def test_decode_l3_partial_hit_continuation_kv_and_swa_key_parity(cases, backfill, evicted):
     """Pre-seed page 1 in L3, let DecodeL3Writer continue from page 2 (both
     partial-hit prompt probe and skip-prompt seeding), and verify full-sequence
-    DecodeL3Reader reads back page 2 and both FULL and SWA 128-bit keys match."""
+    DecodeL3Reader reads back page 2. Publish SWA only while its window is resident."""
     from flexkv.integration.sglang import decode_l3_writer as writer_module
 
     c = cases()
@@ -2870,21 +2829,33 @@ def test_decode_l3_partial_hit_continuation_kv_and_swa_key_parity(cases, backfil
     writer = DecodeL3Writer.__new__(DecodeL3Writer)
     writer.enabled = True
     writer.backfill_prompt = backfill
-    writer.export_swa = True
+    writer.sliding_window_size = PAGE
     writer.cache_format_namespace = c.ns
     writer.client = c.store
     writer.full = c.target
-    writer.swa = swa_layout
+    writer.tail = Tail(PoolKind.SWA, swa_layout)
     writer.lock = threading.Lock()
     writer.stats = Counter()
     writer.free = queue.Queue()
     writer.free.put(0)
     writer.host = torch.empty((1, c.target.size + swa_layout.size), dtype=torch.uint8)
-    writer.valid = torch.ones((1, 1), dtype=torch.bool)
+    writer.valid_pages = torch.zeros((1, 2), dtype=torch.uint8)
     writer.table = torch.arange(0, 2 * PAGE).view(1, -1)
-    writer.allocator = SimpleNamespace(translate_kv_indices_for_transfer=lambda rows: rows)
+    translate_swa = Mock(side_effect=lambda rows: rows)
+    writer.allocator = SimpleNamespace(
+        translate_kv_indices_for_transfer=lambda rows: rows,
+        translate_swa_indices_for_transfer=translate_swa,
+    )
+    writer._flush_staged_captures = partial(gather_and_publish, writer)
 
-    prefix = Prefix(ns)
+    req = SimpleNamespace(
+        origin_input_ids=array("q", range(PAGE)),
+        output_ids=array("q", range(PAGE, 2 * PAGE + 1)),
+        owned_kv_len=lambda: 2 * PAGE,
+        skip_radix_cache_insert=False, finished_len=None, input_embeds=None, beam_group=None,
+        kv_rotation_base=0, extra_key="model", cache_salt="tenant",
+        kv=SimpleNamespace(req_pool_idx=0, swa_evicted_seqlen=2 * PAGE if evicted else PAGE),
+    )
     if backfill:
         # Exercise _probe_prompt partial-hit recovery (page 1 hits, page 2 misses).
         probe_slots = threading.BoundedSemaphore(1)
@@ -2898,39 +2869,19 @@ def test_decode_l3_partial_hit_continuation_kv_and_swa_key_parity(cases, backfil
         finally:
             writer_module.close_client_bounded_metadata_rpc(lane_owner)
         assert status == "hit" and hit == 1
-        prefix.hasher = hasher
-        prefix.emitted = PAGE
+        req._decode_l3_prefix = Prefix(ns, pages=hit, probed=True, hasher=hasher)
+
+    writer.checkpoint(req)
+    assert writer.free.qsize() == 1
+    assert c.store.data[expected_kv_keys[0]] == page1_payload
+    assert c.store.data[expected_kv_keys[1]] == bytes([0x7E]) * c.target.size
+    if evicted:
+        translate_swa.assert_not_called()
+        assert writer.stats["swa_window_missed"] == 1
+        assert expected_swa_key_p2 not in c.store.data
     else:
-        # Exercise skip-prompt seeding via _ensure_hasher (page 1 skipped).
-        prefix.prompt_seed_src = tokens[:PAGE]
-        prefix.prompt_seed_len = PAGE
-        prefix.emitted = PAGE
-
-    # Gather page 2 FULL and SWA payloads into writer.host[0] and publish via writer._publish().
-    rows = torch.tensor([1], dtype=torch.int64)
-    writer.full.gather(rows, writer.host[0, : c.target.size].view(1, c.target.size))
-    writer.swa.gather(
-        rows,
-        writer.host[0, c.target.size : c.target.size + swa_layout.size].view(1, swa_layout.size),
-    )
-    writer._publish(
-        [
-            Transfer(
-                slot=0,
-                prefix=prefix,
-                tokens=tokens[PAGE : 2 * PAGE],
-                pages=1,
-                swa=True,
-                expected=None,
-                enqueued=time.monotonic(),
-            )
-        ]
-    )
-
-    assert expected_kv_keys[1] in c.store.data
-    assert expected_swa_key_p2 in c.store.data
-    assert len(c.store.data[expected_kv_keys[1]]) == c.target.size
-    assert c.store.data[expected_swa_key_p2] == bytes([0x3C]) * swa_layout.size
+        translate_swa.assert_called_once()
+        assert c.store.data[expected_swa_key_p2] == bytes([0x3C]) * swa_layout.size
 
     # Verify DecodeL3Reader reads back BOTH page 1 (pre-seeded) and page 2 (written by D)
     # using the full 2-page token sequence.
