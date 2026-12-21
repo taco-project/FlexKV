@@ -5,8 +5,10 @@ import pytest
 from flexkv.common.config import CacheConfig, GLOBAL_CONFIG_FROM_ENV, ModelConfig
 from flexkv.kvmanager import KVManager
 from flexkv.server.client import KVDPClient
-from flexkv.server.request import UnregisterDPClientRequest
-from flexkv.server.server import KVServer
+from flexkv.server.request import UnregisterDPClientRequest, WaitRequest
+from flexkv.server.server import ClientManager, KVServer
+
+pytestmark = pytest.mark.unit
 
 
 @pytest.fixture
@@ -76,11 +78,21 @@ def test_unregister_request_does_not_use_global_shutdown():
 
 def test_server_unregisters_only_the_requesting_client():
     server = object.__new__(KVServer)
-    server.client_manager = MagicMock()
+    server.client_manager = ClientManager(max_num_dp_client=2)
+    other = MagicMock()
+    server.client_manager.client_dict = {3: MagicMock(), 4: other}
     server.kv_task_engine = MagicMock()
+    server.kv_task_engine._runtime = MagicMock()
+    server._prefetch_clients = {10: 3, 11: 4}
+    other_wait = (WaitRequest(4, [7]), 100, {})
+    server._pending_waits = [(WaitRequest(3, [6]), 100, {}), other_wait]
     server._running = True
 
     server._handle_unregister_dp_client_request(UnregisterDPClientRequest(3))
 
-    server.client_manager.delete_dp_client.assert_called_once_with(3)
+    server.kv_task_engine.unregister_dp_client.assert_called_once_with(3)
+    server.kv_task_engine.release_prefetch.assert_called_once_with(10)
+    assert server._prefetch_clients == {11: 4}
+    assert server._pending_waits == [other_wait]
+    assert server.client_manager.client_dict == {4: other}
     assert server._running

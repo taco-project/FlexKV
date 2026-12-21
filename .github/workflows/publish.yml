@@ -56,35 +56,25 @@ jobs:
           ./build.sh --release
 
       - name: Install wheel and test dependencies
+        id: install
         run: |
           python -m pip install -r requirements.txt
           python -m pip install --force-reinstall --no-deps dist/*.whl
 
-      - name: Run CPU unit tests
-        shell: bash
-        run: |
-          mapfile -t unit_test_files < <(
-            python - <<'PY'
-          import os
-          from pathlib import Path
+      - name: Run CPU unit tests against the wheel
+        run: bash .github/workflows/scripts/run-dp-ci.sh cpu
 
-          tests_dir = Path(os.environ["GITHUB_WORKSPACE"]) / "tests"
-          marker = "pytestmark = pytest.mark.unit"
-          for path in sorted(tests_dir.rglob("test_*.py")):
-              if marker in path.read_text():
-                  print(path)
-          PY
-          )
+      - name: Run shared DP service tests over local IPC
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: bash .github/workflows/scripts/run-dp-ci.sh service
 
-          if [ "${#unit_test_files[@]}" -eq 0 ]; then
-            echo "No unit test files found."
-            exit 1
-          fi
-
-          echo "Running ${#unit_test_files[@]} CPU unit test files against the built wheel."
-          cd "$RUNNER_TEMP"
-          # Keep pytest's configured pythonpath from shadowing the installed wheel.
-          timeout 10m python -m pytest -q --maxfail=1 -o pythonpath= "${unit_test_files[@]}"
+      - name: Upload test reports
+        if: ${{ always() && steps.install.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: dp-lifecycle-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dp-reports/
+          if-no-files-found: error
 
       - name: Get Date and Time
         if: github.event_name == 'push'
@@ -102,3 +92,61 @@ jobs:
           endpoint: ${{ secrets.COS_ENDPOINT }}
           source_dir: dist
           destination_dir: flexkv/${{ env.date }}/${{ env.time }}
+
+  dp-hardware:
+    name: Verify DP hardware report
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-22.04
+    permissions:
+      pull-requests: read
+      checks: read
+    steps:
+      # Only read the result from the project's hardware CI. No PR code runs here.
+      - uses: actions/github-script@v7
+        env:
+          APP_ID: ${{ vars.FLEXKV_DP_HARDWARE_APP_ID }}
+        with:
+          script: |
+            // Fork events can lack the pull_request object.
+            const pull_number = Number(context.payload?.number ?? context.payload?.pull_request?.number ??
+              context.ref?.match(/^refs\/pull\/(\d+)\/merge$/)?.[1] ?? context.issue?.number)
+            if (!Number.isSafeInteger(pull_number) || pull_number <= 0) {
+              return core.setFailed('Cannot determine the PR number for DP hardware verification.')
+            }
+            const pr = {...context.repo, pull_number}
+            const count = context.payload?.pull_request?.changed_files ?? (await github.rest.pulls.get(pr)).data.changed_files
+            const files = await github.paginate(github.rest.pulls.listFiles, {...pr, per_page: 100})
+            if (files.length !== count) {
+              return core.setFailed('Incomplete file list. Run this check on the latest PR revision.')
+            }
+            const changed = new Set(files.flatMap(f => [f.filename, f.previous_filename]))
+            const targets = [
+              'tests/test_dp_inflight.py', 'tests/test_dp_unregister.py',
+              'tests/test_dp_lifecycle_service.py', 'tests/test_dp_lifecycle_hardware.py',
+              '.github/workflows/scripts/dp_lifecycle.py', '.github/workflows/scripts/dp_required.json',
+              '.github/workflows/scripts/run-dp-ci.sh'
+            ]
+            if (!targets.some(file => changed.has(file)) &&
+                !(changed.has('flexkv/kvtask.py') && changed.has('flexkv/server/server.py'))) {
+              return core.info('No DP lifecycle change requiring hardware evidence.')
+            }
+            const app = Number(process.env.APP_ID)
+            const name = 'FlexKV DP hardware'
+            if (!Number.isSafeInteger(app) || app <= 0) {
+              return core.setFailed('Hardware verification pending: configure FLEXKV_DP_HARDWARE_APP_ID.')
+            }
+            const runs = await github.paginate(github.rest.checks.listForRef, {
+              ...context.repo, ref: context.sha, check_name: name, app_id: app, filter: 'all', per_page: 100
+            })
+            // A newer failed or in-progress run supersedes any earlier success.
+            const run = runs.filter(r => r.head_sha === context.sha && r.app?.id === app && r.name === name)
+                            .sort((a, b) => b.id - a.id)[0]
+            if (!run || run.status !== 'completed' || run.conclusion !== 'success') {
+              return core.setFailed(`Missing successful ${name} report for ${context.sha}. Re-run after hardware CI.`)
+            }
+            // An omitted details_url can default to the GitHub App's homepage.
+            const report = URL.canParse(run.details_url) ? new URL(run.details_url) : null
+            if (report?.protocol !== 'https:' || !report.pathname.endsWith(`/${context.sha}/hardware.json`)) {
+              return core.setFailed(`Expected a hardware report URL ending in /${context.sha}/hardware.json.`)
+            }
+            core.info(`Verified ${name} report for ${context.sha}.`)

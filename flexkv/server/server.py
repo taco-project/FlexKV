@@ -342,9 +342,12 @@ class KVServer:
         self._running = True
         self.request_handlers[PrefetchControlRequest] = self._handle_prefetch_control
         while self._running:
+            # A departing client will never send another wait. Poll once per
+            # turn even under load, and block on recv again after the last graph.
+            draining = self.kv_task_engine.poll_detached_tasks()
             try:
                 self._drain_pending_waits()
-                if self._pending_waits and not self.recv_from_client.poll(2):
+                if (draining or self._pending_waits) and not self.recv_from_client.poll(2):
                     continue
                 flexkv_logger.debug("start waiting for req")
                 req = self.recv_from_client.recv_pyobj()
@@ -628,6 +631,7 @@ class KVServer:
                     self._prefetch_clients.pop(handle, None)
         self._pending_waits = [entry for entry in self._pending_waits
                                if entry[0].dp_client_id != req.dp_client_id]
+        self.kv_task_engine.unregister_dp_client(req.dp_client_id)
         self.client_manager.delete_dp_client(req.dp_client_id)
 
     def _handle_reset_request(self, req: ResetRequest) -> None:
