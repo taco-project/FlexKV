@@ -4,12 +4,11 @@ import fcntl
 import json
 import os
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from radixshmem import RadixClient
-from radixshmem.persist import SlotMetaWriter, WriterLock, create_slot_meta
 
 from flexkv.common.pool import PoolId
 from flexkv.common.storage import KVCacheLayout
@@ -107,6 +106,8 @@ class SSDStorage:
         return self._open_meta()
 
     def _open_meta(self):
+        from radixshmem.persist import SlotMetaWriter
+
         meta = SlotMetaWriter(self.meta_path)
         if meta.storage_id != self.storage_id:
             raise ValueError("SSD marker and slot meta identify different storage")
@@ -120,13 +121,18 @@ class SSDWriter:
         self._lock = self.meta = None
         self.client = RadixClient(name)
         try:
-            # Recovery takes the exclusive lock before publishing READY. Never
-            # hold the shared lock while waiting for the server to configure.
+            # Take the shared lock only after recovery releases its exclusive lock.
             info = self.client.info
             if info.mode != "ready" or info.data_plane or not info.index_id or not info.index_name:
                 raise RuntimeError("SSD index is not ready for writes")
+            if not hasattr(info, "persist_enabled"):
+                if storage is None:
+                    return
+                raise RuntimeError("Upgrade radixshmem to use persistent SSD storage")
             if info.persist_enabled and storage is None:
                 raise RuntimeError("Missing persistent SSD storage")
+            from radixshmem.persist import WriterLock
+
             # A peer without persistent storage uses the cluster's peer lock.
             lock_name = info.index_name if storage is not None else info.index_name + ".peer"
             self._lock = WriterLock(lock_name)
@@ -147,8 +153,15 @@ class SSDWriter:
         self.client.close()
 
 
-def prepare(model, config, info, name, marker, layers, scheme):
+def prepare(model, config, name, marker, layers, scheme):
     """Prepare SSD files before Configure and return the slot metadata writer."""
+    try:
+        from radixshmem.persist import create_slot_meta
+    except ModuleNotFoundError as exc:
+        if exc.name != "radixshmem.persist":
+            raise
+        raise RuntimeError("Upgrade radixshmem to use persistent SSD storage") from exc
+
     swa = config.swa
     handles = build_ssd_handles(model, config, layers)
     counts = (config.num_ssd_blocks, swa.num_ssd_slots if PoolId.SWA in handles else 0, 0)
@@ -170,10 +183,12 @@ def prepare(model, config, info, name, marker, layers, scheme):
             except (FileNotFoundError, ValueError):
                 meta = None
         if meta is None:
-            if info.mode != "waiting":
-                raise ValueError("Cannot change SSD storage under a configured index")
-            # Rebuilding files requires a coordinated stop of all previous users.
             SSDAllocator.check_capacity(*handles.values())
+            # Another client may have configured the index while we waited for the lock.
+            with closing(RadixClient(name)) as probe:
+                if probe.info.mode != "waiting":
+                    raise ValueError("Cannot change SSD storage under a configured index")
+            # Rebuilding files requires a coordinated stop of all previous users.
             storage.storage_id = uuid.uuid4().hex
             # Invalidate old slots before resizing any data file.
             create_slot_meta(storage.meta_path, storage.storage_id, *counts)

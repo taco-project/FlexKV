@@ -120,7 +120,7 @@ def prepare_ssd_persistence(model_config, cache_config):
         raise ValueError("Persistent SSD storage needs a directory and an index-only server")
     from flexkv.server.ssd_persistence import prepare
     scheme = GLOBAL_CONFIG_FROM_ENV.hash_scheme or "xxh64-v1"
-    return prepare(model_config, cache_config, info, name, marker,
+    return prepare(model_config, cache_config, name, marker,
                    num_layers_per_pp_stage(model_config, cache_config), scheme)
 
 

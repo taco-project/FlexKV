@@ -27,6 +27,7 @@ from __future__ import annotations
 import contextlib
 import glob
 import json
+import math
 import mmap
 import os
 import queue
@@ -47,6 +48,7 @@ from flexkv.transfer.nixlutil import file_path_for_ssd_block, require_nixl
 
 _REQ, _OK, _ERR = b"RQ", b"OK", b"ER"
 _WRITE_VERSION = 3
+_WRITE_TIMEOUT_S = 30.0
 _IDLE_SLEEP_S = 50e-6
 _DIRECT_IO_ALIGN = 4096
 _NOT_READY_LOG_EVERY_S = 30.0
@@ -617,7 +619,8 @@ class NixlSSDEndpoint:
 
     def _write_chunks(self, sender, req, staging, files_of) -> None:
         src, base = req["src"], int(req["base"])
-        expires = float(req.get("expires", float("inf")))
+        remaining = float(req.get("expires", float("inf"))) - time.time()
+        deadline = time.monotonic() + (remaining if math.isfinite(remaining) else _WRITE_TIMEOUT_S)
         chunks = [(i, min(i + self.chunk_blocks, len(src))) for i in range(0, len(src), self.chunk_blocks)]
         free = deque(range(staging.count))
         nets: deque = deque()    # (chunk, buffer, handle)
@@ -635,7 +638,7 @@ class NixlSSDEndpoint:
         try:
             while done < len(chunks):
                 while free and nxt < len(chunks):
-                    if time.time() > expires:
+                    if time.monotonic() >= deadline:
                         raise TimeoutError("peer write expired")
                     buf = free.popleft()
                     lo, hi = chunks[nxt]
@@ -646,7 +649,7 @@ class NixlSSDEndpoint:
                 progressed = False
                 if nets and finished(nets):
                     c, buf, _ = nets.popleft()
-                    if time.time() > expires:
+                    if time.monotonic() >= deadline:
                         raise TimeoutError("peer write expired")
                     lo, hi = chunks[c]
                     local = [(staging.ptr(buf) + j * sb, bb, 0) for j in range(hi - lo)]
@@ -659,21 +662,34 @@ class NixlSSDEndpoint:
                     done += 1
                     progressed = True
                 if not progressed:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("peer write expired")
                     time.sleep(_IDLE_SLEEP_S)
         finally:
             # Drain pending I/O before replying or reusing staging buffers.
+            drain_deadline = time.monotonic() + _WRITE_TIMEOUT_S
             for pending in (nets, disks):
                 while pending:
                     try:
                         if finished(pending):
                             pending.popleft()
-                        else:
-                            time.sleep(_IDLE_SLEEP_S)
+                            continue
+                        delay = _IDLE_SLEEP_S
                     except _TransferFailed:
                         continue
                     except Exception as exc:
                         flexkv_logger.error(f"[peer-ssd-nixl] cannot confirm transfer completion: {exc!r}")
-                        time.sleep(1)
+                        delay = 1.0
+                    remaining = drain_deadline - time.monotonic()
+                    if remaining <= 0:
+                        try:
+                            flexkv_logger.critical(
+                                "[peer-ssd-nixl] write %s from %s failed to drain in %.1fs "
+                                "(%d network, %d disk pending), exiting worker",
+                                req.get("id"), sender, _WRITE_TIMEOUT_S, len(nets), len(disks))
+                        finally:
+                            os._exit(1)
+                    time.sleep(min(delay, remaining))
 
 
 class NixlRemoteSSDReader:

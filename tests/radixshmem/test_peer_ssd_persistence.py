@@ -1,10 +1,12 @@
 import multiprocessing
 import os
+import threading
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
 from functools import partial
+from itertools import chain, repeat
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
@@ -12,6 +14,7 @@ import torch
 
 from test_ssd_persistence import cfg, check_read, env, planner, put, server, rsm, slot_hashes, workers
 from flexkv.common.pool import PoolId
+from flexkv.transfer.workers import peer_ssd_nixl
 from flexkv.transfer.workers.peer_ssd_nixl import NixlRemoteSSDReader, NixlSSDEndpoint, ssd_block_location
 
 
@@ -78,6 +81,32 @@ def test_reset_rejects_inflight_peer_write(cfg, tmp_path):
             assert slot_hashes(engine, kind)[req["dst"]].tolist() == [0, 0, 2**64 - 1]
             engine.reset()
             assert slot_hashes(engine, kind)[2] == 0
+
+
+def _stuck_peer_write(fault, fatal):
+    peer_ssd_nixl._WRITE_TIMEOUT_S = 0.1
+    peer_ssd_nixl.flexkv_logger.critical = lambda *_: fatal.set()
+    endpoint = Mock(block_bytes=1, slot_bytes=1, chunk_blocks=1)
+    endpoint._done.return_value = False
+    if fault == "disk":
+        endpoint._done.side_effect = chain([True], repeat(OSError("cannot poll disk transfer")))
+    args = (endpoint, "sender", dict(src=[0], base=0), peer_ssd_nixl._Staging(1, 1), [(0, 0)])
+    thread = threading.Thread(target=NixlSSDEndpoint._write_chunks, args=args)
+    thread.start()
+    thread.join()
+
+
+@pytest.mark.parametrize("fault", ["network", "disk"])
+def test_stuck_peer_write_exits_worker(fault):
+    ctx = multiprocessing.get_context("spawn")
+    fatal = ctx.Event()
+    child = ctx.Process(target=_stuck_peer_write, args=(fault, fatal))
+    child.start()
+    child.join(20)
+    if child.is_alive():
+        child.kill()
+        child.join()
+    assert child.exitcode == 1 and fatal.is_set()
 
 
 @contextmanager

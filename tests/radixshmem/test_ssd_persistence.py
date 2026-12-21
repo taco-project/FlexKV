@@ -1,4 +1,5 @@
 import json
+import runpy
 import signal
 import struct
 import subprocess
@@ -8,7 +9,8 @@ import uuid
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
@@ -340,6 +342,20 @@ def test_boot_id_unavailable(tmp_path, monkeypatch, value):
         ssd_persistence._read_boot_id()
 
 
+def test_nonpersistent_peer_writer(monkeypatch):
+    info = SimpleNamespace(mode="ready", data_plane=False, index_name="/ssd", index_id="id")
+    monkeypatch.setattr(rsm, "RadixClient", lambda _: Mock(info=info, status=lambda: info))
+    monkeypatch.setitem(sys.modules, "radixshmem.persist", None)
+    writer_cls = runpy.run_path(ssd_persistence.__file__)["SSDWriter"]
+    with closing(writer_cls("/ssd", None)) as writer:
+        assert writer.meta is writer._lock is None
+    info.persist_enabled = False
+    persist = Mock()
+    monkeypatch.setitem(sys.modules, "radixshmem.persist", persist)
+    with closing(writer_cls("/ssd", None)):
+        persist.WriterLock.assert_called_once_with("/ssd.peer")
+
+
 @pytest.mark.parametrize("change", ["missing_file", "missing_meta", "layout", "missing_boot_id"])
 def test_incompatible_storage_starts_empty(cfg, tmp_path, change):
     with server(cfg), planner(cfg, tmp_path) as engine, workers(engine) as disk:
@@ -354,6 +370,19 @@ def test_incompatible_storage_starts_empty(cfg, tmp_path, change):
         previous = json.loads(marker.read_text())
         del previous["boot_id"]
         marker.write_text(json.dumps(previous))
+    elif change == "layout":
+        lock = ssd_persistence.shared_ssd_files_lock
+
+        def configure_before_lock(marker):
+            index.configure(boot.ssd_index_geometry(engine.cache_config))
+            index.wait_ready(5)
+            return lock(marker)
+
+        with (server(cfg) as index, patch.object(ssd_persistence, "shared_ssd_files_lock", configure_before_lock),
+              pytest.raises(ValueError, match="Cannot change SSD storage"),
+              planner(cfg, tmp_path, head_size=64)):
+            pass
+        storage.check()
     head_size = 64 if change == "layout" else 128
     with server(cfg), planner(cfg, tmp_path, head_size=head_size) as engine, workers(engine) as disk:
         assert engine._slot_meta.storage_id != storage.storage_id
