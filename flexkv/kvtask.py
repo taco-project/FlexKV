@@ -34,6 +34,7 @@ from flexkv.cache.cache_engine import (
     DEFAULT_CACHE_STRATEGY,
     FULL_ONLY_PUT_STRATEGY,
     CPUONLY_CACHE_STRATEGY,
+    TransferPlanHandle,
 )
 from flexkv.transfer_manager import TransferManagerHandle, TransferManagerOnRemote
 from flexkv.common.request import KVResponseStatus, KVResponse
@@ -241,6 +242,7 @@ class KVTaskManager:
         # Active transfers own blocks and callbacks until graph completion.
         # A TTL must never evict that ownership while DMA is still in flight.
         self.tasks: Dict[int, KVTask] = {}
+        self._inherited_dependants: Dict[int, List[int]] = {}
         self._terminal_tasks: Dict[int, float] = OrderedDict()
 
         # hash(token_ids) -> task_id
@@ -348,8 +350,7 @@ class KVTaskManager:
         task = self.tasks.get(prefetch_id)
         if task is None or task.task_type != TaskType.PREFETCH:
             return None
-        if task.task_end_op_finished or task.status in (
-                TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED):
+        if task.task_end_op_finished or task.cancel_requested or task.status != TaskStatus.RUNNING:
             return None
         if not any(op.transfer_type == TransferType.DISK2H
                    for op in task.graph._op_map.values()):
@@ -374,6 +375,14 @@ class KVTaskManager:
             return_mask[:n_tokens] = True
         else:
             return_mask[:n_tokens] = np.asarray(token_mask[:n_tokens], dtype=np.bool_)
+        inherit_callback = None
+        parent_handle = prefetch_task.callback
+        if isinstance(parent_handle, TransferPlanHandle):
+            parent_handle.acquire()
+            inherit_callback = TransferPlanHandle(
+                complete=parent_handle.release,
+                abort=parent_handle.release,
+            )
         self.tasks[task_id] = KVTask(
             task_id=task_id,
             task_type=TaskType.GET,
@@ -385,9 +394,10 @@ class KVTaskManager:
             token_mask=token_mask,
             graph=graph,
             return_mask=return_mask,
-            callback=None,
+            callback=inherit_callback,
             op_callback_dict={})
         self.graph_to_task[graph.graph_id] = task_id
+        self._inherited_dependants.setdefault(prefetch_task.task_id, []).append(task_id)
         self._log_task_created(self.tasks[task_id])
         flexkv_logger.info(
             "[FlexKV-IO] operation=get act=inherit status=ok "
@@ -862,8 +872,19 @@ class KVTaskManager:
         task.shed_heavy_resources()
         if hasattr(self, "_terminal_tasks"):
             self._terminal_tasks[task_id] = time.monotonic()
+        dep_ids = self._inherited_dependants.pop(task_id, ())
         if task.request_returned:
             self._release_task(task_id)
+        for dep_id in dep_ids:
+            dep = self.tasks.get(dep_id)
+            # RUNNING dependants own in-flight DMA. TransferEngine drives their
+            # lifecycle: it fails parked/in-flight graphs after draining, and
+            # the inherited GET's callback releases its parent-handle reference
+            # only after that drain. Only unlaunched dependants are safe to
+            # fail eagerly here.
+            if dep is not None and dep.status in (
+                    TaskStatus.UNREADY, TaskStatus.READY):
+                self._fail_task(dep_id)
 
     def _cancel_task(self, task_id: int) -> None:
         task = self.tasks.get(task_id)
@@ -986,6 +1007,7 @@ class KVTaskManager:
             self.graph_to_task.pop(task.graph.graph_id, None)
         if task.prefetch_key is not None and self.prefetch_tasks.get(task.prefetch_key) == task_id:
             self.prefetch_tasks.pop(task.prefetch_key, None)
+        self._inherited_dependants.pop(task_id, None)
         self.tasks.pop(task_id, None)
         if hasattr(self, "_terminal_tasks"):
             self._terminal_tasks.pop(task_id, None)
@@ -1917,6 +1939,7 @@ class KVTaskEngine(KVTaskManager):
             self._terminal_tasks.clear()
         self.prefetch_tasks.clear()
         self.graph_to_task.clear()
+        self._inherited_dependants.clear()
         self.uncompleted_ops.clear()
         self.uncompleted_op_results.clear()
         self.uncompleted_graphs.clear()

@@ -18,6 +18,7 @@ import queue
 import threading
 import time
 import multiprocessing as mp
+from collections import OrderedDict
 import selectors
 import os
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
@@ -109,6 +110,61 @@ def _te_bounded_cuda_sync(device_ids: List[int], timeout_s: float) -> bool:
     this engine actually registered. Drain the registered devices instead.
     """
     return synchronize_cuda_devices(device_ids, timeout_s, name="flexkv-te")
+
+_FAILED_GATE_HISTORY = 4096
+
+
+def _remember_failed_gate(engine: "TransferEngine", graph_id: int) -> None:
+    """Remember a failed gate graph, keeping only recent history.
+
+    Late-arriving skip-io ops still need to discover their gate failed, but a
+    long-running server must not retain every graph id forever.
+    """
+    failed = getattr(engine, "_failed_gate_graph_ids", None)
+    if not isinstance(failed, OrderedDict):
+        failed = OrderedDict()
+        engine._failed_gate_graph_ids = failed
+    failed[graph_id] = None
+    failed.move_to_end(graph_id)
+    while len(failed) > _FAILED_GATE_HISTORY:
+        failed.popitem(last=False)
+
+
+def _gates_failed(engine: "TransferEngine", op: TransferOp) -> bool:
+    failed_gates = getattr(engine, "_failed_gate_graph_ids", None)
+    if not failed_gates:
+        return False
+    gates = getattr(op, "span_gate", ()) or ()
+    return any(gate[0] in failed_gates for gate in gates)
+
+
+def _fail_graph_and_parked_dependants(
+    engine: "TransferEngine", root_graph_id: int
+) -> None:
+    parked = getattr(engine, "_parked_skip_io", None)
+    pending = [root_graph_id]
+    while pending:
+        gid = pending.pop()
+        _remember_failed_gate(engine, gid)
+        engine._failed_graph_ids.add(gid)
+        engine.scheduler.fail_graph(gid)
+        if not parked:
+            continue
+        for op_id, parked_op in list(parked.items()):
+            if parked_op.graph_id == gid:
+                parked.pop(op_id, None)
+                continue
+            gates = getattr(parked_op, "span_gate", ()) or ()
+            if any(gate[0] == gid for gate in gates):
+                parked.pop(op_id, None)
+                dep_gid = parked_op.graph_id
+                if dep_gid not in engine._failed_gate_graph_ids:
+                    flexkv_logger.error(
+                        f"[TransferEngine] skip-io op {op_id} of graph "
+                        f"{dep_gid} gated on failed graph {gid}; failing "
+                        f"dependant graph")
+                    pending.append(dep_gid)
+
 
 class TransferEngine:
     # Parent IDs are nonnegative and arrive from another process via pickle;
@@ -250,6 +306,7 @@ class TransferEngine:
         self._respawns_left = 8
         # GET inherit: skip-io DISK2H waits for prefetch DISK2H (graph_id, op_id).
         self._completed_op_keys: Set[Tuple[int, int]] = set()
+        self._failed_gate_graph_ids: "OrderedDict[int, None]" = OrderedDict()
         self._parked_skip_io: Dict[int, TransferOp] = {}
 
     # ---- multi-group worker kwargs -------------------------------------------
@@ -1223,6 +1280,13 @@ class TransferEngine:
             self.completed_queue.put(CompletedOp(graph_id=op.graph_id, op_id=op.op_id))
             return None
         if getattr(op, "io_skipped", False):
+            if _gates_failed(self, op):
+                flexkv_logger.error(
+                    f"[TransferEngine] skip-io op {op.op_id} of graph "
+                    f"{op.graph_id} gated on already-failed graph; failing "
+                    f"dependant graph")
+                _fail_graph_and_parked_dependants(self, op.graph_id)
+                return None
             if self._gates_satisfied(op):
                 self.completed_queue.put(
                     CompletedOp(graph_id=op.graph_id, op_id=op.op_id))
@@ -1350,8 +1414,7 @@ class TransferEngine:
             flexkv_logger.error(
                 f"[TransferEngine] transfer op {op_id} of graph {graph_id} "
                 f"failed; failing the graph and draining its in-flight ops")
-            self._failed_graph_ids.add(graph_id)
-            self.scheduler.fail_graph(graph_id)
+            _fail_graph_and_parked_dependants(self, graph_id)
 
     def _discard_failed_op(self, op: TransferOp) -> None:
         """Release a fully-drained op that must not complete (it failed, or a

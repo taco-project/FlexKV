@@ -18,7 +18,7 @@ import threading
 import time
 from functools import partial, wraps
 from queue import Queue
-from typing import List, Tuple, Optional, Dict, Callable
+from typing import Any, List, Tuple, Optional, Dict, Callable
 from dataclasses import dataclass, field, replace
 
 import numpy as np
@@ -332,31 +332,82 @@ class TransferPlanHandle:
     unlock pinned nodes, discard staging, release SWA state. At most
     one of the two may run, and only once; the handle enforces that so a
     cancel racing a completion cannot double-unlock.
+
+    An optional ``precommit`` runs at owner completion while reference counts
+    still hold the plan open. Prefetch publication uses it to mount completed
+    CPU blocks immediately without releasing any pin required by an inherited
+    GET's still-running DMA.
     """
 
-    __slots__ = ("_complete", "_abort", "_consumed")
+    __slots__ = (
+        "_complete", "_abort", "_precommit", "_consumed", "_refs",
+        "_owner_done", "_outcome",
+    )
 
-    def __init__(self, complete: Callable[[], None], abort: Callable[[], None]):
+    def __init__(self, complete: Callable[[], None], abort: Callable[[], None],
+                 precommit: Optional[Callable[[], None]] = None):
         self._complete = complete
         self._abort = abort
+        self._precommit = precommit
         self._consumed = False
+        self._refs = 1
+        self._owner_done = False
+        self._outcome: Optional[str] = None
+
+    def acquire(self) -> None:
+        if self._consumed:
+            return
+        self._refs += 1
+
+    def release(self) -> None:
+        if self._consumed:
+            return
+        self._refs -= 1
+        if self._refs <= 0:
+            self._finalize()
+
+    def _finalize(self) -> None:
+        if self._consumed:
+            return
+        self._consumed = True
+        if self._outcome == "abort":
+            self._abort()
+        else:
+            self._complete()
 
     def __call__(self) -> None:
-        if self._consumed:
+        if self._consumed or self._owner_done:
             return
-        self._consumed = True
-        self._complete()
+        self._owner_done = True
+        if self._outcome is None:
+            self._outcome = "complete"
+        # Publication can run as soon as the graph itself completes, while the
+        # final release of pins/buffers waits for every inherited GET. This is
+        # required so the prefetch's return_mask sees the deferred-commit
+        # clamped result even while an inheritor still holds a reference.
+        if self._precommit is not None:
+            self._precommit()
+        self.release()
 
     def abort(self) -> None:
-        if self._consumed:
+        if self._consumed or self._owner_done:
             return
-        self._consumed = True
-        self._abort()
+        self._owner_done = True
+        self._outcome = "abort"
+        self.release()
+
+    @property
+    def consumed(self) -> bool:
+        return self._consumed
 
     @property
     def keywords(self) -> Dict:
-        """Expose completion-partial metadata for existing callback users."""
-        return getattr(self._complete, "keywords", {})
+        """Expose completion/precommit metadata for existing callback users."""
+        keywords = dict(getattr(self._complete, "keywords", {}) or {})
+        precommit = getattr(self._precommit, "keywords", None) or {}
+        for key, value in precommit.items():
+            keywords.setdefault(key, value)
+        return keywords
 
 
 class CacheEngineAccel:
@@ -1270,16 +1321,40 @@ class GlobalCacheEngine:
         for device_type in plan.node_to_unlock:
             self.cache_engines[device_type].lock_node(plan.node_to_unlock[device_type])
 
+        precommit = None
+        if temp_cache_strategy.ignore_gpu and temp_cache_strategy.ignore_gds:
+            # Prefetch: publish at graph completion, but keep every pin and
+            # staged block alive until all inherited GETs release the handle.
+            state = {
+                "deferred_release": DeferredRelease(),
+                "locked_nodes": [],
+            }
+            precommit = partial(
+                self._prefetch_commit_plan,
+                deferred_inserts=plan.deferred_inserts,
+                state=state,
+            )
+            complete = partial(
+                self._release_prefetch_plan,
+                state=state,
+                node_to_unlock=plan.node_to_unlock,
+                buffer_to_free=plan.buffer_to_free,
+            )
+        else:
+            complete = partial(
+                self._transfer_callback,
+                node_to_unlock=plan.node_to_unlock,
+                buffer_to_free=plan.buffer_to_free,
+                deferred_inserts=plan.deferred_inserts,
+            )
         callback = TransferPlanHandle(
-            complete=partial(self._transfer_callback,
-                             node_to_unlock=plan.node_to_unlock,
-                             buffer_to_free=plan.buffer_to_free,
-                             deferred_inserts=plan.deferred_inserts),
+            complete=complete,
             abort=partial(self._abort_transfer_plan,
                           node_to_unlock=plan.node_to_unlock,
                           buffer_to_free=plan.buffer_to_free,
                           deferred_inserts=plan.deferred_inserts,
                           swa_reservation=plan.swa_reservation),
+            precommit=precommit,
         )
 
         op_callback_dict = plan.op_callback_dict
@@ -3212,6 +3287,65 @@ class GlobalCacheEngine:
             self.cache_engines[tier.pending.device_type].unlock(
                 tier.pinned_node)
             tier.pinned_node = None
+
+    @_synchronized_cache_tree
+    def _prefetch_commit_plan(self,
+                              deferred_inserts: Optional[List[DeferredCacheInsert]],
+                              state: Dict[str, Any]) -> None:
+        """Publish a completed prefetch while inherited GETs still pin it.
+
+        The prefetch graph is done, so its staging may be mounted into the
+        radix tree now; ``state`` keeps the newly inserted nodes locked until
+        the last inherited GET releases the parent plan handle.  Blocks/events
+        that the commit would normally recycle are parked in the handle's
+        deferred release, so a still-running H2D never reads memory that has
+        already been returned to the allocator.
+        """
+        locked_nodes: List[Tuple[Any, Any]] = []
+        deferred_release = state["deferred_release"]
+        for pending in deferred_inserts or []:
+            try:
+                node = self._commit_deferred_insert(
+                    pending, release=deferred_release)
+            except Exception:
+                publish_result = getattr(pending, "publish_result", None)
+                if (publish_result is not None
+                        and publish_result.published_remote_blocks is None):
+                    publish_result.record_failure("callback_error")
+                flexkv_logger.error(
+                    "Deferred cache publication failed: "
+                    f"device={pending.device_type.name}",
+                    exc_info=True,
+                )
+                continue
+            if node is not None:
+                engine = self.cache_engines[pending.device_type]
+                engine.lock_node(node)
+                locked_nodes.append((engine, node))
+        state["locked_nodes"] = locked_nodes
+
+    @_synchronized_cache_tree
+    def _release_prefetch_plan(self,
+                               state: Dict[str, Any],
+                               node_to_unlock: Dict[DeviceType, RadixNode],
+                               buffer_to_free: Optional[Dict[DeviceType, np.ndarray]] = None) -> None:
+        """Release pins/buffers after the last inherited GET is done."""
+        try:
+            deferred_release = state.get("deferred_release")
+            if deferred_release is not None:
+                deferred_release.flush(self._publish_pending_swa_slot)
+        finally:
+            for engine, node in state.get("locked_nodes", ()):
+                engine.unlock(node)
+            for device_type, node in node_to_unlock.items():
+                self.cache_engines[device_type].unlock(node)
+            if buffer_to_free is not None:
+                if DeviceType.CPU in buffer_to_free:
+                    self.cpu_cache_engine.recycle(buffer_to_free[DeviceType.CPU])
+                if DeviceType.SSD in buffer_to_free:
+                    self.ssd_cache_engine.recycle(buffer_to_free[DeviceType.SSD])
+                if DeviceType.REMOTE in buffer_to_free:
+                    self.remote_cache_engine.recycle(buffer_to_free[DeviceType.REMOTE])
 
     @_synchronized_cache_tree
     def _transfer_callback(self,

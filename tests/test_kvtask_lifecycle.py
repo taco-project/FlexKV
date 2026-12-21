@@ -94,6 +94,7 @@ def _make_task_engine(task):
     engine = KVTaskEngine.__new__(KVTaskEngine)
     engine.tasks = {task.task_id: task}
     engine.graph_to_task = {task.graph.graph_id: task.task_id}
+    engine._inherited_dependants = {}
     # Completion is driven explicitly by each test.
     engine._update_tasks = lambda timeout=0: None
     return engine
