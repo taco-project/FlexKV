@@ -281,7 +281,10 @@ def test_full_cpu_hit_skips_lower_tier_matches(tiered_engine, with_remote, monke
     assert not ops
 
 
-@pytest.mark.parametrize("blocked", [DeviceType.SSD, DeviceType.REMOTE])
+@pytest.mark.parametrize("blocked", [
+    pytest.param(DeviceType.SSD, id="ssd"),
+    pytest.param(DeviceType.REMOTE, id="remote"),
+])
 def test_put_skips_only_the_infeasible_optional_tier(tiered_engine, blocked):
     tier = tiered_engine.cache_engines[blocked]
     cached = _seq(_tokens(2, seed=1))
