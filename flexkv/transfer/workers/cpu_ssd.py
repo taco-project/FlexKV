@@ -88,6 +88,13 @@ class CPUSSDDiskTransferWorker(TransferWorkerBase):
         self._pin_op_buffer()
         cpu_blocks = materialize_worker_tensor(cpu_blocks)
         self.ssd_files = ssd_files
+        storage = getattr(cache_config, "_ssd_storage", None)
+        self._ssd_storage = storage
+        self._ssd_writer = None
+        if storage is not None:
+            if compressor and not isinstance(compressor, NullCompressionStrategy):
+                raise ValueError("SSD persistence requires durable compression metadata")
+            self._bind_ssd_writer(storage.name)
         self.num_blocks_per_file = num_blocks_per_file
         self.num_files = sum(len(file_list) for file_list in ssd_files.values())
 
@@ -378,6 +385,20 @@ class CPUSSDDiskTransferWorker(TransferWorkerBase):
             self._issue_ssd_transfer(
                 cpu_ids, ssd_ids, is_read, layer_id, layer_end, num_threads
             )
+
+    def _bind_ssd_writer(self, name):
+        if self._ssd_writer is None:
+            from flexkv.server.ssd_persistence import SSDWriter
+            self._ssd_writer = SSDWriter(name, self._ssd_storage)
+        return self._ssd_writer
+
+    def shutdown(self) -> None:
+        # The peer worker joins its serving threads before reaching this point.
+        super().shutdown()
+        if getattr(self, "_ssd_writer", None) is not None:
+            self.ioctx = None
+            self._ssd_writer.close()
+            self._ssd_writer = None
 
     def launch_transfer(self, transfer_op: WorkerTransferOp) -> bool:
         if self._backend is not None:

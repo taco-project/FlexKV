@@ -100,6 +100,36 @@ export FLEXKV_CPU_LAYOUT=BLOCKFIRST
 server 起来后打印 `Waiting for a client's geometry`；FlexKV 的第一个进程 attach 时交出几何，server 建区域后 ready。
 server 可晚于引擎启动，FlexKV 在 `READY_TIMEOUT_S`（600 s）内重试连接。
 
+### SSD 索引持久化
+
+保留每个节点的 CPU 服务，另启一个 SSD 索引服务。`--persist-dir` 保存索引快照，KV 数据仍存放在 `ssd_cache_dir`。
+
+```bash
+# 推理引擎环境
+export FLEXKV_RADIXSHMEM_SSD_SERVER_NAME=/flexkv_ssd
+
+# 独立进程，省略 --data-bytes
+radix-server --name /flexkv_ssd --persist-dir /mnt/ssd/index
+```
+
+在 FlexKV 配置中固定 `ssd_cache_dir`，关闭 SSD 压缩，并确保 `ssd_cache_gb > cpu_cache_gb > 0`。
+同一节点的服务和客户端须共享 `/dev/shm` 和 SSD 路径。
+
+**进程重启后**，FlexKV 自动恢复本地快照中与 SSD 槽位元数据匹配的条目。保持模型权重、布局和块哈希不变。
+**主机重启**或旧缓存缺少 `boot_id` 时，FlexKV 从空索引启动。
+
+变更服务或重置缓存前，先暂停请求，等本地和跨机 I/O 以及对端排队的写入、索引插入和槽位回收全部完成。
+
+- **首次启用、重启服务或调整布局前**，停止本节点所有 FlexKV 客户端。之后先启动服务，再启动客户端。请勿单独替换数据或元数据文件。
+- **更换权重前**，在每个节点执行 `reset_cache()`。若失败，保持请求暂停，重试至所有节点成功。即使权重形状相同，也要换用新的 `ssd_cache_dir`。
+
+#### 两节点 SSD 索引集群
+
+按[部署指南第 4 节](cpu_ssd_pool_pd_zh.md#4-部署)配置集群，仅给各节点的 SSD 服务加 `--persist-dir`。两端使用相同的权重、布局和哈希方案，各自恢复本地索引。
+
+- 默认共享文件后端只支持跨机读。确保两端能访问对方的 SSD 文件，保留 `FLEXKV_SSD_WRITE_MODE=local`。
+- `global_dedup` 需要支持 `write_bound` 的后端。使用 NIXL 时，两端写入协议版本须一致。等两端索引和所有 NIXL 端点就绪后再接收请求。
+
 ### 4.3 多机（一个集群）
 
 4 个节点，经 etcd 协调；除 `--rpc-address` 外每个节点命令相同。`--index-dev` 与 `--transfer-dev` 分别选控制面与数据面的网卡：
@@ -153,7 +183,7 @@ FLEXKV_INSTANCE_NUM=2 FLEXKV_INSTANCE_ID=0    FLEXKV_INSTANCE_NUM=2 FLEXKV_INSTA
 ## 6. 报错含义
 
 - `FLEXKV_RADIXSHMEM_SERVER_NAME` 须以 `/` 开头且无空白。
-- KVManager 构造时：打开了 `enable_ssd`、`enable_remote`、`enable_p2p_cpu` 或 `enable_p2p_ssd`；一个副本跨节点。
+- KVManager 构造时：打开了 `enable_remote`、`enable_p2p_cpu` 或 `enable_p2p_ssd`；一个副本跨节点。
 - 计算几何时（attach 前）：`FLEXKV_CPU_LAYOUT != BLOCKFIRST`；SWA 开启但 `window_blocks < 1`。
 - attach：
   - 600 s 内连不上 server 报 `no radix-server named ... reachable ...`（附启动命令）；

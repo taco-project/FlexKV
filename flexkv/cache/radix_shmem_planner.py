@@ -262,12 +262,7 @@ def _chain_writer_done(prev: Optional[Callable], hold: _CpuSourceHold, op_id: in
 
 
 class _PeerSsdWrite:
-    """The SSD part of a PUT placed on peer `rank`'s SSD (global dedup).
-
-    Its slots were allocated in the peer's pools at plan time; the H2PEERSSD
-    ops (FULL, and the SWA window) report per-block outcomes. Once all of
-    them landed, one remote insert publishes the path on the peer; a failed
-    write or an abort gives the slots back to the peer instead. Settles once."""
+    """Publish successful peer SSD writes and recycle slots on failure or abort."""
 
     def __init__(self, owner: "RadixShmemCacheEngine", engine: CacheEngineRadixShmem,
                  rank: int, sequence_meta: SequenceMeta, path_end: int,
@@ -288,20 +283,20 @@ class _PeerSsdWrite:
         self._pending = set(writers)
 
     def on_write(self, op_id: int, completed_op: Optional[CompletedOp] = None) -> None:
-        results = getattr(completed_op, "block_results", None)
-        if results is not None and not all(results):
-            self._failed = True
+        if self._settled or op_id not in self._pending:
+            return
         self._pending.discard(op_id)
+        results = getattr(completed_op, "block_results", None)
+        if results is None or not all(results):
+            self._failed = True
         if not self._pending:
             self.settle()
 
     def settle(self) -> None:
         if self._settled:
             return
-        if self._pending:  # graph end before a writer reported: outcome unknown
-            self._failed = True
         self._settled = True
-        if self._failed:
+        if self._pending or self._failed:
             self._owner._ssd_dedup_count("remote_write_failed")
             self._owner._ssd_dedup_peer_down(self._rank)
             flexkv_logger.warning(
@@ -371,8 +366,9 @@ class _AttachedSegments:
         self._inodes: Dict[str, int] = {}
         for client in clients:
             info = getattr(client, "info", None)
+            directory = getattr(info, "hugepage_path", "") or shm_dir
             for name in (getattr(info, "index_name", ""), getattr(info, "data_name", "")):
-                path = os.path.join(shm_dir, str(name).lstrip("/")) if name else ""
+                path = os.path.join(directory, str(name).lstrip("/")) if name else ""
                 if path and os.path.exists(path):
                     self._inodes[path] = os.stat(path).st_ino
         self._next = 0.0
@@ -427,10 +423,30 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
         self._ssd_dedup_stats: Dict[str, int] = {}
         self._ssd_dedup_logged = time.monotonic()
         self._ssd_dedup_rng = np.random.default_rng()
+        self._slot_meta = None
         super().__init__(cache_config, model_config, redis_meta, event_collector)
+        ssd = getattr(self, "ssd_cache_engine", None)
         self._segments = _AttachedSegments(
-            [getattr(e, "client", None) for e in (self.cpu_cache_engine, getattr(self, "ssd_cache_engine", None))
-             if e is not None])
+            [getattr(e, "client", None) for e in (self.cpu_cache_engine, ssd)])
+
+    @_synchronized_cache_tree
+    def reset(self) -> None:
+        if self._slot_meta is None:
+            return super().reset()
+        client = self.ssd_cache_engine.client
+        with self.cache_config._ssd_storage.reset_lock(exclusive=True):
+            if client.index_changed():
+                raise RuntimeError("SSD index changed before reset, restart FlexKV")
+            # Old checkpoints can still reference these slots.
+            self._slot_meta.invalidate_all()
+            super().reset()
+            if client.index_changed():
+                raise RuntimeError("SSD index changed during reset, restart FlexKV")
+
+    def close_ssd(self):
+        if self._slot_meta is not None:
+            self.ssd_cache_engine.close()
+            self._slot_meta = None
 
     def _build_cpu_cache_engine(self,
                                 cache_config: CacheConfig,
@@ -456,11 +472,9 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
     def _build_ssd_cache_engine(self,
                                 cache_config: CacheConfig,
                                 event_collector: Optional[KVEventCollector]):
-        """Attach to this node's index-only SSD radix-server.
-
-        Its slot ids are blocks of the SSD files every FlexKV of the node shares.
-        The TE checks, before it serves, that the index still describes them
-        and clears it when not (``shm_radix_bootstrap.claim_ssd_files``)."""
+        """Validate persistent SSD files before Configure can restore the index."""
+        from flexkv.server.shm_radix_bootstrap import prepare_ssd_persistence
+        self._slot_meta = prepare_ssd_persistence(self.model_config, cache_config)
         client = attach_ssd_index_client(cache_config, label="RadixShmemCacheEngine-SSD")
         engine = CacheEngineRadixShmem(
             client.name,
@@ -471,6 +485,12 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
             client=client,
             device_type=DeviceType.SSD,
         )
+        if self._slot_meta is not None:
+            try:
+                cache_config._ssd_storage.check_attachment(client)
+            except BaseException:
+                engine.close()
+                raise
         flexkv_logger.info(
             f"radixshmem SSD tier: index {engine.shm_name}, {engine.num_total_blocks} blocks, "
             f"SWA={'on' if engine.swa_enabled else 'off'}, peers="
@@ -1156,6 +1176,8 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
                             f"radixshmem PUT {request_id}: no {len(swa_new)}-slot SSD SWA "
                             f"window available; the SSD stores Full KV only")
 
+            if ssd_peer >= 0:
+                peer_hashes = ssd_engine._hashes(sequence_meta, block_mask_end)
             transfer_graph = TransferOpGraph()
             finished_ops_ids: List[int] = []
 
@@ -1195,6 +1217,7 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
                         dp_client_id=dp_client_id,
                         pool_id=PoolId.SWA,
                         src_block_node_ids=np.full(len(src_pages), ssd_peer, dtype=np.int64),
+                        ssd_block_hashes=peer_hashes[-len(ssd_swa_new):].copy(),
                     )
                     transfer_graph.add_transfer_op(op)
                     transfer_graph.add_dependency(op.op_id, swa_d2h_id)
@@ -1215,6 +1238,7 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
                         dst_block_ids=ssd_new,
                         dp_client_id=dp_client_id,
                         src_block_node_ids=np.full(len(src), ssd_peer, dtype=np.int64),
+                        ssd_block_hashes=peer_hashes[-len(ssd_new):].copy(),
                     )
                     transfer_graph.add_transfer_op(op)
                     h2disk_ops = [op]
@@ -1233,10 +1257,7 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
             on_abort: List[Action] = []
             op_callbacks: Dict[int, Action] = {}
             ssd_writers = [op.op_id for op in h2disk_ops] + [swa_h2disk_id]
-            # The SSD writes read the new CPU slots after the CPU tier has
-            # published them: keep them readable until the writes are done
-            # (a concurrent PUT may have published the same blocks first, and
-            # an unpinned slot could be evicted and reused).
+            # Prevent CPU slot reuse until all SSD writes finish.
             cpu_hold = _CpuSourceHold(cpu_engine, sequence_meta, block_mask_end,
                                       swa=swa_new is not None) \
                 if ssd_new is not None else None
@@ -1245,31 +1266,60 @@ class RadixShmemCacheEngine(GlobalCacheEngine):
                           parts: List[Tuple[Optional[np.ndarray], Any, str]],
                           writers: List[Optional[int]],
                           hold: Optional[_CpuSourceHold] = None) -> None:
-                """Publish one tier's staged slots (FULL before SWA: the SWA
-                insert needs the FULL path) once every op writing that tier has
-                completed -- they complete in any order -- or at graph end.
-                `hold` keeps the published slots readable for the SSD writes."""
+                """Publish a tier after its writers succeed, FULL before SWA."""
+                active = [(slots, component, label) for slots, component, label in parts
+                          if slots is not None]
                 staged = [StagedRadixInsert(engine=engine, sequence_meta=sequence_meta,
                                             slots=slots, path_end=block_mask_end,
                                             label=label, component=component,
                                             unused_out=(None if hold is None else
                                                         hold.unused[component]))
-                          for slots, component, label in parts if slots is not None]
+                          for slots, component, label in active]
+                pending = {w for w in writers if w is not None}
+                settled = False
+                meta = self._slot_meta if engine is ssd_engine else None
+                if meta is not None:
+                    # Old checkpoints must miss partially overwritten slots.
+                    for slots, component, _ in active:
+                        meta.invalidate_batch(component, slots)
+
+                def _abort() -> None:
+                    nonlocal settled
+                    settled = True
+                    for ins in staged:
+                        ins.abort()
 
                 def _publish() -> None:
+                    nonlocal settled
+                    if settled:
+                        return
+                    settled = True
+                    if meta is not None:
+                        # A graph may finish without every write callback.
+                        if pending or self._segments.replaced():
+                            _abort()
+                            return
+                        try:
+                            hashes = engine._hashes(sequence_meta, block_mask_end)
+                            for slots, component, _ in active:
+                                meta.publish_batch(component, slots, hashes[-len(slots):])
+                        except Exception:
+                            _abort()
+                            raise
                     for ins in staged:
                         ins.publish()
                     if hold is not None:
                         hold.pin()
-                pending = {w for w in writers if w is not None}
-                for op_id in list(pending):
-                    def _on_write(op_id: int = op_id) -> None:
-                        pending.discard(op_id)
-                        if not pending:
-                            _publish()
-                    op_callbacks[op_id] = _on_write
+
+                def _on_write(op_id: int) -> None:
+                    pending.discard(op_id)
+                    if not pending:
+                        _publish()
+
+                for op_id in pending:
+                    op_callbacks[op_id] = partial(_on_write, op_id)
                 on_complete.append(_publish)
-                on_abort.extend(ins.abort for ins in staged)
+                on_abort.append(_abort)
 
             # CPU readable at its D2H(s); the SSD at its H2DISK(s).
             _arm_tier(cpu_engine,

@@ -670,7 +670,7 @@ def test_global_dedup_carries_the_swa_window_to_the_peer(pages):
                                               block_results=(True,) * 4))
             assert calls["insert"] == []                # waits for the window too
             op_cbs[swa_op.op_id](CompletedOp(graph_id=graph.graph_id, op_id=swa_op.op_id,
-                                             block_results=(True,) * SWA_W))
+                                             block_results=(True,) * (SWA_W * pages)))
             cb()
         assert calls["insert"] == [(3, 10, [500, 501, 502, 503], list(range(700, 700 + SWA_W)))]
 
