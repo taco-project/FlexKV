@@ -4,7 +4,7 @@
 
 This document describes the GitHub Actions workflow in
 [`publish.yml`](../../.github/workflows/publish.yml), including where it runs,
-what it validates, and how to supply the separate GPU and SSD reports.
+what it validates, and how maintainers verify GPU and SSD behavior before merge.
 
 ## When the workflow runs
 
@@ -13,9 +13,10 @@ The `flexkv ci` workflow runs for:
 - pull requests targeting `main` or `dev`;
 - pushes to `main` or `dev`.
 
-The build reads repository contents. A separate job reads PR file lists and
-check results. Pull requests upload test reports only. Protected-branch pushes
-upload the generated wheel to COS after the CPU and service tests pass.
+The workflow has read-only access to repository contents. **Build Wheel**
+automatically runs the CPU unit tests and local IPC service tests. Both suites
+must pass. Pull requests upload test reports only. Pushes to `main` or `dev`
+also upload the wheel to COS after the tests pass.
 
 ## Runner and version matrix
 
@@ -125,30 +126,27 @@ can still skip. The service suite runs the real server loop with controlled
 transfer completions. The `dp-lifecycle-*` artifact contains the tested SHA,
 module paths, required outcomes, service event order and JUnit XML.
 
-For PRs touching the four DP lifecycle test modules, their CI scripts or both
-`kvtask.py` and `server/server.py`, require **Verify DP hardware report** in
-addition to **Build Wheel**. The hardware provider may still be pending when
-a PR opens. The repository owner must configure the required checks before merge.
+### Manual hardware verification before merge
 
-1. On a project-approved Linux host with two GPUs, check out the **same PR merge
-   SHA** as Build Wheel (`GITHUB_SHA`), build and install its release wheel.
-   Set `FLEXKV_DP_SSD_ROOT` to a writable directory on a dedicated physical SSD
-   and `FLEXKV_DP_SSD_DEVICE` to the mounted partition's device path. The
-   runner verifies the mount and rotation flag using metadata only. The provider
-   must confirm the physical backing. A temporary directory alone is insufficient.
-2. Set `RUNNER_TEMP` to a fresh job directory and run
-   `bash .github/workflows/scripts/run-dp-ci.sh hardware`. Archive
-   `$RUNNER_TEMP/dp-reports/`, including the one- and two-DP overlap, SSD hits,
-   byte counts and exact readback evidence.
-3. Configure the repository variable `FLEXKV_DP_HARDWARE_APP_ID` with the
-   external CI GitHub App ID. The app publishes a `FlexKV DP hardware` check
-   run on the same SHA. Report success only after the command passes and the
-   app has archived `hardware.json`. Set `details_url` to the report's HTTPS
-   URL with a path ending in `/<full PR merge SHA>/hardware.json`. The gate
-   verifies the latest matching check and URL without downloading the report.
-   Re-run **Verify DP hardware report** when evidence arrives. Missing
-   configuration, a failed check or an invalid report link blocks acceptance.
-   The PR workflow never schedules a job on a self-hosted runner.
+Before merging a DP lifecycle change, a maintainer must confirm that both
+hardware tests pass. GitHub Actions does not run these tests.
+
+On a Linux host with two CUDA GPUs and a physical SSD, check out the commit
+under review and build and install its release wheel. From the repository
+root, replace the example paths with a writable directory on the SSD and the
+device path of its mounted partition.
+
+```bash
+export FLEXKV_DP_SSD_ROOT=/mnt/ssd/flexkv-tests
+export FLEXKV_DP_SSD_DEVICE=/dev/nvme0n1p1
+export RUNNER_TEMP=$(mktemp -d)
+bash .github/workflows/scripts/run-dp-ci.sh hardware
+```
+
+Check `$RUNNER_TEMP/dp-reports/hardware.json` locally. Verify that `sha` matches
+the commit under review, `passed` is `true`, and both `one-dp` and `two-dp`
+passed. The tests verify overlapping transfers, SSD hits, byte counts and
+byte-for-byte readback. Confirm the result on the PR.
 
 ## Artifact upload
 

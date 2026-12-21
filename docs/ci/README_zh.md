@@ -3,7 +3,8 @@
 [English](README_en.md)
 
 本文介绍 GitHub Actions 工作流
-[`publish.yml`](../../.github/workflows/publish.yml) 的执行环境、检查范围以及独立 GPU 和 SSD 实测报告的接入方式。
+[`publish.yml`](../../.github/workflows/publish.yml) 的执行环境和检查范围，
+以及合并前的 GPU 和 SSD 实测步骤。
 
 ## 触发条件
 
@@ -12,8 +13,9 @@
 - 目标分支为 `main` 或 `dev` 的 Pull Request；
 - 向 `main` 或 `dev` 分支推送代码。
 
-构建作业只读取仓库内容，另一个作业读取 PR 变更文件和检查结果。PR 只上传测试报告。
-受保护分支的 push 通过 CPU 和服务测试后，会将生成的 wheel 上传到 COS。
+工作流对仓库内容只有读取权限。**Build Wheel** 自动运行 CPU 单元测试和本地 IPC 服务测试，
+两组测试都必须通过。PR 只上传测试报告。向 `main` 或 `dev` 推送代码时，测试通过后还会将
+wheel 上传到 COS。
 
 ## Runner 和版本矩阵
 
@@ -115,23 +117,25 @@ bash .github/workflows/scripts/run-dp-ci.sh service
 可选用例的正常跳过。服务测试运行真实服务循环，控制传输完成的时机。
 `dp-lifecycle-*` 产物包含被测 SHA、导入路径、逐项结果、服务端时序和 JUnit XML。
 
-修改四个 DP 生命周期测试模块、配套 CI 脚本，或同时修改 `kvtask.py` 和
-`server/server.py` 的 PR 除了 **Build Wheel** 还须通过 **Verify DP hardware report**。
-硬件环境待定时可以开 PR。仓库维护者须在合并前将两项检查设为必需。
+### 合并前的硬件实测与人工验收
 
-1. 在项目认可的双 GPU Linux 机器上检出与 Build Wheel 一致的 **PR 合并 SHA**
-   （`GITHUB_SHA`），构建并安装该版本的发行包。将 `FLEXKV_DP_SSD_ROOT` 指向物理 SSD
-   上的可写目录，将 `FLEXKV_DP_SSD_DEVICE` 设为其挂载分区的设备路径。入口仅读取元数据
-   核对挂载和旋转标记，执行方须确认实际介质。临时目录本身不能证明使用了物理 SSD。
-2. 将 `RUNNER_TEMP` 设为全新的作业临时目录，运行
-   `bash .github/workflows/scripts/run-dp-ci.sh hardware`。保留 `$RUNNER_TEMP/dp-reports/`，
-   包括单 DP 和双 DP 的图重叠、SSD 命中、传输字节数和逐字节读回证据。
-3. 把独立 CI 的 GitHub App ID 配置为仓库变量 `FLEXKV_DP_HARDWARE_APP_ID`。
-   该应用在相同 SHA 上发布名为 `FlexKV DP hardware` 的检查。只有上一步成功并归档
-   `hardware.json` 后才能报告通过。将 `details_url` 设为该报告的 HTTPS 链接，路径须以
-   `/<完整 PR 合并 SHA>/hardware.json` 结尾。工作流核对最新一次匹配检查及链接，不下载
-   报告。收到结果后重新运行 **Verify DP hardware report**。缺少配置、检查未通过或链接
-   无效都会阻断验收。PR 工作流不直接在自托管机器上执行代码。
+合并 DP 生命周期相关改动前，维护者必须确认两项硬件测试均已实测通过。GitHub Actions
+不会运行这两项测试。
+
+在配有两块 CUDA GPU 和物理 SSD 的 Linux 主机上，检出待合并的提交，构建并安装该版本的
+release wheel。在仓库根目录执行以下命令，将示例路径换成 SSD 上的可写目录及其挂载分区的
+设备路径。
+
+```bash
+export FLEXKV_DP_SSD_ROOT=/mnt/ssd/flexkv-tests
+export FLEXKV_DP_SSD_DEVICE=/dev/nvme0n1p1
+export RUNNER_TEMP=$(mktemp -d)
+bash .github/workflows/scripts/run-dp-ci.sh hardware
+```
+
+查看本地的 `$RUNNER_TEMP/dp-reports/hardware.json`，确认 `sha` 与待合并的提交一致，
+`passed` 为 `true`，且 `one-dp` 和 `two-dp` 都通过。测试会验证传输重叠、SSD 命中、
+传输字节数及逐字节读回结果。请在 PR 中确认验收结果。
 
 ## 产物上传
 
