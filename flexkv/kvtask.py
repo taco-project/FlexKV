@@ -1,5 +1,6 @@
 import logging
 import os
+import queue
 import time
 from collections import OrderedDict
 from typing import Any, Dict, Optional, List, Union, Tuple, Sequence
@@ -14,7 +15,7 @@ import numpy as np
 
 from flexkv.prefetch.types import PrefetchCapabilities, PrefetchHandle, PrefetchOptions, PrefetchSnapshot
 from flexkv.common.config import CacheConfig, ModelConfig, GLOBAL_CONFIG_FROM_ENV
-from flexkv.prefetch.runtime import on_runtime
+from flexkv.prefetch.runtime import QueuedTransferHandle, on_runtime
 from flexkv.common.debug import flexkv_logger
 from flexkv.common.block import hash_token
 from flexkv.common.transfer import (
@@ -587,7 +588,13 @@ class KVTaskManager:
                 graph.clear_gpu_blocks()
             if index == 0:
                 self._mark_running(task)
-            transfer_handle.submit(graph, task_end_op_id=task.task_end_op_id)
+            try:
+                transfer_handle.submit(graph, task_end_op_id=task.task_end_op_id)
+            except queue.Full:
+                # Only a rejected first enqueue guarantees that no writer started.
+                if index == 0 and isinstance(transfer_handle, QueuedTransferHandle):
+                    task.status = TaskStatus.READY
+                raise
 
     def has_running_graphs(self) -> bool:
         """Whether a submitted graph still runs; its completion (e.g. a PUT's
@@ -1342,7 +1349,7 @@ class KVTaskEngine(KVTaskManager):
     def start(self) -> None:
         super().start()
         if hasattr(self, "_prefetch") and self._runtime is None:
-            from flexkv.prefetch.runtime import QueuedTransferHandle, TaskRuntime
+            from flexkv.prefetch.runtime import TaskRuntime
             self.transfer_handles = [QueuedTransferHandle(h) for h in self.transfer_handles]
             self._runtime = TaskRuntime(self)
             self._runtime.start()
@@ -1937,8 +1944,15 @@ class KVTaskEngine(KVTaskManager):
                 transfer_graphs = [task.graph for task in ready_tasks]
                 for task in ready_tasks:
                     self._mark_running(task)
-                for transfer_handle in self.transfer_handles:
-                    transfer_handle.submit_batch(transfer_graphs)
+                for index, transfer_handle in enumerate(self.transfer_handles):
+                    try:
+                        transfer_handle.submit_batch(transfer_graphs)
+                    except queue.Full:
+                        # The outbox accepts the whole list in one enqueue.
+                        if index == 0 and isinstance(transfer_handle, QueuedTransferHandle):
+                            for task in ready_tasks:
+                                task.status = TaskStatus.READY
+                        raise
         return task_ids
 
     @on_runtime

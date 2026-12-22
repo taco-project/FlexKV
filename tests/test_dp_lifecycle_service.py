@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 """Shared DP lifecycle over local IPC, with controlled transfer completions."""
-import json
 import tempfile
 import threading
 from queue import Empty, Queue
@@ -139,43 +138,57 @@ def service(monkeypatch, request):
             assert not svc.thread.is_alive()
 
 
-def test_shared_server_restart(service, record_property):
+def test_shared_server_restart(service):
     first = service.connect()
     other = service.connect(1)
     batch, old = service.batch(first, 0)
-    events = ["old-submitted"]
     service.detach(first)
-    events.append("unregistered")
     replacement = service.connect()
     reused, new = service.batch(replacement, 2)
     engine = service.engine
     assert batch == reused == 2 and old.graph_id != new.graph_id
     assert engine.graph_to_task == {old.graph_id: (old.graph_id,), new.graph_id: reused}
     assert set(engine.tasks) == {(old.graph_id,), reused}
-    overlap = all(task.status == TaskStatus.RUNNING for task in engine.tasks.values())
-    assert overlap
-    events.append("both-running")
+    assert all(task.status == TaskStatus.RUNNING for task in engine.tasks.values())
 
     other_id, independent = service.batch(other, 4)
     assert other_id != reused
     service.completions.put(_completed(independent))
     assert other.wait([other_id], completely=True)[other_id].status == KVResponseStatus.SUCCESS
-    events.append("other-dp-completed")
 
     service.completions.put(_completed(old))
     assert service.released.wait(_TIMEOUT)
     assert replacement.try_wait([reused]) == {}
     assert engine.graph_to_task == {new.graph_id: reused}
-    events.append("old-released-new-pending")
     service.completions.put(_completed(new))
     assert replacement.wait([reused], completely=True)[reused].status == KVResponseStatus.SUCCESS
     assert not engine.tasks and not engine.graph_to_task
-    events.append("new-completed")
-    record_property("flexkv_dp_service", json.dumps({
-        "old_graph": old.graph_id, "new_graph": new.graph_id,
-        "old_batch": batch, "new_batch": reused, "other_batch": other_id,
-        "overlap": overlap, "events": events,
-    }))
+
+
+def test_detached_poll_failure_keeps_server_responsive(service):
+    first = service.connect()
+    other = service.connect(1)
+    _, old = service.batch(first, 0)
+    handle = service.engine.transfer_handles[0]
+    handle.wait = Mock(side_effect=RuntimeError("TransferManager result pipe closed"))
+    try:
+        service.detach(first)
+        # The worker may still report ready even though its result pipe is gone.
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="result pipe closed"):
+                other.is_ready()
+        handle.wait.assert_called_once_with(0)
+        assert service.engine.has_running_graphs() and not service.released.is_set()
+        handle.shutdown.assert_not_called()
+    finally:
+        # Only an actual terminal result allows shutdown to release this graph.
+        handle.wait = service._wait
+        service.completions.put(_completed(old))
+
+    other.shutdown()
+    service.thread.join(_TIMEOUT)
+    assert not service.thread.is_alive() and service.released.is_set()
+    handle.shutdown.assert_called_once()
 
 
 @pytest.mark.parametrize("service", [False, True], indirect=True, ids=["ssd", "runtime"])

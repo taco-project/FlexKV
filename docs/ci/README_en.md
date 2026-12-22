@@ -4,7 +4,8 @@
 
 This document describes the GitHub Actions workflow in
 [`publish.yml`](../../.github/workflows/publish.yml), including where it runs,
-what it validates, and how maintainers verify GPU and SSD behavior before merge.
+what it validates, and what it deliberately leaves to GPU or integration
+testing.
 
 ## When the workflow runs
 
@@ -118,23 +119,22 @@ dependency caches can change it substantially.
 
 ## DP lifecycle checks
 
-Keep the [required case IDs](../../.github/workflows/scripts/dp_required.json)
-in sync with reviewed changes to the tests, including parametrized cases.
-The list is independent of discovery. A missing, skipped, or expected-failure
-case (including an unexpected pass) fails the check. Unrelated optional tests
-can still skip. The service suite runs the real server loop with controlled
-transfer completions. The `dp-lifecycle-*` artifact contains the tested SHA,
-module paths, required outcomes, service event order and JUnit XML.
+The [test manifest](../../.github/workflows/scripts/dp_required.json) lists
+core cases by ID and sets minimum test counts for related CPU modules.
+Every test collected from a listed module must pass setup, execution and
+teardown. Missing core cases, skips, XFAIL and XPASS fail the check.
+Optional tests in other modules may skip.
 
-### Manual hardware verification before merge
+The IPC tests run the server loop with controlled transfer completions.
+The `dp-lifecycle-*` artifact contains JSON summaries and JUnit XML for
+the CPU and IPC suites.
 
-Before merging a DP lifecycle change, a maintainer must confirm that both
-hardware tests pass. GitHub Actions does not run these tests.
+### Manual hardware tests
 
-On a Linux host with two CUDA GPUs and a physical SSD, check out the commit
-under review and build and install its release wheel. From the repository
-root, replace the example paths with a writable directory on the SSD and the
-device path of its mounted partition.
+GitHub Actions does not run the hardware suite. On a Linux host with two CUDA
+GPUs and a physical SSD, check out the commit to test. Build and install its
+release wheel. Run the following from the repository root, substituting a
+writable directory on the SSD and the device path of its mounted partition.
 
 ```bash
 export FLEXKV_DP_SSD_ROOT=/mnt/ssd/flexkv-tests
@@ -143,10 +143,12 @@ export RUNNER_TEMP=$(mktemp -d)
 bash .github/workflows/scripts/run-dp-ci.sh hardware
 ```
 
-Check `$RUNNER_TEMP/dp-reports/hardware.json` locally. Verify that `sha` matches
-the commit under review, `passed` is `true`, and both `one-dp` and `two-dp`
-passed. The tests verify overlapping transfers, SSD hits, byte counts and
-byte-for-byte readback. Confirm the result on the PR.
+In `$RUNNER_TEMP/dp-reports/hardware.json`, `sha` identifies the checkout and
+`wheel_commit` identifies the build installed for the test. The runner rejects
+the wheel if `wheel_commit` is unknown or differs from the first 12 characters
+of `sha`. Check that `passed` is `true` and both `one-dp` and `two-dp` passed.
+The `flexkv_dp_hardware` property in `hardware.xml` records transfer overlap,
+SSD hits and the number of bytes verified by byte-for-byte comparison.
 
 ## Artifact upload
 

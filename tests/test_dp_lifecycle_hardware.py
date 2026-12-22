@@ -127,6 +127,7 @@ def _roundtrip(engine, pools, monkeypatch):
 
     report = _overlapping_puts(engine, manager.transfer_engine.cpussd_write_worker,
                                completed, monkeypatch)
+    assert len(set(report["put_graphs"])) == len(batches)
     cpu, ssd = engine.cache_engine.cpu_cache_engine, engine.cache_engine.ssd_cache_engine
     cpu.reset()
     # Reusing a physically unchanged host slot must not hide a missing disk read.
@@ -151,6 +152,8 @@ def _roundtrip(engine, pools, monkeypatch):
     assert not engine.tasks and not engine.graph_to_task and not engine._terminal_tasks
     report.update(cpu_hits=cpu_hits, ssd_hits=ssd_hits,
                   transfer_bytes=sum(completed.values(), Counter()), verified_bytes=verified)
+    for op in ("D2H", "H2DISK", "DISK2H", "H2D"):
+        assert report["transfer_bytes"][op] == sum(verified)
     return report
 
 
@@ -186,6 +189,7 @@ def test_dp_restart_ssd_roundtrip(dp_count, monkeypatch, record_property):
             assert len(manager.all_gpu_blocks) == manager.expected_gpus == dp_count
             engine.start()
             device = os.stat(directory).st_dev
+            assert device == root.stat().st_dev
             files = manager.storage_engine.get_storage_handle(DeviceType.SSD).get_file_list()
             assert files[0] and all(os.stat(path).st_dev == device for path in files[0])
             report = _roundtrip(engine, pools, monkeypatch)

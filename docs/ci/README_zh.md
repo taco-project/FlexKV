@@ -3,8 +3,8 @@
 [English](README_en.md)
 
 本文介绍 GitHub Actions 工作流
-[`publish.yml`](../../.github/workflows/publish.yml) 的执行环境和检查范围，
-以及合并前的 GPU 和 SSD 实测步骤。
+[`publish.yml`](../../.github/workflows/publish.yml) 的执行环境、检查范围和明确不覆盖的
+GPU/集成测试。
 
 ## 触发条件
 
@@ -112,19 +112,19 @@ bash .github/workflows/scripts/run-dp-ci.sh service
 
 ## DP 客户端生命周期验证
 
-修改必测用例时，同步评审[用例及参数 ID 清单](../../.github/workflows/scripts/dp_required.json)。
-清单独立于本次收集结果。必测项漏收、跳过、预期失败或意外通过都算失败，不影响其他
-可选用例的正常跳过。服务测试运行真实服务循环，控制传输完成的时机。
-`dp-lifecycle-*` 产物包含被测 SHA、导入路径、逐项结果、服务端时序和 JUnit XML。
+[测试清单](../../.github/workflows/scripts/dp_required.json)按 ID 列出核心用例，
+并为相关 CPU 模块设置最低用例数。清单所涉及的模块中，所有收集到的用例都必须通过
+准备、执行和清理三个阶段。缺少核心用例，或必测项出现跳过、XFAIL 或 XPASS，检查都会失败。
+其他模块的可选用例可以跳过。
 
-### 合并前的硬件实测与人工验收
+IPC 测试运行真实服务循环，控制传输完成的时机。`dp-lifecycle-*` 产物包含 CPU 和
+IPC 测试的 JSON 摘要及 JUnit XML。
 
-合并 DP 生命周期相关改动前，维护者必须确认两项硬件测试均已实测通过。GitHub Actions
-不会运行这两项测试。
+### 手动硬件测试
 
-在配有两块 CUDA GPU 和物理 SSD 的 Linux 主机上，检出待合并的提交，构建并安装该版本的
-release wheel。在仓库根目录执行以下命令，将示例路径换成 SSD 上的可写目录及其挂载分区的
-设备路径。
+GitHub Actions 不运行硬件测试。在配有两块 CUDA GPU 和物理 SSD 的 Linux 主机上，
+检出待测提交，构建并安装该版本的 release wheel。在仓库根目录执行以下命令，
+将示例路径换成 SSD 上的可写目录及其挂载分区的设备路径。
 
 ```bash
 export FLEXKV_DP_SSD_ROOT=/mnt/ssd/flexkv-tests
@@ -133,9 +133,11 @@ export RUNNER_TEMP=$(mktemp -d)
 bash .github/workflows/scripts/run-dp-ci.sh hardware
 ```
 
-查看本地的 `$RUNNER_TEMP/dp-reports/hardware.json`，确认 `sha` 与待合并的提交一致，
-`passed` 为 `true`，且 `one-dp` 和 `two-dp` 都通过。测试会验证传输重叠、SSD 命中、
-传输字节数及逐字节读回结果。请在 PR 中确认验收结果。
+`$RUNNER_TEMP/dp-reports/hardware.json` 中的 `sha` 表示当前检出的提交，
+`wheel_commit` 表示已安装 wheel 的构建版本。如果 `wheel_commit` 未知或与 `sha`
+的前 12 位不符，脚本会停止测试。确认 `passed` 为 `true`，且 `one-dp` 和 `two-dp`
+均通过。`hardware.xml` 中的 `flexkv_dp_hardware` 属性记录了传输重叠、SSD 命中和
+逐字节比对的数据量。
 
 ## 产物上传
 

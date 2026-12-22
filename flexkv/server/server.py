@@ -195,6 +195,7 @@ class KVServer:
 
         self.req_counter = 0
         self._is_ready = False
+        self._drain_error: Optional[str] = None
         self._running = False
 
         # Request handler dispatch table
@@ -344,7 +345,15 @@ class KVServer:
         while self._running:
             # A departing client will never send another wait. Poll once per
             # turn even under load, and block on recv again after the last graph.
-            draining = self.kv_task_engine.poll_detached_tasks()
+            try:
+                draining = self._drain_error is None and self.kv_task_engine.poll_detached_tasks()
+            except Exception as exc:
+                # A broken result pipe must not starve health or shutdown RPCs.
+                # Keep the graph owned until shutdown can confirm completion.
+                self._drain_error = f"Detached transfer polling failed: {exc}"
+                self._is_ready = False
+                flexkv_logger.error(self._drain_error, exc_info=True)
+                draining = False
             try:
                 self._drain_pending_waits()
                 if (draining or self._pending_waits) and not self.recv_from_client.poll(2):
@@ -420,9 +429,9 @@ class KVServer:
         so a failure that has a clear cause would surface as an unexplained
         hang. Report it as a response instead.
         """
+        error_msg = getattr(self, "_drain_error", None)
         try:
-            is_ready = self.kv_task_engine.is_ready()
-            error_msg = None
+            is_ready = error_msg is None and self.kv_task_engine.is_ready()
         except Exception as e:  # noqa: BLE001
             flexkv_logger.error(f"is_ready check failed: {e}", exc_info=True)
             is_ready = False

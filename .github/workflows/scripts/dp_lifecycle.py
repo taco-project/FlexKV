@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+from collections import Counter
 from importlib import import_module, metadata
 from importlib.machinery import EXTENSION_SUFFIXES
 from pathlib import Path
@@ -46,11 +47,19 @@ def approved_ssd():
 
 
 class Results:
-    def __init__(self, required):
+    def __init__(self, suite):
+        manifest = json.loads(REQUIRED.read_text())
+        required = manifest[suite]
         if not required or len(required) != len(set(required)):
             raise ValueError("Missing or duplicate required case IDs")
         self.cases = {name: {} for name in required}
-        self.evidence = {}
+        self.minimums = manifest["cpu_module_minimums"] if suite == "cpu" else {}
+        self.modules = self.minimums.keys() | {node.partition("::")[0] for node in required}
+
+    def pytest_itemcollected(self, item):
+        # Keep every case from these modules mandatory, even if deselected.
+        if item.nodeid.partition("::")[0] in self.modules:
+            self.cases.setdefault(item.nodeid, {})
 
     def pytest_runtest_logreport(self, report):
         if report.nodeid not in self.cases:
@@ -58,34 +67,15 @@ class Results:
         result = self.cases[report.nodeid]
         # A non-strict XPASS has a passing outcome but is not a clean pass.
         result[report.when] = "xfail/xpass" if hasattr(report, "wasxfail") else report.outcome
-        if report.when == "call" and report.passed:
-            for key, value in report.user_properties:
-                if key in ("flexkv_dp_service", "flexkv_dp_hardware"):
-                    self.evidence[report.nodeid] = json.loads(value)
 
-    def check(self, suite, ssd):
+    def check(self):
+        counts = Counter(node.partition("::")[0] for node in self.cases)
+        for module, minimum in self.minimums.items():
+            if counts[module] < minimum:
+                raise ValueError(f"Expected at least {minimum} cases in {module}, collected {counts[module]}")
         incomplete = [node for node, result in self.cases.items() if result != PHASES]
         if incomplete:
             raise ValueError("Required tests missing or not passed:\n" + "\n".join(incomplete))
-        if suite == "service":
-            data = self.evidence["tests/test_dp_lifecycle_service.py::test_shared_server_restart"]
-            if not (data["overlap"] is True and data["events"] and data["old_graph"] != data["new_graph"]
-                    and data["old_batch"] == data["new_batch"] != data["other_batch"]):
-                raise ValueError("Missing service restart evidence")
-        if suite == "hardware":
-            for node in self.cases:
-                data = self.evidence[node]
-                count = 2 if node.endswith("[two-dp]") else 1
-                sizes = data["verified_bytes"]
-                if not (data["device"] == ssd["device"] and data["ssd_root"] == ssd["ssd_root"]
-                        and len(data["gpus"]) == count and data["overlap"] is True
-                        and len(set(data["put_graphs"])) == count + 1
-                        and data["cpu_hits"] == [0] * (2 * (count + 1))
-                        and len(data["ssd_hits"]) == len(data["cpu_hits"]) and min(data["ssd_hits"]) > 0
-                        and len(sizes) == count + 1 and min(sizes) > 0
-                        and all(data["transfer_bytes"][op] == sum(sizes)
-                                for op in ("D2H", "H2DISK", "DISK2H", "H2D"))):
-                    raise ValueError(f"Incomplete SSD round-trip evidence for {node}")
 
 
 def main():
@@ -102,11 +92,14 @@ def main():
     try:
         if sha != os.environ.get("GITHUB_SHA", sha):
             raise ValueError("Checkout does not match the requested commit")
-        results = Results(json.loads(REQUIRED.read_text())[suite])
-        summary.update(cases=results.cases, evidence=results.evidence)
-        if suite == "hardware":
-            summary["ssd"] = approved_ssd()
+        results = Results(suite)
+        summary["cases"] = results.cases
         summary["modules"] = wheel_modules()
+        summary["wheel_commit"] = getattr(import_module("flexkv.c_ext"), "__git_commit__", "unknown")
+        if suite == "hardware":
+            if summary["wheel_commit"] != sha[:12]:
+                raise ValueError(f"Wheel commit {summary['wheel_commit']} does not match checkout {sha}")
+            summary["ssd"] = approved_ssd()
         if suite == "cpu":
             files = [p for p in sorted(TESTS.rglob("test_*.py")) if "pytestmark = pytest.mark.unit" in p.read_text()]
         else:
@@ -117,7 +110,7 @@ def main():
         args = ["-q", "-p", "no:cacheprovider", "--maxfail=1", "-o", "pythonpath=", "-o", "junit_family=legacy",
                 f"--junitxml={output / (suite + '.xml')}", *map(str, files)]
         code = pytest.main(args, plugins=[results])
-        results.check(suite, summary.get("ssd"))
+        results.check()
         summary["passed"] = code == pytest.ExitCode.OK
         return code
     except (KeyError, ValueError, RuntimeError, OSError) as error:

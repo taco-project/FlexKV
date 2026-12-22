@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """DP unregister and batch admission with a real planner and no transport."""
+import queue
 from unittest.mock import Mock
 
 import numpy as np
@@ -8,6 +9,7 @@ import pytest
 from flexkv.common.config import CacheConfig, GLOBAL_CONFIG_FROM_ENV, ModelConfig
 from flexkv.common.request import KVResponseStatus
 from flexkv.kvtask import KVTaskEngine, TaskStatus, TaskType
+from flexkv.prefetch.runtime import QueuedTransferHandle
 from flexkv.server.request import UnregisterDPClientRequest
 from flexkv.server.server import KVServer
 from test_cancel_task_rollback import TPB, _seq, _tokens
@@ -228,3 +230,68 @@ def test_unregister_after_rejected_individual_launch(engine, duplicate):
     assert not engine.poll_detached_tasks()
     for tier in (engine.cache_engine.cpu_cache_engine, engine.cache_engine.ssd_cache_engine):
         assert tier.mempool.num_used_blocks == len(remaining)
+
+
+def _full_outbox(original):
+    # Use the real submit methods without starting a sender that could drain the queue.
+    handle = QueuedTransferHandle.__new__(QueuedTransferHandle)
+    handle.original = original
+    handle.queue = queue.Queue(maxsize=1)
+    handle.queue.put_nowait(None)
+    return handle
+
+
+@pytest.mark.parametrize("mode", ["single", "batch", "unmerged"])
+def test_unregister_after_full_outbox(engine, monkeypatch, mode):
+    monkeypatch.setattr(engine, "transfer_handles", [_full_outbox(engine.transfer_handles[0])])
+    cpu = engine.cache_engine.cpu_cache_engine
+    ssd = engine.cache_engine.ssd_cache_engine
+    tokens = _tokens(1, 0)
+    slots = [np.arange(TPB), np.arange(TPB) + TPB]
+    if mode == "unmerged":
+        node = cpu.insert(_seq(tokens), cpu.take(1))
+        engine.get_match(tokens, task_id=0)
+        assert node.lock_cnt > 0
+    elif mode == "batch":
+        engine.put_match(tokens, task_id=0)
+    if mode != "single":
+        engine.put_match(_tokens(1, 1), task_id=1)
+
+    with pytest.raises(queue.Full):
+        if mode == "single":
+            engine.put_async(tokens, slots[0], task_id=0)
+        else:
+            engine.launch_tasks([0, 1], slots, as_batch=(mode == "batch"), batch_id=2)
+    assert engine.tasks and all(task.status == TaskStatus.READY for task in engine.tasks.values())
+    engine.unregister_dp_client(0)
+    assert not engine.tasks and not engine.graph_to_task and not engine._detached_count
+    assert ssd.mempool.num_used_blocks == 0
+    assert cpu.mempool.num_used_blocks == (1 if mode == "unmerged" else 0)
+    if mode == "unmerged":
+        assert node.lock_cnt == 0
+    engine.put_match(_tokens(1, 2), task_id=2 if mode == "batch" else 0)
+    engine.unregister_dp_client(0)
+
+
+@pytest.mark.parametrize("mode", ["unknown", "unwrapped", "partial"])
+def test_uncertain_submission_retains_plan(engine, monkeypatch, mode):
+    first = engine.transfer_handles[0]
+    error = RuntimeError if mode == "unknown" else queue.Full
+    if mode == "partial":
+        monkeypatch.setattr(engine, "transfer_handles", [first, _full_outbox(first)])
+    else:
+        first.submit.side_effect = error
+    with pytest.raises(error):
+        if mode == "partial":
+            engine.put_match(_tokens(1, 0), task_id=0)
+            engine.launch_tasks([0], [np.arange(TPB)])
+        else:
+            engine.put_async(_tokens(1, 0), np.arange(TPB), task_id=0)
+    if mode == "partial":
+        first.submit_batch.assert_called_once()
+    task = engine.tasks[0]
+    key = (task.graph.graph_id,)
+    engine.unregister_dp_client(0)
+    assert engine.tasks == {key: task} and task.status == TaskStatus.RUNNING
+    assert engine.cache_engine.cpu_cache_engine.mempool.num_used_blocks == 1
+    engine._fail_task(key)  # Simulate the eventual transfer failure.
