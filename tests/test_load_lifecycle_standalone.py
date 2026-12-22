@@ -37,6 +37,11 @@ channel_nodes = [node for node in comm_tree.body if
                  isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in
                  {"_SCATTER_CHANNEL_OFFSETS", "_SCATTER_CHANNEL_TYPES"} for t in node.targets)]
 channel_ns = dict(Enum=Enum)
+try:
+    import torch
+except ImportError:
+    torch = SimpleNamespace(Tensor=object)
+channel_ns["torch"] = torch
 exec(compile(ast.Module(body=channel_nodes, type_ignores=[]), "comm.py", "exec"), channel_ns)
 Channel = channel_ns["FlexKVScatterChannel"]
 status_value = load_method(CONNECTOR, None, "_status_value")
@@ -152,6 +157,7 @@ def real_task_engine():
                 convert_to_response_status=lambda value: response_status.FAILED
                 if value is task_status.FAILED else response_status.SUCCESS)
     obj = SimpleNamespace(tasks={}, graph_to_task={}, _terminal_tasks={}, prefetch_tasks={},
+                          _inherited_dependants={},
                           transfer_handles=[Mock()], tracer=Mock(),
                           cache_config=SimpleNamespace(tokens_per_block=64),
                           cache_engine=Mock(), _abort_task_plans=Mock(), _log_task_terminal=Mock(),
