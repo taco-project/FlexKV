@@ -369,15 +369,24 @@ class KVTaskManager:
             token_mask: Optional[np.ndarray],
             dp_client_id: int,
             is_fake_slot_mapping: bool,
-    ) -> None:
-        graph, task_end_op_id, cpu_blocks = self.cache_engine.build_inherited_get_graph(
-            prefetch_task.graph, slot_mapping, dp_client_id)
+    ) -> bool:
+        cpu_blocks = next(op.dst_block_ids for op in prefetch_task.graph._op_map.values()
+                          if op.transfer_type == TransferType.DISK2H)
         n_tokens = int(cpu_blocks.size) * int(self.cache_engine.tokens_per_block)
+        # Masked slot mappings are packed, so inheritance requires the full prefix.
+        if slot_mapping.size < n_tokens or (
+            token_mask is not None
+            and (token_mask.size < n_tokens or not token_mask[:n_tokens].all())
+        ):
+            return False
+        gpu_block_ids = None
+        if not is_fake_slot_mapping:
+            gpu_block_ids = self.cache_engine.slot_mapping_to_block_ids(
+                slot_mapping[:n_tokens], self.cache_engine.tokens_per_block)
+        graph, task_end_op_id, _ = self.cache_engine.build_inherited_get_graph(
+            prefetch_task.graph, gpu_block_ids, dp_client_id)
         return_mask = np.zeros(token_ids.shape[0], dtype=np.bool_)
-        if token_mask is None:
-            return_mask[:n_tokens] = True
-        else:
-            return_mask[:n_tokens] = np.asarray(token_mask[:n_tokens], dtype=np.bool_)
+        return_mask[:n_tokens] = True
         inherit_callback = None
         parent_handle = prefetch_task.callback
         if isinstance(parent_handle, TransferPlanHandle):
@@ -407,6 +416,7 @@ class KVTaskManager:
             f"flexkv_task_id={task_id} prefetch_task_id={prefetch_task.task_id} "
             f"prefetch_graph_id={prefetch_task.graph.graph_id} "
             f"spans={sum(1 for op in graph._op_map.values() if op.io_skipped)}")
+        return True
 
     def create_get_task(self,
                         task_id: int,
@@ -424,10 +434,9 @@ class KVTaskManager:
             raise ValueError(f"Task ID {task_id} already exists")
         prefetch_task = None if swa_aware else self._inflight_prefetch_task(
             token_ids, namespace)
-        if prefetch_task is not None:
-            self._create_inherited_get_task(
+        if prefetch_task is not None and self._create_inherited_get_task(
                 task_id, prefetch_task, token_ids, slot_mapping, token_mask,
-                dp_client_id, is_fake_slot_mapping)
+                dp_client_id, is_fake_slot_mapping):
             return
         graph, return_mask, callback, op_callback_dict, task_end_op_id = self.cache_engine.get(
             request_id=task_id,
