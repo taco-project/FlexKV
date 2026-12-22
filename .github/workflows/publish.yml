@@ -56,35 +56,25 @@ jobs:
           ./build.sh --release
 
       - name: Install wheel and test dependencies
+        id: install
         run: |
           python -m pip install -r requirements.txt
           python -m pip install --force-reinstall --no-deps dist/*.whl
 
-      - name: Run CPU unit tests
-        shell: bash
-        run: |
-          mapfile -t unit_test_files < <(
-            python - <<'PY'
-          import os
-          from pathlib import Path
+      - name: Run CPU unit tests against the wheel
+        run: bash .github/workflows/scripts/run-dp-ci.sh cpu
 
-          tests_dir = Path(os.environ["GITHUB_WORKSPACE"]) / "tests"
-          marker = "pytestmark = pytest.mark.unit"
-          for path in sorted(tests_dir.rglob("test_*.py")):
-              if marker in path.read_text():
-                  print(path)
-          PY
-          )
+      - name: Run shared DP service tests over local IPC
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: bash .github/workflows/scripts/run-dp-ci.sh service
 
-          if [ "${#unit_test_files[@]}" -eq 0 ]; then
-            echo "No unit test files found."
-            exit 1
-          fi
-
-          echo "Running ${#unit_test_files[@]} CPU unit test files against the built wheel."
-          cd "$RUNNER_TEMP"
-          # Keep pytest's configured pythonpath from shadowing the installed wheel.
-          timeout 10m python -m pytest -q --maxfail=1 -o pythonpath= "${unit_test_files[@]}"
+      - name: Upload test reports
+        if: ${{ always() && steps.install.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: dp-lifecycle-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dp-reports/
+          if-no-files-found: error
 
       - name: Get Date and Time
         if: github.event_name == 'push'

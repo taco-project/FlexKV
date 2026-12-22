@@ -1,5 +1,6 @@
 import logging
 import os
+import queue
 import time
 from collections import OrderedDict
 from typing import Any, Dict, Optional, List, Union, Tuple, Sequence
@@ -14,7 +15,7 @@ import numpy as np
 
 from flexkv.prefetch.types import PrefetchCapabilities, PrefetchHandle, PrefetchOptions, PrefetchSnapshot
 from flexkv.common.config import CacheConfig, ModelConfig, GLOBAL_CONFIG_FROM_ENV
-from flexkv.prefetch.runtime import on_runtime
+from flexkv.prefetch.runtime import QueuedTransferHandle, on_runtime
 from flexkv.common.debug import flexkv_logger
 from flexkv.common.block import hash_token
 from flexkv.common.transfer import (
@@ -64,6 +65,10 @@ class TaskType(Enum):
     BATCH_GET = "batch_get"
     BATCH_PUT = "batch_put"
 
+# Client-visible IDs are integers. A graph draining after its client left
+# uses (graph_id,) so a new client can reuse any integer, including zero.
+_TaskKey = Union[int, Tuple[int]]
+
 @dataclass
 class KVTask:
     # task descriptor
@@ -90,7 +95,7 @@ class KVTask:
     swa_slot_mapping: Optional[np.ndarray] = None
     created_ns: int = field(default_factory=time.perf_counter_ns)
 
-    # True after wait()/try_wait() has produced a response for this task.
+    # No response is owed after wait()/try_wait() returns or the client leaves.
     request_returned: bool = False
 
     # Prefetch mooncake outcomes captured from CompletedOp (not from
@@ -113,6 +118,8 @@ class KVTask:
     prefetch_graph_done: bool = False
     cancel_requested: bool = False
     prefetch_key: Optional[int] = None
+    dp_client_id: Optional[int] = None
+    inherited_from: Optional[int] = None
 
     def is_completed(self) -> bool:
         return self.status in [TaskStatus.COMPLETED, TaskStatus.CANCELLED, TaskStatus.FAILED]
@@ -150,6 +157,9 @@ def _longest_success_prefix(block_results: Tuple[bool, ...]) -> int:
 
 
 class KVTaskManager:
+    # One per private task key. Avoid scanning every task on each server tick.
+    _detached_count: int = 0
+
     def __init__(self,
                  model_config: ModelConfig,
                  cache_config: CacheConfig,
@@ -241,15 +251,15 @@ class KVTaskManager:
 
         # Active transfers own blocks and callbacks until graph completion.
         # A TTL must never evict that ownership while DMA is still in flight.
-        self.tasks: Dict[int, KVTask] = {}
+        self.tasks: Dict[_TaskKey, KVTask] = {}
         self._inherited_dependants: Dict[int, List[int]] = {}
-        self._terminal_tasks: Dict[int, float] = OrderedDict()
+        self._terminal_tasks: Dict[_TaskKey, float] = OrderedDict()
 
         # hash(token_ids) -> task_id
         self.prefetch_tasks: Dict[int, int] = {}  # removed with the owning task
         self._gen_prefetch_key = lambda token_ids, namespace: hash_token(token_ids, namespace)
 
-        self.graph_to_task: Dict[int, int] = {}
+        self.graph_to_task: Dict[int, _TaskKey] = {}
 
         # (graph_id, op_id) -> completed_count; graph-keyed so a failed
         # graph's stale per-op counters can be purged.
@@ -388,6 +398,8 @@ class KVTaskManager:
             )
         self.tasks[task_id] = KVTask(
             task_id=task_id,
+            dp_client_id=dp_client_id,
+            inherited_from=prefetch_task.task_id,
             task_type=TaskType.GET,
             task_end_op_id=task_end_op_id,
             task_end_op_finished=False,
@@ -441,6 +453,7 @@ class KVTaskManager:
             swa_aware=swa_aware)
         self.tasks[task_id] = KVTask(
             task_id=task_id,
+            dp_client_id=dp_client_id,
             task_type=TaskType.GET,
             task_end_op_id=task_end_op_id,
             task_end_op_finished=False,
@@ -480,6 +493,7 @@ class KVTaskManager:
             block_hashes=block_hashes)
         self.tasks[task_id] = KVTask(
             task_id=task_id,
+            dp_client_id=dp_client_id,
             task_type=TaskType.PUT,
             task_end_op_id=task_end_op_id,
             task_end_op_finished=False,
@@ -559,23 +573,28 @@ class KVTaskManager:
         if transfer_graph is None:
             return
         nvtx.mark(f"launch task: task_id={task_id}, graph_id={transfer_graph.graph_id}")
-        if transfer_graph.num_ops > 0:
-            for transfer_handle in self.transfer_handles:
-                # For remote handles: deepcopy graph and clear GPU blocks when
-                # it's a cross-machine PP handle (different PP stages have
-                # different GPU block_ids).  Cross-machine TP handles share
-                # the same slot_mapping, so no clear is needed.
-                if isinstance(transfer_handle._handle, TransferManagerMultiNodeHandle):
-                    if self.model_config.nnodes > 1 and self.model_config.pp_size > 1:
-                        # Cross-machine PP: each PP rank has different GPU blocks
-                        graph_copy = copy.deepcopy(transfer_graph)
-                        graph_copy.clear_gpu_blocks()
-                        transfer_handle.submit(graph_copy, task_end_op_id=self.tasks[task_id].task_end_op_id)
-                    else:
-                        # Cross-machine TP: same slot_mapping across TP ranks
-                        transfer_handle.submit(transfer_graph, task_end_op_id=self.tasks[task_id].task_end_op_id)
-                else:
-                    transfer_handle.submit(transfer_graph, task_end_op_id=self.tasks[task_id].task_end_op_id)
+        task = self.tasks[task_id]
+        if transfer_graph.num_ops == 0:
+            # A job-only prefetch is already in flight without a transfer graph.
+            if task.prefetch_job is not None:
+                self._mark_running(task)
+            return
+        for index, transfer_handle in enumerate(self.transfer_handles):
+            graph = transfer_graph
+            # Cross-machine PP ranks have different GPU blocks. TP ranks share them.
+            if (isinstance(transfer_handle._handle, TransferManagerMultiNodeHandle)
+                    and self.model_config.nnodes > 1 and self.model_config.pp_size > 1):
+                graph = copy.deepcopy(transfer_graph)
+                graph.clear_gpu_blocks()
+            if index == 0:
+                self._mark_running(task)
+            try:
+                transfer_handle.submit(graph, task_end_op_id=task.task_end_op_id)
+            except queue.Full:
+                # Only a rejected first enqueue guarantees that no writer started.
+                if index == 0 and isinstance(transfer_handle, QueuedTransferHandle):
+                    task.status = TaskStatus.READY
+                raise
 
     def has_running_graphs(self) -> bool:
         """Whether a submitted graph still runs; its completion (e.g. a PUT's
@@ -851,7 +870,7 @@ class KVTaskManager:
             if abort is not None:
                 abort()
 
-    def _fail_task(self, task_id: int) -> None:
+    def _fail_task(self, task_id: _TaskKey) -> None:
         """A transfer op of this task's graph failed and the graph has fully
         drained. Roll the plan back instead of completing it: the abort is
         fail-closed, recycling every staged block and SWA slot that is still
@@ -977,16 +996,21 @@ class KVTaskManager:
 
     def _gen_task_id(self) -> int:
         with self.task_id_lock:
+            while self.task_id_counter in self.tasks:
+                self.task_id_counter += 1
             old_value = self.task_id_counter
             self.task_id_counter += 1
             return old_value
 
-    def check_task_ready(self, task_id: int) -> TransferOpGraph:
+    def check_task_ready(self, task_id: int) -> Optional[TransferOpGraph]:
         task = self.tasks[task_id]
         if task.is_completed():
             return None
         if task.status != TaskStatus.READY:
             raise ValueError(f"Task {task_id} status is {task.status}, cannot launch")
+        return task.graph
+
+    def _mark_running(self, task: KVTask) -> None:
         task.status = TaskStatus.RUNNING
         if flexkv_logger.is_enabled_for(logging.DEBUG):
             flexkv_logger.debug(
@@ -996,9 +1020,8 @@ class KVTaskManager:
                 task.task_id,
                 task.graph.graph_id,
             )
-        return task.graph
 
-    def _release_task(self, task_id: int) -> None:
+    def _release_task(self, task_id: _TaskKey) -> None:
         if task_id not in self.tasks:
             # reset_cache() drops self.tasks wholesale; the reaper must still be
             # able to retire the bookkeeping entry or it spins on a dead id.
@@ -1006,10 +1029,20 @@ class KVTaskManager:
                 self._terminal_tasks.pop(task_id, None)
             return
         task = self.tasks[task_id]
+        if isinstance(task_id, tuple):
+            self._detached_count -= 1
         if task.graph is not None:
             self.graph_to_task.pop(task.graph.graph_id, None)
         if task.prefetch_key is not None and self.prefetch_tasks.get(task.prefetch_key) == task_id:
             self.prefetch_tasks.pop(task.prefetch_key, None)
+        # A late prefetch failure must not target a new user of the child ID.
+        if task.inherited_from is not None:
+            dependants = self._inherited_dependants.get(task.inherited_from)
+            if dependants and task.task_id in dependants:
+                dependants.remove(task.task_id)
+                if not dependants:
+                    self._inherited_dependants.pop(task.inherited_from)
+            task.inherited_from = None
         self._inherited_dependants.pop(task_id, None)
         self.tasks.pop(task_id, None)
         if hasattr(self, "_terminal_tasks"):
@@ -1024,7 +1057,7 @@ class KVTaskManager:
                 break
             self._release_task(task_id)
 
-    def _mark_completed(self, task_id: int) -> None:
+    def _mark_completed(self, task_id: _TaskKey) -> None:
         task = self.tasks[task_id]
         if task.is_completed():
             return
@@ -1074,7 +1107,7 @@ class KVTaskManager:
                 return
             self._mark_completed(task_id)
 
-    def _prefetch_job_pending(self, task_id: int) -> bool:
+    def _prefetch_job_pending(self, task_id: _TaskKey) -> bool:
         """The graph of a job-backed prefetch completed. Its staged SSD reads
         are published at completion, after the peer pull's run (the insert
         needs that prefix), so the task finishes with the job: now if it is
@@ -1316,7 +1349,7 @@ class KVTaskEngine(KVTaskManager):
     def start(self) -> None:
         super().start()
         if hasattr(self, "_prefetch") and self._runtime is None:
-            from flexkv.prefetch.runtime import QueuedTransferHandle, TaskRuntime
+            from flexkv.prefetch.runtime import TaskRuntime
             self.transfer_handles = [QueuedTransferHandle(h) for h in self.transfer_handles]
             self._runtime = TaskRuntime(self)
             self._runtime.start()
@@ -1387,13 +1420,20 @@ class KVTaskEngine(KVTaskManager):
                 self._runtime.changed.wait(min(remaining, 0.01))
         return responses
 
-    def shutdown(self) -> None:
+    def poll_detached_tasks(self) -> bool:
+        """Advance unclaimed transfers and tell the server whether to poll again."""
+        if getattr(self, "_runtime", None) is not None or not self._detached_count:
+            return False
+        self._update_tasks(timeout=0)
+        return self._detached_count > 0
+
+    def shutdown(self, timeout: float = 30.0) -> None:
         runtime = getattr(self, "_runtime", None)
         if runtime is not None:
             if runtime.error:
                 raise RuntimeError("runtime failed: registered buffers retained") from runtime.error
             runtime.call(self._prefetch.stop_all, "shutdown")
-            deadline = time.monotonic() + 30
+            deadline = time.monotonic() + timeout
             while not runtime.call(lambda: self._prefetch.drained and
                                    all(t.status != TaskStatus.RUNNING for t in self.tasks.values())):
                 if time.monotonic() >= deadline:
@@ -1405,6 +1445,15 @@ class KVTaskEngine(KVTaskManager):
             runtime.stop()
             self._runtime = None
             self._prefetch_backend.shutdown()
+        elif self._detached_count:
+            # The serving loop has stopped. Finish outstanding writes before
+            # closing the transfer handles or the SSD, even without a waiter.
+            deadline = time.monotonic() + timeout
+            while self.poll_detached_tasks():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("shutdown drain timed out; inflight buffers retained")
+                time.sleep(min(0.002, remaining))
         super().shutdown()
 
     @on_runtime
@@ -1760,12 +1809,24 @@ class KVTaskEngine(KVTaskManager):
         self._launch_task(task_id)
         return task_id
 
+    def _check_launch(self, task_ids: List[int], batch_id: Optional[int] = None) -> None:
+        if len(task_ids) > 1 and len(set(task_ids)) != len(task_ids):
+            raise ValueError("Duplicate task IDs in launch")
+        if batch_id is None:
+            return
+        if batch_id in self.tasks:
+            raise ValueError(f"Task ID {batch_id} already exists")
+        owner = self.tasks[task_ids[0]].dp_client_id
+        if any(self.tasks[tid].dp_client_id != owner for tid in task_ids):
+            raise ValueError("Cannot merge tasks from different DP clients")
+
     def merge_to_batch_kvtask(self,
                               batch_id: int,
                               task_ids: List[int],
                               batch_task_type: TaskType,
                               layerwise_transfer: bool = False,
                               counter_id: int = 0) -> TransferOpGraph:
+        self._check_launch(task_ids, batch_id)
         op_callback_dict = {}
         task_end_op_ids = []
         callbacks = []
@@ -1795,6 +1856,7 @@ class KVTaskEngine(KVTaskManager):
         )
         self.tasks[batch_id] = KVTask(
             task_id=batch_id,
+            dp_client_id=self.tasks[task_ids[0]].dp_client_id,
             token_ids=np.concatenate([self.tasks[task_id].token_ids for task_id in task_ids]),
             slot_mapping=np.concatenate([self.tasks[task_id].slot_mapping for task_id in task_ids]),
             token_mask=np.concatenate([self.tasks[task_id].token_mask for task_id in task_ids]),
@@ -1823,10 +1885,7 @@ class KVTaskEngine(KVTaskManager):
                 batch_task_graph.num_ops,
             )
         for task_id in task_ids:
-            child_task = self.tasks[task_id]
-            if child_task.graph is not None:
-                self.graph_to_task.pop(child_task.graph.graph_id, None)
-            self.tasks.pop(task_id, None)
+            self._release_task(task_id)
         return batch_task_graph
 
     @on_runtime
@@ -1841,10 +1900,6 @@ class KVTaskEngine(KVTaskManager):
         assert isinstance(slot_mappings[0], np.ndarray)
         # trace launch tasks
         self.tracer.trace_launch_tasks(task_ids, slot_mappings, as_batch)
-        self.set_slot_mappings(task_ids, slot_mappings, swa_slot_mappings)
-
-        # Batch optimization: collect all transfer graphs first
-        nvtx_range = nvtx.start_range(message=f"KVTaskEngine.launch_tasks batch={len(task_ids)}", color="blue")
 
         all_get = all(self.tasks[tid].task_type == TaskType.GET for tid in task_ids)
         all_put = all(self.tasks[tid].task_type == TaskType.PUT for tid in task_ids)
@@ -1852,38 +1907,76 @@ class KVTaskEngine(KVTaskManager):
         # H2PEERSSD) goes out on its own, in the same submit.
         mergeable = layerwise_transfer or all(
             batch_mergeable(self.tasks[tid].graph) for tid in task_ids)
-        if ((len(task_ids) > 1 or layerwise_transfer) and as_batch and (all_get or all_put)
-                and mergeable):
-            if batch_id == -1:
-                batch_id = self._gen_task_id()
-            if layerwise_transfer:
-                if not GLOBAL_CONFIG_FROM_ENV.enable_layerwise_transfer:
-                    flexkv_logger.warning("layerwise transfer is not enabled")
-                    layerwise_transfer = False
-                elif not all_get:
-                    flexkv_logger.warning("only support layerwise get")
-                    layerwise_transfer = False
-            batch_task_type = TaskType.BATCH_GET if all_get else TaskType.BATCH_PUT
-            batch_task_graph = self.merge_to_batch_kvtask(
-                batch_id, task_ids, batch_task_type, layerwise_transfer, counter_id
-            )
-            transfer_graphs = [batch_task_graph]
-            self.tasks[batch_id].status = TaskStatus.RUNNING
-            task_ids = [batch_id]
-        else:
-            transfer_graphs = []
+        merge = ((len(task_ids) > 1 or layerwise_transfer) and as_batch
+                 and (all_get or all_put) and mergeable)
+        if merge and batch_id == -1:
+            batch_id = self._gen_task_id()
+        # Reject a collision before binding any of the children's slots.
+        self._check_launch(task_ids, batch_id if merge else None)
+        self.set_slot_mappings(task_ids, slot_mappings, swa_slot_mappings)
+        with nvtx.annotate(message=f"KVTaskEngine.launch_tasks batch={len(task_ids)}", color="blue"):
+            if merge:
+                if layerwise_transfer:
+                    if not GLOBAL_CONFIG_FROM_ENV.enable_layerwise_transfer:
+                        flexkv_logger.warning("layerwise transfer is not enabled")
+                        layerwise_transfer = False
+                    elif not all_get:
+                        flexkv_logger.warning("only support layerwise get")
+                        layerwise_transfer = False
+                batch_task_type = TaskType.BATCH_GET if all_get else TaskType.BATCH_PUT
+                self.merge_to_batch_kvtask(
+                    batch_id, task_ids, batch_task_type, layerwise_transfer, counter_id
+                )
+                task_ids = [batch_id]
+
+            # A failed merge or a later invalid ID must leave every unsubmitted
+            # plan cancellable. Only submitted graphs receive terminal events.
+            ready_tasks = []
             for task_id in task_ids:
                 transfer_graph = self.check_task_ready(task_id)
-                if transfer_graph is not None and transfer_graph.num_ops > 0:
-                    transfer_graphs.append(transfer_graph)
-
-        # Submit all graphs in batch to reduce IPC overhead
-        if transfer_graphs:
-            for transfer_handle in self.transfer_handles:
-                transfer_handle.submit_batch(transfer_graphs)
-
-        nvtx.end_range(nvtx_range)
+                if transfer_graph is None:
+                    continue
+                if transfer_graph.num_ops == 0:
+                    self._process_empty_graph(task_id)
+                    continue
+                ready_tasks.append(self.tasks[task_id])
+            if ready_tasks and self.transfer_handles:
+                transfer_graphs = [task.graph for task in ready_tasks]
+                for task in ready_tasks:
+                    self._mark_running(task)
+                for index, transfer_handle in enumerate(self.transfer_handles):
+                    try:
+                        transfer_handle.submit_batch(transfer_graphs)
+                    except queue.Full:
+                        # The outbox accepts the whole list in one enqueue.
+                        if index == 0 and isinstance(transfer_handle, QueuedTransferHandle):
+                            for task in ready_tasks:
+                                task.status = TaskStatus.READY
+                        raise
         return task_ids
+
+    @on_runtime
+    def unregister_dp_client(self, dp_client_id: int) -> None:
+        """Drop this client's ordinary task IDs without cancelling submitted I/O."""
+        for key, task in list(self.tasks.items()):
+            if (task.dp_client_id != dp_client_id or task.task_type == TaskType.PREFETCH
+                    or key != task.task_id):
+                continue
+            if task.status in (TaskStatus.UNREADY, TaskStatus.READY):
+                self._cancel_task(task.task_id)
+                continue
+
+            # Remove public indexes, including any uncollected terminal result.
+            self._release_task(key)
+            if task.status == TaskStatus.RUNNING:
+                # Keep the original plan and graph until all transfer handles drain.
+                # Unlike cancellation, a successful graph still commits its writes.
+                task.request_returned = True
+                graph_id = task.graph.graph_id
+                private_key = (graph_id,)
+                self.tasks[private_key] = task
+                self.graph_to_task[graph_id] = private_key
+                self._detached_count += 1
 
     @on_runtime
     def cancel_tasks(self, task_ids: Union[int, List[int]]) -> None:

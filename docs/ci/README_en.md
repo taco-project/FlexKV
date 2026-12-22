@@ -14,10 +14,10 @@ The `flexkv ci` workflow runs for:
 - pull requests targeting `main` or `dev`;
 - pushes to `main` or `dev`.
 
-The workflow has read-only repository permission (`contents: read`). Pull
-requests build and test the package but do not receive COS credentials and do
-not upload artifacts. Protected-branch pushes run the same validation and then
-upload the generated wheel to COS.
+The workflow has read-only access to repository contents. **Build Wheel**
+automatically runs the CPU unit tests and local IPC service tests. Both suites
+must pass. Pull requests upload test reports only. Pushes to `main` or `dev`
+also upload the wheel to COS after the tests pass.
 
 ## Runner and version matrix
 
@@ -44,7 +44,8 @@ The `Build Wheel` job performs these steps in order:
 4. Runs `./build.sh --release`, including release-mode Cython compilation.
 5. Installs `requirements.txt` and then force-installs the newly built wheel.
 6. Changes to the runner's temporary directory and runs the CPU unit tests.
-7. On `main` or `dev` pushes only, uploads `dist/` to COS.
+7. Runs the DP service tests over local IPC and saves the CPU and service reports.
+8. On `main` or `dev` pushes only, uploads `dist/` to COS.
 
 Running tests outside the source tree is intentional: imports must resolve to
 the installed wheel, so the job validates the built artifact rather than the
@@ -61,11 +62,12 @@ import pytest
 pytestmark = pytest.mark.unit
 ```
 
-If no matching files are found, the workflow fails. The selected files run
-with:
+The [test runner](../../.github/workflows/scripts/dp_lifecycle.py) fails on
+an empty selection. It uses a ten-minute timeout per suite and runs pytest with
+the project fixtures, `--maxfail=1`, and `-o pythonpath=`. Run this from the checkout.
 
 ```bash
-timeout 10m python -m pytest -q --maxfail=1 -o pythonpath= "${unit_test_files[@]}"
+RUNNER_TEMP=$(mktemp -d) bash .github/workflows/scripts/run-dp-ci.sh cpu
 ```
 
 To add a test to this CI tier:
@@ -90,24 +92,10 @@ TORCH_CUDA_ARCH_LIST="8.9 9.0+PTX" MAX_JOBS=4 ./build.sh --release
 python -m pip install -r requirements.txt
 python -m pip install --force-reinstall --no-deps dist/*.whl
 
-mapfile -t unit_test_files < <(
-  python - <<'PY'
-from pathlib import Path
-
-marker = "pytestmark = pytest.mark.unit"
-for path in sorted(Path("tests").resolve().rglob("test_*.py")):
-    if marker in path.read_text():
-        print(path)
-PY
-)
-
-ci_test_dir=$(mktemp -d)
-cd "$ci_test_dir"
-timeout 10m python -m pytest -q --maxfail=1 -o pythonpath= "${unit_test_files[@]}"
+export RUNNER_TEMP=$(mktemp -d)
+bash .github/workflows/scripts/run-dp-ci.sh cpu
+bash .github/workflows/scripts/run-dp-ci.sh service
 ```
-
-`timeout` and `mapfile` are GNU/Linux commands. Use an Ubuntu environment when
-reproducing the workflow exactly.
 
 ## Reference duration
 
@@ -129,6 +117,39 @@ That run discovered 12 unit-test modules and reported `198 passed, 1 skipped in
 1.01s`. The total duration is a reference, not an SLA; runner availability and
 dependency caches can change it substantially.
 
+## DP lifecycle checks
+
+The [test manifest](../../.github/workflows/scripts/dp_required.json) lists
+core cases by ID and sets minimum test counts for related CPU modules.
+Every test collected from a listed module must pass setup, execution and
+teardown. Missing core cases, skips, XFAIL and XPASS fail the check.
+Optional tests in other modules may skip.
+
+The IPC tests run the server loop with controlled transfer completions.
+The `dp-lifecycle-*` artifact contains JSON summaries and JUnit XML for
+the CPU and IPC suites.
+
+### Manual hardware tests
+
+GitHub Actions does not run the hardware suite. On a Linux host with two CUDA
+GPUs and a physical SSD, check out the commit to test. Build and install its
+release wheel. Run the following from the repository root, substituting a
+writable directory on the SSD and the device path of its mounted partition.
+
+```bash
+export FLEXKV_DP_SSD_ROOT=/mnt/ssd/flexkv-tests
+export FLEXKV_DP_SSD_DEVICE=/dev/nvme0n1p1
+export RUNNER_TEMP=$(mktemp -d)
+bash .github/workflows/scripts/run-dp-ci.sh hardware
+```
+
+In `$RUNNER_TEMP/dp-reports/hardware.json`, `sha` identifies the checkout and
+`wheel_commit` identifies the build installed for the test. The runner rejects
+the wheel if `wheel_commit` is unknown or differs from the first 12 characters
+of `sha`. Check that `passed` is `true` and both `one-dp` and `two-dp` passed.
+The `flexkv_dp_hardware` property in `hardware.xml` records transfer overlap,
+SSD hits and the number of bytes verified by byte-for-byte comparison.
+
 ## Artifact upload
 
 The COS upload step runs only for pushes to `main` or `dev`. It requires these
@@ -140,15 +161,15 @@ repository secrets:
 - `COS_ENDPOINT`.
 
 The workflow uploads `dist/` to `flexkv/<date>/<time>`. Pull requests always
-skip the date/time and upload steps, so missing COS secrets in a pull request
+skip the date/time and COS upload steps, so missing COS secrets in a pull request
 must not be treated as a build or test failure.
 
 ## What this workflow does not cover
 
-The current workflow does not validate:
+The GitHub-hosted CPU job does not validate:
 
 - GPU runtime correctness or CUDA kernel execution;
-- multi-GPU, TP, DP, PP, or cross-node behavior;
+- multi-GPU, physical TP/DP/PP transfers, or cross-node behavior;
 - SSD, GDS, RDMA, Mooncake, Redis, or COS round trips;
 - vLLM, SGLang, Dynamo, or TensorRT-LLM end-to-end serving;
 - performance or soak regressions;
@@ -166,4 +187,4 @@ gh pr checks <pr-number> --repo taco-project/FlexKV
 
 For a failure, inspect the first failed step and its complete log. In
 particular, distinguish build or unit-test failures from secret-dependent
-artifact upload failures; upload is expected to be skipped for pull requests.
+COS upload failures. Only COS upload is restricted to pushes.

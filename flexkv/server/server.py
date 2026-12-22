@@ -195,6 +195,7 @@ class KVServer:
 
         self.req_counter = 0
         self._is_ready = False
+        self._drain_error: Optional[str] = None
         self._running = False
 
         # Request handler dispatch table
@@ -342,9 +343,20 @@ class KVServer:
         self._running = True
         self.request_handlers[PrefetchControlRequest] = self._handle_prefetch_control
         while self._running:
+            # A departing client will never send another wait. Poll once per
+            # turn even under load, and block on recv again after the last graph.
+            try:
+                draining = self._drain_error is None and self.kv_task_engine.poll_detached_tasks()
+            except Exception as exc:
+                # A broken result pipe must not starve health or shutdown RPCs.
+                # Keep the graph owned until shutdown can confirm completion.
+                self._drain_error = f"Detached transfer polling failed: {exc}"
+                self._is_ready = False
+                flexkv_logger.error(self._drain_error, exc_info=True)
+                draining = False
             try:
                 self._drain_pending_waits()
-                if self._pending_waits and not self.recv_from_client.poll(2):
+                if (draining or self._pending_waits) and not self.recv_from_client.poll(2):
                     continue
                 flexkv_logger.debug("start waiting for req")
                 req = self.recv_from_client.recv_pyobj()
@@ -417,9 +429,9 @@ class KVServer:
         so a failure that has a clear cause would surface as an unexplained
         hang. Report it as a response instead.
         """
+        error_msg = getattr(self, "_drain_error", None)
         try:
-            is_ready = self.kv_task_engine.is_ready()
-            error_msg = None
+            is_ready = error_msg is None and self.kv_task_engine.is_ready()
         except Exception as e:  # noqa: BLE001
             flexkv_logger.error(f"is_ready check failed: {e}", exc_info=True)
             is_ready = False
@@ -628,6 +640,7 @@ class KVServer:
                     self._prefetch_clients.pop(handle, None)
         self._pending_waits = [entry for entry in self._pending_waits
                                if entry[0].dp_client_id != req.dp_client_id]
+        self.kv_task_engine.unregister_dp_client(req.dp_client_id)
         self.client_manager.delete_dp_client(req.dp_client_id)
 
     def _handle_reset_request(self, req: ResetRequest) -> None:

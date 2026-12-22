@@ -1,0 +1,51 @@
+{
+  "cpu_module_minimums": {
+    "tests/test_external_server_mode.py": 5,
+    "tests/test_inherited_get_lifecycle.py": 11,
+    "tests/test_task_ownership.py": 26,
+    "tests/test_kvtask_lifecycle.py": 42,
+    "tests/test_cancel_task_rollback.py": 45
+  },
+  "cpu": [
+    "tests/test_dp_inflight.py::test_reused_batch_id_after_unregister[success]",
+    "tests/test_dp_inflight.py::test_reused_batch_id_after_unregister[ssd-failure]",
+    "tests/test_dp_inflight.py::test_repeated_restart_wait_and_cancel_target_current_task[single-get]",
+    "tests/test_dp_inflight.py::test_repeated_restart_wait_and_cancel_target_current_task[single-put]",
+    "tests/test_dp_inflight.py::test_repeated_restart_wait_and_cancel_target_current_task[batch-get]",
+    "tests/test_dp_inflight.py::test_repeated_restart_wait_and_cancel_target_current_task[batch-put]",
+    "tests/test_dp_inflight.py::test_early_put_return_then_first_handle_fails_after_restart",
+    "tests/test_dp_inflight.py::test_old_result_expiry_does_not_remove_reused_id[empty-get]",
+    "tests/test_dp_inflight.py::test_old_result_expiry_does_not_remove_reused_id[unclaimed-put]",
+    "tests/test_dp_unregister.py::test_unregister_reclaims_only_departing_dp_plans",
+    "tests/test_dp_unregister.py::test_unregister_unlocks_ready_get",
+    "tests/test_dp_unregister.py::test_unregister_reclaims_unready_ssd_get_and_ready_put",
+    "tests/test_dp_unregister.py::test_old_prefetch_failure_only_fails_remaining_dependants[unregister]",
+    "tests/test_dp_unregister.py::test_old_prefetch_failure_only_fails_remaining_dependants[merge]",
+    "tests/test_dp_unregister.py::test_batch_rejection_preserves_child_plans[occupied-launch]",
+    "tests/test_dp_unregister.py::test_batch_rejection_preserves_child_plans[occupied-direct]",
+    "tests/test_dp_unregister.py::test_batch_rejection_preserves_child_plans[mixed-dp-launch]",
+    "tests/test_dp_unregister.py::test_batch_rejection_preserves_child_plans[mixed-dp-direct]",
+    "tests/test_dp_unregister.py::test_auto_batch_id_skips_explicit_ids",
+    "tests/test_dp_unregister.py::test_nonmergeable_get_and_put_keep_individual_ids",
+    "tests/test_dp_unregister.py::test_unregister_after_failed_get_merge",
+    "tests/test_dp_unregister.py::test_unregister_after_rejected_individual_launch[duplicate]",
+    "tests/test_dp_unregister.py::test_unregister_after_rejected_individual_launch[already-running]",
+    "tests/test_dp_unregister.py::test_unregister_after_full_outbox[single]",
+    "tests/test_dp_unregister.py::test_unregister_after_full_outbox[batch]",
+    "tests/test_dp_unregister.py::test_unregister_after_full_outbox[unmerged]",
+    "tests/test_dp_unregister.py::test_uncertain_submission_retains_plan[unknown]",
+    "tests/test_dp_unregister.py::test_uncertain_submission_retains_plan[unwrapped]",
+    "tests/test_dp_unregister.py::test_uncertain_submission_retains_plan[partial]"
+  ],
+  "service": [
+    "tests/test_dp_lifecycle_service.py::test_shared_server_restart",
+    "tests/test_dp_lifecycle_service.py::test_detached_poll_failure_keeps_server_responsive",
+    "tests/test_dp_lifecycle_service.py::test_idle_server_drains[ssd]",
+    "tests/test_dp_lifecycle_service.py::test_idle_server_drains[runtime]",
+    "tests/test_dp_lifecycle_service.py::test_shutdown_drains_before_release"
+  ],
+  "hardware": [
+    "tests/test_dp_lifecycle_hardware.py::test_dp_restart_ssd_roundtrip[one-dp]",
+    "tests/test_dp_lifecycle_hardware.py::test_dp_restart_ssd_roundtrip[two-dp]"
+  ]
+}

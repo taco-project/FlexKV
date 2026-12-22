@@ -18,11 +18,14 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import numpy as np
+import pytest
 
 from flexkv.cache.cache_engine import GlobalCacheEngine, TransferPlanHandle
 from flexkv.common.transfer import DeviceType, TransferOp, TransferType
 from flexkv.kvtask import KVTask, KVTaskEngine, KVTaskManager, TaskStatus, TaskType
 from flexkv.transfer.transfer_engine import TransferEngine
+
+pytestmark = pytest.mark.unit
 
 
 def _make_minimal_engine() -> TransferEngine:
