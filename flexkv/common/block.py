@@ -13,26 +13,53 @@ def caller_hashes_required() -> bool:
     return bool(GLOBAL_CONFIG_FROM_ENV.hash_scheme)
 
 
+_NAMESPACE_MARKER = np.array([-1], dtype=np.int64)
+_NEGATIVE_UNSCOPED_MARKER = np.array([-2], dtype=np.int64)
+
+
 def _get_namespace_hash_key(namespace: Optional[List[str]]) -> Optional[np.ndarray]:
     if not namespace or len(namespace) == 0:
         return None
-    
-    # Use null character as delimiter to prevent ambiguity
-    # e.g. ["a:b", "c"] → "a:b\x00c" != ["a", "b:c"] → "a\x00b:c"
-    namespace_key = "\x00".join(namespace)
-    namespace_bytes = namespace_key.encode('utf-8')
+
+    # Prefix the component count and length-prefix every component so neither
+    # component contents nor leading token ids can stand in for a boundary:
+    # ["a\x00b"] vs ["a", "b"], and (["a", "b"], T) vs (["a"], enc("b") + T).
+    namespace_bytes = b"".join(
+        len(part).to_bytes(4, "little") + part
+        for part in (str(component).encode("utf-8") for component in namespace))
     namespace_array = np.frombuffer(namespace_bytes, dtype=np.uint8).astype(np.int64)
-    return namespace_array
+    # Namespace header + bytes and token ids share one hash stream; see _stream_prefix.
+    return np.concatenate([
+        _NAMESPACE_MARKER,
+        np.array([len(namespace)], dtype=np.int64),
+        namespace_array,
+    ])
+
+
+def _stream_prefix(token_ids: np.ndarray,
+                   namespace: Optional[List[str]]) -> Optional[np.ndarray]:
+    """What goes into the hash stream ahead of the token ids.
+
+    Streams fall into three classes by their first value, so no two requests
+    from different classes can produce the same block hashes: namespaced
+    streams start with -1; unscoped streams whose first token id is negative
+    (an engine that does not reject negative ids) start with -2; every other
+    unscoped stream is the token ids alone, as before.
+    """
+    if namespace:
+        return _get_namespace_hash_key(namespace)
+    if token_ids.size and token_ids[0] < 0:
+        return _NEGATIVE_UNSCOPED_MARKER
+    return None
 
 
 def hash_token(token_ids: np.ndarray, namespace: Optional[List[str]]) -> HashType:
     hasher = Hasher()
     hasher.reset()
 
-    if namespace:
-        namespace_key = _get_namespace_hash_key(namespace)
-        if namespace_key is not None:
-            hasher.update(namespace_key)
+    prefix = _stream_prefix(token_ids, namespace)
+    if prefix is not None:
+        hasher.update(prefix)
 
     hasher.update(token_ids)
 
@@ -93,10 +120,10 @@ class SequenceMeta:
     def _create_initialized_hasher(self) -> Hasher:
         hasher = Hasher()
         hasher.reset()
-        if self._namespace and len(self._namespace) > 0:
-            namespace_key = _get_namespace_hash_key(self._namespace)
-            if namespace_key is not None:
-                hasher.update(namespace_key)
+        prefix = _stream_prefix(self.token_ids, self._namespace)
+        if prefix is not None:
+            hasher.update(prefix)
+            if self._namespace:
                 self.namespace_id = int(hasher.digest())
         return hasher
 
