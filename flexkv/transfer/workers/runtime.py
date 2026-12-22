@@ -23,7 +23,7 @@ from abc import ABC, abstractmethod
 from multiprocessing.connection import Connection
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
-import nvtx
+from flexkv.common import nvtx_compat as nvtx
 import torch
 from torch.multiprocessing import Queue as MPQueue
 
@@ -148,14 +148,14 @@ class TransferWorkerBase(ABC):
         # Record each owning device before IPC import, including partial init.
         return import_tensor_handles(handles, cuda_device_ids=self._cuda_device_ids)
 
-    def _register_host_tensor(self, tensor: torch.Tensor, label: str = "") -> None:
+    def _register_host_tensor(self, tensor: torch.Tensor, label: str = "", align_bytes: int = 0) -> None:
         """cudaHostRegister and track for paired unregister in shutdown()."""
         size_gb = tensor.numel() * tensor.element_size() / (1024 ** 3)
         flexkv_logger.info(
             f"[worker {self.worker_id}] cudaHostRegister {label or 'host'}: "
             f"ptr=0x{tensor.data_ptr():x} size={size_gb:.3f} GiB"
         )
-        cudaHostRegister(tensor)
+        cudaHostRegister(tensor, align_bytes=align_bytes)
         self._host_registered.append((tensor, label or "host"))
 
     def _pin_op_buffer(self) -> None:
@@ -165,7 +165,12 @@ class TransferWorkerBase(ABC):
         or every worker creates a default CUDA context on GPU0.
         """
         if not self._op_buffer_pinned:
-            self._register_host_tensor(self.op_buffer_tensor, "op_buffer")
+            row_bytes = (
+                self.op_buffer_tensor.stride(0) * self.op_buffer_tensor.element_size()
+                if self.op_buffer_tensor.dim() >= 2 else 0
+            )
+            self._register_host_tensor(
+                self.op_buffer_tensor, "op_buffer", align_bytes=row_bytes)
             self._op_buffer_pinned = True
 
     def shutdown(self) -> None:
@@ -691,6 +696,15 @@ class TransferWorkerBase(ABC):
                     if not isinstance(op, dict):
                         op._received_ns = time.perf_counter_ns()
                     batch_ops.append(op)
+                if getattr(self, "_gdr_config", {}).get("enabled"):
+                    # Re-arm here: one owner producer fence then covers every
+                    # op of this drained batch (see gdr_runtime.maybe_fence_d2h).
+                    self._gdr_need_producer_fence = True
+                    from flexkv.transfer.gdr_batch import prepare_batch
+                    try:
+                        prepare_batch(self, batch_ops)
+                    except Exception:
+                        flexkv_logger.warning("GDR coalescing unavailable before DMA", exc_info=True)
                 for op in batch_ops:
                     if isinstance(op, dict) and op.get("type") == "control":
                         self._reply_control(op)
