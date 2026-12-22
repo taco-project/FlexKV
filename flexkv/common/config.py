@@ -894,6 +894,12 @@ GLOBAL_CONFIG_FROM_ENV: Namespace = Namespace(
     ssd_dedup_local_fraction=float(os.getenv('FLEXKV_SSD_DEDUP_LOCAL_FRACTION', 0) or 0),
     # global_dedup: how long a peer whose allocate failed is written around.
     ssd_dedup_peer_backoff_s=float(os.getenv('FLEXKV_SSD_DEDUP_PEER_BACKOFF_S', 10) or 0),
+    # Do not rewrite SSD blocks an earlier PUT is still writing; write only the
+    # suffix (otherwise the prefix is written twice, one copy recycled on mount).
+    ssd_inflight_dedup=bool(int(os.getenv('FLEXKV_SSD_INFLIGHT_DEDUP', 1))),
+    # Skip a PUT's SSD write when this many SSD blocks are already in flight
+    # (0 = no limit). Bounds the H2DISK queue when the drive cannot keep up.
+    ssd_max_inflight_blocks=int(os.getenv('FLEXKV_SSD_MAX_INFLIGHT_BLOCKS', 0)),
     # "" = FlexKV hashes token ids itself (XXH64). Otherwise the engine's hash scheme
     # (e.g. "sglang-sha256-i64-v1"): every request must pass the engine's per-block hashes.
     hash_scheme=os.getenv('FLEXKV_HASH_SCHEME', '').strip(),

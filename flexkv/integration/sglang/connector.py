@@ -1590,7 +1590,13 @@ class FlexKVConnector:
         return fkv_task_id
 
     def check_completed_stores(self) -> List[str]:
-        """Return rids whose stores have completed since the last call."""
+        """Return rids whose stores have completed since the last call.
+
+        A store is complete for SGLang once its task-end op (the D2H) has
+        finished: that is the last op reading the source GPU slots, so their
+        lock can be dropped. The SSD/remote writes that follow read the CPU
+        copy; waiting for them here kept GPU slots locked behind a slow drive.
+        """
         completed_rids: List[str] = []
         completed_by_rid: Dict[str, Any] = {}
 
@@ -1600,7 +1606,7 @@ class FlexKVConnector:
             try:
                 completed_dict = (
                     self.kv_manager.wait(
-                        list(fk_to_rid), timeout=0.0, completely=True
+                        list(fk_to_rid), timeout=0.0, completely=False
                     )
                     or {}
                 )
@@ -1667,7 +1673,7 @@ class FlexKVConnector:
             return True
         try:
             resp = self.kv_manager.wait(
-                [fkv_task_id], timeout=timeout, completely=True
+                [fkv_task_id], timeout=timeout, completely=False
             ) or {}
         except Exception as exc:  # noqa: BLE001
             self._log_cache_op(
