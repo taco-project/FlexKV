@@ -68,6 +68,7 @@ public:
 
   ~IOUring() {
     if (entries > 0) {
+      drain();
       io_uring_queue_exit(&ring);
     }
 
@@ -77,11 +78,17 @@ public:
   bool enabled() { return entries > 0; }
 
   int submit() {
-    int rc;
-
-    if (prepared) {
-      rc = io_uring_submit(&ring);
+    while (prepared > 0) {
+      const int rc = io_uring_submit(&ring);
       if (rc < 0) {
+        if (rc == -EINTR || rc == -EAGAIN) {
+          continue;
+        }
+        return -1;
+      }
+      if (rc == 0) {
+        // No forward progress without new completions; report failure so
+        // callers drain instead of silently leaving SQEs unsubmitted.
         return -1;
       }
 
@@ -92,14 +99,70 @@ public:
     return 0;
   }
 
+  // Drop unsubmitted SQEs and reap all in-flight requests so the ring is
+  // quiescent and clean for reuse. Never throws: safe on exception paths and
+  // in ~IOUring(). Callers must keep user buffers (and iovec storage for any
+  // in-flight vectored I/O) alive until drain() returns.
+  void drain() noexcept {
+    if (entries <= 0) {
+      return;
+    }
+
+    // Unsubmitted SQEs have not been published to the kernel SQ tail yet.
+    // Rewinding sqe_tail back to the kernel-consumed head discards them
+    // without ever submitting them.
+    ring.sq.sqe_tail = io_uring_load_sq_head(&ring);
+    prepared = 0;
+
+    constexpr int MAX_CQES = 32;
+    io_uring_cqe *cqes[MAX_CQES];
+    while (inflight > 0) {
+      unsigned count = io_uring_peek_batch_cqe(&ring, cqes, MAX_CQES);
+      if (count == 0) {
+        io_uring_cqe *one = nullptr;
+        const int rc = io_uring_wait_cqe(&ring, &one);
+        if (rc < 0) {
+          if (rc == -EINTR || rc == -EAGAIN) {
+            continue;
+          }
+          // Ring is broken (e.g. fd closed); stop waiting to avoid hanging.
+          break;
+        }
+        count = 1;
+        cqes[0] = one;
+      }
+
+      for (unsigned i = 0; i < count; i++) {
+        if (failed(cqes[i])) {
+          cqe_err++;
+        }
+      }
+      total_completed += count;
+      inflight -= count;
+      io_uring_cq_advance(&ring, count);
+    }
+
+    // Fold errors from the aborted batch into lifetime stats without leaking
+    // them into the next batch's wait_completion() result.
+    total_cqe_err += cqe_err;
+    cqe_err = 0;
+    inflight = 0;
+    prepared = 0;
+    total_completed = total_submitted;
+  }
+
   int wait_completion() {
     constexpr int MAX_CQES = 32;
     io_uring_cqe *cqes[MAX_CQES];
     while (total_completed < total_submitted) {
       unsigned count = io_uring_peek_batch_cqe(&ring, cqes, MAX_CQES);
       if (count == 0) {
-        if (io_uring_wait_cqe(&ring, &cqe) < 0)
-          continue;
+        const int rc = io_uring_wait_cqe(&ring, &cqe);
+        if (rc < 0) {
+          if (rc == -EINTR || rc == -EAGAIN)
+            continue;
+          return -1;
+        }
         count = 1;
         cqes[0] = cqe;
       }
@@ -231,7 +294,9 @@ private:
 
   int prepare() {
     if (prepared >= entries / 2) {
-      submit();
+      if (submit() < 0) {
+        return -1;
+      }
     }
 
     if (inflight + prepared == entries) {
