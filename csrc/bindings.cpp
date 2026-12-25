@@ -551,9 +551,13 @@ PYBIND11_MODULE(c_ext, m) {
       py::arg("block_hashes"));
 
   py::class_<flexkv::SSDIOCTX>(m, "SSDIOCTX")
-      .def(
-          py::init<std::map<int, std::vector<std::string>> &, int, int, int>())
-      .def("get_direct_align", &flexkv::SSDIOCTX::get_direct_align);
+      .def(py::init<std::map<int, std::vector<std::string>> &, int, int, int, int>(),
+           py::arg("ssd_files"), py::arg("num_devices"),
+           py::arg("iouring_entries"), py::arg("iouring_flags"),
+           py::arg("max_iouring_rings") = 0)
+      .def("get_direct_align", &flexkv::SSDIOCTX::get_direct_align)
+      .def("num_iouring_rings", &flexkv::SSDIOCTX::num_iouring_rings)
+      .def("max_iouring_rings", &flexkv::SSDIOCTX::max_iouring_rings);
 
   py::class_<flexkv::TPTransferThreadGroup> tp_thread_group(
       m, "TPTransferThreadGroup");

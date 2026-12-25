@@ -1,7 +1,11 @@
 #pragma once
 #include <algorithm>
+#include <atomic>
 #include <errno.h>
 #include <liburing.h>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <fcntl.h>
@@ -333,12 +337,48 @@ private:
   uint64_t total_cqe_err;
 };
 
+// RAII lease over one shard of an SSDIOCTX ring pool. Holding the lease
+// guarantees exclusive access to that IOUring for the caller; releasing the
+// lease (on return or exception unwinding) returns the ring to the pool.
+class IOUringLease {
+public:
+  IOUringLease() = default;
+  IOUringLease(IOUring *ring, std::unique_lock<std::mutex> lock)
+      : ring_(ring), lock_(std::move(lock)) {}
+
+  IOUringLease(const IOUringLease &) = delete;
+  IOUringLease &operator=(const IOUringLease &) = delete;
+  IOUringLease(IOUringLease &&) = default;
+  IOUringLease &operator=(IOUringLease &&) = default;
+
+  IOUring *get() const { return ring_; }
+  IOUring &operator*() const { return *ring_; }
+  IOUring *operator->() const { return ring_; }
+  explicit operator bool() const { return ring_ != nullptr; }
+
+private:
+  IOUring *ring_ = nullptr;
+  std::unique_lock<std::mutex> lock_;
+};
+
 class SSDIOCTX {
 public:
+  // max_iouring_rings <= 0 selects an automatic cap based on CPU count.
+  // Rings beyond the primary one are created lazily on contention.
   SSDIOCTX(std::map<int, std::vector<std::string>> &ssd_files, int num_devices,
-           int iouring_entries, int iouring_flags)
-      : iouring(iouring_entries, iouring_flags), fds_buffer_io(num_devices),
-        fds_direct_io(num_devices) {
+           int iouring_entries, int iouring_flags, int max_iouring_rings = 0)
+      : fds_buffer_io(num_devices), fds_direct_io(num_devices),
+        iouring_entries_(iouring_entries), iouring_flags_(iouring_flags),
+        max_rings_(resolve_max_rings(max_iouring_rings)),
+        next_slot_(0) {
+
+    // Always keep the primary ring (slot 0) initialized eagerly so get_iouring()
+    // and io_uring availability probing behave as before.
+    {
+      std::unique_ptr<RingSlot> primary =
+          std::make_unique<RingSlot>(iouring_entries, iouring_flags);
+      slots_.push_back(std::move(primary));
+    }
 
     int i, j, fd_buffer_io, fd_direct_io;
 
@@ -369,6 +409,10 @@ public:
   }
 
   ~SSDIOCTX() {
+    // Destroy ring shards (draining any leftover in-flight I/O and exiting the
+    // rings) before closing the file descriptors they reference.
+    slots_.clear();
+
     for (const auto &fd_list : fds_buffer_io) {
       for (const auto &fd : fd_list) {
         if (fd >= 0) {
@@ -394,7 +438,64 @@ public:
 
   int get_num_files_per_device() { return num_files_per_device; }
 
-  IOUring &get_iouring() { return iouring; }
+  // Primary ring (slot 0) for legacy single-threaded callers. Concurrent
+  // callers should go through transfer_kv_blocks_ssd (which acquires a lease)
+  // or acquire_iouring() directly.
+  IOUring &get_iouring() { return *slots_.front()->ring; }
+
+  // Lease an exclusive io_uring shard for the duration of a transfer. Uses
+  // try_lock on existing shards first so concurrent threads spread across
+  // separate rings without blocking each other; only grows a new ring when
+  // every current shard is busy and the cap has not been reached.
+  IOUringLease acquire_iouring() {
+    std::vector<RingSlot *> slots = snapshot_slots();
+    const size_t n = slots.size();
+    const size_t start = start_hint(n);  // rotating start spreads callers
+
+    for (size_t i = 0; i < n; ++i) {
+      RingSlot *s = slots[(start + i) % n];
+      if (s->mutex.try_lock()) {
+        return IOUringLease(
+            s->ring.get(),
+            std::unique_lock<std::mutex>(s->mutex, std::adopt_lock));
+      }
+    }
+
+    // Every existing shard is busy. Grow lazily if below the cap.
+    {
+      std::lock_guard<std::mutex> grow(grow_mutex_);
+      size_t current;
+      {
+        std::lock_guard<std::mutex> sl(slots_mutex_);
+        current = slots_.size();
+      }
+      if (current < static_cast<size_t>(max_rings_)) {
+        std::unique_ptr<RingSlot> fresh =
+            std::make_unique<RingSlot>(iouring_entries_, iouring_flags_);
+        std::unique_lock<std::mutex> lock(fresh->mutex);
+        RingSlot *raw = fresh.get();
+        {
+          std::lock_guard<std::mutex> sl(slots_mutex_);
+          slots_.push_back(std::move(fresh));
+        }
+        return IOUringLease(raw->ring.get(), std::move(lock));
+      }
+    }
+
+    // Pool at capacity: block until one shard becomes available. Re-snapshot
+    // in case another thread grew the pool while we were waiting on grow_mutex_.
+    slots = snapshot_slots();
+    RingSlot *s = slots[start % slots.size()];
+    std::unique_lock<std::mutex> lock(s->mutex);
+    return IOUringLease(s->ring.get(), std::move(lock));
+  }
+
+  int num_iouring_rings() {
+    std::lock_guard<std::mutex> sl(slots_mutex_);
+    return static_cast<int>(slots_.size());
+  }
+
+  int max_iouring_rings() const { return max_rings_; }
 
   std::vector<std::vector<int>> &get_fds(bool is_read, bool is_direct) {
     if (is_direct) {
@@ -405,6 +506,33 @@ public:
   }
 
 private:
+  struct RingSlot {
+    std::mutex mutex;
+    std::unique_ptr<IOUring> ring;
+    RingSlot(int entries, int flags)
+        : ring(std::make_unique<IOUring>(entries, flags)) {}
+  };
+
+  static int resolve_max_rings(int requested) {
+    if (requested > 0) return std::max(1, requested);
+    const unsigned cpus = std::max(1u, std::thread::hardware_concurrency());
+    return static_cast<int>(std::min<size_t>(16, cpus));
+  }
+
+  size_t start_hint(size_t n) {
+    if (n == 0) return 0;
+    return static_cast<size_t>(
+               next_slot_.fetch_add(1, std::memory_order_relaxed)) % n;
+  }
+
+  std::vector<RingSlot *> snapshot_slots() {
+    std::lock_guard<std::mutex> sl(slots_mutex_);
+    std::vector<RingSlot *> out;
+    out.reserve(slots_.size());
+    for (const auto &p : slots_) out.push_back(p.get());
+    return out;
+  }
+
   static int64_t probe_direct_align(int fd) {
     void *buf = nullptr;
     if (posix_memalign(&buf, 4096, 8192) != 0) {
@@ -420,9 +548,20 @@ private:
   int num_files_per_device;
   int64_t direct_align = 512;
 
-  IOUring iouring;
   std::vector<std::vector<int>> fds_buffer_io;
   std::vector<std::vector<int>> fds_direct_io;
+
+  const int iouring_entries_;
+  const int iouring_flags_;
+  const int max_rings_;
+  std::atomic<size_t> next_slot_;
+
+  // Protect slots_ structure (push_back / size); per-shard mutex serializes
+  // ownership of that shard's IOUring. Never hold slots_mutex_ or grow_mutex_
+  // while performing I/O.
+  std::vector<std::unique_ptr<RingSlot>> slots_;
+  std::mutex slots_mutex_;
+  std::mutex grow_mutex_;
 };
 
 void transfer_kv_blocks_ssd(

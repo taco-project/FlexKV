@@ -340,7 +340,10 @@ void transfer_kv_blocks_ssd(
   const bool enable_block_first_transfer =
       ssd_io_opt && (block_stride_in_bytes > cpu_layer_stride_in_bytes) &&
       (block_stride_in_bytes > ssd_layer_stride_in_bytes);
-  IOUring &iouring = ioctx.get_iouring();
+  // Lease an exclusive io_uring shard for this call: bindings release the GIL,
+  // so multiple threads sharing one SSDIOCTX must never touch the same ring.
+  IOUringLease iouring_lease = ioctx.acquire_iouring();
+  IOUring &iouring = *iouring_lease.get();
 
   // Reads and writes only need the device's direct-I/O alignment (512 on most
   // NVMe). ext4 serializes direct writes that are not 4 KiB-aligned per inode,
