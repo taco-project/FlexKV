@@ -557,7 +557,20 @@ PYBIND11_MODULE(c_ext, m) {
            py::arg("max_iouring_rings") = 0)
       .def("get_direct_align", &flexkv::SSDIOCTX::get_direct_align)
       .def("num_iouring_rings", &flexkv::SSDIOCTX::num_iouring_rings)
-      .def("max_iouring_rings", &flexkv::SSDIOCTX::max_iouring_rings);
+      .def("max_iouring_rings", &flexkv::SSDIOCTX::max_iouring_rings)
+      .def("get_io_stats", [](flexkv::SSDIOCTX &self) {
+        const auto s = self.get_io_stats();
+        py::dict d;
+        d["rings"] = s.rings;
+        d["submitted"] = s.submitted;
+        d["completed"] = s.completed;
+        d["async_bytes"] = s.async_bytes;
+        d["over_limit"] = s.over_limit;
+        d["cqe_errors"] = s.cqe_errors;
+        d["sync_fallbacks"] = s.sync_fallbacks;
+        d["sync_fallback_bytes"] = s.sync_fallback_bytes;
+        return d;
+      });
 
   py::class_<flexkv::TPTransferThreadGroup> tp_thread_group(
       m, "TPTransferThreadGroup");

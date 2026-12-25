@@ -445,9 +445,11 @@ void transfer_kv_blocks_ssd(
                 const int64_t len = std::min(kMaxIoBytes, size - done);
                 const int rc = is_read ? iouring.prep_read(fd, ptr, len, off)
                                        : iouring.prep_write(fd, ptr, len, off);
-                if (rc < 0 &&
-                    !transfer_full(fd, ptr, (size_t)len, (off_t)off, is_read))
-                  throw std::runtime_error("Failed to transfer block");
+                if (rc < 0) {
+                  iouring.record_sync_fallback(static_cast<uint64_t>(len));
+                  if (!transfer_full(fd, ptr, (size_t)len, (off_t)off, is_read))
+                    throw std::runtime_error("Failed to transfer block");
+                }
               }
             };
             IOVecCallable do_iov = [&](int fd, const struct iovec *iovs,
@@ -459,16 +461,20 @@ void transfer_kv_blocks_ssd(
               int rc;
               if (is_read) {
                 rc = iouring.prep_readv(fd, stable, iovcnt, ssd_offset, total_size);
-                if (rc < 0 &&
-                    !transfer_iov_full(fd, stable, iovcnt, (off_t)ssd_offset,
-                                       (size_t)total_size, true))
-                  throw std::runtime_error("Failed to transfer block (vectored)");
+                if (rc < 0) {
+                  iouring.record_sync_fallback(static_cast<uint64_t>(total_size));
+                  if (!transfer_iov_full(fd, stable, iovcnt, (off_t)ssd_offset,
+                                         (size_t)total_size, true))
+                    throw std::runtime_error("Failed to transfer block (vectored)");
+                }
               } else {
                 rc = iouring.prep_writev(fd, stable, iovcnt, ssd_offset, total_size);
-                if (rc < 0 &&
-                    !transfer_iov_full(fd, stable, iovcnt, (off_t)ssd_offset,
-                                       (size_t)total_size, false))
-                  throw std::runtime_error("Failed to transfer block (vectored)");
+                if (rc < 0) {
+                  iouring.record_sync_fallback(static_cast<uint64_t>(total_size));
+                  if (!transfer_iov_full(fd, stable, iovcnt, (off_t)ssd_offset,
+                                         (size_t)total_size, false))
+                    throw std::runtime_error("Failed to transfer block (vectored)");
+                }
               }
             };
             transfer_blocks_impl(

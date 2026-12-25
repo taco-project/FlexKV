@@ -39,6 +39,9 @@ public:
     total_over_limit = 0;
     total_submitted = 0;
     total_completed = 0;
+    total_bytes = 0;
+    total_sync_fallbacks = 0;
+    total_sync_fallback_bytes = 0;
 
     if (_entries > 0) {
       // io_uring_queue_init reports failure as -errno in its return value.
@@ -87,6 +90,31 @@ public:
   }
 
   bool enabled() { return entries > 0; }
+
+  struct Stats {
+    uint64_t submitted;
+    uint64_t completed;
+    uint64_t bytes;
+    uint64_t over_limit;
+    uint64_t cqe_errors;
+    uint64_t sync_fallbacks;
+    uint64_t sync_fallback_bytes;
+  };
+
+  // Relaxed atomic snapshot: safe to read even while another thread owns a
+  // lease on this ring. Lifetime counters never decrease.
+  Stats stats() const {
+    const auto rel = std::memory_order_relaxed;
+    return {total_submitted.load(rel), total_completed.load(rel),
+            total_bytes.load(rel), total_over_limit.load(rel),
+            total_cqe_err.load(rel), total_sync_fallbacks.load(rel),
+            total_sync_fallback_bytes.load(rel)};
+  }
+
+  void record_sync_fallback(uint64_t bytes) {
+    total_sync_fallbacks.fetch_add(1, std::memory_order_relaxed);
+    total_sync_fallback_bytes.fetch_add(bytes, std::memory_order_relaxed);
+  }
 
   int submit() {
     while (prepared > 0) {
@@ -174,6 +202,10 @@ public:
         if (failed(cqes[i])) {
           cqe_err++;
         }
+        if (cqes[i]->res > 0) {
+          total_bytes.fetch_add(static_cast<uint64_t>(cqes[i]->res),
+                                std::memory_order_relaxed);
+        }
         user_cqes++;
       }
       io_uring_cq_advance(&ring, count);
@@ -186,7 +218,8 @@ public:
     total_cqe_err += cqe_err;
     cqe_err = 0;
     if (inflight == 0) {
-      total_completed = total_submitted;
+      total_completed.store(total_submitted.load(std::memory_order_relaxed),
+                            std::memory_order_relaxed);
     }
   }
 
@@ -209,6 +242,10 @@ public:
       for (unsigned i = 0; i < count; i++) {
         if (failed(cqes[i])) {
           cqe_err++;
+        }
+        if (cqes[i]->res > 0) {
+          total_bytes.fetch_add(static_cast<uint64_t>(cqes[i]->res),
+                                std::memory_order_relaxed);
         }
       }
       total_completed += count;
@@ -300,23 +337,27 @@ public:
   }
 
   void dump(int force) {
-    if (force || total_cqe_err || total_over_limit) {
+    if (force || total_cqe_err.load(std::memory_order_relaxed) ||
+        total_over_limit.load(std::memory_order_relaxed)) {
       const char *status =
-          total_cqe_err || total_over_limit ? "degraded" : "success";
+          (total_cqe_err.load(std::memory_order_relaxed) ||
+           total_over_limit.load(std::memory_order_relaxed))
+              ? "degraded"
+              : "success";
       if (total_cqe_err || total_over_limit) {
         FLEXKV_LOG_WARNING(
             "operation=io_uring act=summary status=%s entries=%d "
             "inflight=%d prepared=%d submitted=%lu completed=%lu "
             "over_limit=%lu cqe_errors=%lu",
-            status, entries, inflight, prepared, total_submitted,
-            total_completed, total_over_limit, total_cqe_err);
+            status, entries, inflight, prepared, total_submitted.load(),
+            total_completed.load(), total_over_limit.load(), total_cqe_err.load());
       } else {
         FLEXKV_LOG_DEBUG(
             "operation=io_uring act=summary status=%s entries=%d "
             "inflight=%d prepared=%d submitted=%lu completed=%lu "
             "over_limit=%lu cqe_errors=%lu",
-            status, entries, inflight, prepared, total_submitted,
-            total_completed, total_over_limit, total_cqe_err);
+            status, entries, inflight, prepared, total_submitted.load(),
+            total_completed.load(), total_over_limit.load(), total_cqe_err.load());
       }
     }
   }
@@ -364,6 +405,10 @@ private:
         cqe_err++;
       }
 
+      if (cqe->res > 0) {
+        total_bytes.fetch_add(static_cast<uint64_t>(cqe->res),
+                              std::memory_order_relaxed);
+      }
       io_uring_cqe_seen(&ring, cqe);
       total_completed++;
       inflight--;
@@ -383,10 +428,13 @@ private:
   int entries;
   int inflight;
   int prepared;
-  uint64_t total_submitted;
-  uint64_t total_completed;
-  uint64_t total_over_limit;
-  uint64_t total_cqe_err;
+  std::atomic<uint64_t> total_submitted;
+  std::atomic<uint64_t> total_completed;
+  std::atomic<uint64_t> total_over_limit;
+  std::atomic<uint64_t> total_cqe_err;
+  std::atomic<uint64_t> total_bytes;
+  std::atomic<uint64_t> total_sync_fallbacks;
+  std::atomic<uint64_t> total_sync_fallback_bytes;
 };
 
 // RAII lease over one shard of an SSDIOCTX ring pool. Holding the lease
@@ -548,6 +596,35 @@ public:
   }
 
   int max_iouring_rings() const { return max_rings_; }
+
+  struct IOContextStats {
+    int rings;
+    uint64_t submitted;
+    uint64_t completed;
+    uint64_t async_bytes;
+    uint64_t over_limit;
+    uint64_t cqe_errors;
+    uint64_t sync_fallbacks;
+    uint64_t sync_fallback_bytes;
+  };
+
+  // Aggregate lifetime I/O stats across all shards in the ring pool.
+  IOContextStats get_io_stats() {
+    IOContextStats agg{0, 0, 0, 0, 0, 0, 0, 0};
+    auto slots = snapshot_slots();
+    agg.rings = static_cast<int>(slots.size());
+    for (const RingSlot *s : slots) {
+      const IOUring::Stats st = s->ring->stats();
+      agg.submitted += st.submitted;
+      agg.completed += st.completed;
+      agg.async_bytes += st.bytes;
+      agg.over_limit += st.over_limit;
+      agg.cqe_errors += st.cqe_errors;
+      agg.sync_fallbacks += st.sync_fallbacks;
+      agg.sync_fallback_bytes += st.sync_fallback_bytes;
+    }
+    return agg;
+  }
 
   std::vector<std::vector<int>> &get_fds(bool is_read, bool is_direct) {
     if (is_direct) {
