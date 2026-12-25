@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <errno.h>
 #include <liburing.h>
 #include <memory>
@@ -54,10 +55,16 @@ public:
       }
     }
 
+    // Probe whether RT ioprio is permitted without leaving a permanent change
+    // on the calling thread's io priority; SQEs carry their own ioprio.
+    const long saved_ioprio =
+        syscall(SYS_ioprio_get, 1 /* IOPRIO_WHO_PROCESS */, 0);
     rt_supported = (syscall(SYS_ioprio_set, 1, 0,
                             IOPRIO_PRIO_VALUE(IOPRIO_CLASS_RT, 0)) == 0);
+    if (saved_ioprio >= 0) {
+      syscall(SYS_ioprio_set, 1, 0, static_cast<unsigned long>(saved_ioprio));
+    }
     if (rt_supported) {
-      syscall(SYS_ioprio_set, 1, 0, IOPRIO_PRIO_VALUE(IOPRIO_CLASS_BE, 4));
       read_ioprio = IOPRIO_PRIO_VALUE(IOPRIO_CLASS_RT, 0);
     } else {
       read_ioprio = IOPRIO_PRIO_VALUE(IOPRIO_CLASS_BE, 0);
@@ -105,9 +112,11 @@ public:
 
   // Drop unsubmitted SQEs and reap all in-flight requests so the ring is
   // quiescent and clean for reuse. Never throws: safe on exception paths and
-  // in ~IOUring(). Callers must keep user buffers (and iovec storage for any
-  // in-flight vectored I/O) alive until drain() returns.
-  void drain() noexcept {
+  // in ~IOUring(). Requests still pending after cancel_after_ms are cancelled
+  // via io_uring async cancellation so stuck I/O cannot wedge a transfer
+  // thread or destructor forever. Callers must keep user buffers (and iovec
+  // storage for in-flight vectored I/O) alive until drain() returns.
+  void drain(uint64_t cancel_after_ms = 1000) noexcept {
     if (entries <= 0) {
       return;
     }
@@ -118,41 +127,67 @@ public:
     ring.sq.sqe_tail = io_uring_load_sq_head(&ring);
     prepared = 0;
 
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(cancel_after_ms);
+    bool cancel_sent = false;
+    constexpr uint64_t kCancelUserData = ~uint64_t{0};
+
     constexpr int MAX_CQES = 32;
     io_uring_cqe *cqes[MAX_CQES];
     while (inflight > 0) {
       unsigned count = io_uring_peek_batch_cqe(&ring, cqes, MAX_CQES);
       if (count == 0) {
         io_uring_cqe *one = nullptr;
-        const int rc = io_uring_wait_cqe(&ring, &one);
+        int rc = -EAGAIN;
+        if (cancel_sent) {
+          rc = io_uring_wait_cqe(&ring, &one);
+        } else {
+          const auto now = std::chrono::steady_clock::now();
+          if (now >= deadline) {
+            cancel_sent = submit_drain_cancel(&ring, kCancelUserData);
+          }
+          if (!cancel_sent) {
+            const long remain_ms = std::max<long>(
+                1, std::chrono::duration_cast<std::chrono::milliseconds>(
+                       deadline - std::chrono::steady_clock::now()).count());
+            struct __kernel_timespec ts {};
+            ts.tv_sec = remain_ms / 1000;
+            ts.tv_nsec = (remain_ms % 1000) * 1000000L;
+            rc = io_uring_wait_cqe_timeout(&ring, &one, &ts);
+          }
+        }
         if (rc < 0) {
-          if (rc == -EINTR || rc == -EAGAIN) {
+          if (rc == -EINTR || rc == -EAGAIN || rc == -ETIME) {
             continue;
           }
-          // Ring is broken (e.g. fd closed); stop waiting to avoid hanging.
           break;
         }
         count = 1;
         cqes[0] = one;
       }
 
+      int user_cqes = 0;
       for (unsigned i = 0; i < count; i++) {
+        if (io_uring_cqe_get_data64(cqes[i]) == kCancelUserData) {
+          continue;  // cancel-control CQE, not a user I/O completion
+        }
         if (failed(cqes[i])) {
           cqe_err++;
         }
+        user_cqes++;
       }
-      total_completed += count;
-      inflight -= count;
       io_uring_cq_advance(&ring, count);
+      total_completed += user_cqes;
+      inflight -= user_cqes;
     }
 
-    // Fold errors from the aborted batch into lifetime stats without leaking
-    // them into the next batch's wait_completion() result.
+    // Fold errors from the drained requests into lifetime stats without
+    // leaking them into the next batch's wait_completion() result.
     total_cqe_err += cqe_err;
     cqe_err = 0;
-    inflight = 0;
-    prepared = 0;
-    total_completed = total_submitted;
+    if (inflight == 0) {
+      total_completed = total_submitted;
+    }
   }
 
   int wait_completion() {
@@ -290,6 +325,23 @@ private:
   // Every SQE carries its expected byte count: a short read/write is as much a
   // failure as a negative result (the kernel caps one I/O at ~2 GiB, and a
   // network filesystem may return early).
+  // Submit one async cancel covering every remaining request on the ring.
+  // Bypasses IOUring's prepared/inflight counters; SKIP_SUCCESS suppresses
+  // its success CQE and marker user_data identifies any failure CQE.
+  static bool submit_drain_cancel(io_uring *ring, uint64_t marker) {
+    io_uring_sqe *cs = io_uring_get_sqe(ring);
+    if (!cs) return false;
+    io_uring_prep_cancel(cs, 0,
+                         IORING_ASYNC_CANCEL_ALL | IORING_ASYNC_CANCEL_ANY);
+    cs->user_data = marker;
+    cs->flags |= IOSQE_CQE_SKIP_SUCCESS;
+    int rc;
+    do {
+      rc = io_uring_submit(ring);
+    } while (rc < 0 && (rc == -EINTR || rc == -EAGAIN));
+    return rc >= 0;
+  }
+
   static bool failed(const io_uring_cqe *c) {
     return c->res < 0 ||
            static_cast<uint64_t>(c->res) !=
