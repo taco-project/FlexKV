@@ -2,6 +2,10 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <exception>
+#include <functional>
 #include <errno.h>
 #include <liburing.h>
 #include <memory>
@@ -461,6 +465,118 @@ private:
   std::unique_lock<std::mutex> lock_;
 };
 
+
+// Persistent worker threads for the non-io_uring SSD fallback path. Created
+// lazily on the first fallback transfer so io_uring users pay no thread
+// overhead, and reused across calls instead of spawning/joining
+// num_threads_per_device * num_devices threads per transfer.
+class SSDWorkerPool {
+public:
+  explicit SSDWorkerPool(size_t num_workers)
+      : num_workers_(num_workers == 0 ? 1 : num_workers) {
+    workers_.reserve(num_workers_);
+    for (size_t i = 0; i < num_workers_; ++i) {
+      workers_.emplace_back([this]() { worker_loop(); });
+    }
+  }
+
+  ~SSDWorkerPool() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      stop_ = true;
+    }
+    work_cv_.notify_all();
+    for (auto &w : workers_) {
+      if (w.joinable()) w.join();
+    }
+  }
+
+  SSDWorkerPool(const SSDWorkerPool &) = delete;
+  SSDWorkerPool &operator=(const SSDWorkerPool &) = delete;
+
+  size_t num_workers() const { return num_workers_; }
+
+  uint64_t completed_batches() const {
+    return completed_batches_.load(std::memory_order_relaxed);
+  }
+
+  uint64_t completed_tasks() const {
+    return completed_tasks_.load(std::memory_order_relaxed);
+  }
+
+  // Run all tasks on the pool and wait for them to finish. Every task runs to
+  // completion even if one throws; the first exception is then rethrown on the
+  // caller. Safe for concurrent callers: each call has its own batch state.
+  void run(std::vector<std::function<void()>> &tasks) {
+    if (tasks.empty()) return;
+
+    struct BatchState {
+      std::mutex mutex;
+      std::condition_variable cv;
+      size_t remaining;
+      std::exception_ptr error;
+    };
+    auto state = std::make_shared<BatchState>();
+    state->remaining = tasks.size();
+
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      for (auto &task : tasks) {
+        queue_.emplace_back([state, task = std::move(task)]() mutable {
+          std::exception_ptr err;
+          try {
+            task();
+          } catch (...) {
+            err = std::current_exception();
+          }
+          bool last = false;
+          {
+            std::lock_guard<std::mutex> sl(state->mutex);
+            if (err && !state->error) state->error = err;
+            last = (--state->remaining == 0);
+          }
+          if (last) state->cv.notify_one();
+        });
+      }
+    }
+    work_cv_.notify_all();
+
+    std::exception_ptr error;
+    {
+      std::unique_lock<std::mutex> lock(state->mutex);
+      state->cv.wait(lock, [&]() { return state->remaining == 0; });
+      error = state->error;
+    }
+    completed_batches_.fetch_add(1, std::memory_order_relaxed);
+    if (error) std::rethrow_exception(error);
+  }
+
+private:
+  void worker_loop() {
+    for (;;) {
+      std::function<void()> task;
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        work_cv_.wait(lock, [&]() { return stop_ || !queue_.empty(); });
+        if (stop_ && queue_.empty()) return;
+        task = std::move(queue_.front());
+        queue_.pop_front();
+      }
+      task();
+      completed_tasks_.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+
+  const size_t num_workers_;
+  std::vector<std::thread> workers_;
+  std::mutex mutex_;
+  std::condition_variable work_cv_;
+  std::deque<std::function<void()>> queue_;
+  bool stop_ = false;
+  std::atomic<uint64_t> completed_batches_{0};
+  std::atomic<uint64_t> completed_tasks_{0};
+};
+
 class SSDIOCTX {
 public:
   // max_iouring_rings <= 0 selects an automatic cap based on CPU count.
@@ -509,6 +625,14 @@ public:
   }
 
   ~SSDIOCTX() {
+    // Stop and join fallback worker threads before closing file descriptors.
+    std::unique_ptr<SSDWorkerPool> pool;
+    {
+      std::lock_guard<std::mutex> lock(worker_pool_mutex_);
+      pool = std::move(worker_pool_);
+    }
+    pool.reset();
+
     // Destroy ring shards (draining any leftover in-flight I/O and exiting the
     // rings) before closing the file descriptors they reference.
     slots_.clear();
@@ -597,6 +721,9 @@ public:
 
   int max_iouring_rings() const { return max_rings_; }
 
+  // Thread-safe io_uring availability probe (does not touch the slot vector).
+  bool iouring_enabled() const { return iouring_entries_ > 0; }
+
   struct IOContextStats {
     int rings;
     uint64_t submitted;
@@ -606,11 +733,14 @@ public:
     uint64_t cqe_errors;
     uint64_t sync_fallbacks;
     uint64_t sync_fallback_bytes;
+    int sync_workers;
+    uint64_t sync_batches;
+    uint64_t sync_tasks;
   };
 
   // Aggregate lifetime I/O stats across all shards in the ring pool.
   IOContextStats get_io_stats() {
-    IOContextStats agg{0, 0, 0, 0, 0, 0, 0, 0};
+    IOContextStats agg{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     auto slots = snapshot_slots();
     agg.rings = static_cast<int>(slots.size());
     for (const RingSlot *s : slots) {
@@ -623,7 +753,27 @@ public:
       agg.sync_fallbacks += st.sync_fallbacks;
       agg.sync_fallback_bytes += st.sync_fallback_bytes;
     }
+    {
+      std::lock_guard<std::mutex> lock(worker_pool_mutex_);
+      if (worker_pool_) {
+        agg.sync_workers = static_cast<int>(worker_pool_->num_workers());
+        agg.sync_batches = worker_pool_->completed_batches();
+        agg.sync_tasks = worker_pool_->completed_tasks();
+      }
+    }
     return agg;
+  }
+
+  // Lazily create the fallback worker pool. Kept off the io_uring path so
+  // io_uring-only callers never spawn worker threads.
+  SSDWorkerPool &ensure_worker_pool() {
+    std::lock_guard<std::mutex> lock(worker_pool_mutex_);
+    if (!worker_pool_) {
+      const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+      const size_t workers = std::min<size_t>(32, std::max<size_t>(4, hw));
+      worker_pool_ = std::make_unique<SSDWorkerPool>(workers);
+    }
+    return *worker_pool_;
   }
 
   std::vector<std::vector<int>> &get_fds(bool is_read, bool is_direct) {
@@ -691,6 +841,9 @@ private:
   std::vector<std::unique_ptr<RingSlot>> slots_;
   std::mutex slots_mutex_;
   std::mutex grow_mutex_;
+
+  std::unique_ptr<SSDWorkerPool> worker_pool_;
+  std::mutex worker_pool_mutex_;
 };
 
 void transfer_kv_blocks_ssd(

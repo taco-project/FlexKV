@@ -569,6 +569,9 @@ PYBIND11_MODULE(c_ext, m) {
         d["cqe_errors"] = s.cqe_errors;
         d["sync_fallbacks"] = s.sync_fallbacks;
         d["sync_fallback_bytes"] = s.sync_fallback_bytes;
+        d["sync_workers"] = s.sync_workers;
+        d["sync_batches"] = s.sync_batches;
+        d["sync_tasks"] = s.sync_tasks;
         return d;
       });
 

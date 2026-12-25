@@ -168,6 +168,7 @@ def _expected_stats():
     return {
         "rings", "submitted", "completed", "async_bytes", "over_limit",
         "cqe_errors", "sync_fallbacks", "sync_fallback_bytes",
+        "sync_workers", "sync_batches", "sync_tasks",
     }
 
 
@@ -196,6 +197,8 @@ def test_python_io_stats_roundtrip_and_monotonic(tmp_path):
     assert s0["submitted"] == 0 and s0["completed"] == 0
     assert s0["async_bytes"] == 0 and s0["cqe_errors"] == 0
     assert s0["sync_fallbacks"] == 0 and s0["sync_fallback_bytes"] == 0
+    assert s0["sync_workers"] == 0 and s0["sync_batches"] == 0
+    assert s0["sync_tasks"] == 0
 
     layer_ids = torch.tensor([0], dtype=torch.int32)
     n_blocks = 8
@@ -275,6 +278,9 @@ def test_python_io_stats_roundtrip_and_monotonic(tmp_path):
     assert s3["rings"] == ioctx.num_iouring_rings()
     assert 1 <= s3["rings"] <= ioctx.max_iouring_rings() <= 8
     assert s3["cqe_errors"] == 0
+    # io_uring-only callers never create the synchronous fallback pool.
+    assert s3["sync_workers"] == 0 and s3["sync_batches"] == 0
+    assert s3["sync_tasks"] == 0
     # Counters never decrease.
     for key in ("submitted", "completed", "async_bytes"):
         assert s3[key] >= s2[key] >= s1[key] >= s0[key]

@@ -340,10 +340,15 @@ void transfer_kv_blocks_ssd(
   const bool enable_block_first_transfer =
       ssd_io_opt && (block_stride_in_bytes > cpu_layer_stride_in_bytes) &&
       (block_stride_in_bytes > ssd_layer_stride_in_bytes);
-  // Lease an exclusive io_uring shard for this call: bindings release the GIL,
-  // so multiple threads sharing one SSDIOCTX must never touch the same ring.
-  IOUringLease iouring_lease = ioctx.acquire_iouring();
-  IOUring &iouring = *iouring_lease.get();
+  // Lease an exclusive io_uring shard only when io_uring is enabled. Bindings
+  // release the GIL, so multiple threads sharing one SSDIOCTX must never touch
+  // the same ring; the synchronous fallback path does not touch a ring at all.
+  IOUringLease iouring_lease;
+  IOUring *iouring = nullptr;
+  if (ioctx.iouring_enabled()) {
+    iouring_lease = ioctx.acquire_iouring();
+    iouring = iouring_lease.get();
+  }
 
   // Reads and writes only need the device's direct-I/O alignment (512 on most
   // NVMe). ext4 serializes direct writes that are not 4 KiB-aligned per inode,
@@ -417,148 +422,141 @@ void transfer_kv_blocks_ssd(
     ssd_p = std::move(ssd_sorted);
   }
 
-  std::vector<std::thread> threads;
-  std::vector<std::future<std::exception_ptr>> futures;
   // Owns iovec arrays until wait_completion (and drain() on error). Kept
   // outside the try block below so catch (...) drains in-flight requests
   // before this storage is destroyed.
   std::deque<std::vector<struct iovec>> iov_arena;
   try {
-    for (int t = 0; t < num_threads_per_device; t++) {
-      for (int d = 0; d < num_devices; d++) {
-        int start_layer = cpu_layer_id_list_ptr[0];
-        int end_layer = cpu_layer_id_list_ptr[0] + num_layers;
-        int num_transfer_blocks = cpu_blocks_partition[d].size();
-        int num_blocks_per_thread =
-            (num_transfer_blocks + num_threads_per_device - 1) /
-            num_threads_per_device;
-        int start_block = t * num_blocks_per_thread;
-        int end_block =
-            std::min(start_block + num_blocks_per_thread, num_transfer_blocks);
-        if (start_block < end_block) {
-          if (iouring.enabled()) {
-            IOCallable do_io = [&](int fd, void *cpu_ptr, int64_t ssd_offset,
-                                   int64_t size, bool is_read) {
-              for (int64_t done = 0; done < size; done += kMaxIoBytes) {
-                void *ptr = static_cast<char *>(cpu_ptr) + done;
-                const int64_t off = ssd_offset + done;
-                const int64_t len = std::min(kMaxIoBytes, size - done);
-                const int rc = is_read ? iouring.prep_read(fd, ptr, len, off)
-                                       : iouring.prep_write(fd, ptr, len, off);
-                if (rc < 0) {
-                  iouring.record_sync_fallback(static_cast<uint64_t>(len));
-                  if (!transfer_full(fd, ptr, (size_t)len, (off_t)off, is_read))
-                    throw std::runtime_error("Failed to transfer block");
-                }
+    if (iouring) {
+      IOUring &ring = *iouring;
+      for (int t = 0; t < num_threads_per_device; t++) {
+        for (int d = 0; d < num_devices; d++) {
+          int start_layer = cpu_layer_id_list_ptr[0];
+          int end_layer = cpu_layer_id_list_ptr[0] + num_layers;
+          int num_transfer_blocks = cpu_blocks_partition[d].size();
+          int num_blocks_per_thread =
+              (num_transfer_blocks + num_threads_per_device - 1) /
+              num_threads_per_device;
+          int start_block = t * num_blocks_per_thread;
+          int end_block =
+              std::min(start_block + num_blocks_per_thread, num_transfer_blocks);
+          if (start_block >= end_block) continue;
+          IOCallable do_io = [&](int fd, void *cpu_ptr, int64_t ssd_offset,
+                                 int64_t size, bool is_read) {
+            for (int64_t done = 0; done < size; done += kMaxIoBytes) {
+              void *ptr = static_cast<char *>(cpu_ptr) + done;
+              const int64_t off = ssd_offset + done;
+              const int64_t len = std::min(kMaxIoBytes, size - done);
+              const int rc = is_read ? ring.prep_read(fd, ptr, len, off)
+                                     : ring.prep_write(fd, ptr, len, off);
+              if (rc < 0) {
+                ring.record_sync_fallback(static_cast<uint64_t>(len));
+                if (!transfer_full(fd, ptr, (size_t)len, (off_t)off, is_read))
+                  throw std::runtime_error("Failed to transfer block");
               }
-            };
-            IOVecCallable do_iov = [&](int fd, const struct iovec *iovs,
-                                       int iovcnt, int64_t ssd_offset,
-                                       int64_t total_size, bool is_read) {
-              // Copy iovecs: caller buffer reused before submit
-              iov_arena.emplace_back(iovs, iovs + iovcnt);
-              const struct iovec *stable = iov_arena.back().data();
-              int rc;
-              if (is_read) {
-                rc = iouring.prep_readv(fd, stable, iovcnt, ssd_offset, total_size);
-                if (rc < 0) {
-                  iouring.record_sync_fallback(static_cast<uint64_t>(total_size));
-                  if (!transfer_iov_full(fd, stable, iovcnt, (off_t)ssd_offset,
-                                         (size_t)total_size, true))
-                    throw std::runtime_error("Failed to transfer block (vectored)");
-                }
-              } else {
-                rc = iouring.prep_writev(fd, stable, iovcnt, ssd_offset, total_size);
-                if (rc < 0) {
-                  iouring.record_sync_fallback(static_cast<uint64_t>(total_size));
-                  if (!transfer_iov_full(fd, stable, iovcnt, (off_t)ssd_offset,
-                                         (size_t)total_size, false))
-                    throw std::runtime_error("Failed to transfer block (vectored)");
-                }
-              }
-            };
-            transfer_blocks_impl(
-                fds[d], cpu_blocks_partition[d], ssd_blocks_partition[d],
-                start_layer, end_layer, start_block, end_block, cpu_tensor_ptr,
-                cpu_layer_stride_in_bytes, ssd_layer_stride_in_bytes,
-                cpu_kv_stride_in_bytes, ssd_kv_stride_in_bytes,
-                chunk_size_in_bytes, block_stride_in_bytes, num_files_per_device,
-                is_read, kv_dim, ssd_io_opt,
-                enable_block_first_transfer, do_io, do_iov);
-            if (iouring.submit() < 0) {  // flush SQEs
-              throw std::runtime_error("Failed to submit io_uring requests");
             }
-            continue;
+          };
+          IOVecCallable do_iov = [&](int fd, const struct iovec *iovs,
+                                     int iovcnt, int64_t ssd_offset,
+                                     int64_t total_size, bool is_read) {
+            // Copy iovecs: caller buffer reused before submit
+            iov_arena.emplace_back(iovs, iovs + iovcnt);
+            const struct iovec *stable = iov_arena.back().data();
+            int rc;
+            if (is_read) {
+              rc = ring.prep_readv(fd, stable, iovcnt, ssd_offset, total_size);
+              if (rc < 0) {
+                ring.record_sync_fallback(static_cast<uint64_t>(total_size));
+                if (!transfer_iov_full(fd, stable, iovcnt, (off_t)ssd_offset,
+                                       (size_t)total_size, true))
+                  throw std::runtime_error("Failed to transfer block (vectored)");
+              }
+            } else {
+              rc = ring.prep_writev(fd, stable, iovcnt, ssd_offset, total_size);
+              if (rc < 0) {
+                ring.record_sync_fallback(static_cast<uint64_t>(total_size));
+                if (!transfer_iov_full(fd, stable, iovcnt, (off_t)ssd_offset,
+                                       (size_t)total_size, false))
+                  throw std::runtime_error("Failed to transfer block (vectored)");
+              }
+            }
+          };
+          transfer_blocks_impl(
+              fds[d], cpu_blocks_partition[d], ssd_blocks_partition[d],
+              start_layer, end_layer, start_block, end_block, cpu_tensor_ptr,
+              cpu_layer_stride_in_bytes, ssd_layer_stride_in_bytes,
+              cpu_kv_stride_in_bytes, ssd_kv_stride_in_bytes,
+              chunk_size_in_bytes, block_stride_in_bytes, num_files_per_device,
+              is_read, kv_dim, ssd_io_opt, enable_block_first_transfer,
+              do_io, do_iov);
+          if (ring.submit() < 0) {  // flush SQEs
+            throw std::runtime_error("Failed to submit io_uring requests");
           }
-
-          std::promise<std::exception_ptr> prom;
-          futures.push_back(prom.get_future());
-          threads.emplace_back(
-              [d, &fds, &cpu_blocks_partition, &ssd_blocks_partition, start_layer,
-               end_layer, start_block, end_block, cpu_tensor_ptr,
+        }
+      }
+      if (ring.wait_completion()) {
+        throw std::runtime_error("Failed to transfer data");
+      }
+    } else {
+      // Non-io_uring fallback: run the per-(thread, device) slices on a
+      // persistent pool instead of creating and joining fresh std::threads on
+      // every transfer.
+      SSDWorkerPool &pool = ioctx.ensure_worker_pool();
+      std::vector<std::function<void()>> tasks;
+      tasks.reserve(static_cast<size_t>(std::max(0, num_threads_per_device)) *
+                    static_cast<size_t>(num_devices));
+      for (int t = 0; t < num_threads_per_device; t++) {
+        for (int d = 0; d < num_devices; d++) {
+          int start_layer = cpu_layer_id_list_ptr[0];
+          int end_layer = cpu_layer_id_list_ptr[0] + num_layers;
+          int num_transfer_blocks = cpu_blocks_partition[d].size();
+          int num_blocks_per_thread =
+              (num_transfer_blocks + num_threads_per_device - 1) /
+              num_threads_per_device;
+          int start_block = t * num_blocks_per_thread;
+          int end_block =
+              std::min(start_block + num_blocks_per_thread, num_transfer_blocks);
+          if (start_block >= end_block) continue;
+          tasks.emplace_back(
+              [d, &fds, &cpu_blocks_partition, &ssd_blocks_partition,
+               start_layer, end_layer, start_block, end_block, cpu_tensor_ptr,
                cpu_layer_stride_in_bytes, ssd_layer_stride_in_bytes,
                cpu_kv_stride_in_bytes, ssd_kv_stride_in_bytes,
                chunk_size_in_bytes, block_stride_in_bytes, num_files_per_device,
-               is_read, kv_dim, ssd_io_opt,
-               enable_block_first_transfer,
-               prom = std::move(prom)]() mutable {
-                try {
-                  IOCallable do_io = [&](int fd, void *cpu_ptr, int64_t ssd_offset,
-                                         int64_t size, bool is_read) {
-                    if (!transfer_full(fd, cpu_ptr, (size_t)size,
-                                       (off_t)ssd_offset, is_read))
-                      throw std::runtime_error("Failed to transfer block");
-                  };
-                  IOVecCallable do_iov = [&](int fd, const struct iovec *iovs,
-                                             int iovcnt, int64_t ssd_offset,
-                                             int64_t total_size, bool is_read) {
-                    if (!transfer_iov_full(fd, iovs, iovcnt, (off_t)ssd_offset,
-                                           (size_t)total_size, is_read))
-                      throw std::runtime_error("Failed to transfer block (vectored)");
-                  };
-                  transfer_blocks_impl(
-                      fds[d], cpu_blocks_partition[d], ssd_blocks_partition[d],
-                      start_layer, end_layer, start_block, end_block,
-                      cpu_tensor_ptr, cpu_layer_stride_in_bytes,
-                      ssd_layer_stride_in_bytes, cpu_kv_stride_in_bytes,
-                      ssd_kv_stride_in_bytes, chunk_size_in_bytes,
-                      block_stride_in_bytes, num_files_per_device, is_read,
-                      kv_dim, ssd_io_opt,
-                      enable_block_first_transfer, do_io, do_iov);
-                  prom.set_value(nullptr);
-                } catch (...) {
-                  prom.set_value(std::current_exception());
-                }
+               is_read, kv_dim, ssd_io_opt, enable_block_first_transfer]() {
+                IOCallable do_io = [&](int fd, void *cpu_ptr, int64_t ssd_offset,
+                                       int64_t size, bool is_read) {
+                  if (!transfer_full(fd, cpu_ptr, (size_t)size,
+                                     (off_t)ssd_offset, is_read))
+                    throw std::runtime_error("Failed to transfer block");
+                };
+                IOVecCallable do_iov = [&](int fd, const struct iovec *iovs,
+                                           int iovcnt, int64_t ssd_offset,
+                                           int64_t total_size, bool is_read) {
+                  if (!transfer_iov_full(fd, iovs, iovcnt, (off_t)ssd_offset,
+                                         (size_t)total_size, is_read))
+                    throw std::runtime_error("Failed to transfer block (vectored)");
+                };
+                transfer_blocks_impl(
+                    fds[d], cpu_blocks_partition[d], ssd_blocks_partition[d],
+                    start_layer, end_layer, start_block, end_block,
+                    cpu_tensor_ptr, cpu_layer_stride_in_bytes,
+                    ssd_layer_stride_in_bytes, cpu_kv_stride_in_bytes,
+                    ssd_kv_stride_in_bytes, chunk_size_in_bytes,
+                    block_stride_in_bytes, num_files_per_device, is_read,
+                    kv_dim, ssd_io_opt, enable_block_first_transfer,
+                    do_io, do_iov);
               });
         }
-      } // end device loop
-    } // end thread loop
-
-    if (iouring.enabled()) {
-      if (iouring.wait_completion()) {
-        throw std::runtime_error("Failed to transfer data");
       }
+      pool.run(tasks);
     }
   } catch (...) {
     // Never let a failed batch leave prepared or in-flight SQEs in the
     // persistent ioctx ring; they would reference freed caller buffers and
     // pollute counters on subsequent transfers.
-    iouring.drain();
+    if (iouring) iouring->drain();
     throw;
-  }
-
-  if (!iouring.enabled()) {
-    // wait for all threads to finish
-    for (auto &thread : threads) {
-      thread.join();
-    }
-
-    // check if any error occurs
-    for (auto &fut : futures) {
-      if (auto eptr = fut.get()) {
-        std::rethrow_exception(eptr);
-      }
-    }
   }
 }
 
