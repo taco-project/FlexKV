@@ -253,9 +253,10 @@ def test_unavailable_ring_falls_back_to_worker_pool(tmp_path):
     assert stats["submitted"] == 0 and stats["completed"] == 0
     assert stats["async_bytes"] == 0
     assert stats["cqe_errors"] == 0
-    # The synchronous pool did the work instead of a dead ring.
-    assert stats["sync_tasks"] == n_blocks
-    assert stats["sync_batches"] >= 1
+    # The synchronous pool did the work instead of a dead ring. One call is one
+    # batch of one task per (thread, device) slice, not one task per block.
+    assert stats["sync_tasks"] == 1
+    assert stats["sync_batches"] == 1
     assert stats["sync_workers"] > 0
 
     raw = read_buf.numpy().tobytes()
