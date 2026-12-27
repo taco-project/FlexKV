@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <deque>
 #include <exception>
 #include <functional>
@@ -144,10 +145,23 @@ public:
 
   // Drop unsubmitted SQEs and reap all in-flight requests so the ring is
   // quiescent and clean for reuse. Never throws: safe on exception paths and
-  // in ~IOUring(). Requests still pending after cancel_after_ms are cancelled
-  // via io_uring async cancellation so stuck I/O cannot wedge a transfer
-  // thread or destructor forever. Callers must keep user buffers (and iovec
-  // storage for in-flight vectored I/O) alive until drain() returns.
+  // in ~IOUring().
+  //
+  // Bounded, but deliberately not allowed to *give up*: an SQE that reached the
+  // kernel keeps reading/writing the caller's buffer (and the caller's iovec
+  // array for vectored I/O) until its CQE is reaped. Returning on a timeout
+  // would hand freed memory back to the kernel, i.e. a use-after-free the
+  // process cannot detect or recover from. The deadline therefore only decides
+  // *how* we keep waiting:
+  //   * wait  (default): keep waiting in kDrainSliceMs slices, warn every 10 s;
+  //   * abort (FLEXKV_IOURING_STUCK_POLICY=abort): log diagnostics and
+  //     std::abort(), which is bounded and never returns into a caller whose
+  //     buffers may already be gone.
+  // Requests still pending after cancel_after_ms are cancelled via io_uring
+  // async cancellation. The cancel is re-armed every slice, so a cancel that
+  // failed to submit, or raced with a request that was not yet cancellable, is
+  // retried instead of leaving drain() blocked forever in a single wait.
+  // Callers must keep user buffers alive until drain() returns.
   void drain(uint64_t cancel_after_ms = 1000) noexcept {
     if (entries <= 0) {
       return;
@@ -159,38 +173,76 @@ public:
     ring.sq.sqe_tail = io_uring_load_sq_head(&ring);
     prepared = 0;
 
-    const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds(cancel_after_ms);
-    bool cancel_sent = false;
+    const auto start = std::chrono::steady_clock::now();
+    auto next_cancel =
+        start + std::chrono::milliseconds(cancel_after_ms);
+    const long stuck_ms = drain_stuck_ms();
+    const bool abort_when_stuck = drain_stuck_aborts();
+    bool cancel_attempted = false;
+    long last_warn_ms = -10000;
 
     constexpr int MAX_CQES = 32;
     io_uring_cqe *cqes[MAX_CQES];
     while (inflight > 0) {
       unsigned count = io_uring_peek_batch_cqe(&ring, cqes, MAX_CQES);
       if (count == 0) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= next_cancel) {
+          if (!drain_cancel_injected_failure()) {
+            submit_drain_cancel(&ring, kCancelUserData);
+          }
+          cancel_attempted = true;
+          next_cancel = now + std::chrono::milliseconds(kDrainSliceMs);
+        }
+
+        // Always a timeout wait: drain must never sit in a single unbounded
+        // wait, otherwise it cannot log, retry the cancel, or enforce the
+        // stuck policy. The slice is capped so liveness checks stay periodic.
+        const long remain_ms = std::max<long>(
+            1, std::chrono::duration_cast<std::chrono::milliseconds>(
+                   next_cancel - std::chrono::steady_clock::now()).count());
+        const long slice_ms = std::min<long>(remain_ms, kDrainSliceMs);
+        struct __kernel_timespec ts {};
+        ts.tv_sec = slice_ms / 1000;
+        ts.tv_nsec = (slice_ms % 1000) * 1000000L;
+
         io_uring_cqe *one = nullptr;
-        int rc = -EAGAIN;
-        if (cancel_sent) {
-          rc = io_uring_wait_cqe(&ring, &one);
-        } else {
-          const auto now = std::chrono::steady_clock::now();
-          if (now >= deadline) {
-            cancel_sent = submit_drain_cancel(&ring, kCancelUserData);
+        const int rc = io_uring_wait_cqe_timeout(&ring, &one, &ts);
+        if (rc == -ETIME) {
+          if (cancel_attempted) {
+            const long elapsed_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - start)
+                    .count();
+            if (elapsed_ms - static_cast<long>(cancel_after_ms) >= stuck_ms) {
+              if (abort_when_stuck) {
+                FLEXKV_LOG_ERROR(
+                    "operation=io_uring act=drain status=unrecoverable "
+                    "inflight=%d elapsed_ms=%ld stuck_ms=%ld policy=abort "
+                    "reason=\"cancelled requests never completed; returning "
+                    "would free buffers the kernel still owns\"",
+                    inflight, elapsed_ms, stuck_ms);
+                std::abort();
+              }
+              if (elapsed_ms - last_warn_ms >= 10000) {
+                FLEXKV_LOG_WARNING(
+                    "operation=io_uring act=drain status=stuck inflight=%d "
+                    "elapsed_ms=%ld policy=wait hint=\"set "
+                    "FLEXKV_IOURING_STUCK_POLICY=abort to fail fast\"",
+                    inflight, elapsed_ms);
+                last_warn_ms = elapsed_ms;
+              }
+            }
           }
-          if (!cancel_sent) {
-            const long remain_ms = std::max<long>(
-                1, std::chrono::duration_cast<std::chrono::milliseconds>(
-                       deadline - std::chrono::steady_clock::now()).count());
-            struct __kernel_timespec ts {};
-            ts.tv_sec = remain_ms / 1000;
-            ts.tv_nsec = (remain_ms % 1000) * 1000000L;
-            rc = io_uring_wait_cqe_timeout(&ring, &one, &ts);
-          }
+          continue;
         }
         if (rc < 0) {
-          if (rc == -EINTR || rc == -EAGAIN || rc == -ETIME) {
+          if (rc == -EINTR || rc == -EAGAIN || rc == -EBUSY) {
             continue;
           }
+          // Broken ring: no CQE can ever arrive, so looping would just spin.
+          FLEXKV_LOG_ERROR(
+              "operation=io_uring act=drain status=failed rc=%d inflight=%d",
+              rc, inflight);
           break;
         }
         count = 1;
@@ -382,6 +434,42 @@ private:
 
   static bool is_cancel_marker(const io_uring_cqe *c) {
     return io_uring_cqe_get_data64(c) == kCancelUserData;
+  }
+
+  // Longest single wait inside drain(); also the cancel re-arm period.
+  static constexpr long kDrainSliceMs = 1000;
+
+  // Fault-injection seam (tests only): FLEXKV_IOURING_TEST_CANCEL=fail makes
+  // every drain-time cancel attempt fail without submitting, so the retry and
+  // stuck-policy paths can be exercised without a wedged block device.
+  static bool drain_cancel_injected_failure() {
+    static const bool inject = []() {
+      const char *v = ::getenv("FLEXKV_IOURING_TEST_CANCEL");
+      return v != nullptr && std::strcmp(v, "fail") == 0;
+    }();
+    return inject;
+  }
+
+  // How long a cancelled-but-unreaped request may block before the stuck policy
+  // applies. Default 30 s: long enough to ride out a slow device, short enough
+  // that an abort-policy deployment fails fast instead of hanging for hours.
+  static long drain_stuck_ms() {
+    static const long ms = []() {
+      const char *v = ::getenv("FLEXKV_IOURING_STUCK_MS");
+      const long parsed = v != nullptr ? ::strtol(v, nullptr, 10) : 30000;
+      return parsed > 0 ? parsed : 30000;
+    }();
+    return ms;
+  }
+
+  // wait (default) keeps waiting safely; abort terminates the process rather
+  // than returning into a caller whose buffers the kernel still owns.
+  static bool drain_stuck_aborts() {
+    static const bool abort_policy = []() {
+      const char *v = ::getenv("FLEXKV_IOURING_STUCK_POLICY");
+      return v != nullptr && std::strcmp(v, "abort") == 0;
+    }();
+    return abort_policy;
   }
 
   // Every SQE carries its expected byte count: a short read/write is as much a
