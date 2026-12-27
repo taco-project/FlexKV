@@ -110,7 +110,13 @@ public:
   // lease on this ring. Lifetime counters never decrease.
   Stats stats() const {
     const auto rel = std::memory_order_relaxed;
-    return {total_submitted.load(rel), total_completed.load(rel),
+    // Read completed *before* submitted. Both counters are monotonic and a
+    // completion can only follow its submission, so this order guarantees
+    // completed <= submitted in every snapshot; reading submitted first would
+    // let a concurrent submit+reap make the pair look inverted.
+    const uint64_t completed = total_completed.load(rel);
+    const uint64_t submitted = total_submitted.load(rel);
+    return {submitted, completed,
             total_bytes.load(rel), total_over_limit.load(rel),
             total_cqe_err.load(rel), total_sync_fallbacks.load(rel),
             total_sync_fallback_bytes.load(rel)};

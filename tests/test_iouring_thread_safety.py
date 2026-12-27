@@ -90,13 +90,17 @@ int main(int argc, char **argv) {
   std::atomic<bool> stop{false};
 
   std::thread monitor([&]() {
+    const int max_rings = ioctx.max_iouring_rings();
     int prev = 0;
     while (!stop.load()) {
+      // One snapshot only. Rings and counters must be compared inside the same
+      // get_io_stats() result: a second num_iouring_rings() call can legally
+      // observe the pool one grow later, and an aggregate built from two
+      // independently-timed atomic reads can invert submitted/completed.
       const auto stats = ioctx.get_io_stats();
-      const int rings = ioctx.num_iouring_rings();
-      if (stats.rings != rings) failures.fetch_add(1);
+      if (stats.rings < 1 || stats.rings > max_rings) failures.fetch_add(1);
       if (stats.rings < prev) failures.fetch_add(1);
-      if (stats.completed > stats.submitted) failures.fetch_add(1);
+      if (stats.submitted < stats.completed) failures.fetch_add(1);
       (void)ioctx.iouring_enabled();
       prev = stats.rings;
       std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -160,6 +164,7 @@ int main(int argc, char **argv) {
                (unsigned long long)stats.completed, failures.load());
   for (int fd : fds) close(fd);
   if (stats.rings < 2) return 1;   // the grow path must actually run
+  if (stats.submitted < stats.completed) return 1;
   return failures.load() == 0 ? 0 : 1;
 }
 ''')
