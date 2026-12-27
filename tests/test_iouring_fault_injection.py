@@ -332,12 +332,16 @@ static int run_wait_error(const std::string &dir, bool expect_abort) {
   return 0;
 }
 
-static int run_pool_reentry() {  SSDWorkerPool pool(2);
+static int run_pool_reentry() {
+  SSDWorkerPool pool(2);
+  SSDWorkerPool other(2);
   bool caught = false;
   bool wrong_type = false;
+  bool cross_pool_failed = false;
 
   std::vector<std::function<void()>> outer;
   outer.push_back([&]() {
+    // Same pool: rejected (this is the batch that would deadlock).
     std::vector<std::function<void()>> inner;
     inner.push_back([]() {});
     try {
@@ -347,24 +351,44 @@ static int run_pool_reentry() {  SSDWorkerPool pool(2);
     } catch (...) {
       wrong_type = true;
     }
+
+    // A different pool: legal, and its tasks must actually run.
+    std::vector<std::function<void()>> nested;
+    for (int i = 0; i < 4; ++i) nested.push_back([]() {});
+    try {
+      other.run(nested);
+    } catch (...) {
+      cross_pool_failed = true;
+    }
   });
   pool.run(outer);  // must neither deadlock nor surface the inner error
 
-  if (!caught || wrong_type) {
-    std::fprintf(stderr, "reentry caught=%d wrong_type=%d\n", int(caught),
-                 int(wrong_type));
+  if (!caught || wrong_type || cross_pool_failed) {
+    std::fprintf(stderr, "reentry caught=%d wrong_type=%d cross_pool_failed=%d\n",
+                 int(caught), int(wrong_type), int(cross_pool_failed));
+    return 1;
+  }
+  if (other.completed_batches() != 1 || other.completed_tasks() != 4) {
+    std::fprintf(stderr, "cross pool batches=%llu tasks=%llu\n",
+                 (unsigned long long)other.completed_batches(),
+                 (unsigned long long)other.completed_tasks());
     return 1;
   }
 
-  // The pool must still be fully usable after the rejected reentry.
+  // Both pools must still be fully usable after the rejected reentry.
   std::atomic<int> ran{0};
   std::vector<std::function<void()>> again;
   for (int i = 0; i < 8; ++i) again.push_back([&]() { ran.fetch_add(1); });
   pool.run(again);
-  std::fprintf(stderr, "reentry_caught=1 tasks=%d batches=%llu\n", ran.load(),
-               (unsigned long long)pool.completed_batches());
+  std::fprintf(stderr,
+               "reentry_caught=1 tasks=%d batches=%llu other_batches=%llu "
+               "other_tasks=%llu\n",
+               ran.load(), (unsigned long long)pool.completed_batches(),
+               (unsigned long long)other.completed_batches(),
+               (unsigned long long)other.completed_tasks());
   if (ran.load() != 8) return 1;
   if (pool.completed_batches() != 2) return 1;
+  if (pool.completed_tasks() != 9) return 1;  // 1 outer + 8
   return 0;
 }
 

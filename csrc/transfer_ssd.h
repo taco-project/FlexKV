@@ -706,10 +706,13 @@ public:
   // caller. Safe for concurrent callers: each call has its own batch state.
   void run(std::vector<std::function<void()>> &tasks) {
     if (tasks.empty()) return;
-    if (in_worker_thread()) {
+    if (worker_pool_of_thread() == this) {
       // A task that waits on the pool it is running on can never be scheduled:
       // once every worker sits inside run(), nothing is left to execute the
       // queued tasks. Fail fast instead of deadlocking the whole batch.
+      // (Waiting on a *different* pool stays legal; a cycle across two pools is
+      // still a deadlock, which only a work-stealing or caller-runs executor
+      // could avoid, so it is documented rather than detected.)
       throw std::logic_error(
           "SSDWorkerPool::run() called from one of its own worker threads");
     }
@@ -756,14 +759,16 @@ public:
   }
 
 private:
-  // Marks the calling thread as one of this pool's workers (reentry guard).
-  static bool &in_worker_thread() {
-    static thread_local bool in_worker = false;
-    return in_worker;
+  // Pool instance this thread is a worker of, if any (reentry guard). Tracking
+  // the instance rather than a bool keeps "wait on another pool" legal while
+  // still rejecting the self-referential case that always deadlocks.
+  static const SSDWorkerPool *&worker_pool_of_thread() {
+    static thread_local const SSDWorkerPool *owner = nullptr;
+    return owner;
   }
 
   void worker_loop() {
-    in_worker_thread() = true;
+    worker_pool_of_thread() = this;
     for (;;) {
       std::function<void()> task;
       {
