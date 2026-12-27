@@ -177,7 +177,9 @@ Notes:
 | `FLEXKV_IOURING_ENTRIES` | int | 512 | io_uring queue depth. Recommended to set to `512` to improve concurrent I/O performance |
 | `FLEXKV_HOST_BLOCK_ALIGN` | int | 1 | Pad each multi-layer-group CPU/SSD block to a multiple of this many bytes. Set `4096` with an SSD tier so SSD I/O can use O_DIRECT (DeepSeek V4.1 blocks are not 4 KiB multiples) |
 | `FLEXKV_IOURING_FLAGS` | int | 0 | io_uring flags, default is 0 |
-| `FLEXKV_IOURING_MAX_RINGS` | int | 0 | Upper bound on the per-SSDIOCTX io_uring shard rings; `0` auto-selects `min(16, CPU count)` |
+| `FLEXKV_IOURING_MAX_RINGS` | int | 0 | Upper bound on the per-SSDIOCTX io_uring shard rings; `0` auto-selects `min(16, CPU count)`. If a lazily grown ring fails `io_uring_queue_init` it is discarded instead of occupying a pool slot (concurrency keeps using the existing shards); the count is exposed as `get_io_stats()["grow_failures"]` |
+| `FLEXKV_IOURING_STUCK_POLICY` | string | wait | What to do when drain has submitted an async cancel but in-flight requests still do not complete. `wait` (default) warns every 10 s and keeps waiting — returning early would free buffers the kernel still owns (use-after-free); `abort` logs diagnostics and calls `std::abort()` for deployments that need a bounded exit instead of a hang |
+| `FLEXKV_IOURING_STUCK_MS` | int | 30000 | Milliseconds after the cancel request before drain considers the ring stuck; only consulted by `FLEXKV_IOURING_STUCK_POLICY` |
 | `FLEXKV_SSD_IO_OPT` | bool | 1 | Master switch for SSD↔CPU transfer I/O optimization (on by default). When enabled, the system automatically coalesces many small scattered I/Os into fewer large ones, cutting syscall overhead and improving transfer efficiency; set to `0` to fall back to the most basic one-I/O-per-chunk transfers (correct but slower) |
 
 
