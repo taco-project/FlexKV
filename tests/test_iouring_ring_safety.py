@@ -106,8 +106,9 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "ring enabled=%d prep_r=%d prep_w=%d submit=%d wait=%d\n",
                  int(enabled), prep_r, prep_w, submit, wait);
 
-    // io_uring_setup rejected through the public constructor.
-    SSDIOCTX ioctx(files, 1, 64, 0xdeadbeef, 4);
+    // io_uring_setup rejected through the public constructor (1 << 30 is a
+    // valid int32 flag value that the kernel still refuses with -EINVAL).
+    SSDIOCTX ioctx(files, 1, 64, 1 << 30, 4);
     const bool ready = ioctx.iouring_enabled();
     const auto st = ioctx.get_io_stats();
     std::fprintf(stderr, "ioctx ready=%d rings=%d\n", int(ready), st.rings);
