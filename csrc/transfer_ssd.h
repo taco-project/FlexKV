@@ -162,7 +162,6 @@ public:
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(cancel_after_ms);
     bool cancel_sent = false;
-    constexpr uint64_t kCancelUserData = ~uint64_t{0};
 
     constexpr int MAX_CQES = 32;
     io_uring_cqe *cqes[MAX_CQES];
@@ -200,7 +199,7 @@ public:
 
       int user_cqes = 0;
       for (unsigned i = 0; i < count; i++) {
-        if (io_uring_cqe_get_data64(cqes[i]) == kCancelUserData) {
+        if (is_cancel_marker(cqes[i])) {
           continue;  // cancel-control CQE, not a user I/O completion
         }
         if (failed(cqes[i])) {
@@ -243,7 +242,16 @@ public:
         cqes[0] = cqe;
       }
 
+      // A drain() whose async cancel failed can leave the cancel-control CQE
+      // behind after the drain loop already saw inflight == 0. It is not a user
+      // I/O completion: counting it would overrun total_completed, so this
+      // batch would stop waiting one completion early and report a spurious
+      // failure.
+      int user_cqes = 0;
       for (unsigned i = 0; i < count; i++) {
+        if (is_cancel_marker(cqes[i])) {
+          continue;
+        }
         if (failed(cqes[i])) {
           cqe_err++;
         }
@@ -251,9 +259,10 @@ public:
           total_bytes.fetch_add(static_cast<uint64_t>(cqes[i]->res),
                                 std::memory_order_relaxed);
         }
+        user_cqes++;
       }
-      total_completed += count;
-      inflight -= count;
+      total_completed += user_cqes;
+      inflight -= user_cqes;
       io_uring_cq_advance(&ring, count);
     }
 
@@ -367,6 +376,14 @@ public:
   }
 
 private:
+  // user_data of the drain-time async cancel control request. No user I/O can
+  // carry it: every SQE stores its own expected byte count as user_data.
+  static constexpr uint64_t kCancelUserData = ~uint64_t{0};
+
+  static bool is_cancel_marker(const io_uring_cqe *c) {
+    return io_uring_cqe_get_data64(c) == kCancelUserData;
+  }
+
   // Every SQE carries its expected byte count: a short read/write is as much a
   // failure as a negative result (the kernel caps one I/O at ~2 GiB, and a
   // network filesystem may return early).
@@ -394,6 +411,13 @@ private:
   }
 
   int prepare() {
+    // A ring whose io_uring_queue_init failed has no SQ/CQ to touch. Report the
+    // failure so callers fall back to synchronous I/O instead of peeking at an
+    // uninitialized ring (a NULL khead dereference).
+    if (entries <= 0) {
+      return -1;
+    }
+
     if (prepared >= entries / 2) {
       if (submit() < 0) {
         return -1;
@@ -401,8 +425,17 @@ private:
     }
 
     if (inflight + prepared == entries) {
-      if (io_uring_peek_cqe(&ring, &cqe)) {
-        return -1;
+      // Discard a stale cancel-control CQE (see wait_completion): it does not
+      // correspond to an entry in inflight, so reaping it as one would shift
+      // the accounting.
+      for (;;) {
+        if (io_uring_peek_cqe(&ring, &cqe)) {
+          return -1;
+        }
+        if (!is_cancel_marker(cqe)) {
+          break;
+        }
+        io_uring_cqe_seen(&ring, cqe);
       }
 
       if (failed(cqe)) {
@@ -595,6 +628,7 @@ public:
           std::make_unique<RingSlot>(iouring_entries, iouring_flags);
       slots_.push_back(std::move(primary));
     }
+    iouring_ready_ = slots_.front()->ring->enabled();
 
     int i, j, fd_buffer_io, fd_direct_io;
 
@@ -722,7 +756,9 @@ public:
   int max_iouring_rings() const { return max_rings_; }
 
   // Thread-safe io_uring availability probe (does not touch the slot vector).
-  bool iouring_enabled() const { return iouring_entries_ > 0; }
+  // Reports whether the primary ring actually initialized; a configured entry
+  // count that failed io_uring_queue_init must still use the fallback path.
+  bool iouring_enabled() const { return iouring_ready_; }
 
   struct IOContextStats {
     int rings;
@@ -833,6 +869,10 @@ private:
   const int iouring_entries_;
   const int iouring_flags_;
   const int max_rings_;
+  // Whether slot 0's ring really came up. io_uring may be unavailable
+  // (seccomp, kernel.io_uring_disabled, old kernels) even though the caller
+  // asked for entries, and transfers must then use the synchronous fallback.
+  bool iouring_ready_ = false;
   std::atomic<size_t> next_slot_;
 
   // Protect slots_ structure (push_back / size); per-shard mutex serializes
