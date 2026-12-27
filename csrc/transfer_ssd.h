@@ -636,6 +636,13 @@ public:
   // caller. Safe for concurrent callers: each call has its own batch state.
   void run(std::vector<std::function<void()>> &tasks) {
     if (tasks.empty()) return;
+    if (in_worker_thread()) {
+      // A task that waits on the pool it is running on can never be scheduled:
+      // once every worker sits inside run(), nothing is left to execute the
+      // queued tasks. Fail fast instead of deadlocking the whole batch.
+      throw std::logic_error(
+          "SSDWorkerPool::run() called from one of its own worker threads");
+    }
 
     struct BatchState {
       std::mutex mutex;
@@ -679,7 +686,14 @@ public:
   }
 
 private:
+  // Marks the calling thread as one of this pool's workers (reentry guard).
+  static bool &in_worker_thread() {
+    static thread_local bool in_worker = false;
+    return in_worker;
+  }
+
   void worker_loop() {
+    in_worker_thread() = true;
     for (;;) {
       std::function<void()> task;
       {
