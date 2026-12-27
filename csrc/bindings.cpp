@@ -572,8 +572,10 @@ PYBIND11_MODULE(c_ext, m) {
         d["sync_workers"] = s.sync_workers;
         d["sync_batches"] = s.sync_batches;
         d["sync_tasks"] = s.sync_tasks;
+        d["grow_failures"] = s.grow_failures;
         return d;
-      });
+      })
+      .def("grow_failures", &flexkv::SSDIOCTX::grow_failures);
 
   py::class_<flexkv::TPTransferThreadGroup> tp_thread_group(
       m, "TPTransferThreadGroup");

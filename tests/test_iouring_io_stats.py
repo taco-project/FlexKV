@@ -168,7 +168,7 @@ def _expected_stats():
     return {
         "rings", "submitted", "completed", "async_bytes", "over_limit",
         "cqe_errors", "sync_fallbacks", "sync_fallback_bytes",
-        "sync_workers", "sync_batches", "sync_tasks",
+        "sync_workers", "sync_batches", "sync_tasks", "grow_failures",
     }
 
 

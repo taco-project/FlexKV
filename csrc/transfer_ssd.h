@@ -824,13 +824,27 @@ public:
       if (current < static_cast<size_t>(max_rings_)) {
         std::unique_ptr<RingSlot> fresh =
             std::make_unique<RingSlot>(iouring_entries_, iouring_flags_);
-        std::unique_lock<std::mutex> lock(fresh->mutex);
-        RingSlot *raw = fresh.get();
-        {
-          std::lock_guard<std::mutex> sl(slots_mutex_);
-          slots_.push_back(std::move(fresh));
+        if (!fresh->ring->enabled()) {
+          // A ring that failed io_uring_queue_init must not enter the pool: it
+          // would hold one of the max_rings_ slots (and steal leases) while
+          // every SQE on it fails immediately, silently degrading concurrency
+          // to the synchronous fallback. Drop it, count the failure, and fall
+          // through to a lease on an existing healthy shard.
+          grow_failures_.fetch_add(1, std::memory_order_relaxed);
+          FLEXKV_LOG_WARNING(
+              "operation=io_uring_grow act=complete status=failed rings=%zu "
+              "max_rings=%d fallback=existing_ring "
+              "hint=\"raise RLIMIT_NOFILE / check kernel.io_uring_disabled\"",
+              current, max_rings_);
+        } else {
+          std::unique_lock<std::mutex> lock(fresh->mutex);
+          RingSlot *raw = fresh.get();
+          {
+            std::lock_guard<std::mutex> sl(slots_mutex_);
+            slots_.push_back(std::move(fresh));
+          }
+          return IOUringLease(raw->ring.get(), std::move(lock));
         }
-        return IOUringLease(raw->ring.get(), std::move(lock));
       }
     }
 
@@ -849,6 +863,13 @@ public:
 
   int max_iouring_rings() const { return max_rings_; }
 
+  // Lazy-growth attempts whose new ring failed io_uring_queue_init. Those rings
+  // are discarded instead of occupying a pool slot, so this is the only visible
+  // trace of the degradation (callers keep using the existing shards).
+  uint64_t grow_failures() const {
+    return grow_failures_.load(std::memory_order_relaxed);
+  }
+
   // Thread-safe io_uring availability probe (does not touch the slot vector).
   // Reports whether the primary ring actually initialized; a configured entry
   // count that failed io_uring_queue_init must still use the fallback path.
@@ -866,11 +887,13 @@ public:
     int sync_workers;
     uint64_t sync_batches;
     uint64_t sync_tasks;
+    uint64_t grow_failures;
   };
 
   // Aggregate lifetime I/O stats across all shards in the ring pool.
   IOContextStats get_io_stats() {
-    IOContextStats agg{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    IOContextStats agg{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    agg.grow_failures = grow_failures_.load(std::memory_order_relaxed);
     auto slots = snapshot_slots();
     agg.rings = static_cast<int>(slots.size());
     for (const RingSlot *s : slots) {
@@ -968,6 +991,7 @@ private:
   // asked for entries, and transfers must then use the synchronous fallback.
   bool iouring_ready_ = false;
   std::atomic<size_t> next_slot_;
+  std::atomic<uint64_t> grow_failures_{0};
 
   // Protect slots_ structure (push_back / size); per-shard mutex serializes
   // ownership of that shard's IOUring. Never hold slots_mutex_ or grow_mutex_
