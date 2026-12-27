@@ -19,6 +19,7 @@ namespace into its session/planner before advertising that capability.
 ### vLLM
 
 - vLLM requests are namespaced by their LoRA name and `cache_salt`; no patch is needed
+- Multimodal and prompt-embeds requests also get a digest of their multimodal items (identifier and position) or of their prompt embeddings in the namespace, because vLLM's token ids do not carry these inputs
 ### TensorRT-LLM
 
 **Important**: Namespace isolation feature is only supported in **TensorRT-LLM v1.1.0rc5**.
