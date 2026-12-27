@@ -248,7 +248,7 @@ static int run_cancel(bool expect_abort, const std::string &dir) {
 // FLEXKV_IOURING_TEST_WAIT_ERROR makes every drain-time wait fail with a
 // non-retryable errno. drain must then stop waiting but keep reaping: it may
 // not return while requests are still in flight (their buffers would be freed).
-static int run_wait_error(const std::string &dir) {
+static int run_wait_error(const std::string &dir, bool expect_abort) {
   const std::string fifo_path = dir + "/wait_error.fifo";
   const std::string ok_path = dir + "/wait_error_ok.bin";
   fill_file(ok_path, 8192);
@@ -269,6 +269,15 @@ static int run_wait_error(const std::string &dir) {
     }
   }
   if (ring.submit() != 0) return 2;
+
+  if (expect_abort) {
+    // No data ever arrives and cancellation is injected to fail, so the only
+    // conforming outcome is termination by the stuck policy.
+    ring.drain(0);
+    std::fprintf(stderr, "drain returned despite the abort policy\n");
+    close(fifo_fd);
+    return 1;
+  }
 
   std::thread feeder([&]() {
     std::this_thread::sleep_for(std::chrono::milliseconds(800));
@@ -371,7 +380,8 @@ int main(int argc, char **argv) {
   if (mode == "grow-fail") return run_grow_fail(dir);
   if (mode == "cancel-abort") return run_cancel(true, dir);
   if (mode == "cancel-recover") return run_cancel(false, dir);
-  if (mode == "wait-error-recover") return run_wait_error(dir);
+  if (mode == "wait-error-recover") return run_wait_error(dir, false);
+  if (mode == "wait-error-abort") return run_wait_error(dir, true);
   if (mode == "pool-reentry") return run_pool_reentry();
   return 2;
 }
@@ -477,5 +487,43 @@ def test_cancel_failure_recovers_when_io_completes(fault_probe, tmp_path):
 def test_worker_pool_reentry_raises_instead_of_deadlocking(fault_probe, tmp_path):
     result = _run(fault_probe, "pool-reentry", tmp_path)
     assert result.returncode == 0, (
-        f"pool-reentry rc={result.returncode}:\n{result.stderr}"
+        f"pool-reentry rc={result.returncode}:\n{result.stdout}{result.stderr}"
     )
+
+
+def test_wait_error_abort_policy_terminates(fault_probe, tmp_path):
+    """The abort policy must also cover the poll fallback, not just -ETIME."""
+    result = _run(
+        fault_probe, "wait-error-abort", tmp_path,
+        env={
+            "FLEXKV_IOURING_TEST_WAIT_ERROR": "9",
+            "FLEXKV_IOURING_TEST_CANCEL": "fail",
+            "FLEXKV_IOURING_STUCK_POLICY": "abort",
+            "FLEXKV_IOURING_STUCK_MS": "300",
+        },
+    )
+    assert result.returncode != 77, f"unsupported in environment: {result.stdout}{result.stderr}"
+    assert result.returncode == -6, (
+        f"expected SIGABRT, got rc={result.returncode}:\n"
+        f"{result.stdout}{result.stderr}"
+    )
+    logs = result.stdout + result.stderr
+    assert "policy=abort" in logs, logs[-4000:]
+
+
+def test_wait_policy_keeps_waiting_past_the_deadline(fault_probe, tmp_path):
+    """`wait` must neither abort nor return early, and must log that choice."""
+    result = _run(
+        fault_probe, "cancel-recover", tmp_path,
+        env={
+            "FLEXKV_IOURING_TEST_CANCEL": "fail",
+            "FLEXKV_IOURING_STUCK_POLICY": "wait",
+            "FLEXKV_IOURING_STUCK_MS": "200",
+        },
+    )
+    assert result.returncode != 77, f"unsupported in environment: {result.stdout}{result.stderr}"
+    assert result.returncode == 0, (
+        f"cancel-recover rc={result.returncode}:\n{result.stdout}{result.stderr}"
+    )
+    logs = result.stdout + result.stderr
+    assert "status=stuck" in logs and "policy=wait" in logs, logs[-4000:]

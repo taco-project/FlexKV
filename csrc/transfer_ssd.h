@@ -195,6 +195,15 @@ public:
     constexpr int MAX_CQES = 32;
     io_uring_cqe *cqes[MAX_CQES];
     while (inflight > 0) {
+      // Single enforcement point for the stuck policy. It runs on *every*
+      // retry path - -ETIME, -EINTR/-EAGAIN/-EBUSY, a failed cancel submission,
+      // and the poll fallback - so no error loop can bypass it. The clock is
+      // monotonic and measured from the moment cancellation started.
+      if (cancel_attempted) {
+        check_drain_stuck(elapsed_ms_since(start), cancel_after_ms, stuck_ms,
+                          abort_when_stuck, last_warn_ms);
+      }
+
       unsigned count = io_uring_peek_batch_cqe(&ring, cqes, MAX_CQES);
       if (count == 0) {
         const auto now = std::chrono::steady_clock::now();
@@ -229,34 +238,14 @@ public:
                            ? -injected_wait_error
                            : io_uring_wait_cqe_timeout(&ring, &one, &ts);
         if (rc == -ETIME) {
-          if (cancel_attempted) {
-            const long elapsed_ms =
-                std::chrono::duration_cast<std::chrono::milliseconds>(now - start)
-                    .count();
-            if (elapsed_ms - static_cast<long>(cancel_after_ms) >= stuck_ms) {
-              if (abort_when_stuck) {
-                FLEXKV_LOG_ERROR(
-                    "operation=io_uring act=drain status=unrecoverable "
-                    "inflight=%d elapsed_ms=%ld stuck_ms=%ld policy=abort "
-                    "reason=\"cancelled requests never completed; returning "
-                    "would free buffers the kernel still owns\"",
-                    inflight, elapsed_ms, stuck_ms);
-                std::abort();
-              }
-              if (elapsed_ms - last_warn_ms >= 10000) {
-                FLEXKV_LOG_WARNING(
-                    "operation=io_uring act=drain status=stuck inflight=%d "
-                    "elapsed_ms=%ld policy=wait hint=\"set "
-                    "FLEXKV_IOURING_STUCK_POLICY=abort to fail fast\"",
-                    inflight, elapsed_ms);
-                last_warn_ms = elapsed_ms;
-              }
-            }
-          }
-          continue;
+          continue;  // normal slice expiry; the loop top applies the policy
         }
         if (rc < 0) {
           if (rc == -EINTR || rc == -EAGAIN || rc == -EBUSY) {
+            // A signal storm can make the wait return immediately, forever.
+            // Back off a hair so the retry loop cannot burn a core; the policy
+            // at the loop top still bounds total time under the abort policy.
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
             continue;
           }
           // The wait itself failed permanently (e.g. -EBADF/-EINVAL on a ring
@@ -470,6 +459,47 @@ private:
   // polling instead of returning or spinning.
   static constexpr long kDrainPollMs = 100;
 
+  // io_uring_submit attempts for one cancel SQE before giving up until the next
+  // slice: a submit that keeps returning -EINTR must not stall drain inside an
+  // unbounded retry loop.
+  static constexpr int kCancelSubmitAttempts = 3;
+
+  static long elapsed_ms_since(
+      std::chrono::steady_clock::time_point start) noexcept {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now() - start)
+        .count();
+  }
+
+  // Applies the stuck policy. Called from the drain loop head so every retry
+  // path shares one monotonic-clock decision: either keep waiting (and warn
+  // periodically) or terminate without returning into a caller whose buffers
+  // the kernel may still own.
+  void check_drain_stuck(long elapsed_ms, uint64_t cancel_after_ms,
+                         long stuck_ms, bool abort_when_stuck,
+                         long &last_warn_ms) noexcept {
+    if (elapsed_ms - static_cast<long>(cancel_after_ms) < stuck_ms) {
+      return;
+    }
+    if (abort_when_stuck) {
+      FLEXKV_LOG_ERROR(
+          "operation=io_uring act=drain status=unrecoverable "
+          "inflight=%d elapsed_ms=%ld stuck_ms=%ld policy=abort "
+          "reason=\"cancelled requests never completed; returning would free "
+          "buffers the kernel still owns\"",
+          inflight, elapsed_ms, stuck_ms);
+      std::abort();
+    }
+    if (elapsed_ms - last_warn_ms >= 10000) {
+      FLEXKV_LOG_WARNING(
+          "operation=io_uring act=drain status=stuck inflight=%d "
+          "elapsed_ms=%ld policy=wait hint=\"set "
+          "FLEXKV_IOURING_STUCK_POLICY=abort to fail fast\"",
+          inflight, elapsed_ms);
+      last_warn_ms = elapsed_ms;
+    }
+  }
+
   // Fault-injection seam (tests only): FLEXKV_IOURING_TEST_CANCEL=fail makes
   // every drain-time cancel attempt fail without submitting, so the retry and
   // stuck-policy paths can be exercised without a wedged block device.
@@ -521,6 +551,8 @@ private:
   // Submit one async cancel covering every remaining request on the ring.
   // Bypasses IOUring's prepared/inflight counters; SKIP_SUCCESS suppresses
   // its success CQE and marker user_data identifies any failure CQE.
+  // Retries are bounded: drain re-arms the cancel on its next slice anyway, so
+  // a hostile/stuck submit can never trap it in an endless retry loop.
   static bool submit_drain_cancel(io_uring *ring, uint64_t marker) {
     io_uring_sqe *cs = io_uring_get_sqe(ring);
     if (!cs) return false;
@@ -528,11 +560,12 @@ private:
                          IORING_ASYNC_CANCEL_ALL | IORING_ASYNC_CANCEL_ANY);
     cs->user_data = marker;
     cs->flags |= IOSQE_CQE_SKIP_SUCCESS;
-    int rc;
-    do {
-      rc = io_uring_submit(ring);
-    } while (rc < 0 && (rc == -EINTR || rc == -EAGAIN));
-    return rc >= 0;
+    for (int attempt = 0; attempt < kCancelSubmitAttempts; ++attempt) {
+      const int rc = io_uring_submit(ring);
+      if (rc > 0) return true;  // the cancel SQE reached the kernel
+      if (rc != -EINTR && rc != -EAGAIN) return false;
+    }
+    return false;
   }
 
   static bool failed(const io_uring_cqe *c) {
