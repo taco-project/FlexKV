@@ -246,8 +246,11 @@ int main(int argc, char **argv) {
 ''')
     binary = directory / "probe"
     torch_includes = cpp_ext.include_paths()
+    # FLEXKV_PROBE_CXXFLAGS lets a sanitizer run (-fsanitize=address,undefined)
+    # reuse this probe without editing the test.
+    extra_flags = os.environ.get("FLEXKV_PROBE_CXXFLAGS", "").split()
     cmd = [
-        compiler, "-std=c++17", "-O2", "-pthread",
+        compiler, "-std=c++17", "-O2", "-pthread", *extra_flags,
         f"-D_GLIBCXX_USE_CXX11_ABI={int(torch._C._GLIBCXX_USE_CXX11_ABI)}",
         "-I", str(root / "csrc"),
         "-I", str(root / "third_party/spdlog/include"),
