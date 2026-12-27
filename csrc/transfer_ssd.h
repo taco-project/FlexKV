@@ -106,15 +106,21 @@ public:
     uint64_t sync_fallback_bytes;
   };
 
-  // Relaxed atomic snapshot: safe to read even while another thread owns a
-  // lease on this ring. Lifetime counters never decrease.
+  // Snapshot of one ring's lifetime counters; safe to read even while another
+  // thread owns a lease. Lifetime counters never decrease.
+  //
+  // The completed<=submitted invariant is a *cross-variable* one, so relaxed
+  // loads on both are not enough: a reader could observe a fresh `completed`
+  // while the matching `submitted` store (a different object) is still not
+  // visible. x86's TSO makes that impossible in practice, but ARM/POWER are
+  // free to do it. Completions are therefore published with release and read
+  // here with acquire: observing completion C synchronizes-with the writer that
+  // produced it, so every submission that C refers to is visible to this
+  // thread, and the following load of `submitted` cannot be below C.
   Stats stats() const {
     const auto rel = std::memory_order_relaxed;
-    // Read completed *before* submitted. Both counters are monotonic and a
-    // completion can only follow its submission, so this order guarantees
-    // completed <= submitted in every snapshot; reading submitted first would
-    // let a concurrent submit+reap make the pair look inverted.
-    const uint64_t completed = total_completed.load(rel);
+    const uint64_t completed =
+        total_completed.load(std::memory_order_acquire);
     const uint64_t submitted = total_submitted.load(rel);
     return {submitted, completed,
             total_bytes.load(rel), total_over_limit.load(rel),
@@ -279,7 +285,7 @@ public:
         user_cqes++;
       }
       io_uring_cq_advance(&ring, count);
-      total_completed += user_cqes;
+      total_completed.fetch_add(user_cqes, std::memory_order_release);
       inflight -= user_cqes;
     }
 
@@ -289,7 +295,7 @@ public:
     cqe_err = 0;
     if (inflight == 0) {
       total_completed.store(total_submitted.load(std::memory_order_relaxed),
-                            std::memory_order_relaxed);
+                            std::memory_order_release);
     }
   }
 
@@ -328,9 +334,9 @@ public:
         }
         user_cqes++;
       }
-      total_completed += user_cqes;
-      inflight -= user_cqes;
       io_uring_cq_advance(&ring, count);
+      total_completed.fetch_add(user_cqes, std::memory_order_release);
+      inflight -= user_cqes;
     }
 
     if (cqe_err) {
@@ -611,7 +617,7 @@ private:
                               std::memory_order_relaxed);
       }
       io_uring_cqe_seen(&ring, cqe);
-      total_completed++;
+      total_completed.fetch_add(1, std::memory_order_release);
       inflight--;
     }
     return 0;
