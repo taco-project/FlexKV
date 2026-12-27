@@ -160,7 +160,8 @@ class SharedFileRemoteSSDReader:
                 f"{entry['num_blocks_per_file']} blocks/file) differs from this node's "
                 f"({mine}, {w.num_blocks_per_file}); the shared-file reader needs them equal")
         ctx = c_ext.SSDIOCTX(files, len(files), GLOBAL_CONFIG_FROM_ENV.iouring_entries,
-                             GLOBAL_CONFIG_FROM_ENV.iouring_flags)
+                             GLOBAL_CONFIG_FROM_ENV.iouring_flags,
+                             GLOBAL_CONFIG_FROM_ENV.iouring_max_rings)
         self._ioctx[rank] = ctx, manifest.get("read_only", False)
         flexkv_logger.info(f"[peer-ssd] opened {node}'s {self._kind} SSD files (rank {rank})")
         return self._ioctx[rank]

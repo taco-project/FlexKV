@@ -238,6 +238,7 @@ class PEER2CPUTransferWorker(TransferWorkerBase):
                     len(ssd_files),
                     GLOBAL_CONFIG_FROM_ENV.iouring_entries,
                     GLOBAL_CONFIG_FROM_ENV.iouring_flags,
+                    GLOBAL_CONFIG_FROM_ENV.iouring_max_rings,
                 )
             except Exception as e:
                 flexkv_logger.error(f"Error setting ssd ioctx: {e}\n")

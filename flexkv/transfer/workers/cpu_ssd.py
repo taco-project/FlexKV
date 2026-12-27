@@ -153,7 +153,8 @@ class CPUSSDDiskTransferWorker(TransferWorkerBase):
             # wholesale, so do not open descriptors it will never use.
             try:
                 self.ioctx = c_ext.SSDIOCTX(ssd_files, len(ssd_files), GLOBAL_CONFIG_FROM_ENV.iouring_entries,
-                    GLOBAL_CONFIG_FROM_ENV.iouring_flags)
+                    GLOBAL_CONFIG_FROM_ENV.iouring_flags,
+                    GLOBAL_CONFIG_FROM_ENV.iouring_max_rings)
             except Exception as e:
                 flexkv_logger.error(f"Error setting ssd ioctx: {e}\n")
                 raise RuntimeError("SSD Worker init failed") from e

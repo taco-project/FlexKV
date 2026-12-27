@@ -145,6 +145,7 @@ class FlexKVTracer:
             "transfer_num_cta_d2h": GLOBAL_CONFIG_FROM_ENV.transfer_num_cta_d2h,
             "iouring_entries": GLOBAL_CONFIG_FROM_ENV.iouring_entries,
             "iouring_flags": GLOBAL_CONFIG_FROM_ENV.iouring_flags,
+            "iouring_max_rings": GLOBAL_CONFIG_FROM_ENV.iouring_max_rings,
             "max_file_size_gb": GLOBAL_CONFIG_FROM_ENV.max_file_size_gb,
             "evict_ratio": GLOBAL_CONFIG_FROM_ENV.evict_ratio,
             # Note: trace-related configs are excluded as they should not affect replay

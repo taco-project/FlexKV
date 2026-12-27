@@ -928,6 +928,8 @@ GLOBAL_CONFIG_FROM_ENV: Namespace = Namespace(
 
     iouring_entries=int(os.getenv('FLEXKV_IOURING_ENTRIES', 512)),
     iouring_flags=int(os.getenv('FLEXKV_IOURING_FLAGS', 0)),
+    # Upper bound on the per-SSDIOCTX io_uring shard pool; 0 = min(16, CPU count).
+    iouring_max_rings=int(os.getenv('FLEXKV_IOURING_MAX_RINGS', 0)),
 
     max_file_size_gb=float(os.getenv('FLEXKV_MAX_FILE_SIZE_GB', -1)),  # -1 means no limit
 
