@@ -176,7 +176,7 @@ Linux 下可用 `FLEXKV_CPUS` 指定 CPU 列表，例如 `8-11,24-27`。也可�
 | `FLEXKV_HOST_BLOCK_ALIGN` | int | 1 | 多 layer group 的 CPU/SSD 块补齐到该字节数的整数倍。开 SSD 层时建议设 `4096`，SSD 读写才能走 O_DIRECT（DeepSeek V4.1 的块不是 4 KiB 的整数倍） |
 | `FLEXKV_IOURING_FLAGS` | int | 0 | io_uring 标志位，默认为 0|
 | `FLEXKV_IOURING_MAX_RINGS` | int | 0 | 每个 SSDIOCTX 的 io_uring 分片环上限；`0` 表示按 CPU 核数自动取 `min(16, 核数)`。懒扩容时若新环 `io_uring_queue_init` 失败，该环会被丢弃（不占池容量、不影响并发），失败次数见 `get_io_stats()["grow_failures"]` |
-| `FLEXKV_IOURING_STUCK_POLICY` | string | wait | 排空时已提交取消、但在途请求仍不返回时的策略。`wait`（默认）每 10 秒告警并继续等待（内核仍持有用户缓冲区，提前返回会造成 use-after-free）；`abort` 记录诊断后 `std::abort()`，用于要求进程有界退出而非挂起的部署 |
+| `FLEXKV_IOURING_STUCK_POLICY` | string | wait | 排空时已提交取消、但在途请求仍不返回（或等待本身返回不可恢复错误）时的策略。`wait`（默认）每 10 秒告警并继续等待，绝不带着在途请求返回（内核仍持有用户缓冲区，提前返回会造成 use-after-free）；`abort` 记录诊断后 `std::abort()`，用于要求进程有界退出而非挂起的部署 |
 | `FLEXKV_IOURING_STUCK_MS` | int | 30000 | 取消请求后判定“卡死”的等待毫秒数，仅在 `FLEXKV_IOURING_STUCK_POLICY` 生效时使用 |
 | `FLEXKV_SSD_IO_OPT` | bool | 1 | SSD↔CPU 传输的 I/O 优化总开关（默认开启）。开启后系统会自动把多次零散的小 I/O 合并成更少的大 I/O，减少系统调用开销、提升传输效率；设为 `0` 则退回最基础的一对一传输（功能正确但更慢） |
 
