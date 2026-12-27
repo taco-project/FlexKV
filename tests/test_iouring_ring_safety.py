@@ -233,7 +233,7 @@ def test_unavailable_ring_falls_back_to_worker_pool(tmp_path):
     from flexkv import c_ext
 
     files, n_files, blocks_per_file = _make_files(tmp_path)
-    ioctx = c_ext.SSDIOCTX(files, 1, 128, 0xdeadbeef, 1)
+    ioctx = c_ext.SSDIOCTX(files, 1, 128, 1 << 30, 1)
 
     layer_ids = torch.tensor([0], dtype=torch.int32)
     n_blocks = 8
