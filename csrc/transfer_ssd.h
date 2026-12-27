@@ -184,7 +184,12 @@ public:
         start + std::chrono::milliseconds(cancel_after_ms);
     const long stuck_ms = drain_stuck_ms();
     const bool abort_when_stuck = drain_stuck_aborts();
+    const int injected_wait_error = drain_wait_injected_error();
     bool cancel_attempted = false;
+    // Set once the kernel can no longer be waited on (unrecoverable wait
+    // error). Reaping switches to polling: returning here would free buffers
+    // that in-flight requests may still read/write.
+    bool poll_only = false;
     long last_warn_ms = -10000;
 
     constexpr int MAX_CQES = 32;
@@ -204,6 +209,13 @@ public:
         // Always a timeout wait: drain must never sit in a single unbounded
         // wait, otherwise it cannot log, retry the cancel, or enforce the
         // stuck policy. The slice is capped so liveness checks stay periodic.
+        if (poll_only) {
+          // No wait can succeed any more, but completions that already landed
+          // are still in the CQ ring. Poll slowly instead of returning (which
+          // would be a use-after-free) or spinning (which would burn a CPU).
+          std::this_thread::sleep_for(std::chrono::milliseconds(kDrainPollMs));
+          continue;
+        }
         const long remain_ms = std::max<long>(
             1, std::chrono::duration_cast<std::chrono::milliseconds>(
                    next_cancel - std::chrono::steady_clock::now()).count());
@@ -213,7 +225,9 @@ public:
         ts.tv_nsec = (slice_ms % 1000) * 1000000L;
 
         io_uring_cqe *one = nullptr;
-        const int rc = io_uring_wait_cqe_timeout(&ring, &one, &ts);
+        const int rc = injected_wait_error != 0
+                           ? -injected_wait_error
+                           : io_uring_wait_cqe_timeout(&ring, &one, &ts);
         if (rc == -ETIME) {
           if (cancel_attempted) {
             const long elapsed_ms =
@@ -245,11 +259,17 @@ public:
           if (rc == -EINTR || rc == -EAGAIN || rc == -EBUSY) {
             continue;
           }
-          // Broken ring: no CQE can ever arrive, so looping would just spin.
+          // The wait itself failed permanently (e.g. -EBADF/-EINVAL on a ring
+          // whose fd is gone). No future completion can be waited for, but
+          // requests may still be in flight, so drain must not return here: it
+          // polls for completions that already landed and lets the stuck policy
+          // decide how to terminate.
           FLEXKV_LOG_ERROR(
-              "operation=io_uring act=drain status=failed rc=%d inflight=%d",
+              "operation=io_uring act=drain status=wait_failed rc=%d "
+              "inflight=%d fallback=poll",
               rc, inflight);
-          break;
+          poll_only = true;
+          continue;
         }
         count = 1;
         cqes[0] = one;
@@ -445,6 +465,11 @@ private:
   // Longest single wait inside drain(); also the cancel re-arm period.
   static constexpr long kDrainSliceMs = 1000;
 
+  // Polling cadence once the ring can no longer be waited on (unrecoverable
+  // wait error). CQEs that already landed are still reapable, so drain keeps
+  // polling instead of returning or spinning.
+  static constexpr long kDrainPollMs = 100;
+
   // Fault-injection seam (tests only): FLEXKV_IOURING_TEST_CANCEL=fail makes
   // every drain-time cancel attempt fail without submitting, so the retry and
   // stuck-policy paths can be exercised without a wedged block device.
@@ -454,6 +479,18 @@ private:
       return v != nullptr && std::strcmp(v, "fail") == 0;
     }();
     return inject;
+  }
+
+  // Fault-injection seam (tests only): FLEXKV_IOURING_TEST_WAIT_ERROR=<errno>
+  // makes every drain-time wait fail with -errno without blocking, so the
+  // unrecoverable-wait path is reachable without a broken ring fd.
+  static int drain_wait_injected_error() {
+    static const int err = []() {
+      const char *v = ::getenv("FLEXKV_IOURING_TEST_WAIT_ERROR");
+      const long parsed = v != nullptr ? ::strtol(v, nullptr, 10) : 0;
+      return parsed > 0 && parsed < 4096 ? static_cast<int>(parsed) : 0;
+    }();
+    return err;
   }
 
   // How long a cancelled-but-unreaped request may block before the stuck policy

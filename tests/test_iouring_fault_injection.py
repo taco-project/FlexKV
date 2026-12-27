@@ -245,8 +245,85 @@ static int run_cancel(bool expect_abort, const std::string &dir) {
   return 0;
 }
 
-static int run_pool_reentry() {
-  SSDWorkerPool pool(2);
+// FLEXKV_IOURING_TEST_WAIT_ERROR makes every drain-time wait fail with a
+// non-retryable errno. drain must then stop waiting but keep reaping: it may
+// not return while requests are still in flight (their buffers would be freed).
+static int run_wait_error(const std::string &dir) {
+  const std::string fifo_path = dir + "/wait_error.fifo";
+  const std::string ok_path = dir + "/wait_error_ok.bin";
+  fill_file(ok_path, 8192);
+  if (mkfifo(fifo_path.c_str(), 0600) != 0) { perror("mkfifo"); return 2; }
+  int fifo_fd = open(fifo_path.c_str(), O_RDWR);
+  if (fifo_fd < 0) { perror("open fifo"); return 2; }
+
+  static char bufs[4][kIoBytes];
+  IOUring ring(16, 0);
+  if (!ring.enabled()) {
+    std::fprintf(stderr, "io_uring unavailable\n");
+    return 77;
+  }
+  for (int i = 0; i < 4; ++i) {
+    if (ring.prep_read(fifo_fd, bufs[i], kIoBytes, static_cast<uint64_t>(-1)) != 0) {
+      std::fprintf(stderr, "prep_read failed\n");
+      return 2;
+    }
+  }
+  if (ring.submit() != 0) return 2;
+
+  std::thread feeder([&]() {
+    std::this_thread::sleep_for(std::chrono::milliseconds(800));
+    std::vector<char> payload(4 * kIoBytes, 0x37);
+    size_t off = 0;
+    while (off < payload.size()) {
+      ssize_t w = write(fifo_fd, payload.data() + off, payload.size() - off);
+      if (w <= 0) break;
+      off += static_cast<size_t>(w);
+    }
+  });
+
+  const auto t0 = std::chrono::steady_clock::now();
+  ring.drain(0);  // every wait fails: must fall back to polling, not return
+  const long elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - t0).count();
+  // Sampled before the feeder is joined: if drain returned while the reads were
+  // still pending, these buffers are untouched, which is precisely the
+  // use-after-free window this test forbids.
+  const bool data_present = bufs[0][0] == 0x37 && bufs[3][kIoBytes - 1] == 0x37;
+  feeder.join();
+
+  const int flags = fcntl(fifo_fd, F_GETFL, 0);
+  fcntl(fifo_fd, F_SETFL, flags | O_NONBLOCK);
+  char probe_byte = 0;
+  const ssize_t left = read(fifo_fd, &probe_byte, 1);
+
+  // The ring must be clean enough to reuse immediately.
+  char okbuf[kIoBytes];
+  memset(okbuf, 0, sizeof(okbuf));
+  int ok_fd = open(ok_path.c_str(), O_RDONLY);
+  const int rc_prep = ring.prep_read(ok_fd, okbuf, kIoBytes, 0);
+  const int rc_submit = ring.submit();
+  const int rc_wait = ring.wait_completion();
+  close(ok_fd);
+  bool content_ok = true;
+  for (size_t i = 0; i < kIoBytes; ++i) {
+    if (okbuf[i] != 0x61) { content_ok = false; break; }
+  }
+
+  std::fprintf(stderr,
+               "drain_ms=%ld data_present=%d pipe_left=%zd prep=%d submit=%d "
+               "wait=%d content_ok=%d\n",
+               elapsed_ms, int(data_present), left, rc_prep, rc_submit, rc_wait,
+               int(content_ok));
+  close(fifo_fd);
+  unlink(fifo_path.c_str());
+  unlink(ok_path.c_str());
+  if (!data_present) return 1;
+  if (elapsed_ms > 8000) return 1;
+  if (rc_prep != 0 || rc_submit != 0 || rc_wait != 0 || !content_ok) return 1;
+  return 0;
+}
+
+static int run_pool_reentry() {  SSDWorkerPool pool(2);
   bool caught = false;
   bool wrong_type = false;
 
@@ -294,6 +371,7 @@ int main(int argc, char **argv) {
   if (mode == "grow-fail") return run_grow_fail(dir);
   if (mode == "cancel-abort") return run_cancel(true, dir);
   if (mode == "cancel-recover") return run_cancel(false, dir);
+  if (mode == "wait-error-recover") return run_wait_error(dir);
   if (mode == "pool-reentry") return run_pool_reentry();
   return 2;
 }
@@ -326,6 +404,7 @@ int main(int argc, char **argv) {
 def _run(probe, mode, tmp_path, env=None, timeout=40):
     full_env = dict(os.environ)
     full_env.pop("FLEXKV_IOURING_TEST_CANCEL", None)
+    full_env.pop("FLEXKV_IOURING_TEST_WAIT_ERROR", None)
     full_env.pop("FLEXKV_IOURING_STUCK_POLICY", None)
     full_env.pop("FLEXKV_IOURING_STUCK_MS", None)
     if env:
@@ -334,6 +413,27 @@ def _run(probe, mode, tmp_path, env=None, timeout=40):
         [str(probe), mode, str(tmp_path)],
         capture_output=True, text=True, timeout=timeout, env=full_env,
     )
+
+
+def test_unrecoverable_wait_error_keeps_reaping(fault_probe, tmp_path):
+    """A broken wait must not turn into "return with requests in flight".
+
+    Cancellation is injected to fail as well, otherwise the pending FIFO reads
+    would be cancelled in microseconds and drain would never need to poll.
+    """
+    result = _run(
+        fault_probe, "wait-error-recover", tmp_path,
+        env={
+            "FLEXKV_IOURING_TEST_WAIT_ERROR": "9",  # -EBADF on every wait
+            "FLEXKV_IOURING_TEST_CANCEL": "fail",   # nothing gets cancelled
+        },
+    )
+    assert result.returncode != 77, f"unsupported in environment: {result.stdout}{result.stderr}"
+    assert result.returncode == 0, (
+        f"wait-error-recover rc={result.returncode}:\n{result.stdout}{result.stderr}"
+    )
+    logs = result.stdout + result.stderr
+    assert "fallback=poll" in logs, logs[-4000:]
 
 
 def test_grow_failure_does_not_occupy_a_pool_slot(fault_probe, tmp_path):
