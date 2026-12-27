@@ -61,3 +61,24 @@ def vllm_input_digests(request: object) -> Tuple[str, ...]:
     with contextlib.suppress(AttributeError):
         request._flexkv_input_digests = result  # type: ignore[attr-defined]
     return result
+
+
+def trtllm_input_digests(request: object) -> Tuple[str, ...]:
+    """Digests of the inputs that change a TensorRT-LLM request's KV but not its token ids.
+
+    TensorRT-LLM's input processors replace the tokens of every image or video
+    with one shared placeholder id (Qwen2-VL, for example, uses
+    ``vocab_size + 1``), so two requests that differ only in their media have
+    equal token ids. TensorRT-LLM's own block keys add each item's content hash
+    and position (``multimodal_hashes``, ``multimodal_positions``,
+    ``multimodal_lengths`` on ``LlmRequest``); the digest covers the same
+    fields.
+    """
+    hashes = getattr(request, "multimodal_hashes", None)
+    if not hashes:
+        return ()
+    positions = getattr(request, "multimodal_positions", None) or ()
+    lengths = getattr(request, "multimodal_lengths", None) or ()
+    items = (tuple(tuple(int(v) for v in item) for item in hashes),
+             tuple(int(p) for p in positions), tuple(int(n) for n in lengths))
+    return ("mm:" + hashlib.sha256(repr(items).encode()).hexdigest(),)

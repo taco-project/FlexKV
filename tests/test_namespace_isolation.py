@@ -348,3 +348,47 @@ def test_vllm_adapter_scopes_media_and_embeds_requests():
     assert image_a is not None and image_b is not None and embeds is not None
     assert len({tuple(image_a), tuple(image_b), tuple(embeds)}) == 3
     assert connector._extract_namespace(_vllm_request()) is None
+
+
+def _trtllm_request(mm_hashes=None, positions=None, lengths=None):
+    from types import SimpleNamespace
+    return SimpleNamespace(lora_task_id=None, cache_salt_id=None, namespace_info=None,
+                           multimodal_hashes=mm_hashes, multimodal_positions=positions,
+                           multimodal_lengths=lengths)
+
+
+def _trtllm_mm_request(first_word, position=8, length=32):
+    # TensorRT-LLM stores each item's 256-bit content hash as 8 int32 values.
+    return _trtllm_request([[first_word, 2, 3, 4, 5, 6, 7, -8]], [position], [length])
+
+
+def test_trtllm_requests_with_different_images_do_not_share_blocks():
+    """TensorRT-LLM gives every image the same placeholder token id, so the
+    image hash and position must separate the blocks."""
+    from flexkv.integration.namespace import build_namespace, trtllm_input_digests
+
+    def namespace(request):
+        return build_namespace(inputs=trtllm_input_digests(request))
+
+    image_a = namespace(_trtllm_mm_request(1))
+    image_b = namespace(_trtllm_mm_request(-1))
+    moved = namespace(_trtllm_mm_request(1, position=24))
+    assert image_a == namespace(_trtllm_mm_request(1))
+    assert not np.array_equal(_hashes(image_a), _hashes(image_b))
+    assert not np.array_equal(_hashes(image_a), _hashes(moved))
+    assert not np.array_equal(_hashes(image_a), _hashes(None))
+    # Requests without media keep their keys.
+    assert trtllm_input_digests(_trtllm_request()) == ()
+    assert trtllm_input_digests(_trtllm_request([], [], [])) == ()
+
+
+def test_trtllm_adapter_scopes_media_requests():
+    pytest.importorskip("tensorrt_llm")
+    from flexkv.integration.tensorrt_llm.trtllm_adapter import FlexKVSchedulerConnector
+    connector = object.__new__(FlexKVSchedulerConnector)
+
+    image_a = connector._extract_namespace(_trtllm_mm_request(1))
+    image_b = connector._extract_namespace(_trtllm_mm_request(-1))
+    assert image_a is not None and image_b is not None
+    assert image_a != image_b
+    assert connector._extract_namespace(_trtllm_request()) is None

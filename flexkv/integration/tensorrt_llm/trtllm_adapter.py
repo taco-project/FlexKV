@@ -15,7 +15,7 @@ from flexkv.common.request import KVResponseStatus
 from flexkv.common.debug import flexkv_logger
 from flexkv.integration.stats import FlexKVStats
 from flexkv.integration.config import FlexKVConfig
-from flexkv.integration.namespace import build_namespace
+from flexkv.integration.namespace import build_namespace, trtllm_input_digests
 from flexkv.integration.tensorrt_llm.meta import(
     FlexKVResponse, FlexKVTask, FlexKVGetTask, FlexKVPutTask, FlexKVConnectorMetadata)
 from flexkv.transfer_manager import TransferManagerOnRemote
@@ -108,6 +108,8 @@ class FlexKVSchedulerConnector(KvCacheConnectorScheduler):
         1. lora_task_id: LoRA task identifier for multi-tenant LoRA serving
         2. cache_salt_id: Explicit cache isolation identifier
         3. namespace_info: User-defined namespace hierarchy (string with "|" separator)
+        4. multimodal_hashes / positions / lengths: one digest of the request's media,
+           whose placeholder token ids are the same for every image
         
         The namespace components are combined to form a hierarchical namespace path,
         enabling fine-grained KV cache isolation across different tenants, users, or sessions.
@@ -136,7 +138,8 @@ class FlexKVSchedulerConnector(KvCacheConnectorScheduler):
             user = [comp.strip() for comp in user_namespace.split('|') if comp.strip()]
         else:
             user = [user_namespace]
-        return build_namespace(lora=lora_task_id, salt=cache_salt_id, user=user)
+        return build_namespace(lora=lora_task_id, salt=cache_salt_id, user=user,
+                               inputs=trtllm_input_digests(_request))
 
     def _get_match(
         self,
