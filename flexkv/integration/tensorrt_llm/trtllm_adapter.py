@@ -562,6 +562,21 @@ class FlexKVWorkerConnector(KvCacheConnectorWorker):
         # num_kv_heads from ModelConfig: 1 for MLA (shared), H for plain MHA.
         num_kv_heads = self.flexkv_config.model_config.num_kv_heads
         head_size = self.flexkv_config.model_config.head_size
+        # The pool holds only this rank's KV heads: TensorRT-LLM splits them by
+        # tp_size (1 under attention DP). A single KV head is shared by all ranks.
+        tp_size = self.flexkv_config.model_config.tp_size
+        if num_kv_heads == 1:
+            num_heads_per_rank = 1
+        elif num_kv_heads % tp_size == 0:
+            num_heads_per_rank = num_kv_heads // tp_size
+        else:
+            raise ValueError(
+                f"num_kv_heads={num_kv_heads} is not divisible by tp_size={tp_size}: FlexKV does not support "
+                "KV heads replicated across TP ranks (enable attention DP or use a smaller tp_size)")
+        if num_heads_per_rank * head_size * block_size != kv_cache_tensor.shape[3]:
+            raise ValueError(
+                f"KV cache pool shape {tuple(kv_cache_tensor.shape)} does not match "
+                f"{num_heads_per_rank} KV heads x head_size {head_size} x {block_size} tokens per block")
         if self.flexkv_config.model_config.kv_dim == 1:
             assert kv_dim == 1, (f"expect kv_dim equals to 1 when using MLA but get kv_dim={kv_dim}")
         
@@ -572,7 +587,7 @@ class FlexKVWorkerConnector(KvCacheConnectorWorker):
             num_layer=num_layers,
             num_block=num_blocks,
             tokens_per_block=block_size,
-            num_head=num_kv_heads,
+            num_head=num_heads_per_rank,
             head_size=head_size,
             kv_dim=kv_dim,
             num_kv_heads=num_kv_heads,

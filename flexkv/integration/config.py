@@ -1288,20 +1288,18 @@ class FlexKVConfig:
                 self.model_config.num_kv_heads = 1
                 self.model_config.kv_dim = 1
             else:
-                # plain MHA: K/V separate + multi head (kv_dim=2, num_kv_heads=H).
-                if hasattr(hf_config, 'num_key_value_heads'):
-                    assert hf_config.num_attention_heads != hf_config.num_key_value_heads, (
-                        f"{hf_config.num_attention_heads=}, {hf_config.num_key_value_heads=}"
-                    )
-                    self.model_config.head_size = hf_config.head_dim
-                    self.model_config.num_kv_heads = hf_config.num_key_value_heads
-                else:
-                    self.model_config.head_size = hf_config.hidden_size // hf_config.num_attention_heads
-                    self.model_config.num_kv_heads = hf_config.num_attention_heads
+                # plain MHA / GQA: K/V separate + multi head (kv_dim=2, num_kv_heads=H).
+                # Some HF configs have no head_dim (e.g. Qwen2Config).
+                num_heads = hf_config.num_attention_heads
+                self.model_config.head_size = (getattr(hf_config, 'head_dim', None)
+                                               or hf_config.hidden_size // num_heads)
+                self.model_config.num_kv_heads = getattr(hf_config, 'num_key_value_heads', None) or num_heads
                 self.model_config.kv_dim = 2
 
         except Exception as e:
-            flexkv_logger.error(f"Failed to load config from {model_path}: {e}")
+            # Without the model geometry, the CPU blocks and the GPU layout would be
+            # sized from the ModelConfig defaults (1 KV head of size 1).
+            raise RuntimeError(f"Failed to load config from {model_path}: {e}") from e
 
         if self.model_config.pp_size > 1:
             layers_range = mapping.pp_layers(self.model_config.num_layers)
