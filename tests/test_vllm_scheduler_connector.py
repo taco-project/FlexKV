@@ -354,6 +354,71 @@ def test_vllm_without_failed_receives_takes_a_failed_get_as_finished(scheduler, 
     assert not _step(scheduler).failed_recving
 
 
+def _launch_sync_get(scheduler, manager, monkeypatch, wait_status):
+    """FLEXKV_SYNC_GET=1: one step launches REQ's GET and waits for it.
+    KVManager.wait hands a finished task's response out once (it releases the
+    task)."""
+    monkeypatch.setenv("FLEXKV_SYNC_GET", "1")
+    connector = scheduler.connector
+    connector.req_id_to_task_dict[REQ] = TASK
+    connector.tasks_to_launch[TASK] = adapter.FlexKVGetTask(
+        task_id=TASK, request=_finished(), num_computed_tokens=0, num_new_matched_tokens=16)
+    manager.launch.return_value = [TASK]
+    manager.wait.return_value = {TASK: SimpleNamespace(status=wait_status)}
+    _step(scheduler)
+    manager.wait.return_value = {}
+
+
+def _poll(scheduler):
+    output = KVConnectorOutput()
+    scheduler.update_connector_output(output)
+    return output
+
+
+@needs_transfer_results
+def test_sync_get_reports_the_get_it_waited_for(scheduler, manager, monkeypatch):
+    """vLLM keeps an async-loading request waiting until it is reported received."""
+    _launch_sync_get(scheduler, manager, monkeypatch, KVResponseStatus.SUCCESS)
+    assert manager.wait.call_args.kwargs["task_ids"] == [TASK]
+
+    assert _poll(scheduler).finished_recving == {REQ}
+    assert not scheduler.connector.req_id_to_task_dict
+    assert TASK not in manager.try_wait.call_args.args[0]  # its response was already taken
+
+
+@needs_transfer_results
+def test_sync_get_reports_a_failed_get_the_next_step(scheduler, manager, monkeypatch):
+    _launch_sync_get(scheduler, manager, monkeypatch, KVResponseStatus.FAILED)
+
+    assert not _poll(scheduler).finished_recving
+    assert _step(scheduler).failed_recving == {REQ}
+
+
+@needs_transfer_results
+def test_sync_get_waits_only_for_the_gets_launched_in_its_step(scheduler, manager, monkeypatch):
+    """vLLM may schedule twice before it polls (async scheduling)."""
+    _launch_sync_get(scheduler, manager, monkeypatch, KVResponseStatus.SUCCESS)
+    _step(scheduler)
+
+    assert manager.wait.call_count == 1
+    assert _poll(scheduler).finished_recving == {REQ}
+
+
+@needs_transfer_results
+def test_sync_get_keeps_tracking_a_get_still_running_after_the_wait(scheduler, manager, monkeypatch):
+    """A timed-out wait must not drop the GET, which still writes into the
+    request's blocks; later steps poll it instead of waiting again."""
+    _launch_sync_get(scheduler, manager, monkeypatch, KVResponseStatus.TIMEOUT)
+    assert not _poll(scheduler).finished_recving
+    assert scheduler.connector.req_id_to_task_dict == {REQ: TASK}
+
+    _step(scheduler)
+    assert manager.wait.call_count == 1
+
+    manager.try_wait.return_value = {TASK: SimpleNamespace(status=KVResponseStatus.SUCCESS)}
+    assert _poll(scheduler).finished_recving == {REQ}
+
+
 SWA = VllmSWAGroups(group_ids=(0, 1), block_size=32, window_blocks=4,
                     block_bytes=1024, region_layer_names=("layers.0.attn.swa_cache",))
 SNAPSHOT = 11
