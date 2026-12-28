@@ -1,7 +1,7 @@
 import numpy as np
 
 from typing import TYPE_CHECKING, Optional, Literal, List
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from abc import ABC, abstractmethod
 
 from flexkv.integration.tensorrt_llm.utils import RequestWrapper
@@ -10,6 +10,8 @@ from flexkv.integration.tensorrt_llm.utils import RequestWrapper
 class FlexKVConnectorMetadata:
     finished_sending: List[str]
     finished_recving: List[str]
+    # GETs that did not load their blocks; never part of finished_recving.
+    failed_recving: List[str] = field(default_factory=list)
 
 @dataclass
 class FlexKVResponse:

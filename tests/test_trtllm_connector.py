@@ -1,14 +1,17 @@
 """FlexKV's TensorRT-LLM connector without TensorRT-LLM: the model geometry it
-reads from the HF config and the GPU layout it registers for the KV pool."""
+reads from the HF config, the GPU layout it registers for the KV pool, and how
+a finished GET reaches TensorRT-LLM."""
 import importlib
 import sys
 import types
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
 from flexkv.common.config import UserConfig
+from flexkv.common.request import KVResponse, KVResponseStatus
 from flexkv.integration.config import FlexKVConfig
 
 pytestmark = pytest.mark.unit
@@ -212,3 +215,94 @@ def test_registration_rejects_kv_heads_replicated_across_ranks(monkeypatch, hf_m
 
     with pytest.raises(ValueError, match="not divisible by tp_size=8"):
         _register(adapter, config, pool)
+
+
+class _Request:
+    """The LlmRequest fields RequestWrapper reads."""
+
+    def __init__(self, request_id, num_tokens=64):
+        self.request_id = request_id
+        self.prompt_len = num_tokens
+        self.num_connector_matched_tokens = 0
+        self._tokens = list(range(num_tokens))
+
+    def get_tokens(self):
+        return [self._tokens]
+
+
+class _FakeKVManager:
+    """KVManager with a prefix of every request cached; try_wait returns the given responses."""
+
+    def __init__(self, *args, **kwargs):
+        self.responses = {}
+        self.next_task_id = 0
+
+    def start(self):
+        pass
+
+    def get_match(self, token_ids, token_mask=None, namespace=None):
+        self.next_task_id += 1
+        return self.next_task_id, np.ones(len(token_ids), dtype=bool)
+
+    def launch(self, task_ids, slot_mappings):
+        pass
+
+    def cancel(self, task_ids):
+        pass
+
+    def try_wait(self, task_ids):
+        return {task_id: self.responses.pop(task_id) for task_id in task_ids if task_id in self.responses}
+
+
+def _worker(adapter):
+    worker = adapter.FlexKVWorkerConnector.__new__(adapter.FlexKVWorkerConnector)
+    KvCacheConnectorWorker.__init__(worker)
+    return worker
+
+
+def _load_one_request(monkeypatch, adapter, status):
+    """Run one async load through the connector, as TensorRT-LLM drives it, with
+    the GET ending in ``status``. Returns the worker with the metadata of the step
+    in which the GET ended bound."""
+    monkeypatch.delenv("FLEXKV_CONFIG_PATH", raising=False)
+    monkeypatch.setattr(adapter, "KVManager", _FakeKVManager)
+    scheduler = adapter.FlexKVSchedulerConnector(_trt_config("Llama-3.1-8B"))
+    worker = _worker(adapter)
+    request = _Request(request_id=11)
+
+    num_tokens, load_async = scheduler.get_num_new_matched_tokens(request, 0)
+    assert (num_tokens, load_async) == (32, True)
+    request.num_connector_matched_tokens = num_tokens  # set by TensorRT-LLM after the match
+    scheduler.update_state_after_alloc(request, block_ids=[3, 4])
+    worker.bind_connector_meta(scheduler.build_connector_meta(SimpleNamespace()))  # launches the GET
+    assert worker.get_finished([], [11]) == ([], [])
+
+    (task_id,) = scheduler.get_tasks
+    scheduler.flexkv_manager.responses[task_id] = KVResponse(status=status, task_id=task_id,
+                                                             return_mask=None)
+    worker.bind_connector_meta(scheduler.build_connector_meta(SimpleNamespace()))
+    return worker
+
+
+def test_successful_get_is_reported_loaded(monkeypatch, hf_model, adapter):
+    worker = _load_one_request(monkeypatch, adapter, KVResponseStatus.SUCCESS)
+    assert worker.get_finished([], []) == ([], [11])
+
+
+@pytest.mark.parametrize("status", [KVResponseStatus.FAILED, KVResponseStatus.CANCELLED])
+def test_failed_get_is_not_reported_loaded(monkeypatch, hf_model, adapter, status):
+    """TensorRT-LLM resumes a loaded request with the matched tokens counted as
+    computed, so a GET that did not write the blocks must never be reported loaded."""
+    worker = _load_one_request(monkeypatch, adapter, status)
+    assert worker._metadata.finished_recving == []
+    with pytest.raises(RuntimeError, match=r"failed to load the KV cache of requests \[11\]"):
+        worker.get_finished([], [])
+
+
+def test_failed_get_is_reported_once(monkeypatch, hf_model, adapter):
+    monkeypatch.setattr(adapter, "KVManager", _FakeKVManager)
+    scheduler = adapter.FlexKVSchedulerConnector(_trt_config("Llama-3.1-8B"))
+    scheduler.failed_recving.add(11)
+
+    assert scheduler.build_connector_meta(SimpleNamespace()).failed_recving == [11]
+    assert scheduler.build_connector_meta(SimpleNamespace()).failed_recving == []

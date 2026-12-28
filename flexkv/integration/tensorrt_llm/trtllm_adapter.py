@@ -51,6 +51,8 @@ class FlexKVSchedulerConnector(KvCacheConnectorScheduler):
         # unlaunched tasks
         self.tasks_to_launch: dict[int, FlexKVTask] = {}
         self.tasks_to_cancel: dict[int, FlexKVTask] = {}
+        # requests whose GET failed, sent to the workers with the next metadata
+        self.failed_recving: set[str] = set()
 
         self.flexkv_stats = FlexKVStats(os.getenv('FLEXKV_NUM_LOG_INTERVAL_REQUESTS', 200))
 
@@ -442,7 +444,12 @@ class FlexKVSchedulerConnector(KvCacheConnectorScheduler):
             success = (response.status == KVResponseStatus.SUCCESS)
             if task_id in self.get_tasks:
                 task = self.get_tasks.pop(task_id)
-                finished_recving.add(task.request.req_id)
+                if success:
+                    finished_recving.add(task.request.req_id)
+                else:
+                    # The matched blocks were not written. TensorRT-LLM must not
+                    # treat them as computed tokens.
+                    self.failed_recving.add(task.request.req_id)
             else:
                 task = self.put_tasks.pop(task_id)
                 finished_sending.add(task.request.req_id)
@@ -489,7 +496,9 @@ class FlexKVSchedulerConnector(KvCacheConnectorScheduler):
         finished_sending, finished_recving = self.query_finished_task()
         metadata = FlexKVConnectorMetadata(
             finished_sending=list(finished_sending),
-            finished_recving=list(finished_recving))
+            finished_recving=list(finished_recving),
+            failed_recving=sorted(self.failed_recving))
+        self.failed_recving.clear()
         return metadata
 
 class FlexKVWorkerConnector(KvCacheConnectorWorker):
@@ -613,6 +622,12 @@ class FlexKVWorkerConnector(KvCacheConnectorWorker):
             self, finished_gen_req_ids: List[int],
             started_loading_req_ids: List[int]) -> Tuple[List[int], List[int]]:
         
+        if self._metadata.failed_recving:
+            # This TensorRT-LLM API cannot report a failed load, and a request reported
+            # as loaded would compute on blocks the GET never wrote. All ranks get the
+            # same metadata, so all of them raise here.
+            raise RuntimeError(
+                f"FlexKV failed to load the KV cache of requests {self._metadata.failed_recving}")
         finished_sending = self._metadata.finished_sending
         finished_recving = self._metadata.finished_recving
         return finished_sending, finished_recving
