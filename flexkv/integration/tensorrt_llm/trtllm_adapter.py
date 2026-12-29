@@ -455,9 +455,10 @@ class FlexKVSchedulerConnector(KvCacheConnectorScheduler):
                 task = self.get_tasks.pop(task_id)
                 if success:
                     finished_recving.add(task.request.req_id)
-                else:
+                elif task.request.req_id not in self.ended_while_loading:
                     # The matched blocks were not written. TensorRT-LLM must not
-                    # treat them as computed tokens.
+                    # treat them as computed tokens. A request that already ended
+                    # has nothing left to load; it is only freed below.
                     self.failed_recving.add(task.request.req_id)
             else:
                 task = self.put_tasks.pop(task_id)

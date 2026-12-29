@@ -95,9 +95,8 @@ class _FakeKVManager:
     def try_wait(self, task_ids):
         return {task_id: self.responses.pop(task_id) for task_id in task_ids if task_id in self.responses}
 
-    def finish(self, task_id):
-        self.responses[task_id] = KVResponse(status=KVResponseStatus.SUCCESS, task_id=task_id,
-                                             return_mask=None)
+    def finish(self, task_id, status=KVResponseStatus.SUCCESS):
+        self.responses[task_id] = KVResponse(status=status, task_id=task_id, return_mask=None)
 
 
 class _Request:
@@ -180,3 +179,19 @@ def test_request_finished_after_its_load_is_put_and_reported_once(adapter):
     scheduler.flexkv_manager.finish(put_id)
     assert _step(scheduler, worker) == ([12], [])
     assert _step(scheduler, worker) == ([], [])
+
+
+@pytest.mark.parametrize("status", [KVResponseStatus.FAILED, KVResponseStatus.CANCELLED])
+def test_request_ended_while_its_get_fails_is_freed_and_not_reported_failed(adapter, status):
+    """A failed GET is reported in failed_recving, and the workers then raise. A request
+    that already ended has nothing left to load, so it is only freed."""
+    scheduler, worker = _connectors(adapter)
+    request = _Request(request_id=13)
+    get_id = _start_load(scheduler, worker, request)
+
+    request.is_finished = True  # cancelled: finished, not normally
+    assert scheduler.request_finished(request, [3, 4, 5, 6]) is True
+
+    scheduler.flexkv_manager.finish(get_id, status)
+    assert _step(scheduler, worker) == ([13], [])
+    assert _step(scheduler, worker) == ([], [])  # reported once
