@@ -113,6 +113,7 @@ if TYPE_CHECKING:
         from vllm.attention.backends.abstract import AttentionMetadata  # type: ignore[no-redef]
     from vllm.distributed.kv_events import KVCacheEvent
     from vllm.forward_context import ForwardContext
+    from vllm.lora.request import LoRARequest
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
@@ -125,6 +126,18 @@ logger = flexkv_logger
 # FLEXKV_HASH_SCHEME for blocks named by vLLM's own block hashes: a router
 # recomputes those from the tokens for sha256_cbor without lookahead tokens.
 VLLM_SHA256_CBOR_I64 = "vllm-sha256-cbor-i64-v1"
+
+
+def _lora_identity(lora_request: "LoRARequest") -> str:
+    """The adapter a request's KV was computed with: its name, path and, when
+    set, version, as in vLLM's own block hashes. A name re-pointed at another
+    path, or new weights loaded under the same name and path (a new
+    ``lora_version``), must not reach KV computed with the old weights."""
+    parts = [lora_request.lora_name, getattr(lora_request, "lora_path", None) or ""]
+    version = getattr(lora_request, "lora_version", None)
+    if version is not None:
+        parts.append(version)
+    return "\0".join(str(part) for part in parts)
 
 
 def _check_hash_scheme(vllm_config: "VllmConfig") -> None:
@@ -582,7 +595,7 @@ class FlexKVSchedulerConnector:
         else:
             user = (user_namespace,)
         return build_namespace(
-            lora=lora_req.lora_name if lora_req is not None else None,
+            lora=_lora_identity(lora_req) if lora_req is not None else None,
             salt=cache_salt,
             user=user,
             inputs=inputs,

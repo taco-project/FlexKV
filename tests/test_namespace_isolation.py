@@ -236,6 +236,28 @@ def test_vllm_cache_salt_cannot_reach_a_lora_adapters_blocks():
     assert connector._extract_namespace(_vllm_request()) is None
 
 
+def _vllm_lora_request(name, path, version=None):
+    from types import SimpleNamespace
+    lora = SimpleNamespace(lora_name=name, lora_path=path, lora_version=version)
+    return SimpleNamespace(lora_request=lora, cache_salt=None, namespace_info=None)
+
+
+def test_vllm_lora_path_and_version_separate_blocks():
+    """vLLM keys LoRA KV by the adapter's name, path and version: a name
+    re-pointed at another path, or new weights loaded in place under the same
+    name and path, must not reach KV computed with the old weights."""
+    pytest.importorskip("vllm")
+    from flexkv.integration.vllm.vllm_v1_adapter import FlexKVSchedulerConnector
+    connector = object.__new__(FlexKVSchedulerConnector)
+
+    base = connector._extract_namespace(_vllm_lora_request("sql", "/a/v1"))
+    moved = connector._extract_namespace(_vllm_lora_request("sql", "/a/v2"))
+    reloaded = connector._extract_namespace(_vllm_lora_request("sql", "/a/v1", "w1"))
+    assert base == connector._extract_namespace(_vllm_lora_request("sql", "/a/v1"))
+    assert not np.array_equal(_hashes(base), _hashes(moved))
+    assert not np.array_equal(_hashes(base), _hashes(reloaded))
+
+
 def test_negative_leading_token_cannot_reach_a_namespace():
     """If an engine passes negative token ids through, a request without a
     namespace must still not reproduce a namespaced hash stream."""
