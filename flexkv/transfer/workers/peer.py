@@ -324,6 +324,10 @@ class PEER2CPUTransferWorker(TransferWorkerBase):
 
     def launch_transfer(self, transfer_op: WorkerTransferOp) -> bool:
         task_info_list = self.op_parser(transfer_op)
+        if task_info_list is None:
+            # A source node is gone, so some destination blocks cannot be
+            # filled. The op fails: reporting it done would publish them.
+            return False
 
         start_time = time.time()
         transfered_size = 0
@@ -479,7 +483,7 @@ class PEER2CPUTransferWorker(TransferWorkerBase):
 
     def op_parser(
         self, transfer_op: WorkerTransferOp
-    ) -> List[RDMATaskInfo]:
+    ) -> Optional[List[RDMATaskInfo]]:
         """
         parse the transfer op to a list of RDMATaskInfo
         1. group the blocks by remote node id, each segment is a list of
@@ -489,7 +493,8 @@ class PEER2CPUTransferWorker(TransferWorkerBase):
         Parameters:
             transfer_op (WorkerTransferOp): the transfer op to be parsed
         Returns:
-            List[RDMATaskInfo]: the list of RDMATaskInfo
+            Optional[List[RDMATaskInfo]]: the list of RDMATaskInfo, or None if
+            the meta of a source node is unavailable
         """
         assert (
             transfer_op.transfer_type == TransferType.PEERH2H
@@ -543,7 +548,8 @@ class PEER2CPUTransferWorker(TransferWorkerBase):
             groups (Dict[int, Dict[str, List[int]]]): the grouped blocks
 
         Returns:
-            task_info_list: the list of RDMATaskInfo, each task refers to one data transfer operation
+            task_info_list: the list of RDMATaskInfo, each task refers to one data transfer operation,
+            or None if the meta of a source node is unavailable
         """
         ## parse ssd
         # TODO: now we only support blockwise layout, need support layerwise layout
@@ -554,7 +560,11 @@ class PEER2CPUTransferWorker(TransferWorkerBase):
             ##NOTE: for ssd scenario, each node will only have one set of src and dst block ids
             peer_node_info = self.get_node_meta(node_id)
             if peer_node_info is None:
-                return []
+                flexkv_logger.warning(
+                    f"[PEER2CPUTransferWorker] Node {node_id} meta unavailable, "
+                    f"failing the op: {len(segment['src'])} block(s) cannot be read"
+                )
+                return None
             peer_zmq_addr = peer_node_info.zmq_addr
             peer_engine_addr = peer_node_info.engine_addr
             assert (
@@ -802,7 +812,8 @@ class PEER2CPUTransferWorker(TransferWorkerBase):
             groups (Dict[int, List[Dict[str, List[int]]]]): the grouped blocks
 
         Returns:
-            task_info_list: the list of RDMATaskInfo, each task refers to the data transfer of one node
+            task_info_list: the list of RDMATaskInfo, each task refers to the data transfer of one node,
+            or None if the meta of a source node is unavailable
         """
 
         task_info_list = []
@@ -811,14 +822,14 @@ class PEER2CPUTransferWorker(TransferWorkerBase):
             # step1: get the remote meta info
             src_meta = self.get_node_meta(node_id)
             if src_meta is None:
-                # Skip this node's blocks instead of aborting all nodes.
-                # In multi-node P2P, one dead node should not prevent fetching
-                # blocks from other healthy nodes.
+                # The op's destination blocks are one unit: the GET reads all
+                # of them and the cache publishes them. If one node's blocks
+                # cannot be read, the op fails instead of leaving them stale.
                 flexkv_logger.warning(
-                    f"[PEER2CPUTransferWorker] Skipping node {node_id}: "
-                    f"meta unavailable, will skip {len(segments)} segment(s)"
+                    f"[PEER2CPUTransferWorker] Node {node_id} meta unavailable, "
+                    f"failing the op: {len(segments)} segment(s) cannot be read"
                 )
-                continue
+                return None
             peer_engine_addr = src_meta.engine_addr
             src_ptr_list = []
             dst_ptr_list = []
