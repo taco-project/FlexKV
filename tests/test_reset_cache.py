@@ -47,7 +47,7 @@ def _model_config():
         num_kv_heads=8,
         head_size=128,
         dtype=torch.float16,
-        use_mla=False,
+        kv_dim=2,
         tp_size=1,
         dp_size=1,
     )
@@ -78,9 +78,11 @@ def test_reset_empty_is_noop():
 
     Covers the §2.5 idempotency requirement: because verl triggers reset up to
     3x per weight update, reset on an already-empty cache must be safe/cheap.
+
+    Do not start the transfer worker. start() blocks until a GPU client
+    registers, and this assertion is only about an empty in-process cache.
     """
     kvm = KVManager(model_config=_model_config(), cache_config=_cache_config(), dp_client_id=0)
-    kvm.start()
     try:
         # No in-flight tasks, empty tree -> should return immediately.
         kvm.reset()
