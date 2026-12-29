@@ -201,6 +201,9 @@ def test_inflight_prefetch_skips_cancelled_and_inherited_get_pins_handle():
     parent_handle = TransferPlanHandle(
         complete=lambda: events.append("complete"),
         abort=lambda: events.append("abort"),
+        precommit=partial(lambda **kw: None, deferred_inserts=[
+            SimpleNamespace(device_type=DeviceType.CPU, staged_start_block=0),
+        ]),
     )
     disk2h_op = SimpleNamespace(
         transfer_type=TransferType.DISK2H, io_skipped=False,
@@ -234,7 +237,7 @@ def test_inflight_prefetch_skips_cancelled_and_inherited_get_pins_handle():
     )
 
     assert eng._inflight_prefetch_task(prefetch.token_ids) is prefetch
-    eng._create_inherited_get_task(
+    assert eng._create_inherited_get_task(
         task_id=2,
         prefetch_task=prefetch,
         token_ids=prefetch.token_ids,
@@ -242,7 +245,7 @@ def test_inflight_prefetch_skips_cancelled_and_inherited_get_pins_handle():
         token_mask=None,
         dp_client_id=0,
         is_fake_slot_mapping=False,
-    )
+    ) is True
     get_task = eng.tasks[2]
     assert isinstance(get_task.callback, TransferPlanHandle)
 

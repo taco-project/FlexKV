@@ -380,6 +380,20 @@ class KVTaskManager:
             dp_client_id: int,
             is_fake_slot_mapping: bool,
     ) -> bool:
+        # A prefix the prefetch found on CPU is not in its DISK2H, so its staged
+        # blocks then start past block 0 and cannot be bound from the prompt start.
+        # PEERH2H can supply the block-0 CPU insert while DISK2H fills only a suffix.
+        keywords = getattr(prefetch_task.callback, "keywords", None) or {}
+        inserts = keywords.get("deferred_inserts") or ()
+        if any(
+            op.transfer_type == TransferType.PEERH2H
+            for op in prefetch_task.graph._op_map.values()
+        ) or not any(
+            p.device_type == DeviceType.CPU and p.staged_start_block == 0
+            for p in inserts
+        ):
+            return False
+
         cpu_blocks = next(op.dst_block_ids for op in prefetch_task.graph._op_map.values()
                           if op.transfer_type == TransferType.DISK2H)
         n_tokens = int(cpu_blocks.size) * int(self.cache_engine.tokens_per_block)
