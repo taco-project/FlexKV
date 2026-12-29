@@ -385,6 +385,9 @@ class FlexKVSchedulerConnector:
         # which is not loaded again. A vLLM without KVConnectorTransferResults
         # cannot take the report: there a failed GET is reported as finished.
         self.report_failed_loads = KVConnectorTransferResults is not None
+        # GET responses that FLEXKV_SYNC_GET=1 took from KVManager.wait in
+        # build_connector_meta, for query_finished_task to report.
+        self.sync_get_responses: dict[int, Any] = {}
         self.failed_loads_to_send: set[str] = set()
         self.failed_loads_unreported: set[str] = set()
         self.failed_load_req_ids: set[str] = set()
@@ -721,14 +724,25 @@ class FlexKVSchedulerConnector:
         null = self.block_pool.null_block.block_id if self.block_pool is not None else 0
         return self.swa.slot_mapping(block_ids, end, self.block_size, null)
 
-    def wait_for_all_get_tasks(self) -> list[FlexKVResponse]:
+    def wait_for_all_get_tasks(self, task_ids: Optional[Iterable[int]] = None) -> None:
         """
-        Blocking wait for all get tasks.
+        Blocking wait for the given get tasks (default: all of them).
 
-        Returns:
-            list[FlexKVResponse]: Responses of all get tasks.
+        KVManager.wait releases a finished task, so its response is kept for
+        query_finished_task, which reports it to vLLM like any other GET. A GET
+        that is still running when the wait times out stays tracked, and
+        query_finished_task polls it.
         """
-        return self._blocking_waiting_for_tasks(self.get_tasks)
+        if task_ids is None:
+            task_ids = self.get_tasks
+        task_ids = [task_id for task_id in task_ids
+                    if task_id in self.get_tasks and task_id not in self.sync_get_responses]
+        if not task_ids:
+            return
+        responses = self.flexkv_manager.wait(task_ids=task_ids) or {}
+        for task_id, response in responses.items():
+            if response.status != KVResponseStatus.TIMEOUT:
+                self.sync_get_responses[task_id] = response
 
     ####################
     #### Put Method ####
@@ -1155,9 +1169,12 @@ class FlexKVSchedulerConnector:
                 self.flexkv_manager.try_wait([])
             return set(), set()
         # logger.debug(f"unfinished task: {self.req_id_to_task_dict}")
-        task_ids = (list(self.get_tasks.keys()) + list(self.put_tasks.keys())
-                    + list(self.running_snapshots))
-        responses_from_manager = self.flexkv_manager.try_wait(task_ids)
+        sync_get_responses, self.sync_get_responses = self.sync_get_responses, {}
+        task_ids = [task_id for task_id in (list(self.get_tasks.keys()) + list(self.put_tasks.keys())
+                                            + list(self.running_snapshots))
+                    if task_id not in sync_get_responses]
+        responses_from_manager = dict(self.flexkv_manager.try_wait(task_ids))
+        responses_from_manager.update(sync_get_responses)
         task_finished_time = time.perf_counter()
         # responses_to_return: list[FlexKVResponse] = []
         finished_sending = set()
@@ -2142,13 +2159,17 @@ class FlexKVConnectorV1Impl:
         self.connector.cancel_tasks()
         self.connector.plan_snapshots(scheduler_output)
         self.connector.keep_loads_from_zeroing(scheduler_output)
+        get_task_ids_before = set(self.connector.get_tasks)
         layerwise_metadata = self.connector.launch_tasks()
 
         # Optional: Synchronous wait for get tasks to ensure data consistency.
         # This is a safety fallback because currently FlexKV worker does not support
         # waiting for tasks in start_load_kv().
+        # Only the GETs launched in this step: an older one that outlived its
+        # wait is polled by query_finished_task.
         if os.getenv('FLEXKV_SYNC_GET', '0') == '1':
-            self.connector.wait_for_all_get_tasks()
+            self.connector.wait_for_all_get_tasks(
+                set(self.connector.get_tasks) - get_task_ids_before)
 
         return FlexKVConnectorMetadata(
             layerwise=layerwise_metadata,
