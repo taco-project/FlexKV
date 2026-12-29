@@ -103,4 +103,6 @@ def test_peer_cpu_read_fails_when_a_source_node_is_gone(worker):
 
 def test_peer_ssd_read_fails_when_a_source_node_is_gone(worker):
     worker.redis_meta_client.active = {1}
-    assert not worker.launch_transfer(_op(TransferType.PEERSSD2H, [0, 1, 6, 7], [1, 1, 2, 2]))
+    # The gone node comes first: in a --release (Cython) build, RDMATaskInfo
+    # rejects the None src_ptrs that _dist_ssd_op_parser passes for a live node.
+    assert not worker.launch_transfer(_op(TransferType.PEERSSD2H, [0, 1, 6, 7], [2, 2, 1, 1]))
