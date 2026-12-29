@@ -40,7 +40,7 @@ runner：安装 CUDA 是为了编译 wheel，unit-test 阶段不依赖 GPU。
 3. 安装 Python 3.10、CUDA 12.4 和 PyTorch 2.6.0。
 4. 执行 `./build.sh --release`，其中包含 release 模式的 Cython 编译。
 5. 安装 `requirements.txt`，然后强制安装刚构建出的 wheel。
-6. 切换到 runner 临时目录并运行 CPU 单元测试。
+6. 在 runner 临时目录下分别运行 CPU 单元测试和基于本地 IPC 的 DP 服务测试。
 7. 仅在 push 到 `main` 或 `dev` 时，将 `dist/` 上传至 COS。
 
 测试刻意在源码目录外运行，使 Python import 指向已经安装的 wheel，确保 CI 验证的是
@@ -93,9 +93,11 @@ for path in sorted(Path("tests").resolve().rglob("test_*.py")):
 PY
 )
 
+ipc_test="$PWD/tests/test_dp_lifecycle_service.py"
 ci_test_dir=$(mktemp -d)
 cd "$ci_test_dir"
 timeout 10m python -m pytest -q --maxfail=1 -o pythonpath= "${unit_test_files[@]}"
+timeout 10m python -m pytest -q --maxfail=1 -o pythonpath= "$ipc_test"
 ```
 
 `timeout` 和 `mapfile` 是 GNU/Linux 命令。如需完全复现工作流，请使用 Ubuntu 环境。
@@ -137,7 +139,7 @@ COS 上传步骤只在 push 到 `main` 或 `dev` 时执行，需要配置以下�
 当前工作流不验证：
 
 - GPU 运行时正确性或 CUDA kernel 执行；
-- 多 GPU、TP、DP、PP 或跨节点行为；
+- 多 GPU、TP、PP、跨节点及真实硬件上的多 DP 传输；
 - SSD、GDS、RDMA、Mooncake、Redis 或 COS 数据往返；
 - vLLM、SGLang、Dynamo 或 TensorRT-LLM 端到端服务；
 - 性能回归或长稳测试；

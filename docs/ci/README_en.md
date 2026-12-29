@@ -43,7 +43,8 @@ The `Build Wheel` job performs these steps in order:
 3. Installs Python 3.10, CUDA 12.4, and PyTorch 2.6.0.
 4. Runs `./build.sh --release`, including release-mode Cython compilation.
 5. Installs `requirements.txt` and then force-installs the newly built wheel.
-6. Changes to the runner's temporary directory and runs the CPU unit tests.
+6. Runs the CPU unit tests and the DP service tests over local IPC in separate
+   pytest processes from the runner's temporary directory.
 7. On `main` or `dev` pushes only, uploads `dist/` to COS.
 
 Running tests outside the source tree is intentional: imports must resolve to
@@ -101,9 +102,11 @@ for path in sorted(Path("tests").resolve().rglob("test_*.py")):
 PY
 )
 
+ipc_test="$PWD/tests/test_dp_lifecycle_service.py"
 ci_test_dir=$(mktemp -d)
 cd "$ci_test_dir"
 timeout 10m python -m pytest -q --maxfail=1 -o pythonpath= "${unit_test_files[@]}"
+timeout 10m python -m pytest -q --maxfail=1 -o pythonpath= "$ipc_test"
 ```
 
 `timeout` and `mapfile` are GNU/Linux commands. Use an Ubuntu environment when
@@ -148,7 +151,7 @@ must not be treated as a build or test failure.
 The current workflow does not validate:
 
 - GPU runtime correctness or CUDA kernel execution;
-- multi-GPU, TP, DP, PP, or cross-node behavior;
+- multi-GPU, TP, PP, cross-node, or multi-DP transfers on real hardware;
 - SSD, GDS, RDMA, Mooncake, Redis, or COS round trips;
 - vLLM, SGLang, Dynamo, or TensorRT-LLM end-to-end serving;
 - performance or soak regressions;
