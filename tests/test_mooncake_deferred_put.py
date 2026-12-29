@@ -63,6 +63,10 @@ def _manager(remote_hit: int = 0, enable_ssd: bool = False):
     manager.index_accel = False
     manager.use_mooncake_store_backend = True
     manager.enable_kv_sharing = False
+    manager._ssd_inflight = {}
+    manager._ssd_inflight_blocks = 0
+    manager._ssd_inflight_dedup = False  # these tests stage duplicate PUTs
+    manager._ssd_max_inflight_blocks = 0
     manager.cache_config = SimpleNamespace(
         tokens_per_block=1,
         enable_cpu=True,
