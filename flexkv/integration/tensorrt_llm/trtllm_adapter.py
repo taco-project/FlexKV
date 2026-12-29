@@ -53,6 +53,8 @@ class FlexKVSchedulerConnector(KvCacheConnectorScheduler):
         # unlaunched tasks
         self.tasks_to_launch: dict[int, FlexKVTask] = {}
         self.tasks_to_cancel: dict[int, FlexKVTask] = {}
+        # requests whose GET failed, sent to the workers with the next metadata
+        self.failed_recving: set[str] = set()
 
         self.flexkv_stats = FlexKVStats(os.getenv('FLEXKV_NUM_LOG_INTERVAL_REQUESTS', 200))
 
@@ -451,7 +453,12 @@ class FlexKVSchedulerConnector(KvCacheConnectorScheduler):
             success = (response.status == KVResponseStatus.SUCCESS)
             if task_id in self.get_tasks:
                 task = self.get_tasks.pop(task_id)
-                finished_recving.add(task.request.req_id)
+                if success:
+                    finished_recving.add(task.request.req_id)
+                else:
+                    # The matched blocks were not written. TensorRT-LLM must not
+                    # treat them as computed tokens.
+                    self.failed_recving.add(task.request.req_id)
             else:
                 task = self.put_tasks.pop(task_id)
                 finished_sending.add(task.request.req_id)
@@ -506,7 +513,9 @@ class FlexKVSchedulerConnector(KvCacheConnectorScheduler):
         finished_sending, finished_recving = self.query_finished_task()
         metadata = FlexKVConnectorMetadata(
             finished_sending=list(finished_sending),
-            finished_recving=list(finished_recving))
+            finished_recving=list(finished_recving),
+            failed_recving=sorted(self.failed_recving))
+        self.failed_recving.clear()
         return metadata
 
 class FlexKVWorkerConnector(KvCacheConnectorWorker):
@@ -579,6 +588,21 @@ class FlexKVWorkerConnector(KvCacheConnectorWorker):
         # num_kv_heads from ModelConfig: 1 for MLA (shared), H for plain MHA.
         num_kv_heads = self.flexkv_config.model_config.num_kv_heads
         head_size = self.flexkv_config.model_config.head_size
+        # The pool holds only this rank's KV heads: TensorRT-LLM splits them by
+        # tp_size (1 under attention DP). A single KV head is shared by all ranks.
+        tp_size = self.flexkv_config.model_config.tp_size
+        if num_kv_heads == 1:
+            num_heads_per_rank = 1
+        elif num_kv_heads % tp_size == 0:
+            num_heads_per_rank = num_kv_heads // tp_size
+        else:
+            raise ValueError(
+                f"num_kv_heads={num_kv_heads} is not divisible by tp_size={tp_size}: FlexKV does not support "
+                "KV heads replicated across TP ranks (enable attention DP or use a smaller tp_size)")
+        if num_heads_per_rank * head_size * block_size != kv_cache_tensor.shape[3]:
+            raise ValueError(
+                f"KV cache pool shape {tuple(kv_cache_tensor.shape)} does not match "
+                f"{num_heads_per_rank} KV heads x head_size {head_size} x {block_size} tokens per block")
         if self.flexkv_config.model_config.kv_dim == 1:
             assert kv_dim == 1, (f"expect kv_dim equals to 1 when using MLA but get kv_dim={kv_dim}")
         
@@ -589,7 +613,7 @@ class FlexKVWorkerConnector(KvCacheConnectorWorker):
             num_layer=num_layers,
             num_block=num_blocks,
             tokens_per_block=block_size,
-            num_head=num_kv_heads,
+            num_head=num_heads_per_rank,
             head_size=head_size,
             kv_dim=kv_dim,
             num_kv_heads=num_kv_heads,
@@ -615,6 +639,12 @@ class FlexKVWorkerConnector(KvCacheConnectorWorker):
             self, finished_gen_req_ids: List[int],
             started_loading_req_ids: List[int]) -> Tuple[List[int], List[int]]:
         
+        if self._metadata.failed_recving:
+            # This TensorRT-LLM API cannot report a failed load, and a request reported
+            # as loaded would compute on blocks the GET never wrote. All ranks get the
+            # same metadata, so all of them raise here.
+            raise RuntimeError(
+                f"FlexKV failed to load the KV cache of requests {self._metadata.failed_recving}")
         finished_sending = self._metadata.finished_sending
         finished_recving = self._metadata.finished_recving
         return finished_sending, finished_recving
