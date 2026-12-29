@@ -249,7 +249,7 @@ The Mooncake Store and control-message tuning options are documented in
 
 | Environment Variable | Type | Default | Description |
 |---------------------|------|---------|-------------|
-| `FLEXKV_ENABLE_COLLECTIVE_SYNC` | bool | 1 | Whether to enable cross-rank collective sync (scatter/barrier/all_reduce). This sync is primarily used for coordination between Pipeline Parallelism (PP) stages. Can be set to 0 to disable in non-PP deployments to reduce sync overhead and improve performance |
+| `FLEXKV_ENABLE_COLLECTIVE_SYNC` | bool | 1 | Cross-rank collective sync (scatter/barrier/all_reduce) of the SGLang connector. It is required whenever there is more than one attention TP, CP or PP rank: only the leader rank runs a `KVManager`, and the other ranks follow it through this sync. Setting 0 is ignored in that case (with a warning); with a single rank there is nothing to sync |
 
 ## Worker startup deadlines
 

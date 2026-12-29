@@ -192,8 +192,9 @@ FlexKV connector 的核心逻辑（`FlexKVComm` 和 `FlexKVConnector`）位于�
 SGLang 侧的 `storage/flexkv/__init__.py` 通过 `importlib` 从 `flexkv.integration.sglang.connector`
 动态加载 connector，后续 FlexKV 逻辑改动通常只需更新 FlexKV 仓库。
 
-设置环境变量 `FLEXKV_ENABLE_COLLECTIVE_SYNC=0` 可禁用跨 rank 同步（scatter/barrier/all_reduce），
-在不使用 Pipeline Parallelism (PP) 的部署中关闭可减少同步开销、提升性能。
+attention TP、CP、PP 任一并行度大于 1 时，必须进行跨 rank 同步（scatter/barrier/all_reduce）：
+只有 leader rank 运行 `KVManager`，其他 rank 通过该同步跟随它的 lookup、load 和 store。
+此时 `FLEXKV_ENABLE_COLLECTIVE_SYNC=0` 会被忽略（并打印警告）；只有一个 rank 时本就无需同步。
 
 ## 关于本目录中的 patch
 

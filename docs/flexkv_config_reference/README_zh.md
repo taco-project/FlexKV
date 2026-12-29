@@ -242,7 +242,7 @@ Mooncake Store 和控制消息的性能选项见[缓存层性能控制](../cache
 
 | 环境变量 | 类型 | 默认值 | 说明 |
 |--------|------|--------|------|
-| `FLEXKV_ENABLE_COLLECTIVE_SYNC` | bool | 1 | 是否启用跨 rank 集合同步（scatter/barrier/all_reduce）。该同步主要用于 Pipeline Parallelism (PP) 场景下各 stage 间的协调。在不使用 PP 的部署中可设为 0 关闭以减少同步开销、提升性能 |
+| `FLEXKV_ENABLE_COLLECTIVE_SYNC` | bool | 1 | SGLang connector 的跨 rank 集合同步（scatter/barrier/all_reduce）。attention TP、CP、PP 任一并行度大于 1 时必须开启：只有 leader rank 运行 `KVManager`，其他 rank 通过该同步跟随它。此时设为 0 会被忽略（并打印警告）；只有一个 rank 时本就无需同步 |
 
 ## Worker 启动超时
 
