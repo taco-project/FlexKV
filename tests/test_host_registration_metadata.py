@@ -3,6 +3,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from flexkv.common import platform
 from flexkv.transfer import host_buffer
 
 pytestmark = pytest.mark.unit
@@ -79,3 +80,24 @@ def test_whole_registration_publishes_one_range(registered, monkeypatch):
     api[0].assert_called_once_with(0x100000, 128 * 1024, 0)
     host_buffer.cudaHostUnregister(tensor)
     api[1].assert_called_once_with(0x100000)
+
+
+@pytest.mark.parametrize("kernel_transfer,flags", [(True, 3), (False, 0)])
+def test_platform_register_flags(registered, monkeypatch, kernel_transfer, flags):
+    driver, _, tensor = registered
+    monkeypatch.setattr(platform, "kernel_transfer_built", lambda: kernel_transfer)
+    monkeypatch.delenv("FLEXKV_CUDAHOST_REGISTER_FLAGS", raising=False)
+    host_buffer.cudaHostRegister(tensor)
+    assert all(call.args[2].value == flags
+               for call in driver.cudaHostRegister.call_args_list)
+    host_buffer.cudaHostUnregister(tensor)
+
+
+@pytest.mark.parametrize("flags", ["1", "2", "3", "4", "-1"])
+def test_non_kernel_stack_rejects_nondefault_flags(registered, monkeypatch, flags):
+    driver, _, tensor = registered
+    monkeypatch.setattr(platform, "kernel_transfer_built", lambda: False)
+    monkeypatch.setenv("FLEXKV_CUDAHOST_REGISTER_FLAGS", flags)
+    with pytest.raises(ValueError, match="FLAGS=0"):
+        host_buffer.cudaHostRegister(tensor)
+    driver.cudaHostRegister.assert_not_called()
