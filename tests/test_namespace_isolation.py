@@ -275,3 +275,120 @@ def test_non_negative_unscoped_hashes_are_unchanged():
     meta = SequenceMeta(tokens, 4, None)
     from flexkv.common.hash_utils import Hasher, gen_hashes
     assert np.array_equal(meta.block_hashes, gen_hashes(tokens, 4, Hasher()))
+
+
+def _vllm_mm_request(identifier, offset=8, length=32):
+    from types import SimpleNamespace
+    feature = SimpleNamespace(identifier=identifier,
+                              mm_position=SimpleNamespace(offset=offset, length=length))
+    return SimpleNamespace(lora_request=None, cache_salt=None, namespace_info=None,
+                           mm_features=[feature], prompt_embeds=None)
+
+
+def _vllm_embeds_request(prompt_embeds, prompt_is_token_ids=None):
+    from types import SimpleNamespace
+    return SimpleNamespace(lora_request=None, cache_salt=None, namespace_info=None,
+                           mm_features=[], prompt_embeds=prompt_embeds,
+                           prompt_is_token_ids=prompt_is_token_ids)
+
+
+def _input_namespace(request):
+    from flexkv.integration.namespace import build_namespace, vllm_input_digests
+    return build_namespace(inputs=vllm_input_digests(request))
+
+
+def test_vllm_requests_with_different_images_do_not_share_blocks():
+    """vLLM gives every image the same placeholder token ids, so the image
+    identifier and position must separate the blocks."""
+    image_a = _input_namespace(_vllm_mm_request("image-a"))
+    image_b = _input_namespace(_vllm_mm_request("image-b"))
+    moved = _input_namespace(_vllm_mm_request("image-a", offset=24))
+    assert image_a == _input_namespace(_vllm_mm_request("image-a"))
+    assert not np.array_equal(_hashes(image_a), _hashes(image_b))
+    assert not np.array_equal(_hashes(image_a), _hashes(moved))
+    assert not np.array_equal(_hashes(image_a), _hashes(None))
+
+
+def test_vllm_requests_with_different_prompt_embeds_do_not_share_blocks():
+    """vLLM sets the token id of every prompt-embeds position to 0, so the
+    embeddings themselves must separate the blocks."""
+    import torch
+    embeds = torch.randn(8, 4, dtype=torch.bfloat16)
+    other = embeds.clone()
+    other[3, 1] += 1
+    first = _input_namespace(_vllm_embeds_request(embeds))
+    second = _input_namespace(_vllm_embeds_request(other))
+    mixed = _input_namespace(_vllm_embeds_request(embeds, [True] * 4 + [False] * 4))
+    assert first == _input_namespace(_vllm_embeds_request(embeds.clone()))
+    assert not np.array_equal(_hashes(first), _hashes(second))
+    assert not np.array_equal(_hashes(first), _hashes(mixed))
+    assert not np.array_equal(_hashes(first), _hashes(None))
+
+
+def test_input_digests_are_their_own_namespace_component():
+    from types import SimpleNamespace
+    from flexkv.integration.namespace import build_namespace, vllm_input_digests
+    assert len({tuple(build_namespace(inputs=["X"])), tuple(build_namespace(lora="X")),
+                tuple(build_namespace(salt="X")), tuple(build_namespace(user=["X"]))}) == 4
+    # Requests without media or prompt embeddings keep their keys.
+    plain = SimpleNamespace(mm_features=[], prompt_embeds=None)
+    assert vllm_input_digests(plain) == ()
+    assert build_namespace(inputs=vllm_input_digests(plain)) is None
+
+
+def test_vllm_adapter_scopes_media_and_embeds_requests():
+    pytest.importorskip("vllm")
+    import torch
+    from flexkv.integration.vllm.vllm_v1_adapter import FlexKVSchedulerConnector
+    connector = object.__new__(FlexKVSchedulerConnector)
+
+    image_a = connector._extract_namespace(_vllm_mm_request("image-a"))
+    image_b = connector._extract_namespace(_vllm_mm_request("image-b"))
+    embeds = connector._extract_namespace(_vllm_embeds_request(torch.zeros(8, 4)))
+    assert image_a is not None and image_b is not None and embeds is not None
+    assert len({tuple(image_a), tuple(image_b), tuple(embeds)}) == 3
+    assert connector._extract_namespace(_vllm_request()) is None
+
+
+def _trtllm_request(mm_hashes=None, positions=None, lengths=None):
+    from types import SimpleNamespace
+    return SimpleNamespace(lora_task_id=None, cache_salt_id=None, namespace_info=None,
+                           multimodal_hashes=mm_hashes, multimodal_positions=positions,
+                           multimodal_lengths=lengths)
+
+
+def _trtllm_mm_request(first_word, position=8, length=32):
+    # TensorRT-LLM stores each item's 256-bit content hash as 8 int32 values.
+    return _trtllm_request([[first_word, 2, 3, 4, 5, 6, 7, -8]], [position], [length])
+
+
+def test_trtllm_requests_with_different_images_do_not_share_blocks():
+    """TensorRT-LLM gives every image the same placeholder token id, so the
+    image hash and position must separate the blocks."""
+    from flexkv.integration.namespace import build_namespace, trtllm_input_digests
+
+    def namespace(request):
+        return build_namespace(inputs=trtllm_input_digests(request))
+
+    image_a = namespace(_trtllm_mm_request(1))
+    image_b = namespace(_trtllm_mm_request(-1))
+    moved = namespace(_trtllm_mm_request(1, position=24))
+    assert image_a == namespace(_trtllm_mm_request(1))
+    assert not np.array_equal(_hashes(image_a), _hashes(image_b))
+    assert not np.array_equal(_hashes(image_a), _hashes(moved))
+    assert not np.array_equal(_hashes(image_a), _hashes(None))
+    # Requests without media keep their keys.
+    assert trtllm_input_digests(_trtllm_request()) == ()
+    assert trtllm_input_digests(_trtllm_request([], [], [])) == ()
+
+
+def test_trtllm_adapter_scopes_media_requests():
+    pytest.importorskip("tensorrt_llm")
+    from flexkv.integration.tensorrt_llm.trtllm_adapter import FlexKVSchedulerConnector
+    connector = object.__new__(FlexKVSchedulerConnector)
+
+    image_a = connector._extract_namespace(_trtllm_mm_request(1))
+    image_b = connector._extract_namespace(_trtllm_mm_request(-1))
+    assert image_a is not None and image_b is not None
+    assert image_a != image_b
+    assert connector._extract_namespace(_trtllm_request()) is None

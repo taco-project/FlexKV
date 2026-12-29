@@ -16,7 +16,7 @@ from flexkv.common.request import KVResponseStatus
 from flexkv.common.debug import flexkv_logger
 from flexkv.integration.stats import FlexKVStats
 from flexkv.integration.config import FlexKVConfig, VllmKVGroup
-from flexkv.integration.namespace import build_namespace
+from flexkv.integration.namespace import build_namespace, vllm_input_digests
 from flexkv.integration.dynamo.collector import KVEventCollector
 from flexkv.server.shm_radix_bootstrap import radix_server_is_distributed
 from flexkv.integration.vllm.layerwise_sync import (
@@ -556,19 +556,23 @@ class FlexKVSchedulerConnector:
         """
         Extract namespace information from vLLM Request for cache isolation.
 
-        Order: lora_request.lora_name → cache_salt → namespace_info (list or single).
-        Each component is tagged with its source ("lora:", "salt:", "ns:"), so
-        a cache_salt equal to an adapter's name cannot reach that adapter's
-        blocks. Returns None if no namespace information is available.
+        Order: lora_request.lora_name → cache_salt → multimodal and prompt-embeds
+        digests (see ``vllm_input_digests``) → namespace_info (list or single).
+        Each component is tagged with its source ("lora:", "salt:", "input:",
+        "ns:"), so a cache_salt equal to an adapter's name cannot reach that
+        adapter's blocks. Returns None if no namespace information is available.
 
-        Hot path: most workloads have none of the three fields set on the
-        request, so we read all three with `getattr` (avoids `hasattr` + attribute
-        lookup) and bail out immediately on the common case.
+        Hot path: most workloads have none of these fields set on the request,
+        so we read them with `getattr` (avoids `hasattr` + attribute lookup) and
+        bail out immediately on the common case. The input digests are computed
+        once per request and cached on it.
         """
         lora_req = getattr(request, 'lora_request', None)
         cache_salt = getattr(request, 'cache_salt', None)
         user_namespace = getattr(request, 'namespace_info', None)
-        if lora_req is None and cache_salt is None and user_namespace is None:
+        inputs = vllm_input_digests(request)
+        if (lora_req is None and cache_salt is None and user_namespace is None
+                and not inputs):
             return None
 
         if user_namespace is None:
@@ -581,6 +585,7 @@ class FlexKVSchedulerConnector:
             lora=lora_req.lora_name if lora_req is not None else None,
             salt=cache_salt,
             user=user,
+            inputs=inputs,
         )
 
     def _get_match(

@@ -15,6 +15,7 @@ FlexKV connector 的 `lookup_kv`、`store_kv` 和 `prefetch_async` 接收
 ### vLLM
 
 - vLLM 按请求的 LoRA 名与 `cache_salt` 划分 namespace，无需补丁
+- 多模态请求和 prompt embeds 请求的 namespace 还包含其多模态条目（identifier 与位置）或 prompt embeddings 的摘要，因为 vLLM 的 token id 不携带这些输入
 ### TensorRT-LLM
 
 **重要提示**：Namespace 隔离功能仅在 **TensorRT-LLM v1.1.0rc5** 中支持。
