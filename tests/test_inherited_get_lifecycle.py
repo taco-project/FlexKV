@@ -201,8 +201,13 @@ def test_inflight_prefetch_skips_cancelled_and_inherited_get_pins_handle():
     parent_handle = TransferPlanHandle(
         complete=lambda: events.append("complete"),
         abort=lambda: events.append("abort"),
+        precommit=partial(lambda **kw: None, deferred_inserts=[
+            SimpleNamespace(device_type=DeviceType.CPU, staged_start_block=0),
+        ]),
     )
-    disk2h_op = SimpleNamespace(transfer_type=TransferType.DISK2H, io_skipped=False)
+    disk2h_op = SimpleNamespace(
+        transfer_type=TransferType.DISK2H, io_skipped=False,
+        dst_block_ids=np.array([10, 11], dtype=np.int64))
     fake_graph = SimpleNamespace(graph_id=100, _op_map={1: disk2h_op})
     prefetch = KVTask(
         task_id=1,
@@ -225,13 +230,14 @@ def test_inflight_prefetch_skips_cancelled_and_inherited_get_pins_handle():
     eng.cache_engine = SimpleNamespace(
         supports_prefetch_inherit=True,
         tokens_per_block=2,
+        slot_mapping_to_block_ids=GlobalCacheEngine.slot_mapping_to_block_ids,
         build_inherited_get_graph=lambda pg, sm, dp: (
             get_graph, 99, np.array([10, 11], dtype=np.int64)
         ),
     )
 
     assert eng._inflight_prefetch_task(prefetch.token_ids) is prefetch
-    eng._create_inherited_get_task(
+    assert eng._create_inherited_get_task(
         task_id=2,
         prefetch_task=prefetch,
         token_ids=prefetch.token_ids,
@@ -239,7 +245,7 @@ def test_inflight_prefetch_skips_cancelled_and_inherited_get_pins_handle():
         token_mask=None,
         dp_client_id=0,
         is_fake_slot_mapping=False,
-    )
+    ) is True
     get_task = eng.tasks[2]
     assert isinstance(get_task.callback, TransferPlanHandle)
 

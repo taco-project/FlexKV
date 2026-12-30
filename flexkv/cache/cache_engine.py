@@ -1458,7 +1458,7 @@ class GlobalCacheEngine:
     def build_inherited_get_graph(
             self,
             prefetch_graph: TransferOpGraph,
-            gpu_block_ids: np.ndarray,
+            gpu_block_ids: Optional[np.ndarray],
             dp_client_id: int,
     ) -> Tuple[TransferOpGraph, int, np.ndarray]:
         """Build a GET that H2Ds an in-flight prefetch's CPU dst blocks.
@@ -1467,6 +1467,7 @@ class GlobalCacheEngine:
         ``span_gate`` on the original op. The transfer engine completes those
         clones when the prefetch span has written CPU; LAYERWISE/H2D then
         consume the same physical blocks instead of issuing a second SSD read.
+        ``gpu_block_ids=None`` leaves placeholders for an UNREADY GET to bind.
         """
         transfer_graph = TransferOpGraph()
         skip_ops: List[TransferOp] = []
@@ -1491,9 +1492,8 @@ class GlobalCacheEngine:
             skip_ops.append(skip)
         if not skip_ops or cpu_blocks is None:
             raise ValueError("prefetch graph has no DISK2H to inherit")
-        gpu_ids = np.asarray(gpu_block_ids, dtype=np.int64)
-        if gpu_ids.size != cpu_blocks.size:
-            gpu_ids = np.zeros_like(cpu_blocks)
+        gpu_ids = (np.zeros_like(cpu_blocks) if gpu_block_ids is None
+                   else np.asarray(gpu_block_ids, dtype=np.int64)[:cpu_blocks.size])
         h2d_ops = self._build_get_h2d_ops(
             transfer_graph=transfer_graph,
             cpu_blocks=cpu_blocks,
