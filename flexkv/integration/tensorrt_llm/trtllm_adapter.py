@@ -45,6 +45,8 @@ class FlexKVSchedulerConnector(KvCacheConnectorScheduler):
 
         # request_id -> task_id
         self.req_id_to_task_dict: dict[str, int] = {}
+        # requests that ended while their GET was writing into their blocks
+        self.ended_while_loading: set[str] = set()
         # launched but unfinished tasks
         self.get_tasks: dict[int, FlexKVGetTask] = {}
         self.put_tasks: dict[int, FlexKVPutTask] = {}
@@ -281,8 +283,12 @@ class FlexKVSchedulerConnector(KvCacheConnectorScheduler):
         """
         request = RequestWrapper(_request)
         
-        # Task not finished, can't free blocks
+        # A GET still writes into the blocks (the request was cancelled while
+        # loading), so TensorRT-LLM must keep them. TensorRT-LLM frees them once
+        # the request is reported in finished_sending, which query_finished_task
+        # does when the GET is done.
         if request.req_id in self.req_id_to_task_dict:
+            self.ended_while_loading.add(request.req_id)
             return True
 
         # Abnormal finished, don't put
@@ -436,7 +442,7 @@ class FlexKVSchedulerConnector(KvCacheConnectorScheduler):
             list[FlexKVResponse]: Responses of finished tasks.
         """
         if len(self.req_id_to_task_dict) == 0:
-            return set(), set()
+            return self._pop_ended_requests_done_loading(), set()
         task_ids = list(self.get_tasks.keys()) + list(self.put_tasks.keys())
         responses_from_manager = self.flexkv_manager.try_wait(task_ids)
         task_finished_time = time.perf_counter()
@@ -449,9 +455,10 @@ class FlexKVSchedulerConnector(KvCacheConnectorScheduler):
                 task = self.get_tasks.pop(task_id)
                 if success:
                     finished_recving.add(task.request.req_id)
-                else:
+                elif task.request.req_id not in self.ended_while_loading:
                     # The matched blocks were not written. TensorRT-LLM must not
-                    # treat them as computed tokens.
+                    # treat them as computed tokens. A request that already ended
+                    # has nothing left to load; it is only freed below.
                     self.failed_recving.add(task.request.req_id)
             else:
                 task = self.put_tasks.pop(task_id)
@@ -463,9 +470,17 @@ class FlexKVSchedulerConnector(KvCacheConnectorScheduler):
             else:
                 flexkv_logger.error(f"{task} failed, status: {response.status}.")
                 num_failed_tasks += 1
+        finished_sending |= self._pop_ended_requests_done_loading()
         flexkv_logger.debug(f"unfinished task: {self.req_id_to_task_dict}")
         self.flexkv_stats.record_faild(num_failed_requests=num_failed_tasks)
         return finished_sending, finished_recving
+
+    def _pop_ended_requests_done_loading(self) -> set[str]:
+        """Requests that ended while their GET ran, and whose GET is now done."""
+        done = {req_id for req_id in self.ended_while_loading
+                if req_id not in self.req_id_to_task_dict}
+        self.ended_while_loading -= done
+        return done
 
     def _blocking_waiting_for_tasks(self, task_dict: dict[int, FlexKVTask]) -> list[FlexKVResponse]:
         """
