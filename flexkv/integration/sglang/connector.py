@@ -302,12 +302,22 @@ class FlexKVConnector:
             attn_tp_group=attn_tp_group,
             attn_cp_group=attn_cp_group,
         )
-        # Master switch: FLEXKV_ENABLE_COLLECTIVE_SYNC=0 disables all
-        # cross-rank scatter/barrier/all_reduce. Every rank then acts
-        # independently (TP-only deployments that share one FlexKV
-        # instance per rank do not need collective sync).
-        if not GLOBAL_CONFIG_FROM_ENV.enable_collective_sync:
-            self._sync_ctx.needs_sync = False
+        # Only the sync leader runs a KVManager (step 6). Every other
+        # attention TP, CP and PP rank learns the leader's lookup and store
+        # results through the cross-rank scatters and waits for its loads at
+        # a barrier, so FLEXKV_ENABLE_COLLECTIVE_SYNC=0 cannot turn them off
+        # when there is more than one such rank.
+        if not GLOBAL_CONFIG_FROM_ENV.enable_collective_sync and self._sync_ctx.needs_sync:
+            logger.warning(
+                "[FlexKV] FLEXKV_ENABLE_COLLECTIVE_SYNC=0 is ignored: with "
+                "pp_size=%d, attn_tp_size=%d, attn_cp_size=%d only the leader "
+                "rank runs a KVManager, and the other ranks follow it "
+                "through cross-rank sync.",
+                self._sync_ctx.pp_size,
+                self._sync_ctx.attn_tp_size,
+                self._sync_ctx.attn_cp_size,
+            )
+        elif not GLOBAL_CONFIG_FROM_ENV.enable_collective_sync:
             logger.info(
                 "[FlexKV] Collective sync disabled "
                 "(FLEXKV_ENABLE_COLLECTIVE_SYNC=0): "

@@ -213,9 +213,11 @@ SGLang's `storage/flexkv/__init__.py` dynamically loads the connector from
 `flexkv.integration.sglang.connector` via `importlib`, so future FlexKV logic
 changes typically only require updating the FlexKV repo.
 
-Set `FLEXKV_ENABLE_COLLECTIVE_SYNC=0` to disable cross-rank sync
-(scatter/barrier/all_reduce). In deployments without Pipeline Parallelism (PP),
-disabling it reduces sync overhead and improves performance.
+Cross-rank sync (scatter/barrier/all_reduce) is required whenever there is more
+than one attention TP, CP or PP rank: only the leader rank runs a `KVManager`,
+and the other ranks follow its lookups, loads and stores through this sync.
+`FLEXKV_ENABLE_COLLECTIVE_SYNC=0` is ignored in that case (with a warning); with a
+single rank there is nothing to sync.
 
 ## About the patch in this directory
 
