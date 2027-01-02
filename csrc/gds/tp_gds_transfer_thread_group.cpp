@@ -140,7 +140,36 @@ void TPGDSTransferThreadGroup::tp_group_transfer(
     const int layer_id,
     const int layer_granularity,
     const int kv_dim,
-    const int num_kv_heads) {
+    const int num_kv_heads,
+    const int64_t ssd_group_offset_in_bytes,
+    const int64_t ssd_group_size_in_bytes) {
+  // Ungrouped callers transfer the whole rank slot. A grouped transfer
+  // stages only its own contiguous layers, even if the slot is padded.
+  const bool grouped = ssd_group_size_in_bytes != 0;
+  const int64_t transfer_bytes =
+      grouped ? ssd_group_size_in_bytes : ssd_tp_stride_in_bytes;
+  if (ssd_group_offset_in_bytes < 0 || transfer_bytes <= 0 ||
+      transfer_bytes > ssd_tp_stride_in_bytes ||
+      ssd_group_offset_in_bytes > ssd_tp_stride_in_bytes - transfer_bytes) {
+    throw std::invalid_argument("GDS group exceeds its SSD rank slot");
+  }
+  if (grouped) {
+    // The layout kernel starts at the group's layer zero and addresses
+    // layer_granularity consecutive layers of kv_dim contiguous chunks.
+    if (layer_id != 0 || layer_granularity <= 0 || kv_dim <= 0 ||
+        transfer_bytes % layer_granularity != 0 ||
+        transfer_bytes / layer_granularity != ssd_layer_stride_in_bytes ||
+        ssd_layer_stride_in_bytes % kv_dim != 0 ||
+        ssd_layer_stride_in_bytes / kv_dim != ssd_kv_stride_in_bytes) {
+      throw std::invalid_argument("Invalid BLOCKFIRST GDS group layout");
+    }
+    // Check every rank before any rank can start writing.
+    for (int i = 0; i < num_gpus_; ++i) {
+      if (gpu_chunk_sizes_in_bytes_[i] != ssd_kv_stride_in_bytes) {
+        throw std::invalid_argument("GDS group chunk and KV stride differ");
+      }
+    }
+  }
 
   std::atomic<bool> failed{false};
   // See tp_transfer_thread_group.cpp: error_msg is written by up to num_gpus_
@@ -163,17 +192,10 @@ void TPGDSTransferThreadGroup::tp_group_transfer(
         // Prepare layer ID list for this specific layer range
         torch::Tensor layer_id_list = torch::arange(layer_id, layer_id + layer_granularity, 
                                                     torch::TensorOptions().dtype(torch::kInt32));
-        //here the ssd_copy_off_inside_chunks is the offset of the ssd block in the ssd file
-        int64_t ssd_copy_off_inside_chunks;
-        int64_t gpu_chunk_size_in_bytes = gpu_chunk_sizes_in_bytes_[i];
-        //for simplicity, we don't consider write deduplication for multiple gpus for mla (in fact write will not be used)
-        if (num_kv_heads == 1) {
-            ssd_copy_off_inside_chunks = 0;
-        } else {
-          ssd_copy_off_inside_chunks = i * ssd_tp_stride_in_bytes;
-        }
-
-        int64_t chunk_size = gpu_chunk_size_in_bytes;
+        // MLA ranks share one slot. Sharded KV keeps one slot per rank.
+        const int64_t rank_offset =
+            num_kv_heads == 1 ? 0 : i * ssd_tp_stride_in_bytes;
+        const int64_t chunk_size = gpu_chunk_sizes_in_bytes_[i];
         // Same tag dispatch as the host-device path (transfer_backend.h): the
         // layout is a template parameter, so it is one arm here rather than
         // three spelled out at every call site.
@@ -182,7 +204,7 @@ void TPGDSTransferThreadGroup::tp_group_transfer(
               *gds_managers_[i], layer_id_list, gpu_tensor_handlers_[i],
               ssd_block_id_tensor, gpu_block_id_tensor, ssd_layer_stride_in_bytes,
               ssd_block_stride_in_bytes, ssd_kv_stride_in_bytes, chunk_size,
-              ssd_copy_off_inside_chunks, ssd_tp_stride_in_bytes,
+              rank_offset + ssd_group_offset_in_bytes, transfer_bytes,
               gpu_device_ids_[i], num_blocks_per_file, layer_granularity,
               is_read, false, kv_dim);
         });

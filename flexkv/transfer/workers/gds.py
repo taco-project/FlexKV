@@ -54,10 +54,9 @@ class GDSTransferWorker(TransferWorkerBase):
     what the thread group already derives from ``num_tensors_per_gpu``.
 
     The one behavioural knob TP adds is ``ssd_tp_stride``: with more than one
-    KV head each rank owns a slice of the block, so rank ``i`` reads at offset
-    ``i * ssd_tp_stride``. At ``tp_group_size == 1`` that offset is 0 and the
-    stride is the whole block, which is exactly what the singular worker
-    passed.
+    KV head each rank owns a slice of the block starting at
+    ``i * ssd_tp_stride``. A layer group's offset is relative to that slice.
+    Only the group's span is transferred, excluding other groups and padding.
 
     ``backend`` swaps out cuFile for another engine on the same edge -- NIXL's
     GDS_MT plugin is the one in tree. That used to be ``NixlTransferWorker``,
@@ -273,7 +272,7 @@ class GDSTransferWorker(TransferWorkerBase):
         ssd_regions = compile_host_regions(
             layer_groups, ssd_kv_layout, self.kv_dim, self.dtype)
         tpb = ssd_kv_layout.tokens_per_block
-        self.ssd_block_stride_in_bytes = ssd_kv_layout.get_block_stride()
+        self.ssd_block_stride_in_bytes = ssd_regions[0].block_stride
 
         self.group_gds_params: list = []
         # Keep imported CUDA-IPC tensors alive: only data_ptr()s are recorded
@@ -361,6 +360,7 @@ class GDSTransferWorker(TransferWorkerBase):
                 'ssd_kv_stride': ssd.kv_stride,
                 'ssd_tp_stride': ssd_tp_stride,
                 'ssd_copy_offset': ssd.base_offset,
+                'ssd_copy_size': ssd.span_bytes,
             })
 
         flexkv_logger.info(
@@ -414,6 +414,8 @@ class GDSTransferWorker(TransferWorkerBase):
                     gp['num_layers'],
                     self.kv_dim,
                     self.num_kv_heads,
+                    ssd_group_offset_in_bytes=gp['ssd_copy_offset'],
+                    ssd_group_size_in_bytes=gp['ssd_copy_size'],
                 )
         else:
             self.gds_transfer_thread_group.tp_group_transfer(
