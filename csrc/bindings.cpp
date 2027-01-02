@@ -820,6 +820,8 @@ PYBIND11_MODULE(c_ext, m) {
            py::arg("is_read"), py::arg("layer_id"),
            py::arg("layer_granularity"), py::arg("kv_dim"),
            py::arg("num_kv_heads") = 1,
+           py::arg("ssd_group_offset_in_bytes") = 0,
+           py::arg("ssd_group_size_in_bytes") = 0,
            // Same reasoning as TPTransferThreadGroup::tp_group_transfer.
            py::call_guard<py::gil_scoped_release>());
 #endif
