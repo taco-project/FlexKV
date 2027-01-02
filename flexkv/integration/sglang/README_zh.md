@@ -121,6 +121,8 @@ prefetch_result_ttl_s: 60
 正数。显式 FlexKV policy 优先；未指定时 connector 读取 SGLang 的
 `hicache_storage_prefetch_policy`。
 
+SGLang 的 `timeout` 策略默认启用 `fallback_on_timeout`。达到超时时间后，请求可使用已发布的前缀继续执行，远端读取占用的目标块仍保留至传输完成。设置为 `false` 时，调度器等待排空后再恢复请求。
+
 | 策略 | SGLang 中的行为 |
 | --- | --- |
 | `wait_complete` | 使用原有整任务 `prefetch_async`，并关闭分段运行时。 |
