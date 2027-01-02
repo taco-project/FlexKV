@@ -167,24 +167,15 @@ def gpu_strides_from_tensor(
     if kv_dim == 1 or tensor.ndim != 5:
         return None
 
-    dim_sizes = [tensor.shape[i] for i in range(3)]
-    kv_dim_idx = None
-    block_size_idx = None
-    block_dim_idx = None
-
-    for i in range(3):
-        if dim_sizes[i] == 2 and kv_dim_idx is None:
-            kv_dim_idx = i
-    for i in range(3):
-        if i != kv_dim_idx and dim_sizes[i] == tokens_per_block and block_size_idx is None:
-            block_size_idx = i
-    for i in range(3):
-        if i != kv_dim_idx and i != block_size_idx:
-            block_dim_idx = i
-            break
-
-    if kv_dim_idx is None or block_dim_idx is None:
+    # Both orders keep block_size at dim 2; only dims 0/1 swap. Matching
+    # sizes alone misreads the layout when num_blocks equals block_size.
+    if tensor.shape[2] != tokens_per_block:
         return None
+    kv_candidates = [i for i in (0, 1) if tensor.shape[i] == 2]
+    if len(kv_candidates) != 1:
+        return None
+    kv_dim_idx = kv_candidates[0]
+    block_dim_idx = 1 - kv_dim_idx
 
     return (
         tensor.stride(kv_dim_idx) * dtype_size,
