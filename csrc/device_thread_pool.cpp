@@ -25,7 +25,7 @@ DeviceThreadPool::DeviceThreadPool(const std::vector<int> &device_ids)
   for (int i = 0; i < n; ++i) {
     cudaError_t err = cudaSetDevice(device_ids_[i]);
     if (err == cudaSuccess) {
-      err = cudaStreamCreate(&streams_[i]);
+      err = cudaStreamCreateWithFlags(&streams_[i], cudaStreamNonBlocking);
     }
     if (err != cudaSuccess) {
       // Destroy what we already made: the destructor will not run for a ctor

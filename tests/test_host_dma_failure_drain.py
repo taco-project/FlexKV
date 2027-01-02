@@ -22,10 +22,12 @@ def failure_probe(tmp_path_factory):
 #include <cstddef>
 #include <mutex>
 #include <vector>
-struct FakeStream { std::atomic<int> pending{0}, syncs{0}; int device=-1; };
+struct FakeStream { std::atomic<int> pending{0}, syncs{0}; int device=-1; unsigned int flags=0; };
 using cudaStream_t = FakeStream*;
 using cudaError_t = int;
 constexpr int cudaSuccess=0;
+constexpr unsigned int cudaStreamDefault=0;
+constexpr unsigned int cudaStreamNonBlocking=1;
 enum cudaMemcpyKind {cudaMemcpyHostToDevice, cudaMemcpyDeviceToHost};
 inline thread_local int device=0;
 inline thread_local int last_error=0;
@@ -36,9 +38,12 @@ inline std::mutex streams_mutex;
 inline std::vector<cudaStream_t> streams;
 inline int cudaGetDevice(int* p) {*p=device;return 0;}
 inline int cudaSetDevice(int d) {device=d;return 0;}
-inline int cudaStreamCreate(cudaStream_t* s) {
+inline int cudaStreamCreateWithFlags(cudaStream_t* s, unsigned int flags) {
   std::lock_guard<std::mutex> lock(streams_mutex);
-  *s=new FakeStream;(*s)->device=device;streams.push_back(*s);return 0;
+  *s=new FakeStream;(*s)->device=device;(*s)->flags=flags;streams.push_back(*s);return 0;
+}
+inline int cudaStreamCreate(cudaStream_t* s) {
+  return cudaStreamCreateWithFlags(s, cudaStreamDefault);
 }
 inline int cudaStreamDestroy(cudaStream_t s) {
   std::lock_guard<std::mutex> lock(streams_mutex);
@@ -84,6 +89,7 @@ int main(int argc,char** argv) {
     DeviceThreadPool pool({0,1});
     pool.run_on_all([&](int i){++pool.stream(i)->pending;},"successful launch");
     for(int i=0;i<2;++i) {
+      assert(pool.stream(i)->flags==cudaStreamNonBlocking);
       assert(pool.stream(i)->pending==1);
       assert(pool.stream(i)->syncs==0); // successful launches stay asynchronous
     }

@@ -21,8 +21,10 @@ GDSManager::GDSManager(std::map<int, std::vector<std::string>>& ssd_files,
         return;
     }
     
-    // Create shared CUDA stream
-    cudaError_t cuda_status = cudaStreamCreate(&shared_stream_);
+    // Create shared non-blocking CUDA stream so GDS transfers do not implicitly
+    // serialize against PyTorch/inference compute on legacy default stream 0.
+    cudaError_t cuda_status =
+        cudaStreamCreateWithFlags(&shared_stream_, cudaStreamNonBlocking);
     if (cuda_status != cudaSuccess) {
         set_error("Failed to create shared CUDA stream");
         return;
@@ -661,11 +663,21 @@ void transfer_kv_blocks_gds(
             static_cast<long>(ssd_block_stride_in_bytes));
     }
     
-    // Create per-slot CUDA streams and mutexes
-    std::vector<cudaStream_t> slot_streams(num_slots);
+    // Create per-slot non-blocking CUDA streams and mutexes
+    std::vector<cudaStream_t> slot_streams(num_slots, nullptr);
     auto slot_mutexes = std::make_unique<std::mutex[]>(num_slots);
     for (int i = 0; i < num_slots; i++) {
-        cudaStreamCreate(&slot_streams[i]);
+        cudaError_t stream_status =
+            cudaStreamCreateWithFlags(&slot_streams[i], cudaStreamNonBlocking);
+        if (stream_status != cudaSuccess) {
+            for (int j = 0; j < i; ++j) {
+                cudaStreamDestroy(slot_streams[j]);
+            }
+            cudaFree(buffer_ptr);
+            throw std::runtime_error(
+                std::string("Failed to create slot CUDA stream: ") +
+                cudaGetErrorString(stream_status));
+        }
     }
     
     int64_t* d_gpu_block_ids = nullptr;

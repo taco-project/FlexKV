@@ -36,9 +36,9 @@ class DeviceThreadPool {
 public:
   using Task = std::function<void()>;
 
-  // Creates one thread and one stream per entry in ``device_ids``.  Throws if
-  // any cudaSetDevice/cudaStreamCreate fails, after cleaning up what it had
-  // already created.
+  // Creates one thread and one non-blocking stream per entry in ``device_ids``.
+  // Throws if any cudaSetDevice/cudaStreamCreateWithFlags fails, after cleaning
+  // up what it had already created.
   explicit DeviceThreadPool(const std::vector<int> &device_ids);
   ~DeviceThreadPool();
 
