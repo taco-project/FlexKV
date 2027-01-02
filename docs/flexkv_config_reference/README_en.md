@@ -33,6 +33,7 @@ Or using JSON configuration:
 - `ssd_cache_dir`: Directory where SSD cache data is stored. If multiple SSDs are available, separate multiple mount paths with semicolons `;`. For example, `ssd_cache_dir: /data0/flexkv_ssd/;/data1/flexkv_ssd/` to improve bandwidth.
 - `enable_gds`: Whether to enable GPU Direct Storage (GDS). If hardware and drivers support it, enabling this can improve SSD to GPU data throughput. Disabled by default.
 - `swa_multi_group`: DeepSeek-V4 SWA sidecar switch. When omitted or set to `true`, SWA KV is stored and restored together with the attention/indexer compress states. Set it explicitly to `false` to keep SWA KV I/O while skipping state registration and I/O.
+- `cpu_swa_cache_ratio`: Optional for a FlexKV-owned DeepSeek-V4 CPU cache in SGLang. Set a fraction between 0 and 1 to size whole SWA slots from the CPU budget and give the remaining bytes to FULL blocks. When unset, the configured SWA slot count is used. An external RadixShmem pool uses the server budget.
 
 To switch to SWA-only mode, add the following explicit setting:
 
@@ -62,6 +63,7 @@ When `FLEXKV_CONFIG_PATH` is unset, the integration loads the UserConfig fields 
 | `FLEXKV_MOONCAKE_MR_SPLIT_POLICY` | str | `strict` | Mooncake external-MR split policy: `strict` preserves KV-block, pointer, and size alignment; `block_boundary` keeps every KV block inside one MR while allowing derived MR pointers/sizes to be unaligned. Set `mooncake_mr_split_policy: block_boundary` in YAML/JSON for a small MR limit such as 2 GiB |
 | `FLEXKV_CUDAHOST_CHUNK_SIZE_GB` | float | 0 | Chunk size in GB used when calling `cudaHostRegister` on a HugePage host buffer. Default `0` registers the whole buffer in a single call; a value greater than 0 registers (and correspondingly unregisters) the buffer in chunks of this size, which avoids one-shot registration failures on very large buffers. The chunk size is rounded down to a 4 KiB page boundary with a small alignment margin reserved |
 | `FLEXKV_SWA_MULTI_GROUP` | bool | unset (auto-enabled) | For DeepSeek-V4, unset or `1` stores/restores SWA KV with attention/indexer compress states; `0` keeps SWA KV I/O only |
+| `FLEXKV_CPU_SWA_CACHE_RATIO` | float | unset | Optional for a FlexKV-owned DeepSeek-V4 CPU cache in SGLang. Set a fraction between 0 and 1 to size whole SWA slots from the CPU budget and give the remaining bytes to FULL blocks. When unset, the configured SWA slot count is used. An external RadixShmem pool uses the server budget. |
 
 ---
 
