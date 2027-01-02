@@ -124,6 +124,8 @@ prefetch_max_pinned_bytes: 2147483648
 prefetch_result_ttl_s: 60
 ```
 
+Set `overlap_exists: true` in Mooncake `prefetch_options` to read a confirmed prefix while the next metadata window is queried. SWA-aware reads still require a confirmed usable checkpoint. The default is `false`.
+
 These limits are within the existing CPU pool, not additional allocations.
 `chunk_max_blocks` and `max_inflight_chunks` must be positive; global session,
 reserved-byte, pinned-byte and result-TTL limits must be positive. An explicit

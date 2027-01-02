@@ -116,6 +116,8 @@ prefetch_max_pinned_bytes: 2147483648
 prefetch_result_ttl_s: 60
 ```
 
+在 Mooncake 的 `prefetch_options` 中设置 `overlap_exists: true`，可在查询下一窗口的元数据时读取已确认的前缀。SWA 感知回载仍需可用的检查点。默认值为 `false`。
+
 这些限额在现有 CPU 池内记账，不是额外内存分配。`chunk_max_blocks`、
 `max_inflight_chunks` 以及全局 session、预留字节、pin 字节和结果 TTL 限额均须为
 正数。显式 FlexKV policy 优先；未指定时 connector 读取 SGLang 的

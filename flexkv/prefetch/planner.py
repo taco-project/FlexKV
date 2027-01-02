@@ -38,6 +38,9 @@ class PrefetchContext:
     pinned_bytes: int = 0
     released: bool = False
     cancel_query: threading.Event = field(default_factory=threading.Event)
+    overlap_exists: bool = False
+    # The query thread publishes one immutable, internally consistent snapshot.
+    query_progress: Optional[Tuple[SequenceMeta, int, Tuple[int, ...]]] = None
 
 
 @dataclass
@@ -111,6 +114,7 @@ class MooncakeChunkPlanner:
             list(namespace) if namespace else None,
             client_id,
             swa_aware=options.swa_aware,
+            overlap_exists=options.overlap_exists,
             block_hashes=None if block_hashes is None else np.array(block_hashes, copy=True),
         )
         context.future = self.executor.submit(self._query, context)
@@ -163,17 +167,40 @@ class MooncakeChunkPlanner:
             if not 0 <= count <= len(keys):
                 raise RuntimeError("invalid Mooncake metadata result")
             matched += count
+            if context.overlap_exists:
+                confirmed = (
+                    (checkpoints[len(checkpoints) - 1] // self.block_size if checkpoints else 0)
+                    if context.swa_aware else matched
+                )
+                context.query_progress = (sequence, confirmed, tuple(checkpoints))
             if count != len(keys):
                 break
-        context.checkpoints = tuple(checkpoints)
+        if not context.overlap_exists:
+            context.checkpoints = tuple(checkpoints)
         if context.swa_aware:
             matched = checkpoints[len(checkpoints) - 1] // self.block_size if checkpoints else 0
         return sequence, matched
 
+    @staticmethod
+    def metadata_done(context: PrefetchContext) -> bool:
+        return context.future.done()
+
+    def remote_match_tokens(self, context: PrefetchContext) -> Optional[int]:
+        settled = self.metadata_done(context)
+        if settled:
+            context.sequence, matched = context.future.result()
+            if not context.overlap_exists:
+                return matched * self.block_size
+        progress = context.query_progress
+        if progress is not None:
+            context.sequence, matched, context.checkpoints = progress
+            return matched * self.block_size
+        return matched * self.block_size if settled else None
+
     def resolve(self, context: PrefetchContext) -> Optional[Tuple[int, int]]:
-        if not context.future.done():
+        remote_tokens = self.remote_match_tokens(context)
+        if remote_tokens is None:
             return None
-        context.sequence, matched = context.future.result()
         if context.sequence is None:
             return 0, 0
         with self.cache._cache_tree_lock:
@@ -189,7 +216,7 @@ class MooncakeChunkPlanner:
                 # Accepted reads still own their credits, including after
                 # cancellation. Retry metadata admission once they drain.
                 return None
-        return start, max(start, matched * self.block_size)
+        return start, max(start, remote_tokens)
 
     def _pin_prefix(
         self, context: PrefetchContext, end: int, reserved_to_release: int = 0,

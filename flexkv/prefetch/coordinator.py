@@ -187,6 +187,16 @@ class PrefetchCoordinator:
 
     def _plan_and_claim(self, session):
         """Reserve one chunk and record ownership before handing it to IPC."""
+        metadata_done = True
+        if session.options.overlap_exists:
+            # Observe settlement before reading the latest bounds. If the query
+            # finishes concurrently, the next tick consumes its final window.
+            metadata_done = self.backend.metadata_done(session.context)
+            if session.target is not None:
+                end = self.backend.remote_match_tokens(session.context)
+                if end is not None and end > session.target:
+                    session.target = end
+                    session.version += 1
         if session.target is None:
             bounds = self.backend.resolve(session.context)
             if bounds is None:
@@ -195,8 +205,9 @@ class PrefetchCoordinator:
             session.cursor = session.committed = session.start
             session.version += 1
         if session.cursor >= session.target:
-            self.seal(session, "complete")
-            self._finalize(session)
+            if metadata_done:
+                self.seal(session, "complete")
+                self._finalize(session)
             return None
         # Finish a bounded wave of real reads before opening more sessions.
         # Every request keeps its metadata future, deadline and result lease;
@@ -251,7 +262,7 @@ class PrefetchCoordinator:
         session.cursor = chunk.end
         session.submitted += 1
         session.version += 1
-        if session.cursor == session.target:
+        if session.cursor == session.target and metadata_done:
             self.seal(session, "complete")
         return chunk
 
